@@ -11,16 +11,16 @@ fi
 awk -v mode="$MODE" '
   function report(msg) { printf "%s:%d:%d: error: %s\n", FILENAME, FNR, RSTART, msg > "/dev/stderr"; hit=1 }
   # 패턴 1-3 (자격증명 파괴; 엔진·테스트 공통)
-  match($0, /NSHomeDirectory|homeDirectoryForCurrentUser|expandingTildeInPath|URL\.userDirectory/) {
+  match($0, /NSHomeDirectory|homeDirectoryForCurrentUser|expandingTildeInPath|NSSearchPathForDirectoriesInDomains|getpw(uid|nam)|URL\.(home|applicationSupport|library|documents|desktop|downloads|user)Directory|\.urls?\(for:[ \t]*\.(home|applicationSupport|library|documents|desktop|downloads|user)Directory/) {
     report("home-directory API ignores $HOME and returns the real /Users; inject the root via EngineEnv (prod root = ProcessInfo.environment[\"HOME\"])") }
   match($0, /kSecUseDataProtectionKeychain/) {
     report("kSecUseDataProtectionKeychain targets a store claude never reads (silent corruption); use the default file-based keychain") }
-  match($0, /backups\//) {
+  match($0, /(^|[^A-Za-z0-9_])backups\//) {
     report("backups/ is frozen legacy territory; build the engine vault backups path via vaultRoot.appendingPathComponent(\"backups\")") }
   # 패턴 4·5 (엔진 전용; 테스트 모드에서 제외 — ccSwapGeneration은 테스트 합법, UI-링크는 엔진 헤드리스 불변식)
-  mode == "engine" && FILENAME !~ /\/Generation\/LegacyGenerationProbe\.swift$/ && match($0, /ccSwapGeneration/) {
+  mode == "engine" && FILENAME !~ /\/Sources\/CCLaneKit\/Generation\/LegacyGenerationProbe\.swift$/ && match($0, /ccSwapGeneration/) {
     report("ccSwapGeneration is ceded to legacy; the engine writes ccSwapLaneGeneration. The one legal READ belongs only in Generation/LegacyGenerationProbe.swift") }
-  mode == "engine" && match($0, /import[ \t]+(AppKit|SwiftUI|Cocoa)/) {
+  mode == "engine" && match($0, /import[ \t]+((class|struct|enum|protocol|func|var|let|typealias)[ \t]+)?(AppKit|SwiftUI|Cocoa)([^A-Za-z0-9_]|$)/) {
     report("the engine (CCLaneKit) must not link AppKit/SwiftUI/Cocoa — the headless differential-testing invariant; UI belongs in CCLaneApp, not the engine") }
   END { exit hit ? 10 : 0 }
 ' "$@"

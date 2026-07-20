@@ -16,10 +16,12 @@ let package = Package(
         .executableTarget(name: "cc-lane",   dependencies: ["CCLaneKit"]),
         .executableTarget(name: "CCLaneApp", dependencies: ["CCLaneKit"]),
         .plugin(name: "EngineGuards", capability: .buildTool()),   // dependencies 없음 — /bin/bash로 shell-out
-        .testTarget(name: "CCLaneKitTests",    dependencies: ["CCLaneKit"]),
+        .testTarget(name: "CCLaneKitTests",    dependencies: ["CCLaneKit"],
+            plugins: [ .plugin(name: "EngineGuards") ]),   // 테스트 모드 패턴 1-3
         .testTarget(name: "DifferentialTests", dependencies: ["CCLaneKit"],
             plugins: [ .plugin(name: "EngineGuards") ]),   // 엔진 구동 테스트: 테스트 모드 패턴 1-3
-        .testTarget(name: "LegacySwapOracle",  dependencies: ["CCLaneKit"]),
+        .testTarget(name: "LegacySwapOracle",  dependencies: ["CCLaneKit"],
+            plugins: [ .plugin(name: "EngineGuards") ]),   // 테스트 모드 패턴 1-3 (ccSwapGeneration 리터럴은 패턴 4 제외로 보존)
     ],
     swiftLanguageModes: [.v6]
 )
