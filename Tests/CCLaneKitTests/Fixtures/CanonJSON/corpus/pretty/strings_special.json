@@ -1,0 +1,6 @@
+{
+  "quote": "he said \"hi\"",
+  "backslash": "a\\b",
+  "tab": "x\ty",
+  "newline": "l1\nl2"
+}

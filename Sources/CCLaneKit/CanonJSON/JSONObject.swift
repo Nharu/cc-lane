@@ -1,0 +1,84 @@
+import Foundation
+
+/// 삽입 순서를 보존하는 JSON 객체. Python dict의 삽입 시맨틱을 재현한다:
+/// 존재하는 키 갱신은 제자리, 새 키는 꼬리, 삭제는 제거. 삭제 후 재삽입한 키는 원래 슬롯이
+/// 아니라 꼬리로 간다 — Python dict와 동일하며, 원래 슬롯을 기억하는 "더 똑똑한" 맵은
+/// 오히려 원본 바이트 동일성을 깬다.
+public struct JSONObject: Equatable, Sendable {
+    /// 순서 보존 엔트리. 명목 타입으로 둔다 — 튜플은 `Equatable`을 준수할 수 없어
+    /// `[(JSONKey, JSONValue)]`로 두면 상위 타입들의 자동 합성 동등 비교가 전부 깨진다.
+    struct Entry: Equatable, Sendable {
+        let key: JSONKey
+        var value: JSONValue
+    }
+
+    /// 삽입 순서 엔트리. 동등 비교는 이 배열의 위치별 비교이므로 순서 민감이다.
+    var entries: [Entry]
+    /// 이름 → `entries` 인덱스(O(1) 조회). `entries`의 파생값이라 동등 비교에 함께 들어가도 무해.
+    var index: [String: Int]
+
+    public init() {
+        entries = []
+        index = [:]
+    }
+}
+
+extension JSONObject {
+    public var count: Int { entries.count }
+
+    /// 삽입 순서의 키 이름들.
+    public var keys: [String] { entries.map(\.key.name) }
+
+    public func contains(_ name: String) -> Bool { index[name] != nil }
+
+    /// 키 조회. 키가 없으면 `.absent`, JSON null이면 `.present(.null)`.
+    public func get(_ name: String) -> Slot {
+        guard let i = index[name] else { return .absent }
+        return .present(entries[i].value)
+    }
+
+    /// 값을 설정한다. 존재하는 키면 제자리 갱신(위치·기존 키 바이트 유지), 없으면 꼬리 삽입.
+    /// 새 키는 mint된다 — 이스케이프된 소스 키를 보존해야 하는 파서는 `insertRawKey`를 쓴다.
+    public mutating func set(_ name: String, _ value: JSONValue) {
+        if let i = index[name] {
+            entries[i].value = value
+        } else {
+            index[name] = entries.count
+            entries.append(Entry(key: JSONKey(minting: name), value: value))
+        }
+    }
+
+    /// 키를 JSON null 값으로 설정한다. `set(name, .null)`과 기능은 같지만 호출부에서 "이 키를
+    /// null 값으로 설정"을 명시적·greppable하게 만들어, null을 absent로 뭉개는 실수를 막는다.
+    public mutating func setNull(_ name: String) {
+        set(name, .null)
+    }
+
+    /// 키를 삭제한다. 삭제됐으면 true. 삭제 후 뒤쪽 인덱스를 재빌드한다.
+    @discardableResult
+    public mutating func remove(_ name: String) -> Bool {
+        guard let i = index[name] else { return false }
+        entries.remove(at: i)
+        rebuildIndex()
+        return true
+    }
+
+    /// 파서 전용: 넘어온 `JSONKey`(원본 키 바이트 보존)를 그대로 써서 삽입한다. 공개 `set`이
+    /// 키를 mint하는 것과 달리 여기서는 소스 키 바이트를 잃지 않는다. 같은 3규칙(제자리
+    /// 갱신·꼬리 삽입)이 적용되므로 중복 키는 첫 위치·마지막 값으로 수렴한다.
+    mutating func insertRawKey(_ key: JSONKey, _ value: JSONValue) {
+        if let i = index[key.name] {
+            entries[i].value = value
+        } else {
+            index[key.name] = entries.count
+            entries.append(Entry(key: key, value: value))
+        }
+    }
+
+    private mutating func rebuildIndex() {
+        index.removeAll(keepingCapacity: true)
+        for (i, e) in entries.enumerated() {
+            index[e.key.name] = i
+        }
+    }
+}
