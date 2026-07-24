@@ -1,0 +1,93 @@
+import Darwin
+import Foundation
+
+/// 락 프리미티브 실패 타입.
+public enum LockError: Error, Equatable, Sendable {
+    case openFailed(errno: Int32)
+    case flockFailed(errno: Int32)
+    case daemonAlreadyHeld(errno: Int32)
+}
+
+public enum LaneLockProbe: Sendable, Equatable { case free, heldByOther }
+
+/// flock(2) 기반 cross-process 배제 락. 프로세스당 락 경로를 정확히 한 번 open()하고
+/// 그 하나의 open file description을 단일 직렬 코디네이터가 소유한다. flock 충돌은 fd가 아니라
+/// open file description 단위이므로 한 번의 open()이 곧 하나의 description이다. in-process 배제는
+/// 이 타입이 주지 않는다 — 그건 액터의 몫이고, 락의 역할은 cross-process 전용이다.
+public final class LaneLock {
+    private let fd: Int32
+
+    /// 이 프로세스에서 락 경로의 유일한 open(). 없으면 0600 생성. 락을 취득하지는 않는다.
+    /// O_CLOEXEC는 open(2) 플래그로 직접 지정한다(fcntl 후처리 아님) — 없으면 락 보유 중 spawn된
+    /// 자식이 description을 상속해 부모 사망 후에도 flock이 해제되지 않아 crash-exact가 깨진다.
+    public init(vaultDirectory: URL) throws {
+        let path = vaultDirectory.appendingPathComponent("cc-lane.lock").path
+        let opened = Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        if opened < 0 { throw LockError.openFailed(errno: errno) }
+        self.fd = opened
+    }
+
+    /// LOCK_EX, blocking. 변형마다 취득한다(프로세스 수명 동안 붙들면 CLI가 영영 변형 못 함).
+    public func acquireExclusive() throws {
+        while flock(fd, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            throw LockError.flockFailed(errno: errno)
+        }
+    }
+
+    /// LOCK_UN.
+    public func release() throws {
+        if flock(fd, LOCK_UN) != 0 { throw LockError.flockFailed(errno: errno) }
+    }
+
+    /// LOCK_EX|LOCK_NB 탐침 = 진실. 취득 성공 시 즉시 놓고 .free, EWOULDBLOCK이면 .heldByOther.
+    public func probe() -> LaneLockProbe {
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+            _ = flock(fd, LOCK_UN)
+            return .free
+        }
+        return .heldByOther
+    }
+
+    /// best-effort close. flock은 crash-exact라 reaper 불요(커널이 홀더 사망 시 해제).
+    deinit { close(fd) }
+}
+
+public enum DaemonLiveness: Sendable, Equatable { case alive, down }
+
+/// 앱 데몬 단일성 락. 앱은 취득 후 프로세스 수명 동안 보유하고, CLI는 non-blocking 진실 탐침만 한다.
+public final class DaemonLock {
+    private let fd: Int32
+
+    private init(fd: Int32) { self.fd = fd }
+
+    /// 앱: 취득 후 프로세스 수명 동안 보유. LOCK_EX|LOCK_NB 실패 시 다른 라이브 데몬 존재 → 두 번째 writer 거부.
+    /// fd는 O_CLOEXEC 필수 — 앱 수명 보유 중 자식이 상속하면 kill -9 후에도 락 유지되어 죽은 앱을 .alive로 오보.
+    public static func acquireHeld(vaultDirectory: URL) throws -> DaemonLock {
+        let path = vaultDirectory.appendingPathComponent("daemon.lock").path
+        let fd = Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        if fd < 0 { throw LockError.openFailed(errno: errno) }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            let captured = errno
+            close(fd)
+            throw LockError.daemonAlreadyHeld(errno: captured)
+        }
+        return DaemonLock(fd: fd)
+    }
+
+    /// CLI: non-blocking 진실 탐침. NB 취득 성공 ⇒ 앱 죽음 ⇒ "마지막 스냅샷, 데몬 다운".
+    /// 락 파일을 열 수 없으면 진실을 판정할 수 없으므로 보수적으로 .alive(스냅샷을 최신으로 오인하지 않음).
+    public static func probe(vaultDirectory: URL) -> DaemonLiveness {
+        let path = vaultDirectory.appendingPathComponent("daemon.lock").path
+        let fd = Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        if fd < 0 { return .alive }
+        defer { close(fd) }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+            _ = flock(fd, LOCK_UN)
+            return .down
+        }
+        return .alive
+    }
+
+    deinit { close(fd) }
+}
