@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import os
 
 // 프로덕션 어댑터의 오케스트레이션. security는 정확히 두 곳 — read fetch, write store — 에서만 spawn하며
 // (시크릿 바이트 이동 전용), 나머지 질문(존재?·잠김?·어느 keychain?)은 in-process로 프롬프트 없이 답한다.
@@ -13,8 +14,13 @@ internal struct SecurityCLIKeychain: KeychainStore {
         self.runner = runner
     }
 
+    private static let log = Logger(subsystem: "cc-lane.keychain", category: "adapter")
+
     private static let deadline: Duration = .seconds(2)
     static let maxStdinLine = 4032   // stdin 라인이 4096에서 절단되어 성공 저장되는 최악 모드를 피하는 여유
+    // security가 항목을 찾지 못했을 때의 종료 코드. preflight가 없는 슬롯을 이미 선점하므로
+    // 이 코드는 preflight 이후 항목이 사라진 경우에만 도달한다.
+    private static let itemNotFoundExit: Int32 = 44
 
     // MARK: - KeychainStore
 
@@ -25,7 +31,7 @@ internal struct SecurityCLIKeychain: KeychainStore {
         switch result.exitCode {
         case 0:
             return try Self.decodeHexOrRaw(result.stdout)
-        case 44:
+        case Self.itemNotFoundExit:
             throw .entryMissing(slot: slot)
         default:
             throw .securityCommandFailed(op: .read, exitCode: result.exitCode,
@@ -49,6 +55,8 @@ internal struct SecurityCLIKeychain: KeychainStore {
             result = try await runner.run(.write, arguments: ["-i"], stdin: Data(line.utf8), deadline: Self.deadline)
         case .argv(let arguments):
             // argv 폴백(필수) — 따옴표·-i 없음, 라인버퍼 절단 없음. 의심되면 이쪽으로 편향.
+            // 노출을 운영 관점에서 보이게 남긴다(경로 선택은 바꾸지 않는다 — 대안이 없다).
+            Self.log.warning("credential write via argv (hex visible to same-uid ps); intrinsic security-CLI limitation")
             result = try await runner.run(.write, arguments: arguments, stdin: nil, deadline: Self.deadline)
         }
         // 4. exit 처리.
@@ -79,15 +87,21 @@ internal struct SecurityCLIKeychain: KeychainStore {
         guard let ref = try locate(slot, in: keychain) else {
             throw .entryMissing(slot: slot)
         }
-        // holder를 실제로 발견하되(가정이 아닌 검증), 경로 문자열의 SOT는 주입값이다.
+        // holder를 조회해 ref가 살아있는 항목임을 확인한다. 경로를 비교·대조하지는 않는다 —
+        // locate가 주입된 keychain으로 스코프되어 있어 반환 ref는 정의상 그 경로의 항목이고,
+        // 경로 문자열의 단일 출처도 주입값이다.
         _ = try LegacyKeychainAPI.containingKeychain(ofItemRef: ref)
         return KeychainRef(path: environment.keychainPath)
     }
 
-    // MARK: - 단일 네이티브 pre-flight (§4 — spawn 0으로 두 위험을 닫는다)
+    // MARK: - 단일 네이티브 pre-flight — spawn 0으로 라이브-슬롯 생성과 잠긴-keychain spawn을 자식 이전에 닫는다
 
     // ref-only locate(못 찾으면 entryMissing) → holder 발견 → 잠금 사전점검(잠김이면 keychainLocked).
     // 잠긴 keychain 대상 spawn과 없는 항목의 라이브 생성을 자식 이전에 모두 막는다.
+    //
+    // "없는 항목을 생성하지 않는다"는 불변식의 범위는 이 preflight 시점이다. preflight 통과 후
+    // write spawn 전에 다른 프로세스가 슬롯을 지우면 -U가 그 슬롯을 되살릴 수 있으나, 변형이
+    // 단일 라이터 레인에서만 일어나므로 남는 위험은 낮다.
     private func preflight(_ slot: KeychainSlot) throws(KeychainError) {
         let keychain = try openKeychain()
         guard let ref = try locate(slot, in: keychain) else {
@@ -124,7 +138,9 @@ internal struct SecurityCLIKeychain: KeychainStore {
         }
     }
 
-    private static func retagReadBackError(_ error: KeychainError) -> KeychainError {
+    // read-back 실패를 write 쪽 에러로 옮기는 규칙. 테스트 더블도 같은 규칙을 써야 두 구현이
+    // 하나의 관측 계약을 제시한다.
+    static func retagReadBackError(_ error: KeychainError) -> KeychainError {
         switch error {
         case .timedOut(_, let budget):
             return .timedOut(op: .write, budget: budget)
@@ -132,6 +148,8 @@ internal struct SecurityCLIKeychain: KeychainStore {
             return .securityCommandFailed(op: .write, exitCode: exitCode, stderr: stderr)
         case .nativeFailure(_, let status):
             return .nativeFailure(op: .write, status: status)
+        case .emptyReadResult:
+            return .emptyReadResult(op: .write)
         case .keychainLocked, .entryMissing, .writeVerifyMismatch, .serviceNameRejected:
             return error
         }
@@ -144,16 +162,27 @@ internal struct SecurityCLIKeychain: KeychainStore {
         case argv([String])
     }
 
-    // 라인이 4032 이하이고 account·keychainPath가 stdin-safe면 stdin, 그 외엔 argv 폴백.
+    /// `security -i`에 보낼 write 한 줄을 구성한다. 라우팅 판정과 테스트 더블의 절단 시뮬레이션이
+    /// 같은 문자열을 봐야 하므로 유일한 구성 지점으로 둔다 — 한쪽만 바뀌면 절단 오라클이 조용히 무효가 된다.
+    static func writeLine(account: String, service: String, hex: String, keychainPath: String) -> String {
+        "add-generic-password -U -a \"\(account)\" -s \"\(service)\" -X \"\(hex)\" \"\(keychainPath)\"\n"
+    }
+
+    // 라인이 4032 이하이고 모든 토큰이 stdin-safe면 stdin, 그 외엔 argv 폴백.
     // 비대칭이 방향을 자명하게 한다 — false-argv는 성능만 손해로 무해하고 false-stdin은 손상이므로 의심되면 argv.
     static func routeWrite(blob: Data, account: String, service: String, keychainPath: String) -> WriteRoute {
         let hex = hexEncode(blob)
-        let line = "add-generic-password -U -a \"\(account)\" -s \"\(service)\" -X \"\(hex)\" \"\(keychainPath)\"\n"
-        // service는 이름 가드로 이미 stdin-safe이므로 account·keychainPath만 검사한다.
-        let tokensStdinSafe = isStdinSafe(account) && isStdinSafe(keychainPath)
+        let line = writeLine(account: account, service: service, hex: hex, keychainPath: keychainPath)
+        // service도 직접 검사한다 — write()의 이름 가드가 이미 걸러내지만, 이 함수는 가드를 거치지 않고
+        // 직접 호출될 수 있으므로 호출자 가드에만 의존하지 않는다(방어 심층).
+        let tokensStdinSafe = isStdinSafe(account) && isStdinSafe(service) && isStdinSafe(keychainPath)
         if line.utf8.count <= maxStdinLine && tokensStdinSafe {
             return .stdin(line: line)
         }
+        // argv 폴백은 hex 자격증명을 자식 argv에 실어 같은-uid 프로세스의 ps에 노출한다.
+        // security에 파일·fd 입력이 없어 이 크기의 시크릿을 argv 밖으로 보낼 방법이 없으며,
+        // 배포된 claude 자신도 동일 임계에서 동일하게 argv를 타므로 새 노출이 아니라 기존 한계다.
+        // (유일한 대안인 -i 라인은 4096자에서 절단되어 조용히 손상 저장 — 더 나쁘다.)
         return .argv(["add-generic-password", "-U", "-a", account, "-s", service, "-X", hex, keychainPath])
     }
 
@@ -165,8 +194,9 @@ internal struct SecurityCLIKeychain: KeychainStore {
         var bytes = [UInt8](raw)
         if bytes.last == 0x0A { bytes.removeLast() }
         guard !bytes.isEmpty else {
-            // exit 0인데 빈 출력은 이상 — 빈 Data를 유효인 양 반환하지 않는다.
-            throw .securityCommandFailed(op: .read, exitCode: 0, stderr: "exit 0 with empty output")
+            // 정상 종료했는데 출력이 비었다 — 빈 Data를 유효인 양 반환하지 않는다.
+            // 전용 케이스라 securityCommandFailed.exitCode는 항상 비영으로 유지된다.
+            throw .emptyReadResult(op: .read)
         }
         if bytes.count % 2 == 0 && bytes.allSatisfy(Self.isHexDigit) {
             var out = [UInt8]()

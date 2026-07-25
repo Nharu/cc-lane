@@ -6,12 +6,13 @@ import Foundation
 // (명시적 scope가 오염된 기본 search-list를 이긴다), teardown은 delete-keychain으로 search-list를 복구한다.
 // 라이브 login.keychain은 결코 건드리지 않는다.
 
-private struct FixtureEnv: KeychainEnvironment {
+// 픽스처 하네스는 같은 테스트 타깃의 다른 스위트(스크립트 스포너 테스트)도 재사용한다.
+struct FixtureEnv: KeychainEnvironment {
     let keychainPath: String
 }
 
 @discardableResult
-private func sh(_ launchPath: String, _ arguments: [String], stdin: String? = nil)
+func sh(_ launchPath: String, _ arguments: [String], stdin: String? = nil)
     -> (code: Int32, out: String, err: String)
 {
     let process = Process()
@@ -40,7 +41,7 @@ private func userSearchListCount() -> Int {
     return out.split(separator: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.count
 }
 
-private final class Fixture {
+final class Fixture {
     let dir: String
     let keychainPath: String
     let password = "testpw"
@@ -73,7 +74,7 @@ private final class Fixture {
     }
 }
 
-private func account() -> String { "lane-" + UUID().uuidString.prefix(8).lowercased() }
+func account() -> String { "lane-" + UUID().uuidString.prefix(8).lowercased() }
 
 @Suite(.serialized) struct RealSecurityKeychainTests {
     // 실 반환에서 hex-or-raw가 옳게 디코드된다(printable→raw, binary→hex).

@@ -26,19 +26,11 @@ import Foundation
         #expect(out == Data("abc".utf8))
     }
 
-    // exit 0인데 빈 출력은 이상 — 빈 Data를 유효인 양 반환하지 않는다.
+    // 정상 종료인데 빈 출력은 이상 — 빈 Data를 유효인 양 반환하지 않는다.
+    // 전용 케이스로 라우팅되므로 securityCommandFailed의 exitCode 비영 불변식이 깨지지 않는다.
     @Test func emptyOutputOnExitZeroThrows() {
-        do {
+        #expect(throws: KeychainError.emptyReadResult(op: .read)) {
             _ = try SecurityCLIKeychain.decodeHexOrRaw(Data("\n".utf8))
-            Issue.record("빈 출력에서 throw가 기대됨")
-        } catch let error as KeychainError {
-            guard case .securityCommandFailed(let op, let code, _) = error else {
-                Issue.record("securityCommandFailed 기대, 실제 \(error)"); return
-            }
-            #expect(op == .read)
-            #expect(code == 0)
-        } catch {
-            Issue.record("예상치 못한 에러 타입")
         }
     }
 }

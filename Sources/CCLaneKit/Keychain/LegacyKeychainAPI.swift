@@ -30,7 +30,11 @@ internal enum LegacyKeychainAPI {
     /// 항목 ref가 실제로 담긴 keychain을 발견한다(기본 keychain 복사가 아님).
     /// deprecated SecKeychainItem 타입 참조를 이 파일 안에 가두려 CFTypeRef를 받는다.
     static func containingKeychain(ofItemRef ref: CFTypeRef) throws(KeychainError) -> SecKeychain {
-        // ref는 항상 generic password 항목 ref(copyMatching(.reference) 산출)라 캐스트가 안전하다.
+        // 호출자는 항상 generic password 항목 ref를 넘기지만, 강제 캐스트로 신뢰하지 않고
+        // 런타임 타입을 확인해 fail-closed로 거른다(모듈 전반의 실패 처리 방식과 동일).
+        guard CFGetTypeID(ref) == SecKeychainItemGetTypeID() else {
+            throw .nativeFailure(op: .locate, status: errSecInvalidItemRef)
+        }
         let item = ref as! SecKeychainItem
         var keychain: SecKeychain?
         let status = SecKeychainItemCopyKeychain(item, &keychain)

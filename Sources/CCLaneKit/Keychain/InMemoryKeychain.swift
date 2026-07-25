@@ -39,10 +39,15 @@ internal actor InMemoryKeychain: KeychainStore {
         guard store[slot] != nil else { throw .entryMissing(slot: slot) }   // 라이브 슬롯 생성 금지
         if popLocked() { throw .keychainLocked(keychain: KeychainRef(path: keychainPath)) }
         spawnCount += 1
-        let wire = transmit(blob, slot: slot)
-        store[slot] = wire
-        // read-back verify(postcondition) — 저장 와이어를 디코드해 의도 blob과 바이트 비교.
-        let readBack = try SecurityCLIKeychain.decodeHexOrRaw(Data(wire))
+        store[slot] = transmit(blob, slot: slot)
+        // read-back verify(postcondition) — 프로덕션과 동형으로 자신의 read()를 다시 태우고,
+        // 그 실패는 같은 재태깅 규칙으로 write 쪽 에러가 되게 한다.
+        let readBack: Data
+        do {
+            readBack = try await read(slot)
+        } catch {
+            throw SecurityCLIKeychain.retagReadBackError(error)
+        }
         guard readBack == blob else { throw .writeVerifyMismatch(slot: slot) }
     }
 
@@ -71,7 +76,10 @@ internal actor InMemoryKeychain: KeychainStore {
     private func transmit(_ blob: Data, slot: KeychainSlot) -> [UInt8] {
         let wire = InMemoryKeychain.wire(for: blob)
         guard let cliff = stdinCliff else { return wire }
-        let line = "add-generic-password -U -a \"\(slot.account)\" -s \"\(slot.service)\" -X \"\(SecurityCLIKeychain.hexEncode(blob))\" \"\(keychainPath)\"\n"
+        // 프로덕션 라우팅과 같은 빌더로 라인을 구성해야 절단 시뮬레이션이 실제 경계와 어긋나지 않는다.
+        let line = SecurityCLIKeychain.writeLine(account: slot.account, service: slot.service,
+                                                 hex: SecurityCLIKeychain.hexEncode(blob),
+                                                 keychainPath: keychainPath)
         if line.utf8.count <= cliff { return wire }
         // 라인이 절단되면 와이어의 마지막 요소를 잃는다 — hex면 홀수 니블이 되어 디코더가 raw로 떨어져 불일치한다.
         return Array(wire.dropLast())

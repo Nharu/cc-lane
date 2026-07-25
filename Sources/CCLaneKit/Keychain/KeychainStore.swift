@@ -27,21 +27,29 @@ internal struct KeychainRef: Sendable, Equatable {
 internal enum KeychainLockStatus: Sendable, Equatable { case unlocked, locked }
 
 /// 실패 케이스에 어떤 연산 중이었는지를 실어 에러 라우팅을 정밀하게 한다.
-internal enum KeychainOp: Sendable, Equatable { case read, write, entryExists, probeLock, locate }
+internal enum KeychainOp: Sendable, Equatable { case read, write, probeLock, locate }
 
 internal protocol KeychainStore: Sendable {
     /// 시크릿 블롭을 가져온다. 복호화하는 유일한 read이자 `security`를 spawn하는 유일한 read.
-    /// hex-or-raw 판별이 total이다. 저장된 바이트를 그대로 반환하며 JSON 파싱은 하지 않는다
-    /// (파싱은 상위 정규화 계층의 몫).
+    /// 저장된 바이트를 그대로 반환하며 JSON 파싱은 하지 않는다(파싱은 상위 정규화 계층의 몫).
+    ///
+    /// hex-or-raw 판별의 total성은 페이로드가 항상 `{`(비-hex 바이트)로 시작하는 CC-JSON이라는
+    /// 전제에 의존한다. 이 전제 밖에서 외부 시드된 값 — 짝수 길이이고 전부 hex 숫자인 출력 가능
+    /// 문자열 — 은 raw로 저장됐더라도 hex로 오디코드될 수 있다.
     func read(_ slot: KeychainSlot) async throws(KeychainError) -> Data
 
     /// 기존 슬롯을 덮어쓴다. 없는 항목을 절대 생성하지 않는다(-U-on-missing 위험).
     /// 사후조건: 정상 반환 시 read(slot)이 blob과 바이트 동일 — 내부 read-back으로 보장한다.
     /// 디코드 바이트가 불일치하면 .writeVerifyMismatch를 throw(진짜 손상). read-back 자체가 차단되면
-    /// op을 실은 케이스(timedOut/securityCommandFailed/nativeFailure)만 op=.write로 재태깅하고,
-    /// op이 없는 케이스(keychainLocked/entryMissing)는 그대로 throw한다. 단 write spawn이 exit 0을
-    /// 받은 순간 store는 이미 커밋(securityd 원자성)이므로 '커밋됨 + 미검증'으로 다룬다 —
+    /// op을 실은 케이스(timedOut/securityCommandFailed/nativeFailure/emptyReadResult)만 op=.write로
+    /// 재태깅하고, op이 없는 케이스(keychainLocked/entryMissing)는 그대로 throw한다. 단 write spawn이
+    /// exit 0을 받은 순간 store는 이미 커밋(securityd 원자성)이므로 '커밋됨 + 미검증'으로 다룬다 —
     /// exit 0만으로 성공을 보고하지 않는다.
+    ///
+    /// 택소노미 불변식: throw된 write-side `keychainLocked`/`timedOut`/`securityCommandFailed`/
+    /// `nativeFailure`는 결코 '스토어 미변경'을 뜻하지 않는다(pre-flight 실패와 read-back 실패가
+    /// 같은 값으로 도착한다). 두 경우 모두 멱등 재커밋+재검증(게이트 통과 대기 → 재커밋 → 재검증)으로
+    /// 복구하며, 그 복구 절차가 둘을 구분할 필요가 없다.
     func write(_ blob: Data, to slot: KeychainSlot) async throws(KeychainError)
 
     /// 존재 여부. in-process(속성만 조회, 시크릿 미반환)로 답하며 spawn하지 않는다.
@@ -63,30 +71,7 @@ internal enum KeychainError: Error, Sendable, Equatable {
     case timedOut(op: KeychainOp, budget: Duration)                              // 예산 초과 — degraded/unknown-state
     case writeVerifyMismatch(slot: KeychainSlot)                                 // read-back 바이트 불일치 — 손상/절단
     case serviceNameRejected(service: String)                                   // 이름 가드 실패 — hard config abort
-    case securityCommandFailed(op: KeychainOp, exitCode: Int32, stderr: String) // fail-closed catch-all
+    case emptyReadResult(op: KeychainOp)                                         // 정상 종료했으나 출력이 빔 — 빈 blob 금지
+    case securityCommandFailed(op: KeychainOp, exitCode: Int32, stderr: String) // fail-closed catch-all, exitCode는 항상 비영
     case nativeFailure(op: KeychainOp, status: OSStatus)                         // 네이티브 조회 OSStatus != 0
-}
-
-/// spawn된 자식 프로세스의 종료 결과.
-internal struct SpawnResult: Sendable {
-    internal let exitCode: Int32
-    internal let stdout: Data
-    internal let stderr: Data
-    internal init(exitCode: Int32, stdout: Data, stderr: Data) {
-        self.exitCode = exitCode
-        self.stdout = stdout
-        self.stderr = stderr
-    }
-}
-
-internal protocol SecuritySpawner: Sendable {
-    /// stdin == nil → 순수 argv 경로. stdin != nil → `security -i` 경로(정확한 바이트를 자식 stdin에).
-    /// 경로 선택은 호출자가 사전 계산한 라인 길이·문자셋으로 하며 spawner는 read-back으로 라우팅하지 않는다.
-    /// deadline을 강제하고, 만료 시 SIGTERM → grace → SIGKILL로 회수한 뒤 .timedOut을 throw한다.
-    /// 실행 실패(자식 미기동)는 .securityCommandFailed(exitCode: -1)로 throw한다.
-    /// 실행 후 종료한 자식(코드 44 포함)은 SpawnResult로 반환한다.
-    /// 블로킹 spawn을 호출자 executor 밖 전용 컨텍스트에서 실행하고, stdout·stderr를 동시에 읽어
-    /// 파이프 버퍼 교착을 막는다.
-    func run(_ op: KeychainOp, arguments: [String], stdin: Data?, deadline: Duration)
-        async throws(KeychainError) -> SpawnResult
 }
