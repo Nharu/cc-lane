@@ -26,7 +26,10 @@ internal struct KeychainRef: Sendable, Equatable {
 
 internal enum KeychainLockStatus: Sendable, Equatable { case unlocked, locked }
 
-/// 실패 케이스에 어떤 연산 중이었는지를 실어 에러 라우팅을 정밀하게 한다.
+/// 실패한 **내부 스텝**을 가리킨다 — 호출된 API 메서드가 아니다.
+/// `read`/`write`는 `security`를 spawn하는 연산이고, `locate`/`probeLock`은 그 앞단 네이티브 스텝이다.
+/// 어떤 API 메서드든 pre-flight에서 실패하면 `locate`/`probeLock`으로 도착하므로,
+/// **`nativeFailure(op: .read)`는 생성되지 않는다** — 그 조합으로 분기하는 하류 라우팅은 영원히 매칭되지 않는다.
 internal enum KeychainOp: Sendable, Equatable { case read, write, probeLock, locate }
 
 internal protocol KeychainStore: Sendable {
@@ -36,20 +39,37 @@ internal protocol KeychainStore: Sendable {
     /// hex-or-raw 판별의 total성은 페이로드가 항상 `{`(비-hex 바이트)로 시작하는 CC-JSON이라는
     /// 전제에 의존한다. 이 전제 밖에서 외부 시드된 값 — 짝수 길이이고 전부 hex 숫자인 출력 가능
     /// 문자열 — 은 raw로 저장됐더라도 hex로 오디코드될 수 있다.
+    /// 단 이 어댑터의 `write`를 통해 저장된 값은 왕복 가드가 걸러내므로, 이 hazard는 외부에서
+    /// 시드된 경로에 한정된다.
     func read(_ slot: KeychainSlot) async throws(KeychainError) -> Data
 
-    /// 기존 슬롯을 덮어쓴다. 없는 항목을 절대 생성하지 않는다(-U-on-missing 위험).
+    /// 기존 슬롯을 덮어쓴다. pre-flight 시점에 없는 항목은 생성하지 않는다(-U-on-missing 위험).
+    /// 다만 이 보장의 범위는 pre-flight 시점이다 — pre-flight 통과 후 store 커밋 전에 다른 프로세스가
+    /// 슬롯을 지우면 `-U`가 그 슬롯을 되살릴 수 있다(단일 라이터 레인이라 남는 위험은 낮다).
+    ///
+    /// 사전조건: blob은 와이어 왕복이 가능해야 한다 — 빈 값과 짝수 길이 전부-hex 값은 거부되어
+    /// `.blobRejected`로 도착한다(어떤 I/O보다 먼저 판정되므로 store는 손대지 않는다).
+    ///
     /// 사후조건: 정상 반환 시 read(slot)이 blob과 바이트 동일 — 내부 read-back으로 보장한다.
     /// 디코드 바이트가 불일치하면 .writeVerifyMismatch를 throw(진짜 손상). read-back 자체가 차단되면
     /// op을 실은 케이스(timedOut/securityCommandFailed/nativeFailure/emptyReadResult)만 op=.write로
-    /// 재태깅하고, op이 없는 케이스(keychainLocked/entryMissing)는 그대로 throw한다. 단 write spawn이
-    /// exit 0을 받은 순간 store는 이미 커밋(securityd 원자성)이므로 '커밋됨 + 미검증'으로 다룬다 —
-    /// exit 0만으로 성공을 보고하지 않는다.
+    /// 재태깅하고, op이 없는 케이스(keychainLocked/entryMissing)는 그대로 throw한다.
     ///
-    /// 택소노미 불변식: throw된 write-side `keychainLocked`/`timedOut`/`securityCommandFailed`/
-    /// `nativeFailure`는 결코 '스토어 미변경'을 뜻하지 않는다(pre-flight 실패와 read-back 실패가
-    /// 같은 값으로 도착한다). 두 경우 모두 멱등 재커밋+재검증(게이트 통과 대기 → 재커밋 → 재검증)으로
-    /// 복구하며, 그 복구 절차가 둘을 구분할 필요가 없다.
+    /// 실패값의 커밋 의미는 **store 커밋 지점 기준**으로 세 갈래다(커밋 지점 = write spawn이 exit 0을
+    /// 받는 순간; securityd 원자성으로 그 전후에 부분 저장이 없다):
+    /// - **스토어 확정 미변경**(커밋 지점 이전 전용): `serviceNameRejected`, `blobRejected`,
+    ///   `nativeFailure(op: .locate/.probeLock)`.
+    /// - **구분 불가**(양쪽이 같은 값으로 도착): `keychainLocked`, `entryMissing`,
+    ///   `timedOut(op: .write)`, `securityCommandFailed(op: .write)`.
+    /// - **스토어 확정 커밋됨·미검증**(커밋 지점 이후 전용): `nativeFailure(op: .write)`,
+    ///   `emptyReadResult(op: .write)`, `writeVerifyMismatch`.
+    ///
+    /// `op`으로 커밋 여부를 일반화하지 말 것 — 양쪽을 가르는 케이스는 `nativeFailure` 하나뿐이다
+    /// (pre-flight는 `.locate`/`.probeLock`만 만들고 read-back 재태깅이 `.write`로 다시 쓴다).
+    /// `timedOut`·`securityCommandFailed`는 커밋 지점 이전 실패도 이미 `.write`를 달고 온다.
+    ///
+    /// 구분 불가 갈래의 복구는 멱등 재커밋+재검증(게이트 통과 대기 → 재커밋 → 재검증)이며,
+    /// 그 절차가 둘을 구분할 필요가 없다. exit 0만으로 성공을 보고하지 않는다.
     func write(_ blob: Data, to slot: KeychainSlot) async throws(KeychainError)
 
     /// 존재 여부. in-process(속성만 조회, 시크릿 미반환)로 답하며 spawn하지 않는다.
@@ -65,12 +85,19 @@ internal protocol KeychainStore: Sendable {
 
 /// 모든 실패가 상류 에러 택소노미로 라우팅 가능함을 타입 레벨에서 강제한다.
 /// 원 Foundation/Security 에러는 어댑터 경계를 넘지 못한다.
+///
+/// 페이로드 배분 규칙: `op`은 **호출자가 알 수 없는 정보**(어느 내부 스텝에서 실패했는가)라 싣고,
+/// `slot`/`service`/`keychain`은 **라우팅된 자원의 식별자**라 그 자원이 실패의 주체일 때 싣는다.
 internal enum KeychainError: Error, Sendable, Equatable {
     case entryMissing(slot: KeychainSlot)                                        // 슬롯 부재 — 로그인 안내로 라우팅
     case keychainLocked(keychain: KeychainRef)                                   // 잠긴 keychain — 게이트 닫고 상태 폴링
     case timedOut(op: KeychainOp, budget: Duration)                              // 예산 초과 — degraded/unknown-state
     case writeVerifyMismatch(slot: KeychainSlot)                                 // read-back 바이트 불일치 — 손상/절단
     case serviceNameRejected(service: String)                                   // 이름 가드 실패 — hard config abort
+    /// 저장 불가한 blob — 와이어 왕복 인코딩이 원본을 복원하지 못해 사후조건을 달성할 수 없다.
+    /// **write 경로 전용**이며 read/read-back에서는 생성되지 않는다(가드가 커밋 지점 이전에만 있다).
+    /// 호출자는 blob을 교정해 재시도한다.
+    case blobRejected(slot: KeychainSlot)
     case emptyReadResult(op: KeychainOp)                                         // 정상 종료했으나 출력이 빔 — 빈 blob 금지
     case securityCommandFailed(op: KeychainOp, exitCode: Int32, stderr: String) // fail-closed catch-all, exitCode는 항상 비영
     case nativeFailure(op: KeychainOp, status: OSStatus)                         // 네이티브 조회 OSStatus != 0

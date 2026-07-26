@@ -39,7 +39,11 @@ private actor ScriptedSpawner: SecuritySpawner {
     }
 }
 
-@Suite(.serialized) struct ScriptedSpawnerTests {
+// 실 픽스처 keychain을 쓰므로 같은 부모 스위트에 들어간다 — 부모의 직렬화가 두 스위트의
+// Fixture 임계구역이 서로 겹치지 않게 만든다.
+extension RealKeychainFixtureSuite {
+
+@Suite struct ScriptedSpawnerTests {
     /// 실 keychain에 시드된 슬롯 하나를 준비하고, spawn만 스크립트로 대체한 어댑터를 건넨다.
     private func withSeededSlot(
         _ steps: [ScriptedSpawner.Step],
@@ -144,18 +148,60 @@ private actor ScriptedSpawner: SecuritySpawner {
         }
     }
 
+    // op만 보면 스크립트 고갈(-99)로도 통과하므로 exitCode·stderr 보존까지 함께 단언한다.
+    // 비어있지 않은 stderr를 주입해야 그 단언이 공허해지지 않는다.
     @Test func readBackCommandFailureIsRetaggedToWrite() async throws {
-        let steps: [ScriptedSpawner.Step] = [.success(""), .result(exitCode: 1, stdout: Data(), stderr: Data())]
+        let steps: [ScriptedSpawner.Step] = [
+            .success(""),
+            .result(exitCode: 1, stdout: Data(), stderr: Data("boom".utf8)),
+        ]
         try await withSeededSlot(steps) { kc, slot, _ in
             do {
                 try await kc.write(Data("{}".utf8), to: slot)
                 Issue.record("securityCommandFailed 기대")
             } catch let error as KeychainError {
-                guard case .securityCommandFailed(let op, _, _) = error else {
+                guard case .securityCommandFailed(let op, let code, let stderr) = error else {
                     Issue.record("securityCommandFailed 기대, 실제 \(error)"); return
                 }
                 #expect(op == .write)
+                #expect(code == 1)
+                #expect(stderr == "boom")
             }
+        }
+    }
+
+    // MARK: - write 경로의 fail-closed 분기
+
+    // spawn 자체가 던지면 store는 손대지 않은 상태이므로 read-back을 시도하지 않는다.
+    @Test func writeSpawnFailurePropagatesWithoutReadBack() async throws {
+        let timeout = KeychainError.timedOut(op: .write, budget: .seconds(2))
+        try await withSeededSlot([.failure(timeout)]) { kc, slot, spawner in
+            await #expect(throws: timeout) { try await kc.write(Data("{}".utf8), to: slot) }
+            #expect(await spawner.calls.count == 1)
+        }
+    }
+
+    // 이름 가드는 어댑터 진입 즉시 걸러 어떤 spawn도 일으키지 않는다.
+    @Test func invalidServiceRejectedBeforeAnySpawn() async throws {
+        try await withSeededSlot([]) { kc, _, spawner in
+            let bad = KeychainSlot(service: "bad/name", account: "lane1")
+            await #expect(throws: KeychainError.serviceNameRejected(service: "bad/name")) {
+                try await kc.write(Data("{}".utf8), to: bad)
+            }
+            #expect(await spawner.calls.count == 0)
+        }
+    }
+
+    // 왕복 불가 blob은 모든 I/O 이전에 거부된다 — 기존 저장값을 파괴할 기회 자체가 없다.
+    @Test func degenerateBlobRejectedBeforeAnySpawn() async throws {
+        try await withSeededSlot([]) { kc, slot, spawner in
+            await #expect(throws: KeychainError.blobRejected(slot: slot)) {
+                try await kc.write(Data(), to: slot)                       // 빈 blob
+            }
+            await #expect(throws: KeychainError.blobRejected(slot: slot)) {
+                try await kc.write(Data("deadbeef".utf8), to: slot)        // 짝수 길이 전부-hex
+            }
+            #expect(await spawner.calls.count == 0)
         }
     }
 
@@ -202,4 +248,6 @@ private actor ScriptedSpawner: SecuritySpawner {
             #expect(calls[0].arguments == ["-i"])
         }
     }
+}
+
 }

@@ -6,10 +6,20 @@ import os
 // 실행해, 최대 2초 블로킹이 공유 협력 스레드풀을 점유하지 못하게 구조적으로 막는다.
 // 하드 타임아웃은 알 수 없는 행(hang)의 클래스 백스톱이다 — 잠금 등 알려진 행은 상위에서 이미 닫는다.
 //
-// 소요 시간의 상한은 자식이 시그널에 반응할 때만 deadline+grace다. 자식이 중단 불가능한 커널
-// 대기(uninterruptible sleep)에 빠지면 SIGKILL도 즉시 걷어내지 못해 waitUntilExit()가 무한히
-// 블로킹되고, 그 레인 락은 풀리지 않는다. 이 경우 락을 계속 쥐고 있는 편이 안전한 선택이라
-// 강제로 놓지 않으며, 대신 경보를 남겨 wedge 상태를 관측 가능하게 한다.
+// 이 "전용 컨텍스트" 보장은 **spawn 경로에만** 적용된다. 어댑터의 네이티브 pre-flight는 호출자
+// executor에서 그대로 돌며 상한이 없다.
+//
+// 소요 시간의 상한은 자식이 시그널에 반응하고 파이프가 닫힐 때만 deadline+grace다. 자식의 후손이
+// 파이프 write-end를 상속해 살아 있으면 readToEnd()가 반환하지 못해 블로킹 코어가 그 자리에 머물고,
+// 자식이 중단 불가능한 커널 대기에 빠지면 그 뒤 waitUntilExit()도 무한히 머문다. 어느 쪽이든 레인
+// 락은 풀리지 않는다 — 락을 계속 쥐고 있는 편이 안전한 선택이라 강제로 놓지 않고, 대신 경보를
+// 남겨 wedge 상태를 관측 가능하게 한다.
+//
+// wedge 1회당 dispatch 워커 2개(블로킹 코어 + stderr drain)가 영구 점유된다. 둘 다 같은 공유
+// non-overcommit 풀 소속이라 — 커스텀 .concurrent 큐도 전용 풀을 갖지 않는다 — drain을 어느 큐에서
+// 돌리든 점유되는 워커의 출처는 같다. 모듈 큐에서 돌리는 이득은 자원 격리가 아니라 귀속·관측성이며
+// (누수 워커가 이 모듈 라벨을 달아 sample·crash 로그에서 식별된다), 근본 해소는 drain에 상한을
+// 두는 것이다.
 
 /// spawn된 자식 프로세스의 종료 결과.
 /// 어댑터를 spawner로부터 떼어놓는 의존성 주입 세부라 동결 표면에 두지 않는다 —
@@ -31,6 +41,9 @@ internal protocol SecuritySpawner: Sendable {
     /// deadline을 강제하고, 만료 시 SIGTERM → grace → SIGKILL로 회수한 뒤 .timedOut을 throw한다.
     /// 실행 실패(자식 미기동)는 .securityCommandFailed(exitCode: -1)로 throw한다.
     /// 실행 후 종료한 자식(항목 부재 종료 코드 포함)은 SpawnResult로 반환한다.
+    /// **구현은 .securityCommandFailed의 exitCode에 0을 실어서는 안 된다** — 그 케이스의 exitCode가
+    /// 항상 비영이라는 것이 동결 택소노미의 불변식이라, 정상 종료인데 결과가 비어 있는 상황은
+    /// 호출자가 .emptyReadResult로 분류한다.
     /// 블로킹 spawn을 호출자 executor 밖 전용 컨텍스트에서 실행하고, stdout·stderr를 동시에 읽어
     /// 파이프 버퍼 교착을 막는다.
     func run(_ op: KeychainOp, arguments: [String], stdin: Data?, deadline: Duration)
@@ -133,6 +146,17 @@ internal struct SecuritySpawn: SecuritySpawner {
         termTimer.resume()
         killTimer.resume()
 
+        // wedge 경보는 drain보다 **먼저** 무장한다. drain 뒤에 두면 정작 겨냥한 상황 — readToEnd()가
+        // 반환하지 못하는 경우 — 에서 타이머가 생성조차 되지 않아 한 번도 발화하지 않는다.
+        // 핸들러는 타이머 큐에서 돌므로 spawn 스레드가 readToEnd()에 묶여 있어도 영향을 받지 않는다.
+        // 데드라인은 이 무장 시점 기준이다.
+        let wedgeTimer = DispatchSource.makeTimerSource(queue: timerQueue)
+        wedgeTimer.schedule(deadline: .now() + Self.dispatchInterval(deadline + grace + Self.wedgeMargin))
+        wedgeTimer.setEventHandler {
+            Self.log.warning("security spawn wedged — drain not completing; pid \(pid, privacy: .public)")
+        }
+        wedgeTimer.resume()
+
         // stdin은 라인 길이 예산 안에서만 이 경로로 오므로(작음) 동기 write 후 close가 안전하다.
         // write·close 실패를 삼켜도 안전하다 — 부분 전달된 stdin은 자식이 실패로 끝내거나,
         // 성공하더라도 상위 write의 read-back verify가 저장 바이트 불일치로 잡아낸다.
@@ -142,14 +166,18 @@ internal struct SecuritySpawn: SecuritySpawner {
         }
 
         // stdout·stderr를 동시에 read해 대용량 출력의 파이프 버퍼 교착을 막는다.
-        // read 실패를 빈 Data로 흡수해도 안전하다 — 잘린 read는 디코드 실패나 상위 read-back verify의
-        // 바이트 불일치로 드러나며, 조용히 유효한 값처럼 통과하지 않는다.
+        // stdout read 실패를 빈 Data로 흡수해도 안전하다 — 잘린 stdout은 디코드 실패나 상위
+        // read-back verify의 바이트 불일치로 드러나며, 조용히 유효한 값처럼 통과하지 않는다.
+        // stderr에는 그 백스톱이 없다. 잘린 stderr는 실패 케이스에 실려 가는 진단 문자열만 깎으며,
+        // 성공·실패 판정은 종료 코드와 자체 타임아웃 플래그로 하므로 정확성에 영향을 주지 않는다.
         let stdoutHandle = stdoutPipe.fileHandleForReading
         let stderrHandle = stderrPipe.fileHandleForReading
         let stderrSink = DataSink()
         let readGroup = DispatchGroup()
         readGroup.enter()
-        DispatchQueue.global().async {
+        // 모듈 전용 큐에서 돌린다 — wedge 시 이 워커도 영구 점유되므로, 누수 워커가 이 모듈 라벨을
+        // 달고 있어야 sample·crash 로그에서 귀속이 드러난다(격리 효과는 없다, 파일 헤더 참조).
+        queue.async {
             stderrSink.data = (try? stderrHandle.readToEnd()) ?? Data()
             readGroup.leave()
         }
@@ -157,18 +185,11 @@ internal struct SecuritySpawn: SecuritySpawner {
         readGroup.wait()
         let stderrData = stderrSink.data
 
-        // SIGKILL 이후로도 회수되지 않으면 자식이 중단 불가능한 대기에 있다는 뜻이고, 아래 wait은
-        // 무한히 머문다. 종료를 강제하거나 락을 놓지는 않고(그쪽이 더 위험하다) 경보만 남긴다.
-        let wedgeTimer = DispatchSource.makeTimerSource(queue: timerQueue)
-        wedgeTimer.schedule(deadline: .now() + Self.dispatchInterval(deadline + grace + Self.wedgeMargin))
-        wedgeTimer.setEventHandler {
-            Self.log.warning("unreaped security child — wedged lane; pid \(pid, privacy: .public)")
-        }
-        wedgeTimer.resume()
-
         // 회수·사망확인이 throw보다 먼저 — 자식이 살아있는 동안 상위 레인 락을 놓지 않게 한다.
         process.waitUntilExit()
-        // 정확히 1회 회수 후 escalation 취소 — 재사용 pid에 지연 SIGKILL이 닿는 창을 닫는다.
+        // 회수 이후 escalation 취소. 이것이 재사용 pid로의 지연 SIGKILL을 완전히 막지는 못한다 —
+        // Foundation이 자식을 비동기로 먼저 회수하므로 여기 도달하기 전에 pid가 풀려날 수 있고,
+        // 이미 디스패치된 핸들러는 cancel()이 되돌리지 못한다. 창을 좁힐 뿐이다.
         termTimer.cancel()
         killTimer.cancel()
         wedgeTimer.cancel()

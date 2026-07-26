@@ -17,7 +17,10 @@ internal struct SecurityCLIKeychain: KeychainStore {
     private static let log = Logger(subsystem: "cc-lane.keychain", category: "adapter")
 
     private static let deadline: Duration = .seconds(2)
-    static let maxStdinLine = 4032   // stdin 라인이 4096에서 절단되어 성공 저장되는 최악 모드를 피하는 여유
+    // stdin 라인이 4096에서 절단되어 성공 저장되는 최악 모드를 피하는 여유.
+    // 이 상수는 두 불변식을 함께 진다 — 라우팅 경계(이 값을 넘으면 argv로 폴백)이자,
+    // 테스트 더블의 절단 시뮬레이션이 재현하는 경계다. 바꾸면 두 쪽을 함께 봐야 한다.
+    static let maxStdinLine = 4032
     // security가 항목을 찾지 못했을 때의 종료 코드. preflight가 없는 슬롯을 이미 선점하므로
     // 이 코드는 preflight 이후 항목이 사라진 경우에만 도달한다.
     private static let itemNotFoundExit: Int32 = 44
@@ -44,9 +47,15 @@ internal struct SecurityCLIKeychain: KeychainStore {
         guard Self.isValidService(slot.service) else {
             throw .serviceNameRejected(service: slot.service)
         }
-        // 2. pre-flight — 존재 + 잠금, spawn 없음.
+        // 2. 왕복 가드(무 I/O) — 저장해도 원본을 되찾을 수 없는 blob은 여기서 끊는다.
+        //    커밋 지점보다 앞이라 store를 손대지 않는다. 통과시키면 기존 값을 덮어써 파괴한 뒤
+        //    사후조건 검증에서 실패하고, 그 실패값의 멱등 재커밋은 고정점이 없어 종료하지 않는다.
+        guard Self.roundTrips(blob) else {
+            throw .blobRejected(slot: slot)
+        }
+        // 3. pre-flight — 존재 + 잠금, spawn 없음.
         try preflight(slot)
-        // 3. 정확한 바이트 라인 구성 후 전제로 라우팅(read-back 아님).
+        // 4. 정확한 바이트 라인 구성 후 전제로 라우팅(read-back 아님).
         let result: SpawnResult
         switch Self.routeWrite(blob: blob, account: slot.account, service: slot.service,
                                keychainPath: environment.keychainPath) {
@@ -59,12 +68,12 @@ internal struct SecurityCLIKeychain: KeychainStore {
             Self.log.warning("credential write via argv (hex visible to same-uid ps); intrinsic security-CLI limitation")
             result = try await runner.run(.write, arguments: arguments, stdin: nil, deadline: Self.deadline)
         }
-        // 4. exit 처리.
+        // 5. exit 처리.
         guard result.exitCode == 0 else {
             throw .securityCommandFailed(op: .write, exitCode: result.exitCode,
                                          stderr: String(decoding: result.stderr, as: UTF8.self))
         }
-        // 5. read-back verify — exit 0으로 store는 이미 커밋됐으나 exit 0만으로 성공을 주장하지 않는다.
+        // 6. read-back verify — exit 0으로 store는 이미 커밋됐으나 exit 0만으로 성공을 주장하지 않는다.
         try await readBackVerify(blob, slot: slot)
     }
 
@@ -150,7 +159,9 @@ internal struct SecurityCLIKeychain: KeychainStore {
             return .nativeFailure(op: .write, status: status)
         case .emptyReadResult:
             return .emptyReadResult(op: .write)
-        case .keychainLocked, .entryMissing, .writeVerifyMismatch, .serviceNameRejected:
+        // blobRejected는 커밋 지점 이전 순수 입력 가드에서만 나오므로 read-back 경로에서는 생성되지
+        // 않는다 — 재태깅 대상이 아니라 그대로 통과시키는 것이 유일하게 옳다.
+        case .keychainLocked, .entryMissing, .writeVerifyMismatch, .serviceNameRejected, .blobRejected:
             return error
         }
     }
@@ -176,14 +187,44 @@ internal struct SecurityCLIKeychain: KeychainStore {
         // service도 직접 검사한다 — write()의 이름 가드가 이미 걸러내지만, 이 함수는 가드를 거치지 않고
         // 직접 호출될 수 있으므로 호출자 가드에만 의존하지 않는다(방어 심층).
         let tokensStdinSafe = isStdinSafe(account) && isStdinSafe(service) && isStdinSafe(keychainPath)
+        // 길이는 문자 수가 아니라 UTF-8 바이트 수로 잰다 — 절단은 자식이 읽는 바이트 스트림에서
+        // 일어나므로, 비-ASCII가 섞이면 문자 수 기준은 실제 바이트를 과소평가해 절단을 놓친다.
         if line.utf8.count <= maxStdinLine && tokensStdinSafe {
             return .stdin(line: line)
         }
         // argv 폴백은 hex 자격증명을 자식 argv에 실어 같은-uid 프로세스의 ps에 노출한다.
         // security에 파일·fd 입력이 없어 이 크기의 시크릿을 argv 밖으로 보낼 방법이 없으며,
-        // 배포된 claude 자신도 동일 임계에서 동일하게 argv를 타므로 새 노출이 아니라 기존 한계다.
+        // 배포된 claude 바이너리(2.1.218, 2026-07-24 판독)도 같은 4032 임계에서 같은 argv 폴백을
+        // 수행하므로 새 노출이 아니라 기존 한계다.
         // (유일한 대안인 -i 라인은 4096자에서 절단되어 조용히 손상 저장 — 더 나쁘다.)
         return .argv(["add-generic-password", "-U", "-a", account, "-s", service, "-X", hex, keychainPath])
+    }
+
+    // MARK: - 와이어 모델
+
+    /// 저장된 시크릿이 `find -w`로 돌아올 때의 형태.
+    internal enum WireForm { case raw, hex }
+
+    /// 전부 출력 가능 ASCII(0x20–0x7E)면 raw, 아니면 hex — 실 `security` 왕복에서 관측한 규칙.
+    /// 빈 값은 raw가 아니다(출력 가능 바이트가 하나도 없으므로).
+    static func wireForm(for data: Data) -> WireForm {
+        let allPrintable = !data.isEmpty && data.allSatisfy { $0 >= 0x20 && $0 <= 0x7E }
+        return allPrintable ? .raw : .hex
+    }
+
+    /// blob이 저장 후 `find -w`로 돌아올 바이트.
+    static func wire(for data: Data) -> [UInt8] {
+        switch wireForm(for: data) {
+        case .raw: return [UInt8](data)
+        case .hex: return Array(hexEncode(data).utf8)
+        }
+    }
+
+    /// 와이어를 거쳐 원본이 그대로 복원되는지 — write의 사후조건이 달성 가능한지의 판정.
+    /// 술어를 손으로 전개하지 않고 프로덕션 디코더를 그대로 합성해, 디코더가 바뀌면 판정도 함께
+    /// 바뀌도록 만든다(거부 집합은 빈 값과 짝수 길이 전부-hex 값이다).
+    static func roundTrips(_ blob: Data) -> Bool {
+        (try? decodeHexOrRaw(Data(wire(for: blob)))) == blob
     }
 
     // MARK: - 디코드 / 인코드 / 가드

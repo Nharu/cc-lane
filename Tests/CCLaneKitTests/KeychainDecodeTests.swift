@@ -62,6 +62,13 @@ import Foundation
         guard case .argv = route else { Issue.record("argv 강제 기대"); return }
     }
 
+    // 이 함수는 write()의 이름 가드를 거치지 않고 직접 호출될 수 있으므로 service도 자체 검사한다.
+    @Test func nonStdinSafeServiceForcesArgv() {
+        let route = SecurityCLIKeychain.routeWrite(blob: Data("{}".utf8),
+                                                   account: "lane1", service: "a\"b", keychainPath: path)
+        guard case .argv = route else { Issue.record("argv 강제 기대"); return }
+    }
+
     // 4032 경계에서 단조롭게 stdin → argv로 넘어간다.
     @Test func routingCrossesMonotonicallyAt4032() {
         var lastStdin = -1

@@ -82,8 +82,41 @@ import Foundation
         #expect(try await unlocked.probeLockStatus(slot) == .unlocked)
     }
 
-    @Test func wireFormClassifierMatchesObservation() {
-        #expect(InMemoryKeychain.wireForm(for: Data("{}".utf8)) == .raw)
-        #expect(InMemoryKeychain.wireForm(for: Data([0x00, 0xff])) == .hex)
+    // 분류기의 골든 벡터. 실 `security` 왕복에 대한 고정은 픽스처 스위트가 담당한다.
+    @Test func wireFormClassifierGoldenVectors() {
+        #expect(SecurityCLIKeychain.wireForm(for: Data("{}".utf8)) == .raw)
+        #expect(SecurityCLIKeychain.wireForm(for: Data([0x00, 0xff])) == .hex)
+    }
+
+    // 더블도 프로덕션과 같은 왕복 가드를 걸어, 퇴화 blob이 저장값을 파괴하지 못하게 한다.
+    @Test func degenerateBlobRejectedWithoutDestroyingStoredValue() async throws {
+        let original = Data("{\"v\":1}".utf8)
+        let kc = InMemoryKeychain(seed: [slot: original])
+        await #expect(throws: KeychainError.blobRejected(slot: slot)) {
+            try await kc.write(Data(), to: slot)
+        }
+        await #expect(throws: KeychainError.blobRejected(slot: slot)) {
+            try await kc.write(Data("deadbeef".utf8), to: slot)
+        }
+        #expect(try await kc.read(slot) == original)
+    }
+
+    // 관측 계약 고정 — 성공 write는 store + read-back 두 번 spawn한 것으로 센다.
+    @Test func successfulWriteCountsTwoSpawns() async throws {
+        let kc = InMemoryKeychain(seed: [slot: Data("{}".utf8)])
+        try await kc.write(Data("{\"v\":2}".utf8), to: slot)
+        #expect(await kc.spawnCount == 2)
+    }
+
+    // write의 자체 잠금 점검은 통과하고 내부 read-back에서 잠기는 시나리오 —
+    // 스토어는 이미 커밋된 채 keychainLocked가 도착한다(택소노미의 '구분 불가' 갈래).
+    @Test func writeLockedAtReadBackLeavesStoreCommitted() async throws {
+        let updated = Data("{\"v\":2}".utf8)
+        let kc = InMemoryKeychain(seed: [slot: Data("{}".utf8)], lockScript: [false, true])
+        await #expect(throws: KeychainError.keychainLocked(keychain: KeychainRef(path: "/inmemory/login.keychain-db"))) {
+            try await kc.write(updated, to: slot)
+        }
+        #expect(await kc.spawnCount == 1)
+        #expect(try await kc.read(slot) == updated)
     }
 }
