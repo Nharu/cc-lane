@@ -134,6 +134,31 @@ def write_strings():
 
 
 # ---------------------------------------------------------------------------
+# 민트-키 골든 — 공개 JSONObject.set(name, …)이 민트하는 키가 방출될 때의 바이트.
+# 값 문자열과 달리 키는 emitKey 경로를 타므로 별도 오라클 핀이 필요하다(공개 변형 API로
+# 새 키를 넣는 것은 하류 Vault 변형의 헤드라인 연산이다).
+# ---------------------------------------------------------------------------
+
+def write_mint_keys():
+    d = os.path.join(BASE, "mint-keys")
+    shutil.rmtree(d, ignore_errors=True)
+    cases = {
+        "plain": "abc",
+        "quote": 'a"b',
+        "backslash": "a\\b",
+        "slash": "a/b",
+        "control": "a\tb\nc\x01d",
+        "unicode": "café🚀가",
+        "space": "a b c",
+    }
+    for name, key in cases.items():
+        write_bytes(os.path.join(d, name + ".in"), key.encode("utf-8"))
+        obj = {key: 1}
+        write_text(os.path.join(d, name + ".compact"), compact(obj))
+        write_text(os.path.join(d, name + ".pretty"), pretty(obj))
+
+
+# ---------------------------------------------------------------------------
 # Int64 골든 — .mint(Int64) → encode == str(int). 경계 + 생성 범위 + 무작위.
 # ---------------------------------------------------------------------------
 
@@ -172,6 +197,7 @@ def write_numbers_raw():
 if __name__ == "__main__":
     write_corpus()
     write_strings()
+    write_mint_keys()
     write_ints()
     write_numbers_raw()
     print("CanonJSON fixtures generated under", BASE)

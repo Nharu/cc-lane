@@ -3,8 +3,10 @@ import Foundation
 @testable import CCLaneKit
 
 /// 라운드트립 수용 게이트. 정규 코퍼스는 오라클의 정확한 `json.dump/dumps` 호출로 생성돼
-/// `encode(parse(b))==b`가 정의상 Python 패리티다. raw 토큰 보존 때문에 이 경로는 이스케이퍼·
-/// 숫자 포매터를 절대 실행하지 않으므로, 골든 벡터와 서로소인 커버리지를 이룬다.
+/// `encode(parse(b))==b`가 정의상 Python 패리티다. **코퍼스 라운드트립 경로에 한해** raw 토큰
+/// 보존 때문에 이스케이퍼·숫자 포매터가 실행되지 않으므로, 그 부분이 골든 벡터와 서로소인
+/// 커버리지를 이룬다. (같은 파일의 fuzzer는 값을 mint하므로 이스케이퍼·포매터를 태운다 —
+/// 위 주장은 파일 전체가 아니라 코퍼스 테스트에 대한 것이다.)
 struct CanonJSONRoundTripTests {
     @Test func prettyCorpusRoundTrips() throws {
         let files = CanonJSONFixtures.files(in: "corpus/pretty", ext: "json")
@@ -47,7 +49,10 @@ struct CanonJSONRoundTripTests {
         guard let original = try? Data(contentsOf: path) else { return }  // skip-when-absent
         let report = CanonJSON.roundTripCheck(original, .pretty)
         #expect(report.parsed, "라이브 .claude.json 파스 실패 (offset \(report.firstDivergenceOffset ?? -1))")
-        // identical이 아니어도 cosmetic(후행 개행 등) — parsed만 강제한다.
+        // `identical`이 아니어도 진행 집합(`parsed && category ∈ {none, structuralWhitespace}`)이면
+        // cosmetic(후행 개행 등)이다. 그 밖은 중단 — 이 파일은 손으로 편집 가능한 실제
+        // `~/.claude.json`을 넣는 유일한 테스트라, 중복 키가 있으면 `.byteResidue`로 라우팅된다.
+        // 로컬 파일 상태에 따라 갈리므로 여기서는 `parsed`만 강제한다.
     }
 
     /// 무작위 구조에 대한 파스/에미터 자기 일관성. 우리 canonical 출력 b에 대해

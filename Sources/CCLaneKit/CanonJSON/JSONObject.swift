@@ -4,6 +4,20 @@ import Foundation
 /// 존재하는 키 갱신은 제자리, 새 키는 꼬리, 삭제는 제거. 삭제 후 재삽입한 키는 원래 슬롯이
 /// 아니라 꼬리로 간다 — Python dict와 동일하며, 원래 슬롯을 기억하는 "더 똑똑한" 맵은
 /// 오히려 원본 바이트 동일성을 깬다.
+///
+/// **중첩 변형은 write-back이 필요하다(값 타입 함정).** 이 타입은 구조체이므로 `get`으로 꺼낸
+/// 중첩 객체는 **복사본**이다. 꺼내서 고치기만 하고 부모에 다시 넣지 않으면 그 수정은 조용히
+/// 사라지며, 컴파일 에러도 런타임 경고도 없다:
+///
+/// ```swift
+/// // 잘못됨 — inner 수정이 사라진다
+/// if case .present(.object(var inner)) = parent.get("profile") { inner.set("k", v) }
+/// // 올바름 — 부모에 되쓴다
+/// if case .present(.object(var inner)) = parent.get("profile") {
+///     inner.set("k", v)
+///     parent.set("profile", .object(inner))
+/// }
+/// ```
 public struct JSONObject: Equatable, Sendable {
     /// 순서 보존 엔트리. 명목 타입으로 둔다 — 튜플은 `Equatable`을 준수할 수 없어
     /// `[(JSONKey, JSONValue)]`로 두면 상위 타입들의 자동 합성 동등 비교가 전부 깨진다.
@@ -38,7 +52,10 @@ extension JSONObject {
     }
 
     /// 값을 설정한다. 존재하는 키면 제자리 갱신(위치·기존 키 바이트 유지), 없으면 꼬리 삽입.
-    /// 새 키는 mint된다 — 이스케이프된 소스 키를 보존해야 하는 파서는 `insertRawKey`를 쓴다.
+    ///
+    /// **새 키는 항상 정규 이스케이프로 mint되며, 특정 소스 철자를 지정해 삽입하는 공개 경로는
+    /// 없다** — 예컨대 `é`를 `é`로 적힌 키로 넣을 방법이 공개 API에는 없고, 언제나 이스케이퍼가
+    /// 정한 철자로 방출된다. 소스 철자를 보존해야 하는 파서만 internal `insertRawKey`를 쓴다.
     public mutating func set(_ name: String, _ value: JSONValue) {
         if let i = index[name] {
             entries[i].value = value
@@ -64,8 +81,10 @@ extension JSONObject {
     }
 
     /// 파서 전용: 넘어온 `JSONKey`(원본 키 바이트 보존)를 그대로 써서 삽입한다. 공개 `set`이
-    /// 키를 mint하는 것과 달리 여기서는 소스 키 바이트를 잃지 않는다. 같은 3규칙(제자리
-    /// 갱신·꼬리 삽입)이 적용되므로 중복 키는 첫 위치·마지막 값으로 수렴한다.
+    /// 키를 mint하는 것과 달리 여기서는 소스 키 바이트를 잃지 않는다 — **소스 철자를 지정해
+    /// 키를 넣을 수 있는 유일한 경로이며 internal이다**(공개 표면에는 없다). 같은 3규칙(제자리
+    /// 갱신·꼬리 삽입)이 적용되므로 중복 키는 첫 위치·마지막 값으로 수렴한다. 이때 **살아남는
+    /// 것은 첫 키의 철자**라, 두 중복 키의 소스 철자가 다르면 재방출 바이트가 원본과 달라진다.
     mutating func insertRawKey(_ key: JSONKey, _ value: JSONValue) {
         if let i = index[key.name] {
             entries[i].value = value

@@ -38,6 +38,11 @@ extension JSONValue {
 ///
 /// 동등성은 **디코드된 값** 기준이다 — 같은 값이면 raw든 minted든 같게 본다. 이는
 /// 소비자가 넣으려는 값이 이미 있는 값과 같은지(= no-op churn 여부)를 판단할 수 있게 한다.
+///
+/// **동등성 기준은 세 리프 타입에서 의도적으로 비대칭이다**: `JSONString`·``JSONKey``는 값(이름)
+/// 기준이라 raw와 minted가 같을 수 있는 반면, ``JSONNumber``는 provenance 기준이라
+/// `raw("42") != minted(42)`다. 숫자만 다른 이유는 그 타입 문서에 있다 — by-value 동등이 초-Int64
+/// 토큰과 float 표기 차이에서 잘 정의되지 않기 때문이며, 이 비대칭은 동결 계약의 일부다.
 public struct JSONString: Equatable, Sendable {
     enum Storage: Sendable {
         /// 파싱된 원본 토큰 바이트(따옴표 포함) + 편의용 디코드 문자열. 방출 authoritative는 토큰.
@@ -79,6 +84,10 @@ public struct JSONString: Equatable, Sendable {
 /// 동등성은 **저장소(provenance)** 기준이다 — raw는 원본 바이트로, minted는 Int64로 비교하며
 /// raw와 minted는 서로 다르다. 숫자의 by-value 동등은 초-Int64 raw 토큰이나 float 표기
 /// 차이(`1e-07` vs `0.0000001`)에서 잘 정의되지 않으므로 provenance 기준으로 못박는다.
+///
+/// 따라서 ``JSONString``·``JSONKey``(값·이름 기준)와 **의도적으로 비대칭**이다: 문자열은
+/// `raw == minted`가 가능하지만 숫자는 `raw("42") != minted(42)`다. 이 차이는 동결 계약의
+/// 일부이며, 숫자에 대해 "같은 값인가"를 묻고 싶은 소비자는 `int64Value`를 직접 비교해야 한다.
 public struct JSONNumber: Equatable, Sendable {
     enum Storage: Equatable, Sendable {
         /// 파싱된 원본 숫자 바이트. 초-Int64 정수·float·지수 표기를 손실 없이 실어 나른다.
@@ -131,8 +140,10 @@ public struct JSONNumber: Equatable, Sendable {
 
 /// 객체 키. 파싱된 raw 토큰(따옴표 포함) 또는 생성된 이름.
 ///
-/// 동등성·해시는 **디코드된 이름** 기준이다(조회용). 방출은 raw 토큰이 있으면 그 바이트를,
-/// 없으면 이름을 이스케이프·따옴표해서 낸다.
+/// 동등성·해시는 **디코드된 이름** 기준이다(조회용) — ``JSONString``과 같은 쪽이고
+/// ``JSONNumber``(provenance 기준)와는 비대칭이다. 방출은 raw 토큰이 있으면 그 바이트를,
+/// 없으면 이름을 이스케이프·따옴표해서 낸다. 즉 **이름이 같으면 철자가 달라도 동등**이며,
+/// 중복 키 dedup에서 살아남는 것은 첫 키의 철자다.
 public struct JSONKey: Hashable, Sendable {
     enum Storage: Sendable {
         case raw(token: [UInt8], name: String)

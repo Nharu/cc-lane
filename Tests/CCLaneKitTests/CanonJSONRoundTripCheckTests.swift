@@ -2,10 +2,11 @@ import Testing
 import Foundation
 @testable import CCLaneKit
 
-/// `roundTripCheck` + internal `compare` 분류기. 유효한 입력은 `none`/`structuralWhitespace`만
-/// 낼 수 있고, 나머지 category는 회귀 로케이터로서 두 서로 다른 바이트 스트림을 `compare`에
-/// 직접 넣어 검증한다(디코드된 이스케이프·강제 변환 숫자·드롭된 null·재정렬 키가 shipping되면
-/// 정확히 지목함을 확인).
+/// `roundTripCheck` + internal `compare` 분류기. 유효한 입력이라고 진행 집합
+/// (`none`/`structuralWhitespace`)만 내는 것은 아니다 — 중복 키 문서는 트리가 동일한데 바이트가
+/// 달라져 `.byteResidue`(중단)를 낸다. 나머지 category는 회귀 로케이터로서 두 서로 다른 바이트
+/// 스트림을 `compare`에 직접 넣어 검증한다(디코드된 이스케이프·강제 변환 숫자·드롭된 null·재정렬
+/// 키가 shipping되면 정확히 지목함을 확인).
 struct CanonJSONRoundTripCheckTests {
     @Test func stableOnCorpus() throws {
         let files = CanonJSONFixtures.files(in: "corpus/pretty", ext: "json")

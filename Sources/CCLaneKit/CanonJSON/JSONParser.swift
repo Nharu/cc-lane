@@ -1,6 +1,11 @@
 import Foundation
 
 /// 파싱 실패. 바이트 오프셋 + 1-기반 line/column(바이트 열) + 사유.
+///
+/// **이 타입은 입력 소스 바이트 하나를 payload에 담을 수 있다** — `Reason.unexpectedByte(UInt8)`가
+/// 실패 지점의 바이트를 그대로 싣는다. 입력이 자격증명 파일이면 그 바이트는 자격증명에서 온
+/// 것이므로, 이 에러를 **원문 그대로 로깅·전송하는 호출자는 1바이트를 노출**하게 된다(코덱 자신은
+/// 로깅하지 않고, `roundTripCheck`는 오프셋만 노출한다).
 public struct JSONParseError: Error, Equatable, Sendable {
     public let byteOffset: Int
     public let line: Int
@@ -34,8 +39,10 @@ final class JSONParser {
     private var pos: Int = 0
     private var depth: Int = 0
     // 깊이 캡의 목적은 적대적 문서가 재귀하강의 네이티브 스택을 넘치게 하는 것을 막는 것이다.
-    // 따라서 캡은 maxDepth만큼의 재귀가 현실적인 스레드 스택(비-메인 스레드는 흔히 512KB)에서도
-    // 안전하도록 낮게 잡는다. 실제 설정 파일 중첩은 한 자릿수 깊이라 넉넉한 여유가 있다.
+    // 이 캡은 **release 빌드 기준으로** 안전하다 — 측정상 release는 객체 128 깊이를 문제없이
+    // 파싱한다. 반면 debug 빌드는 프레임이 커서 512KB 워커 스택에서 객체 깊이 ~105 부근에
+    // 오버플로가 난다(캡이 걸리기 전에 죽는다). 깊이 경계 테스트가 객체 파스를 8MB 스택
+    // 스레드에서 돌리는 이유가 이것이다. 실제 설정 파일 중첩은 한 자릿수 깊이다.
     private let maxDepth = 128
 
     private init(_ bytes: [UInt8]) { self.bytes = bytes }

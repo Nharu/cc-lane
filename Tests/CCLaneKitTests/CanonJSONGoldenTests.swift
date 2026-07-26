@@ -22,12 +22,40 @@ struct CanonJSONGoldenTests {
     }
 
     /// Int64 포매터: `.mint(Int64)` → encode == `str(int)`. 경계(0·-1·Int64.max/min) + 무작위.
+    ///
+    /// 파싱 실패 행을 조용히 건너뛰면 픽스처가 비거나 손상됐을 때 단언 0건으로 초록이 된다
+    /// (vacuous-green) — 행 파싱 실패는 보고하고, 검증 건수가 0이면 실패시킨다.
     @Test func int64Goldens() {
+        var checked = 0
         for line in CanonJSONFixtures.text("ints.tsv").split(separator: "\n") {
             let parts = line.split(separator: "\t", maxSplits: 1)
-            guard parts.count == 2, let value = Int64(parts[0]) else { continue }
+            guard parts.count == 2, let value = Int64(parts[0]) else {
+                Issue.record("ints.tsv 행 파싱 실패: \(line)")
+                continue
+            }
             let actual = String(decoding: CanonJSON.encode(.mint(value), .compact), as: UTF8.self)
             #expect(actual == String(parts[1]), "정수 골든 불일치: \(value)")
+            checked += 1
+        }
+        #expect(checked > 0, "ints.tsv에서 검증된 케이스가 0건 — 픽스처 누락 또는 손상")
+    }
+
+    /// 민트-키 골든: 공개 `JSONObject.set(name, …)`이 민트한 키 → `emitKey` → 이스케이퍼 경로가
+    /// `json.dumps` 바이트와 같은지. 값 문자열 골든과 달리 이 경로는 **키** 방출을 태운다.
+    @Test func mintKeyGoldens() throws {
+        let ins = CanonJSONFixtures.files(in: "mint-keys", ext: "in")
+        #expect(!ins.isEmpty, "민트-키 픽스처가 비어 있음 — generate.py를 돌렸는지 확인")
+        for inFile in ins {
+            let key = String(decoding: try Data(contentsOf: inFile), as: UTF8.self)
+            let name = inFile.deletingPathExtension().lastPathComponent
+            let dir = inFile.deletingLastPathComponent()
+            var obj = JSONObject()
+            obj.set(key, .mint(Int64(1)))
+            for (ext, mode) in [("compact", EmitMode.compact), ("pretty", EmitMode.pretty)] {
+                let expected = try Data(contentsOf: dir.appendingPathComponent("\(name).\(ext)"))
+                let actual = CanonJSON.encodeToData(.object(obj), mode)
+                #expect(actual == expected, "민트-키 골든 불일치: \(name)/\(ext)")
+            }
         }
     }
 }
