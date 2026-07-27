@@ -17,6 +17,11 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
         var verifyError: Error?
         var rollback = RollbackReport(lane: .cc, restoredGeneration: 1, reason: .verifyFailed)
         var rollbackError: Error?
+        var rollbackDelay: Duration?
+        /// apply에 동시에 들어와 있는 변형 수와 그 최대치. 게이트가 실제로 동시성을 1로
+        /// 만드는지 관측한다(재진입 결함에서는 2가 관측된다).
+        var concurrentApply = 0
+        var peakApply = 0
         var applyCount = 0
         /// apply가 지연을 다 소모하고 **끝까지 완주한** 횟수. 유기된 스텝이 뒤늦게 완료됨을 관측한다.
         var applyCompletedCount = 0
@@ -44,6 +49,11 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
             state.applyCount += 1
             return (state.applyDelay, state.applyError, state.applyResult, state.spawnsDuringApply)
         }()
+        configure {
+            $0.concurrentApply += 1
+            $0.peakApply = max($0.peakApply, $0.concurrentApply)
+        }
+        defer { configure { $0.concurrentApply -= 1 } }
         if spawns { _ = try? spawn.run("/usr/bin/true", arguments: []) }
         // 취소 체크포인트 없는 폴 루프. Task.sleep으로 두면 페이크가 취소에 즉시 응답해
         // 데드라인 테스트가 "잘못된 이유로" 통과한다 — 실제 mechanism의 blocking spawn은
@@ -55,11 +65,12 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
     }
 
     func rollback(_ lane: LaneID, spawn: BoundChildSpawner) async throws -> RollbackReport {
-        let (error, report): (Error?, RollbackReport) = {
+        let (delay, error, report): (Duration?, Error?, RollbackReport) = {
             lock.lock(); defer { lock.unlock() }
             state.rollbackCount += 1
-            return (state.rollbackError, state.rollback)
+            return (state.rollbackDelay, state.rollbackError, state.rollback)
         }()
+        if let delay { blockUncancellably(for: delay) }
         if let error { throw error }
         return report
     }
