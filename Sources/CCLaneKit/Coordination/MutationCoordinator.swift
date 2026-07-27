@@ -169,7 +169,7 @@ public actor MutationCoordinator {
 
         // S3 apply(각 spawn은 mechanism이 securitySpawnTimeout으로 감쌈).
         let intent = request.intent
-        let applyStep = await race(config.stuckDeadline) { [mechanism, childSpawner] in
+        let applyStep = await withDeadline(config.stuckDeadline) { [mechanism, childSpawner] in
             do { return .value(try await mechanism.apply(intent, spawn: childSpawner)) }
             catch let fault as MutationFault { return .fault(fault) }
             catch { return .failed(String(describing: error)) }
@@ -183,7 +183,7 @@ public actor MutationCoordinator {
             return await forwardFailure(reason: reason, request: request, startedAt: startedAt, trigger: .applyThrew)
         case .value(let applied):
             // S4 verify.
-            let verifyStep = await race(config.stuckDeadline) { [mechanism, childSpawner] in
+            let verifyStep = await withDeadline(config.stuckDeadline) { [mechanism, childSpawner] in
                 do { try await mechanism.verify(intent, spawn: childSpawner); return .value(()) }
                 catch let fault as MutationFault { return .fault(fault) }
                 catch { return .failed(String(describing: error)) }
@@ -221,7 +221,7 @@ public actor MutationCoordinator {
 
     /// S5 auto-rollback(rebind 실패 복구). 드리프트 단언 실패는 mechanism.rollback이 .rollbackRefusedLaneDrifted를 던진다.
     private func autoRollback(lane: LaneID, request: MutationRequest, startedAt: Date, trigger: RollbackTrigger) async -> MutationOutcome {
-        let step = await race(config.stuckDeadline) { [mechanism, childSpawner] in
+        let step = await withDeadline(config.stuckDeadline) { [mechanism, childSpawner] in
             do { return .value(try await mechanism.rollback(lane, spawn: childSpawner)) }
             catch let fault as MutationFault { return .fault(fault) }
             catch { return .failed(String(describing: error)) }
@@ -242,7 +242,7 @@ public actor MutationCoordinator {
 
     /// RB 경로(사용자 undo). forward S1/S3/S4 우회. rollback → verify(.rollback).
     private func userRollbackPath(lane: LaneID, request: MutationRequest, startedAt: Date) async -> MutationOutcome {
-        let rollbackStep = await race(config.stuckDeadline) { [mechanism, childSpawner] in
+        let rollbackStep = await withDeadline(config.stuckDeadline) { [mechanism, childSpawner] in
             do { return .value(try await mechanism.rollback(lane, spawn: childSpawner)) }
             catch let fault as MutationFault { return .fault(fault) }
             catch { return .failed(String(describing: error)) }
@@ -256,7 +256,7 @@ public actor MutationCoordinator {
             finish()
             return .fault(.rollbackFailedStateUnknown(RollbackFailure(lane: lane, stage: "user_rollback", underlying: reason)))
         case .value(let report):
-            let verifyStep = await race(config.stuckDeadline) { [mechanism, childSpawner] in
+            let verifyStep = await withDeadline(config.stuckDeadline) { [mechanism, childSpawner] in
                 do { try await mechanism.verify(.rollback(lane: lane), spawn: childSpawner); return .value(()) }
                 catch let fault as MutationFault { return .fault(fault) }
                 catch { return .failed(String(describing: error)) }
@@ -348,30 +348,73 @@ public actor MutationCoordinator {
         case failed(String)
     }
 
-    private enum RaceOutcome<T: Sendable>: Sendable {
-        case completed(StepResult<T>)
-        case timedOut
-    }
+    /// 1-producer/1-consumer 단일-resume relay. 프로듀서는 둘(오퍼레이션 완료·데드라인 만료)이지만
+    /// 먼저 도착한 쪽만 승자가 되고, continuation은 락 **밖**에서 승자만 resume하며 같은 임계 구역에서
+    /// 치워지므로 2중 resume이 구조적으로 불가능하다.
+    ///
+    /// **취소 불응이 이 타입의 계약이다**: 대기 continuation의 실패 타입은 `Never`이고 취소 핸들러를
+    /// 달지 않는다. 취소가 relay를 통해 전달되면 실행 중인 자격증명 변형이 반쯤 적용된 채 끊길 수
+    /// 있으므로, "취소 응답성 개선"으로 `withTaskCancellationHandler`를 얹는 것이 정확히 그 회귀다.
+    private final class StepRelay<T: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var isSettled = false
+        private var settledValue: StepResult<T>?
+        private var waiter: CheckedContinuation<StepResult<T>?, Never>?
 
-    /// mechanism 비동기 스텝을 코디네이터 내부 데드라인과 레이스. 타임아웃 시 nil.
-    /// nonisolated — 레이스는 Sendable 캡처만 쓰므로 코디네이터의 전용 직렬 실행자에 올라타지 않는다
-    /// (자식 태스크의 타임아웃 슬립이 긴 오퍼레이션에 선점당하지 않게).
-    private nonisolated func race<T: Sendable>(_ timeout: Duration,
-                                               _ operation: @escaping @Sendable () async -> StepResult<T>) async -> StepResult<T>? {
-        await withTaskGroup(of: RaceOutcome<T>.self, returning: (StepResult<T>?).self) { group in
-            group.addTask { .completed(await operation()) }
-            group.addTask {
-                try? await Task.sleep(for: timeout)
-                return .timedOut
-            }
-            defer { group.cancelAll() }
-            for await outcome in group {
-                switch outcome {
-                case .completed(let result): return result
-                case .timedOut: return nil
+        /// 오퍼레이션 완료. 이미 승자가 있으면(유기된 태스크의 뒤늦은 도착) 조용히 버린다.
+        func fulfill(_ value: StepResult<T>) { settle(value) }
+        /// 데드라인 만료.
+        func timedOut() { settle(nil) }
+
+        private func settle(_ value: StepResult<T>?) {
+            lock.lock()
+            if isSettled { lock.unlock(); return }
+            isSettled = true
+            settledValue = value
+            let pending = waiter
+            waiter = nil
+            lock.unlock()
+            pending?.resume(returning: value)
+        }
+
+        func wait() async -> StepResult<T>? {
+            await withCheckedContinuation { (continuation: CheckedContinuation<StepResult<T>?, Never>) in
+                lock.lock()
+                if isSettled {
+                    let value = settledValue
+                    lock.unlock()
+                    continuation.resume(returning: value)
+                } else {
+                    waiter = continuation
+                    lock.unlock()
                 }
             }
-            return nil
         }
+    }
+
+    /// mechanism 비동기 스텝을 코디네이터 내부 데드라인과 경쟁시킨다. 타임아웃이면 nil을 돌려주고
+    /// 오퍼레이션 태스크는 **취소하지 않고 버린다(abandon)** — 취소는 협력적일 뿐이라 blocking
+    /// 시스콜 안의 스텝을 선점하지 못하며, 억지로 끊으면 자격증명 변형이 반쯤 적용된 채 남는다.
+    /// 유기된 태스크는 뒤늦게 자기 I/O를 마치며, 그때 락은 여전히 보유·게이트는 봉인 상태라
+    /// 그것이 프로세스·시스템 통틀어 유일한 writer다.
+    ///
+    /// 변형 본문에는 **취소를 전파하는 suspension point가 없어야 한다** — mechanism 스텝을 감싸는
+    /// 유일한 대기 지점이 이 relay여야 하며, 취소 전파형 await(`Task.sleep`·취소 인지 I/O)를
+    /// 본문에 추가하면 위 보장이 컴파일 신호 없이 깨진다.
+    ///
+    /// nonisolated — 코디네이터의 전용 직렬 실행자에 올라타지 않는다. operation 파라미터 타입은
+    /// `@escaping @Sendable`로 고정한다(`sending`으로 완화하면 캡처에 걸린 `Sendable` 강제가
+    /// 조용히 사라진다).
+    private nonisolated func withDeadline<T: Sendable>(
+        _ timeout: Duration,
+        _ operation: @escaping @Sendable () async -> StepResult<T>
+    ) async -> StepResult<T>? {
+        let relay = StepRelay<T>()
+        Task.detached { relay.fulfill(await operation()) }
+        Task.detached {
+            try? await Task.sleep(for: timeout)
+            relay.timedOut()
+        }
+        return await relay.wait()
     }
 }

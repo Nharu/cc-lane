@@ -15,6 +15,8 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
         var rollback = RollbackReport(lane: .cc, restoredGeneration: 1, reason: .verifyFailed)
         var rollbackError: Error?
         var applyCount = 0
+        /// apply가 지연을 다 소모하고 **끝까지 완주한** 횟수. 유기된 스텝이 뒤늦게 완료됨을 관측한다.
+        var applyCompletedCount = 0
         var observeCount = 0
         var verifyCount = 0
         var rollbackCount = 0
@@ -39,9 +41,21 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
             state.applyCount += 1
             return (state.applyDelay, state.applyError, state.applyResult)
         }()
-        if let delay { try await Task.sleep(for: delay) }
+        // 취소 체크포인트 없는 폴 루프. Task.sleep으로 두면 페이크가 취소에 즉시 응답해
+        // 데드라인 테스트가 "잘못된 이유로" 통과한다 — 실제 mechanism의 blocking spawn은
+        // 취소에 응답하지 않으므로, 유기 경로를 재현하려면 페이크도 응답하지 않아야 한다.
+        if let delay { Self.blockUncancellably(for: delay) }
+        configure { $0.applyCompletedCount += 1 }
         if let error { throw error }
         return result
+    }
+
+    /// 취소를 관측하지 않는 동기 대기.
+    private static func blockUncancellably(for duration: Duration) {
+        let seconds = Double(duration.components.seconds)
+            + Double(duration.components.attoseconds) / 1_000_000_000_000_000_000
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline { usleep(2000) }
     }
 
     func rollback(_ lane: LaneID, spawn: any ChildProcessSpawning) async throws -> RollbackReport {

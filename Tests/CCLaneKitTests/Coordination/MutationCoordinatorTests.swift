@@ -103,14 +103,38 @@ private struct BoomError: Error {}
 
     /// stuck-holder: apply가 stuckDeadline을 넘으면 락 보유 + .unreapableChildLockRetained,
     /// 이후 변형은 즉시 .lockHeldByStuckHolder로 거부.
+    /// 페이크가 취소에 응답하지 않으므로 이 도달은 "취소가 스텝을 끊어서"가 아니라
+    /// 진짜 데드라인 유기로 일어난다.
     @Test func stuckHolderRetainsLockThenRejectsSubsequent() async throws {
         let mech = FakeMutationMechanism()
-        mech.configure { $0.applyDelay = .seconds(10) }
+        mech.configure { $0.applyDelay = .seconds(2) }
         let coord = try makeCoordinator(mech, config: CoordinatorConfig(stuckDeadline: .milliseconds(50)))
 
         let outcome = await coord.runBlocking(rebind("b"))
         guard case .fault(.unreapableChildLockRetained) = outcome else { Issue.record("expected unreapable, got \(outcome)"); return }
         #expect(await coord.runBlocking(rebind("c")) == .fault(.lockHeldByStuckHolder))
+    }
+
+    /// 유기된 스텝은 취소되지 않고 뒤늦게 완주한다 — 데드라인 반환 시점에는 미완료였다가
+    /// 지연을 다 소모한 뒤 완료 카운트가 오른다. 이것이 "보유가 곧 안전장치"의 전제다.
+    @Test func abandonedStepCompletesLate() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure { $0.applyDelay = .milliseconds(600) }
+        let coord = try makeCoordinator(mech, config: CoordinatorConfig(stuckDeadline: .milliseconds(50)))
+
+        let outcome = await coord.runBlocking(rebind("b"))
+        guard case .fault(.unreapableChildLockRetained) = outcome else { Issue.record("expected unreapable, got \(outcome)"); return }
+        // 데드라인 반환 시점에는 아직 완주 전
+        #expect(mech.read { $0.applyCompletedCount } == 0)
+
+        // 지연을 다 소모할 시간을 준 뒤에는 완주해 있어야 한다(취소되지 않았다는 증거)
+        var completed = 0
+        for _ in 0..<200 {
+            completed = mech.read { $0.applyCompletedCount }
+            if completed > 0 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(completed == 1)
     }
 
     /// 종료/watchdog 계약: 변형 in-flight 동안 out-of-actor clock 미러가 non-blocking으로 non-nil.
