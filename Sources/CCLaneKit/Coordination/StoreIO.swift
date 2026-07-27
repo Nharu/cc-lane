@@ -26,6 +26,9 @@ public enum StoreIO {
         var template = Array(dir.appendingPathComponent("tmp.XXXXXX").path.utf8CString)
         let fd = template.withUnsafeMutableBufferPointer { mkstemp($0.baseAddress!) }
         if fd < 0 { throw StoreError.tempCreateFailed(errno: errno) }
+        // mkstemp는 플래그를 받지 않으므로 생성 직후 close-on-exec을 건다. 락 fd가 아니라
+        // crash-exact와는 무관하지만, 자식에게 상속시킬 이유가 없는 fd라는 점은 같다.
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         let tempPath = template.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
 
         func fail(_ makeError: (Int32) -> StoreError, closing: Bool) -> StoreError {
@@ -67,10 +70,18 @@ public enum StoreIO {
 
         if rename(tempPath, url.path) != 0 { throw fail(StoreError.renameFailed, closing: false) }
 
-        // rename 뒤 디렉토리 엔트리 durability. .full의 file-fd F_FULLFSYNC는 디바이스 전역 배리어라
-        // 디렉토리 F_FULLFSYNC는 불필요하고, plain fsync(dir)는 .standard tier에서 유의미하다.
-        let dirFd = Darwin.open(dir.path, O_RDONLY)
-        if dirFd >= 0 { _ = fsync(dirFd); close(dirFd) }
+        // rename 뒤 디렉토리 엔트리 durability. 파일 배리어는 rename **이전**에 발행되고 그 fd는
+        // rename 전에 닫히므로, rename 뒤에 file-fd 배리어를 다시 거는 것은 불가능하다(EBADF).
+        // 따라서 .full tier가 커밋된 이름까지 플래터 durability를 얻으려면 이 디렉토리 fd에
+        // F_FULLFSYNC를 발행해야 한다 — plain fsync(dir)만으로는 드라이브 캐시까지다.
+        let dirFd = Darwin.open(dir.path, O_RDONLY | O_CLOEXEC)
+        if dirFd >= 0 {
+            switch durability {
+            case .standard: _ = fsync(dirFd)
+            case .full: _ = fcntl(dirFd, F_FULLFSYNC)
+            }
+            close(dirFd)
+        }
     }
 
     /// mkdir -p. 이미 존재하면 무해.
@@ -83,7 +94,7 @@ public enum StoreIO {
 
     /// 파일 바이트를 읽는다. 부재 → nil, 존재하나 못 읽음 → throw.
     public static func readData(at url: URL) throws -> Data? {
-        let fd = Darwin.open(url.path, O_RDONLY)
+        let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC)
         if fd < 0 {
             if errno == ENOENT { return nil }
             throw StoreError.readFailed(errno: errno)
@@ -114,6 +125,8 @@ public enum StoreError: Error, Equatable, Sendable {
     case permissionSetFailed(errno: Int32)
     case readFailed(errno: Int32)
     case decodeFailed(reason: String)
+    /// 봉투 스키마 버전 불일치. 손상된 durable로 취급해 저하·기동 거부로 처리한다.
+    case schemaMismatch(found: Int, expected: Int)
 
     /// 오라클 error_code 패리티 문자열.
     public var code: String {
@@ -122,6 +135,10 @@ public enum StoreError: Error, Equatable, Sendable {
             return "IO_FAILED"
         case .decodeFailed:
             return "JSON_PARSE_FAILED"
+        case .schemaMismatch:
+            // 오라클에 대응물이 없는 우리 네임스페이스 문자열. state.json 전용이라 어떤 차등
+            // 비교에도 닿지 않는다. found/expected를 살린 의미가 뭉개지므로 기존 코드를 재사용하지 않는다.
+            return "SCHEMA_MISMATCH"
         }
     }
 }

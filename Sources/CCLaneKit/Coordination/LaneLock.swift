@@ -16,6 +16,7 @@ public enum LaneLockProbe: Sendable, Equatable { case free, heldByOther }
 /// 이 타입이 주지 않는다 — 그건 액터의 몫이고, 락의 역할은 cross-process 전용이다.
 public final class LaneLock {
     private let fd: Int32
+    private let path: String
 
     /// 이 프로세스에서 락 경로의 유일한 open(). 없으면 0600 생성. 락을 취득하지는 않는다.
     /// O_CLOEXEC는 open(2) 플래그로 직접 지정한다(fcntl 후처리 아님) — 없으면 락 보유 중 spawn된
@@ -25,6 +26,7 @@ public final class LaneLock {
         let opened = Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         if opened < 0 { throw LockError.openFailed(errno: errno) }
         self.fd = opened
+        self.path = path
     }
 
     /// LOCK_EX, blocking. 변형마다 취득한다(프로세스 수명 동안 붙들면 CLI가 영영 변형 못 함).
@@ -41,9 +43,16 @@ public final class LaneLock {
     }
 
     /// LOCK_EX|LOCK_NB 탐침 = 진실. 취득 성공 시 즉시 놓고 .free, EWOULDBLOCK이면 .heldByOther.
+    ///
+    /// 반드시 **fresh open file description**으로 탐침한다. 보유 중인 fd를 재사용하면 같은
+    /// description에 대한 재취득이라 rc=0 no-op으로 "성공"하고, 이어지는 LOCK_UN이 **진짜 락을
+    /// 해제한다** — 탐침이 자기 락을 조용히 풀어버린다.
     public func probe() -> LaneLockProbe {
-        if flock(fd, LOCK_EX | LOCK_NB) == 0 {
-            _ = flock(fd, LOCK_UN)
+        let probeFd = Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        if probeFd < 0 { return .heldByOther }   // 판정 불가 시 보수적으로 점유로 본다
+        defer { close(probeFd) }
+        if flock(probeFd, LOCK_EX | LOCK_NB) == 0 {
+            _ = flock(probeFd, LOCK_UN)
             return .free
         }
         return .heldByOther

@@ -13,14 +13,9 @@ public struct StateEnvelope<Durable: Codable & Sendable, Derived: Codable & Send
     }
 }
 
-/// 스키마 무관 durable/derived 컨테이너. actor가 아닌 final class — 앱이 유일 in-process 접근자이고
-/// post-mutation 단일 경로(호출자 직렬화)라 내부 락이 불요하다(@unchecked Sendable는 이 단일-인-프로세스-호출자
-/// 불변식에 근거). cross-process sole-writer는 별개 속성.
-public final class StateStore<Durable: Codable & Sendable, Derived: Codable & Sendable>: StateStoring, @unchecked Sendable {
-    public enum LoadError: Error, Sendable, Equatable {
-        case schemaMismatch(found: Int, expected: Int)
-    }
-
+/// 스키마 무관 durable/derived 컨테이너. actor가 아닌 final class이며, **가변 저장 상태가 없어**
+/// (경로와 스키마 번호는 불변) 정식 `Sendable`이다. cross-process sole-writer는 별개 속성이다.
+public final class StateStore<Durable: Codable & Sendable, Derived: Codable & Sendable>: StateStoring, Sendable {
     private let path: URL
     private let schema: Int
 
@@ -30,7 +25,7 @@ public final class StateStore<Durable: Codable & Sendable, Derived: Codable & Se
     }
 
     /// 시작 경로: durable만 반환. 영속된 derived는 디코드-후-폐기(되읽기 API 자체가 없어 stale health 부활 불가).
-    /// schema 불일치 → throws LoadError.schemaMismatch(조용한 디코드로 stale durable 부활 금지). 부재 → nil.
+    /// schema 불일치 → throws StoreError.schemaMismatch(조용한 디코드로 stale durable 부활 금지). 부재 → nil.
     public func loadDurable() throws -> Durable? {
         guard let data = try StoreIO.readData(at: path) else { return nil }
         let envelope: StateEnvelope<Durable, Derived>
@@ -40,7 +35,7 @@ public final class StateStore<Durable: Codable & Sendable, Derived: Codable & Se
             throw StoreError.decodeFailed(reason: String(describing: error))
         }
         if envelope.schema != schema {
-            throw LoadError.schemaMismatch(found: envelope.schema, expected: schema)
+            throw StoreError.schemaMismatch(found: envelope.schema, expected: schema)
         }
         return envelope.durable
     }

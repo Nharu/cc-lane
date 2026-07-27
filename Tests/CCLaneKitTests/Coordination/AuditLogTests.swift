@@ -13,7 +13,7 @@ import CCLaneKit
     @Test func appendWritesParseableJsonLines() throws {
         let dir = try tmpDir()
         let path = dir.appendingPathComponent("cc-lane.log.jsonl")
-        let log = AuditLog(path: path, rotateAtBytes: 1 << 30, pid: 4242, runner: RotationGuard())
+        let log = AuditLog(path: path, rotateAtBytes: 1 << 30, pid: 4242)
         log.append(AuditEvent(event: "swap_started", actor: .menubar, fields: ["lane": .string("cc")]))
         log.append(AuditEvent(event: "swap_done", actor: .scheduler, fields: ["gen": .int(2)]))
 
@@ -30,7 +30,7 @@ import CCLaneKit
     @Test func rotationShiftsGenerationsAndResetsCurrent() throws {
         let dir = try tmpDir()
         let path = dir.appendingPathComponent("cc-lane.log.jsonl")
-        let log = AuditLog(path: path, rotateAtBytes: 50, keptGenerations: 3, pid: 1, runner: RotationGuard())
+        let log = AuditLog(path: path, rotateAtBytes: 50, keptGenerations: 3, pid: 1)
         for i in 0..<20 { log.append(AuditEvent(event: "event-\(i)", actor: .cli, fields: [:])) }
         log.rotateIfNeeded()
 
@@ -47,7 +47,7 @@ import CCLaneKit
         let bad = FileManager.default.temporaryDirectory
             .appendingPathComponent("cc-lane-missing-\(UUID().uuidString)")
             .appendingPathComponent("log.jsonl")   // 부모 디렉토리 부재
-        let log = AuditLog(path: bad, runner: RotationGuard())
+        let log = AuditLog(path: bad)
         log.append(AuditEvent(event: "x", actor: .cli, fields: [:]))   // throw/크래시 없어야 함
         #expect(!FileManager.default.fileExists(atPath: bad.path))
     }
@@ -55,7 +55,7 @@ import CCLaneKit
     @Test func concurrentAppendsProduceNoTornLines() throws {
         let dir = try tmpDir()
         let path = dir.appendingPathComponent("cc-lane.log.jsonl")
-        let log = AuditLog(path: path, rotateAtBytes: 1 << 30, pid: 7, runner: RotationGuard())
+        let log = AuditLog(path: path, rotateAtBytes: 1 << 30, pid: 7)
         let writers = 8, perWriter = 200
         DispatchQueue.concurrentPerform(iterations: writers) { w in
             for i in 0..<perWriter {

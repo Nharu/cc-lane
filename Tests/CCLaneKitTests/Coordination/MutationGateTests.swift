@@ -110,13 +110,15 @@ import CCLaneKit
     /// 그 뒤의 동일 요청들이 그 waiter로 병합된다.
     @Test func identicalRequestsCoalesceAtGate() async throws {
         let mech = FakeMutationMechanism()
-        mech.configure { $0.applyDelay = .milliseconds(300) }
+        mech.configure { $0.applyDelay = .milliseconds(900) }
         let coord = try makeCoordinator(mech, vault: try makeVault(),
                                         config: CoordinatorConfig(debounceWindow: .zero))
+        // 각 단계 사이 여유를 넉넉히 둔다 — 부하가 걸린 러너에서 detached 태스크가 액터에
+        // 도달하기 전에 다음 요청이 들어오면 대기열이 비어 있어 병합 대신 파킹이 일어난다.
         let holder = coord.submit(rebind(.cc, "b"))
-        try await Task.sleep(for: .milliseconds(100))
+        try await Task.sleep(for: .milliseconds(250))
         let parked = coord.submit(rebind(.cc, "b"))     // 대기열이 비어 있어 파킹된다
-        try await Task.sleep(for: .milliseconds(30))
+        try await Task.sleep(for: .milliseconds(250))
         let merged = coord.submit(rebind(.cc, "b"))     // 파킹된 waiter로 병합된다
 
         _ = await holder.outcome

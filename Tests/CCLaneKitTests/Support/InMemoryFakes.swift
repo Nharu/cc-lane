@@ -15,7 +15,7 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
         /// 유기 시점의 in-flight 자식 보고를 관측할 수 있다.
         var spawnsDuringApply = false
         var verifyError: Error?
-        var rollback = RollbackReport(lane: .cc, restoredGeneration: 1, reason: .verifyFailed)
+        var rollback = RollbackEffect(lane: .cc, restoredGeneration: 1)
         var rollbackError: Error?
         var rollbackDelay: Duration?
         /// apply에 동시에 들어와 있는 변형 수와 그 최대치. 게이트가 실제로 동시성을 1로
@@ -64,8 +64,8 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
         return result
     }
 
-    func rollback(_ lane: LaneID, spawn: BoundChildSpawner) async throws -> RollbackReport {
-        let (delay, error, report): (Duration?, Error?, RollbackReport) = {
+    func rollback(_ lane: LaneID, spawn: BoundChildSpawner) async throws -> RollbackEffect {
+        let (delay, error, report): (Duration?, Error?, RollbackEffect) = {
             lock.lock(); defer { lock.unlock() }
             state.rollbackCount += 1
             return (state.rollbackDelay, state.rollbackError, state.rollback)

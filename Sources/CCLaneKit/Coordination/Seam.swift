@@ -35,23 +35,6 @@ public struct FileSystemAtomicWriter: AtomicFileWriting {
     }
 }
 
-/// 회전-vs-회전 직렬화 전용 짧은 sync 임계 구역 실행(비재귀, await 구간 미보유).
-public protocol LaneLockRunner: Sendable {
-    func withLaneLockHeld<T>(_ body: () throws -> T) rethrows -> T
-}
-
-/// AuditLog 회전 락의 standalone 프로덕션 conformer. process-local os_unfair_lock 하나로
-/// 회전-vs-회전을 직렬화한다(비재귀·await 미보유). 코디네이터와 무관하게 AuditLog보다 먼저 생성.
-public final class RotationGuard: LaneLockRunner, @unchecked Sendable {
-    private let lock = OSAllocatedUnfairLock()
-    public init() {}
-    public func withLaneLockHeld<T>(_ body: () throws -> T) rethrows -> T {
-        lock.lock()
-        defer { lock.unlock() }
-        return try body()
-    }
-}
-
 /// 모든 자격증명 서브프로세스가 통과. setpgid + 하드 타임아웃.
 ///
 /// 요구사항은 4-arg 하나뿐이고 3-arg는 아래 편의 extension이다. 반대 배치(extension이 4-arg의
@@ -157,8 +140,20 @@ public struct ChildProcessResult: Sendable, Equatable {
 public protocol MutationMechanism: Sendable {
     func observe(_ lane: LaneID) throws -> LaneObservation                                              // CAS용 라이브 읽기
     func apply(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws -> MutationApplyResult  // rebind→.rebound, refresh→.refreshed
-    func rollback(_ lane: LaneID, spawn: BoundChildSpawner) async throws -> RollbackReport              // lane-bearing만
+    func rollback(_ lane: LaneID, spawn: BoundChildSpawner) async throws -> RollbackEffect              // lane-bearing만
     func verify(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws                        // intent-parameterized
+}
+
+/// mechanism 롤백이 실제로 수행한 일. **트리거는 담지 않는다** — 롤백을 왜 하는지는 호출자(코디네이터)가
+/// 알고 있고 mechanism이 채워 넣은 값은 늘 폐기됐으므로, 결코 읽히지 않는 필드를 동결 표면에 남기지
+/// 않는다. 코디네이터가 이 값에 자기 트리거를 붙여 `RollbackReport`를 만든다.
+public struct RollbackEffect: Sendable, Equatable {
+    public let lane: LaneID
+    public let restoredGeneration: Int
+    public init(lane: LaneID, restoredGeneration: Int) {
+        self.lane = lane
+        self.restoredGeneration = restoredGeneration
+    }
 }
 
 /// apply 결과 — MutationOutcome 성공 분기와 isomorphic.

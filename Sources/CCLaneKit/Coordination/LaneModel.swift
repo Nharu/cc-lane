@@ -1,10 +1,24 @@
 import Foundation
 
+/// 레인 식별자. 도메인이 닫혀 있어 알려진 레인만 만들 수 있다 — 임의 문자열을 받는 생성자를
+/// 두면 오타가 조용히 "새 레인"을 만들어 어떤 락·바인딩과도 대응되지 않는 요청이 통과한다.
 public struct LaneID: Sendable, Hashable {
     public let rawValue: String
-    public init(_ rawValue: String) { self.rawValue = rawValue }
-    public static let cc = LaneID("cc")
-    public static let cci = LaneID("cci")
+
+    /// 알려지지 않은 값이면 nil. 설정 파일·CLI 인자처럼 신뢰할 수 없는 입력의 진입점이다.
+    public init?(rawValue: String) {
+        guard Self.knownRawValues.contains(rawValue) else { return nil }
+        self.rawValue = rawValue
+    }
+
+    private init(known rawValue: String) { self.rawValue = rawValue }
+
+    public static let cc = LaneID(known: "cc")
+    public static let cci = LaneID(known: "cci")
+    /// 전 레인. 소비자가 도메인을 열거할 때 쓴다.
+    public static let all: [LaneID] = [.cc, .cci]
+
+    private static let knownRawValues: Set<String> = ["cc", "cci"]
 }
 
 /// 락 밖에서 읽은 라이브 레인 상태. forward CAS의 비교 대상.

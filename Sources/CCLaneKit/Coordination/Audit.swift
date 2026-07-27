@@ -83,13 +83,29 @@ public struct AuditEvent: Sendable, Equatable {
 }
 
 /// 유계 ring — durable 안에서 round-trip(Codable). 가득 차면 oldest를 드롭한다.
+///
+/// `capacity`는 **클램프**한다(트랩하지 않는다). 이 값은 디스크의 durable에서 디코드돼 들어오므로
+/// `precondition`으로 막으면 손상된 durable이 곧바로 크래시가 되어, 손상은 저하로 처리한다는
+/// 규율을 정면으로 어긴다.
 public struct BoundedRing<Element: Codable & Sendable>: Codable, Sendable {
     public let capacity: Int
     public private(set) var elements: [Element]   // oldest→newest, count ≤ capacity
 
-    public init(capacity: Int) {
-        self.capacity = capacity
+    public init(capacity: Int = BoundedRing.defaultCapacity) {
+        self.capacity = Self.clamp(capacity)
         self.elements = []
+    }
+
+    /// 디코드 시 불변식을 복원한다 — 디스크의 capacity가 음수·0일 수 있고 elements가 capacity보다
+    /// 길게 저장돼 있을 수 있다. 그대로 받으면 타입이 주장하는 `count ≤ capacity`가 깨진 채 살아난다.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedCapacity = Self.clamp(try container.decode(Int.self, forKey: .capacity))
+        let decodedElements = try container.decode([Element].self, forKey: .elements)
+        self.capacity = decodedCapacity
+        self.elements = decodedElements.count > decodedCapacity
+            ? Array(decodedElements.suffix(decodedCapacity))
+            : decodedElements
     }
 
     public mutating func append(_ e: Element) {
@@ -98,6 +114,8 @@ public struct BoundedRing<Element: Codable & Sendable>: Codable, Sendable {
             elements.removeFirst(elements.count - capacity)
         }
     }
+
+    private static func clamp(_ capacity: Int) -> Int { max(1, capacity) }
 
     public static var defaultCapacity: Int { 128 }
 }

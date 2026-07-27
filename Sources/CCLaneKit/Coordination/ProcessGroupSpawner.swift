@@ -42,6 +42,14 @@ public struct ProcessGroupSpawner: ChildProcessSpawning {
             close(outPipe[0]); close(outPipe[1])
             throw SpawnError.pipeFailed(errno: captured)
         }
+        // 파이프 fd에 close-on-exec을 건다. 이 프로세스에서 **동시에 일어나는 다른 spawn**은 자기
+        // file_actions에서 자기 파이프만 닫으므로, close-on-exec이 없으면 그 자식이 이쪽 파이프의
+        // write end를 상속해 붙들고 있게 된다. 그러면 이쪽 자식이 정상 종료해도 EOF가 오지 않아
+        // 건강한 실행이 절단으로 보고된다. 아래 adddup2가 만드는 자식의 fd 0/1/2는 dup2가
+        // close-on-exec을 지우므로 영향받지 않는다.
+        for fd in [outPipe[0], outPipe[1], errPipe[0], errPipe[1]] {
+            _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        }
 
         var fileActions: posix_spawn_file_actions_t?
         var attr: posix_spawnattr_t?
@@ -241,7 +249,37 @@ public struct ProcessGroupSpawner: ChildProcessSpawning {
         let flags = fcntl(fd, F_GETFL, 0)
         if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
 
+        /// 지금 읽을 수 있는 만큼 모두 읽는다.
+        enum Pump { case eof, wouldBlock, failed }
+        func pump() -> Pump {
+            while true {
+                let n = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
+                if n > 0 {
+                    data.append(contentsOf: buffer[0..<n])
+                    continue
+                }
+                if n == 0 { return .eof }
+                if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK { return .wouldBlock }
+                return .failed
+            }
+        }
+
         poll: while true {
+            // 데드라인을 보기 **전에** 항상 한 번은 읽는다. 워커 스레드가 늦게 스케줄돼 데드라인이
+            // 이미 지난 채로 시작하는 경우가 있는데(코디네이터가 취소 불응 스텝으로 코어를 점유하면
+            // 실제로 일어난다), 먼저 읽지 않으면 이미 도착해 있는 EOF를 놓치고 건강한 실행을
+            // 절단으로 오탐한다.
+            switch pump() {
+            case .eof:
+                truncated = false      // 유일한 비-절단 경로
+                break poll
+            case .failed:
+                break poll
+            case .wouldBlock:
+                break
+            }
+
             let remaining = deadline.current.timeIntervalSinceNow
             if remaining <= 0 { break poll }
             var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
@@ -250,22 +288,6 @@ public struct ProcessGroupSpawner: ChildProcessSpawning {
             let ready = Darwin.poll(&descriptor, 1, waitMillis)
             if ready < 0 {
                 if errno == EINTR { continue poll }
-                break poll
-            }
-            if ready == 0 { continue poll }
-
-            while true {
-                let n = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
-                if n > 0 {
-                    data.append(contentsOf: buffer[0..<n])
-                    continue
-                }
-                if n == 0 {
-                    truncated = false      // 유일한 비-절단 경로
-                    break poll
-                }
-                if errno == EINTR { continue }
-                if errno == EAGAIN || errno == EWOULDBLOCK { continue poll }
                 break poll
             }
         }

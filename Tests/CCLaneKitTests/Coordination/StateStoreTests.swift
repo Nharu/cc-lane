@@ -28,7 +28,7 @@ private struct Derived: Codable, Sendable, Equatable { var health: String }
         try StateStore<Durable, Derived>(path: path, schema: 1)
             .write(durable: Durable(latch: 1, breadcrumb: "x"), derived: Derived(health: "green"))
         let newer = StateStore<Durable, Derived>(path: path, schema: 2)
-        #expect(throws: StateStore<Durable, Derived>.LoadError.self) { try newer.loadDurable() }
+        #expect(throws: StoreError.self) { try newer.loadDurable() }
     }
 
     @Test func readSnapshotReturnsDurableAndDerived() throws {

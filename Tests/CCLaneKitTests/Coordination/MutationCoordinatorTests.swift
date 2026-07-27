@@ -69,7 +69,7 @@ private struct BoomError: Error {}
 
     @Test func userRollbackBypassesApplyAndReportsUserRequested() async throws {
         let mech = FakeMutationMechanism()
-        mech.configure { $0.rollback = RollbackReport(lane: .cc, restoredGeneration: 7, reason: .verifyFailed) }
+        mech.configure { $0.rollback = RollbackEffect(lane: .cc, restoredGeneration: 7) }
         let coord = try makeCoordinator(mech)
         let request = MutationRequest(intent: .rollback(lane: .cc), precondition: .none, actor: .cli, coalescingKey: .rollback(.cc))
         #expect(await coord.runBlocking(request) == .rolledBack(RollbackReport(lane: .cc, restoredGeneration: 7, reason: .userRequested)))
@@ -81,7 +81,7 @@ private struct BoomError: Error {}
         mech.configure {
             $0.applyResult = .rebound(LaneBinding(lane: .cc, slug: "b", boundAccountUuid: "u", generationAfter: 2))
             $0.verifyError = BoomError()
-            $0.rollback = RollbackReport(lane: .cc, restoredGeneration: 1, reason: .verifyFailed)
+            $0.rollback = RollbackEffect(lane: .cc, restoredGeneration: 1)
         }
         let coord = try makeCoordinator(mech)
         #expect(await coord.runBlocking(rebind("b")) == .autoRolledBack(RollbackReport(lane: .cc, restoredGeneration: 1, reason: .verifyFailed)))
@@ -108,7 +108,7 @@ private struct BoomError: Error {}
     /// 진짜 데드라인 유기로 일어난다.
     @Test func stuckHolderRetainsLockThenRejectsSubsequent() async throws {
         let mech = FakeMutationMechanism()
-        mech.configure { $0.applyDelay = .seconds(2) }
+        mech.configure { $0.applyDelay = .milliseconds(800) }
         let coord = try makeCoordinator(mech, config: CoordinatorConfig(stuckDeadline: .milliseconds(50)))
 
         let outcome = await coord.runBlocking(rebind("b"))
@@ -123,7 +123,7 @@ private struct BoomError: Error {}
         mech.configure { $0.spawnsDuringApply = true }
         let coord = try makeCoordinator(mech,
                                         config: CoordinatorConfig(stuckDeadline: .milliseconds(50)),
-                                        spawner: BlockingChildSpawner(pid: 4242, block: .seconds(2)))
+                                        spawner: BlockingChildSpawner(pid: 4242, block: .milliseconds(800)))
 
         let outcome = await coord.runBlocking(rebind("b"))
         guard case .fault(.unreapableChildLockRetained(let report)) = outcome else {
@@ -136,7 +136,7 @@ private struct BoomError: Error {}
     /// 자식이 없는 상태로 유기되면 0을 싣되, 그 0은 "in-flight 자식 없음"을 뜻한다.
     @Test func stuckReportCarriesZeroWhenNoChildInFlight() async throws {
         let mech = FakeMutationMechanism()
-        mech.configure { $0.applyDelay = .seconds(2) }   // spawn seam을 통과하지 않는다
+        mech.configure { $0.applyDelay = .milliseconds(800) }   // spawn seam을 통과하지 않는다
         let coord = try makeCoordinator(mech, config: CoordinatorConfig(stuckDeadline: .milliseconds(50)))
 
         let outcome = await coord.runBlocking(rebind("b"))

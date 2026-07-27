@@ -38,7 +38,16 @@ public enum MutationFault: Error, Sendable, Equatable {
     }
 }
 
-/// D12 진실의 단일 원천, CLI 프론트엔드에 상주. 닫힌 exit 집합 {0,1,2,3,4}.
+/// 프로세스 exit code 매핑의 단일 원천. CLI 프론트엔드에 상주하며 닫힌 집합 `{0,1,2,3,4}`를 쓴다.
+///
+/// - 0: 성공, 또는 기대된 경합·병합으로 아무 일도 하지 않음
+/// - 1: **거부 또는 복구 없는 실패.** 대부분은 변형을 시작하기 전의 preflight 거부이지만,
+///   `.refreshFailed`는 예외로 **apply 이후**에 나온다 — refresh는 account-scoped·laneless라
+///   되돌릴 lane 스냅샷이 없어 롤백 경로 자체가 없기 때문이다. 따라서 exit 1을 "아무것도
+///   바뀌지 않았다"로 읽어선 안 되고, "이 도구가 되돌릴 것이 없다"로 읽어야 한다
+/// - 2: 변형이 실패했으나 롤백이 성공함
+/// - 3: 롤백을 거부함(레인이 드리프트해 스냅샷을 보존함)
+/// - 4: 롤백이 실패했거나 자식을 수확하지 못해 상태가 불명 — 유일한 "손으로 고쳐라"
 public enum ProcessExitCode {
     public static func code(for outcome: MutationOutcome) -> Int32 {
         switch outcome {

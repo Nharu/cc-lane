@@ -18,38 +18,44 @@ public struct MutationHandle: Sendable {
 }
 
 /// MutationHandle의 결과 전달 상자. 프로듀서 1(코디네이터)·컨슈머 N(await) 안전.
-final class OutcomeBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var resolved: MutationOutcome?
-    private var waiters: [CheckedContinuation<MutationOutcome, Never>] = []
+final class OutcomeBox: Sendable {
+    private struct Waiting {
+        var resolved: MutationOutcome?
+        var waiters: [CheckedContinuation<MutationOutcome, Never>] = []
+    }
+    private let state = OSAllocatedUnfairLock(initialState: Waiting())
 
     func fulfill(_ outcome: MutationOutcome) {
-        lock.lock()
-        if resolved != nil { lock.unlock(); return }
-        resolved = outcome
-        let pending = waiters
-        waiters = []
-        lock.unlock()
+        let pending: [CheckedContinuation<MutationOutcome, Never>] = state.withLock { s in
+            if s.resolved != nil { return [] }
+            s.resolved = outcome
+            let waiting = s.waiters
+            s.waiters = []
+            return waiting
+        }
         for waiter in pending { waiter.resume(returning: outcome) }
     }
 
     func value() async -> MutationOutcome {
         await withCheckedContinuation { continuation in
-            lock.lock()
-            if let outcome = resolved {
-                lock.unlock()
-                continuation.resume(returning: outcome)
-            } else {
-                waiters.append(continuation)
-                lock.unlock()
+            let settled: MutationOutcome? = state.withLock { s in
+                if let outcome = s.resolved { return outcome }
+                s.waiters.append(continuation)
+                return nil
             }
+            if let settled { continuation.resume(returning: settled) }
         }
     }
 }
 
 /// 단일 직렬 실행자 액터. 정확히 하나의 LaneLock을 소유해 모든 forward 변형·롤백·리프레시가 하나의
-/// open file description을 통과한다. 전용 DispatchSerialQueue 실행자에 고정돼 blocking 시스콜이
-/// 협력 스레드풀을 굶기지 않는다.
+/// open file description을 통과한다.
+///
+/// 전용 DispatchSerialQueue 실행자가 덮는 것은 **액터 상태 전이와 코디네이터 자신이 발행하는
+/// blocking**(flock, 동기 observe)이다. 자격증명 서브프로세스의 blocking은 nonisolated 데드라인
+/// 헬퍼 안에서 협력 스레드풀 위에 실행되므로 이 실행자가 덮지 않는다. 동시 blocking을 1로 묶는 것은
+/// 실행자가 아니라 아래 in-process 게이트다 — actor isolation은 await 경계를 가로지르는 상호배제를
+/// 주지 않기 때문이다.
 public actor MutationCoordinator {
     private let laneLock: LaneLock
     private let mechanism: any MutationMechanism
@@ -67,7 +73,12 @@ public actor MutationCoordinator {
     private let queue = DispatchSerialQueue(label: "cc-lane.coordinator")
     public nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
 
-    /// 직전 변형이 자식 수확 불가로 락을 의도적으로 보유 중이면 세팅. 이후 변형은 즉시 .lockHeldByStuckHolder 거부.
+    /// 직전 변형이 자식 수확 불가로 락을 의도적으로 보유 중이면 세팅. 이후 변형은 즉시
+    /// .lockHeldByStuckHolder로 거부된다.
+    ///
+    /// **종단이다 — 한 번 세팅되면 nil로 돌아가지 않는다.** 유기된 오퍼레이션이 아직 자식을 쥔 채
+    /// 실행 중일 수 있으므로 in-process 해제 경로를 두지 않으며, 회복은 프로세스 종료로만 일어난다
+    /// (커널이 flock을 해제한다). 게이트 봉인이 이 종단성 위에 서 있다.
     private var stuckHolder: StuckHolderReport?
     /// 디바운스 원장(메뉴바 submit 한정).
     private var debounceTable: [CoalescingKey: DebounceEntry] = [:]
@@ -134,8 +145,7 @@ public actor MutationCoordinator {
         }
     }
 
-    /// vaultDirectory: 사이드카(cc-lane.lock.holder) 경로 도출용. 설계 §3 init에 명시되지 않았으나
-    /// S0 사이드카 쓰기가 vault 경로를 요구해 추가한 파라미터(코디네이터 생성자=앱이 이미 보유).
+    /// vaultDirectory는 holder 사이드카(cc-lane.lock.holder) 경로를 도출하는 데 쓴다.
     public init(vaultDirectory: URL,
                 laneLock: LaneLock,
                 mechanism: any MutationMechanism,
@@ -264,7 +274,7 @@ public actor MutationCoordinator {
         let applyStep = await withDeadline(config.stuckDeadline) { [mechanism, boundSpawner] in
             do { return .value(try await mechanism.apply(intent, spawn: boundSpawner)) }
             catch let fault as MutationFault { return .fault(fault) }
-            catch { return .failed(String(describing: error)) }
+            catch { return .failed(Self.redactedDescription(of: error)) }
         }
         switch applyStep {
         case .none:
@@ -278,7 +288,7 @@ public actor MutationCoordinator {
             let verifyStep = await withDeadline(config.stuckDeadline) { [mechanism, boundSpawner] in
                 do { try await mechanism.verify(intent, spawn: boundSpawner); return .value(()) }
                 catch let fault as MutationFault { return .fault(fault) }
-                catch { return .failed(String(describing: error)) }
+                catch { return .failed(Self.redactedDescription(of: error)) }
             }
             switch verifyStep {
             case .none:
@@ -313,7 +323,7 @@ public actor MutationCoordinator {
         let step = await withDeadline(config.stuckDeadline) { [mechanism, boundSpawner] in
             do { return .value(try await mechanism.rollback(lane, spawn: boundSpawner)) }
             catch let fault as MutationFault { return .fault(fault) }
-            catch { return .failed(String(describing: error)) }
+            catch { return .failed(Self.redactedDescription(of: error)) }
         }
         switch step {
         case .none:
@@ -332,7 +342,7 @@ public actor MutationCoordinator {
         let rollbackStep = await withDeadline(config.stuckDeadline) { [mechanism, boundSpawner] in
             do { return .value(try await mechanism.rollback(lane, spawn: boundSpawner)) }
             catch let fault as MutationFault { return .fault(fault) }
-            catch { return .failed(String(describing: error)) }
+            catch { return .failed(Self.redactedDescription(of: error)) }
         }
         switch rollbackStep {
         case .none:
@@ -345,7 +355,7 @@ public actor MutationCoordinator {
             let verifyStep = await withDeadline(config.stuckDeadline) { [mechanism, boundSpawner] in
                 do { try await mechanism.verify(.rollback(lane: lane), spawn: boundSpawner); return .value(()) }
                 catch let fault as MutationFault { return .fault(fault) }
-                catch { return .failed(String(describing: error)) }
+                catch { return .failed(Self.redactedDescription(of: error)) }
             }
             switch verifyStep {
             case .none:
@@ -536,6 +546,31 @@ public actor MutationCoordinator {
         }
     }
 
+    /// 감사 로그·CLI에 실리기 전에 에러 서술을 정리한다.
+    ///
+    /// mechanism 에러에는 자격증명이 섞여 들어올 수 있다(토큰을 담은 서브프로세스 출력이 그대로
+    /// 감싸이는 경우). 이 문자열은 감사 jsonl에 영속되고 CLI stderr로 나가므로, 알려진 비밀 형태를
+    /// 가리고 길이를 제한한다. 완전한 해법은 mechanism 에러의 타입화이며 그것은 별도 과제다.
+    static func redactedDescription(of error: Error) -> String {
+        var text = String(describing: error)
+        for pattern in Self.secretPatterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern.expression) else { continue }
+            text = regex.stringByReplacingMatches(
+                in: text, range: NSRange(text.startIndex..., in: text), withTemplate: pattern.template)
+        }
+        if text.count > Self.maxDescriptionLength {
+            text = String(text.prefix(Self.maxDescriptionLength)) + "…(truncated)"
+        }
+        return text
+    }
+
+    private static let maxDescriptionLength = 512
+    private static let secretPatterns: [(expression: String, template: String)] = [
+        ("(?i)(bearer\\s+)[A-Za-z0-9._~+/=-]{8,}", "$1<redacted>"),
+        ("(?i)((?:password|passwd|secret|token|api[_-]?key)\\s*[:=]\\s*)\\S+", "$1<redacted>"),
+        ("[A-Za-z0-9_-]{32,}", "<redacted>"),
+    ]
+
     private static func iso(_ date: Date) -> String {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -558,11 +593,13 @@ public actor MutationCoordinator {
     /// **취소 불응이 이 타입의 계약이다**: 대기 continuation의 실패 타입은 `Never`이고 취소 핸들러를
     /// 달지 않는다. 취소가 relay를 통해 전달되면 실행 중인 자격증명 변형이 반쯤 적용된 채 끊길 수
     /// 있으므로, "취소 응답성 개선"으로 `withTaskCancellationHandler`를 얹는 것이 정확히 그 회귀다.
-    private final class StepRelay<T: Sendable>: @unchecked Sendable {
-        private let lock = NSLock()
-        private var isSettled = false
-        private var settledValue: StepResult<T>?
-        private var waiter: CheckedContinuation<StepResult<T>?, Never>?
+    private final class StepRelay<T: Sendable>: Sendable {
+        private struct Settlement {
+            var isSettled = false
+            var value: StepResult<T>?
+            var waiter: CheckedContinuation<StepResult<T>?, Never>?
+        }
+        private let state = OSAllocatedUnfairLock(initialState: Settlement())
 
         /// 오퍼레이션 완료. 이미 승자가 있으면(유기된 태스크의 뒤늦은 도착) 조용히 버린다.
         func fulfill(_ value: StepResult<T>) { settle(value) }
@@ -570,27 +607,25 @@ public actor MutationCoordinator {
         func timedOut() { settle(nil) }
 
         private func settle(_ value: StepResult<T>?) {
-            lock.lock()
-            if isSettled { lock.unlock(); return }
-            isSettled = true
-            settledValue = value
-            let pending = waiter
-            waiter = nil
-            lock.unlock()
+            let pending: CheckedContinuation<StepResult<T>?, Never>? = state.withLock { s in
+                if s.isSettled { return nil }
+                s.isSettled = true
+                s.value = value
+                let waiting = s.waiter
+                s.waiter = nil
+                return waiting
+            }
             pending?.resume(returning: value)
         }
 
         func wait() async -> StepResult<T>? {
             await withCheckedContinuation { (continuation: CheckedContinuation<StepResult<T>?, Never>) in
-                lock.lock()
-                if isSettled {
-                    let value = settledValue
-                    lock.unlock()
-                    continuation.resume(returning: value)
-                } else {
-                    waiter = continuation
-                    lock.unlock()
+                let settled: StepResult<T>?? = state.withLock { s in
+                    if s.isSettled { return .some(s.value) }
+                    s.waiter = continuation
+                    return nil
                 }
+                if let settled { continuation.resume(returning: settled) }
             }
         }
     }
