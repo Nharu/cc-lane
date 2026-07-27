@@ -29,13 +29,8 @@ public struct ProcessGroupSpawner: ChildProcessSpawning {
 
     public init() {}
 
-    /// 기존 3-arg 호출 표면. 실제 구현은 4-arg 하나뿐이며 이쪽은 얇은 위임이다
-    /// (두 개의 독립 spawn 경로를 만들지 않는다).
-    public func run(_ launchPath: String, arguments: [String], timeout: Duration) throws -> ChildProcessResult {
-        try run(launchPath, arguments: arguments, timeout: timeout, onSpawn: { _ in })
-    }
-
-    /// 유일한 실제 구현. `onSpawn`은 spawn 성공 직후·모든 blocking 이전에 정확히 한 번 호출되며,
+    /// 유일한 실제 구현(3-arg 호출 표면은 프로토콜 extension이 위임으로 제공한다 —
+    /// 두 개의 독립 spawn 경로를 만들지 않는다). `onSpawn`은 spawn 성공 직후·모든 blocking 이전에 정확히 한 번 호출되며,
     /// throw 경로에서는 호출되지 않는다. 콜백은 이 스레드에서 동기 호출되므로 논블로킹이어야 한다.
     public func run(_ launchPath: String, arguments: [String], timeout: Duration,
                     onSpawn: @Sendable (pid_t) -> Void) throws -> ChildProcessResult {
@@ -116,11 +111,13 @@ public struct ProcessGroupSpawner: ChildProcessSpawning {
         let outBox = DrainBox()
         let errBox = DrainBox()
         let group = DispatchGroup()
-        let queue = DispatchQueue.global()
         let outRead = outPipe[0]
         let errRead = errPipe[0]
-        queue.async(group: group) { Self.drain(outRead, deadline: deadline, into: outBox) }
-        queue.async(group: group) { Self.drain(errRead, deadline: deadline, into: errBox) }
+        // 전용 스레드에 올린다. 공유 스레드풀에 올리면 풀이 포화됐을 때 워커가 **자기 데드라인이
+        // 이미 지난 뒤에** 스케줄될 수 있고, 그러면 건강한 실행이 절단으로 오탐된다 — 코디네이터가
+        // 취소 불응 blocking 스텝으로 풀을 점유하는 것이 정상 동작이므로 이는 실제로 발생한다.
+        Self.startDrainThread(fd: outRead, deadline: deadline, into: outBox, group: group)
+        Self.startDrainThread(fd: errRead, deadline: deadline, into: errBox, group: group)
 
         let waitDeadline = Date().addingTimeInterval(timeout.asTimeInterval)
         while true {
@@ -215,6 +212,18 @@ public struct ProcessGroupSpawner: ChildProcessSpawning {
         init(_ initial: Date) { state = OSAllocatedUnfairLock(initialState: initial) }
         func tighten(to candidate: Date) { state.withLock { if candidate < $0 { $0 = candidate } } }
         var current: Date { state.withLock { $0 } }
+    }
+
+    /// drain 워커를 전용 스레드에서 시작하고 완료를 group에 묶는다.
+    private static func startDrainThread(fd: Int32, deadline: DeadlineBox, into box: DrainBox, group: DispatchGroup) {
+        group.enter()
+        let thread = Thread {
+            drain(fd, deadline: deadline, into: box)
+            group.leave()
+        }
+        thread.name = "cc-lane.spawner.drain"
+        thread.stackSize = 512 * 1024
+        thread.start()
     }
 
     /// 자기 데드라인을 갖는 drain. **정상 EOF에서만** `truncated = false`로 내리고, 데드라인 만료·

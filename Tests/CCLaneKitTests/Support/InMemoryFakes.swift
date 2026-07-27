@@ -11,6 +11,9 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
         var applyResult: MutationApplyResult = .rebound(LaneBinding(lane: .cc, slug: "slug-b", boundAccountUuid: "uuid-b", generationAfter: 2))
         var applyError: Error?
         var applyDelay: Duration?
+        /// true면 apply가 실제로 spawn seam을 통과한다 — tracker에 pid가 등록돼
+        /// 유기 시점의 in-flight 자식 보고를 관측할 수 있다.
+        var spawnsDuringApply = false
         var verifyError: Error?
         var rollback = RollbackReport(lane: .cc, restoredGeneration: 1, reason: .verifyFailed)
         var rollbackError: Error?
@@ -35,30 +38,23 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
         return state.observation
     }
 
-    func apply(_ intent: MutationIntent, spawn: any ChildProcessSpawning) async throws -> MutationApplyResult {
-        let (delay, error, result): (Duration?, Error?, MutationApplyResult) = {
+    func apply(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws -> MutationApplyResult {
+        let (delay, error, result, spawns): (Duration?, Error?, MutationApplyResult, Bool) = {
             lock.lock(); defer { lock.unlock() }
             state.applyCount += 1
-            return (state.applyDelay, state.applyError, state.applyResult)
+            return (state.applyDelay, state.applyError, state.applyResult, state.spawnsDuringApply)
         }()
+        if spawns { _ = try? spawn.run("/usr/bin/true", arguments: []) }
         // 취소 체크포인트 없는 폴 루프. Task.sleep으로 두면 페이크가 취소에 즉시 응답해
         // 데드라인 테스트가 "잘못된 이유로" 통과한다 — 실제 mechanism의 blocking spawn은
         // 취소에 응답하지 않으므로, 유기 경로를 재현하려면 페이크도 응답하지 않아야 한다.
-        if let delay { Self.blockUncancellably(for: delay) }
+        if let delay { blockUncancellably(for: delay) }
         configure { $0.applyCompletedCount += 1 }
         if let error { throw error }
         return result
     }
 
-    /// 취소를 관측하지 않는 동기 대기.
-    private static func blockUncancellably(for duration: Duration) {
-        let seconds = Double(duration.components.seconds)
-            + Double(duration.components.attoseconds) / 1_000_000_000_000_000_000
-        let deadline = Date().addingTimeInterval(seconds)
-        while Date() < deadline { usleep(2000) }
-    }
-
-    func rollback(_ lane: LaneID, spawn: any ChildProcessSpawning) async throws -> RollbackReport {
+    func rollback(_ lane: LaneID, spawn: BoundChildSpawner) async throws -> RollbackReport {
         let (error, report): (Error?, RollbackReport) = {
             lock.lock(); defer { lock.unlock() }
             state.rollbackCount += 1
@@ -68,7 +64,7 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
         return report
     }
 
-    func verify(_ intent: MutationIntent, spawn: any ChildProcessSpawning) async throws {
+    func verify(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws {
         let error: Error? = {
             lock.lock(); defer { lock.unlock() }
             state.verifyCount += 1
@@ -79,9 +75,15 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
 }
 
 /// 아무 것도 하지 않는 ChildProcessSpawning 페이크(메커니즘 페이크가 실제 동작을 담당).
+/// 요구사항이 4-arg이므로 onSpawn을 실제로 호출한다 — 호출하지 않으면 tracker가 비어
+/// 유기 시점 pid 보고가 다시 0이 된다.
 struct NoopChildSpawner: ChildProcessSpawning {
-    func run(_ launchPath: String, arguments: [String], timeout: Duration) throws -> ChildProcessResult {
-        ChildProcessResult(exitCode: 0, stdout: Data(), stderr: Data(), pid: 0)
+    /// 콜백에 실어 보낼 가짜 pid. 0이 아니어야 "구조적 0 탈출"을 관측할 수 있다.
+    var pid: pid_t = 4242
+    func run(_ launchPath: String, arguments: [String], timeout: Duration,
+             onSpawn: @Sendable (pid_t) -> Void) throws -> ChildProcessResult {
+        onSpawn(pid)
+        return ChildProcessResult(exitCode: 0, stdout: Data(), stderr: Data(), pid: pid)
     }
 }
 
@@ -113,4 +115,53 @@ final class InMemoryAtomicWriter: AtomicFileWriting, @unchecked Sendable {
     }
 
     func recorded() -> [(url: URL, data: Data)] { lock.lock(); defer { lock.unlock() }; return writes }
+}
+
+/// 취소를 관측하지 않는 동기 대기. 실제 mechanism의 blocking spawn을 흉내낸다.
+func blockUncancellably(for duration: Duration) {
+    let seconds = Double(duration.components.seconds)
+        + Double(duration.components.attoseconds) / 1_000_000_000_000_000_000
+    let deadline = Date().addingTimeInterval(seconds)
+    while Date() < deadline { usleep(2000) }
+}
+
+/// onSpawn 후 취소 불응으로 블록하는 스포너 페이크. 코디네이터가 데드라인에 스텝을 유기하는
+/// 시점에 자식이 여전히 in-flight로 남아 있는 상황을 재현한다.
+struct BlockingChildSpawner: ChildProcessSpawning {
+    var pid: pid_t = 4242
+    var block: Duration = .seconds(2)
+
+    func run(_ launchPath: String, arguments: [String], timeout: Duration,
+             onSpawn: @Sendable (pid_t) -> Void) throws -> ChildProcessResult {
+        onSpawn(pid)
+        blockUncancellably(for: block)
+        return ChildProcessResult(exitCode: 0, stdout: Data(), stderr: Data(), pid: pid)
+    }
+}
+
+/// onSpawn 후 throw하는 스포너 페이크 — throw 경로의 pid 해제를 관측한다.
+struct ThrowingChildSpawner: ChildProcessSpawning {
+    struct Boom: Error {}
+    var pid: pid_t = 777
+
+    func run(_ launchPath: String, arguments: [String], timeout: Duration,
+             onSpawn: @Sendable (pid_t) -> Void) throws -> ChildProcessResult {
+        onSpawn(pid)
+        throw Boom()
+    }
+}
+
+/// 전달받은 timeout을 기록하는 스포너 페이크 — 바인딩된 값이 실제로 흘러가는지 관측한다.
+final class TimeoutRecordingSpawner: ChildProcessSpawning, @unchecked Sendable {
+    private let lock = NSLock()
+    private var seen: [Duration] = []
+
+    func run(_ launchPath: String, arguments: [String], timeout: Duration,
+             onSpawn: @Sendable (pid_t) -> Void) throws -> ChildProcessResult {
+        lock.lock(); seen.append(timeout); lock.unlock()
+        onSpawn(11)
+        return ChildProcessResult(exitCode: 0, stdout: Data(), stderr: Data(), pid: 11)
+    }
+
+    var timeouts: [Duration] { lock.lock(); defer { lock.unlock() }; return seen }
 }

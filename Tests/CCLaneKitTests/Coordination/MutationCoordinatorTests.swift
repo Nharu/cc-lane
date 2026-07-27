@@ -6,14 +6,15 @@ private struct BoomError: Error {}
 
 @Suite struct MutationCoordinatorTests {
     private func makeCoordinator(_ mechanism: FakeMutationMechanism,
-                                 config: CoordinatorConfig = .init()) throws -> MutationCoordinator {
+                                 config: CoordinatorConfig = .init(),
+                                 spawner: any ChildProcessSpawning = NoopChildSpawner()) throws -> MutationCoordinator {
         let vault = FileManager.default.temporaryDirectory.appendingPathComponent("cc-lane-coord-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
         let lock = try LaneLock(vaultDirectory: vault)
         return MutationCoordinator(vaultDirectory: vault,
                                    laneLock: lock,
                                    mechanism: mechanism,
-                                   childSpawner: NoopChildSpawner(),
+                                   childSpawner: spawner,
                                    audit: InMemoryAuditLog(),
                                    sidecarWriter: InMemoryAtomicWriter(),
                                    config: config)
@@ -113,6 +114,36 @@ private struct BoomError: Error {}
         let outcome = await coord.runBlocking(rebind("b"))
         guard case .fault(.unreapableChildLockRetained) = outcome else { Issue.record("expected unreapable, got \(outcome)"); return }
         #expect(await coord.runBlocking(rebind("c")) == .fault(.lockHeldByStuckHolder))
+    }
+
+    /// 유기 시점에 in-flight였던 자식의 실 pid가 보고된다(구조적 0 탈출).
+    /// mechanism이 spawn seam을 통과한 채 블록돼 있으므로 tracker에 pid가 남아 있다.
+    @Test func stuckReportCarriesLiveChildPid() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure { $0.spawnsDuringApply = true }
+        let coord = try makeCoordinator(mech,
+                                        config: CoordinatorConfig(stuckDeadline: .milliseconds(50)),
+                                        spawner: BlockingChildSpawner(pid: 4242, block: .seconds(2)))
+
+        let outcome = await coord.runBlocking(rebind("b"))
+        guard case .fault(.unreapableChildLockRetained(let report)) = outcome else {
+            Issue.record("expected unreapable, got \(outcome)"); return
+        }
+        #expect(report.childPid == 4242)
+        #expect(report.childPid != 0)
+    }
+
+    /// 자식이 없는 상태로 유기되면 0을 싣되, 그 0은 "in-flight 자식 없음"을 뜻한다.
+    @Test func stuckReportCarriesZeroWhenNoChildInFlight() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure { $0.applyDelay = .seconds(2) }   // spawn seam을 통과하지 않는다
+        let coord = try makeCoordinator(mech, config: CoordinatorConfig(stuckDeadline: .milliseconds(50)))
+
+        let outcome = await coord.runBlocking(rebind("b"))
+        guard case .fault(.unreapableChildLockRetained(let report)) = outcome else {
+            Issue.record("expected unreapable, got \(outcome)"); return
+        }
+        #expect(report.childPid == 0)
     }
 
     /// 유기된 스텝은 취소되지 않고 뒤늦게 완주한다 — 데드라인 반환 시점에는 미완료였다가

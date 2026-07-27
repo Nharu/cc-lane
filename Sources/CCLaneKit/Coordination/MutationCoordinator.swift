@@ -53,7 +53,10 @@ final class OutcomeBox: @unchecked Sendable {
 public actor MutationCoordinator {
     private let laneLock: LaneLock
     private let mechanism: any MutationMechanism
-    private let childSpawner: any ChildProcessSpawning
+    /// 자격증명 서브프로세스 seam. timeout이 값에 바인딩돼 있어 mechanism은 그것을 공급할 수 없다.
+    private let boundSpawner: BoundChildSpawner
+    /// 유기 시점에 어떤 자식이 in-flight였는지 보고하기 위한 미러(보고 전용, kill 대상 아님).
+    private let childTracker: ChildProcessTracker
     private let audit: any AuditLogWriting
     private let sidecarWriter: any AtomicFileWriting
     private let config: CoordinatorConfig
@@ -82,7 +85,11 @@ public actor MutationCoordinator {
         self.vaultDirectory = vaultDirectory
         self.laneLock = laneLock
         self.mechanism = mechanism
-        self.childSpawner = childSpawner
+        let tracker = ChildProcessTracker()
+        self.childTracker = tracker
+        self.boundSpawner = BoundChildSpawner(spawner: childSpawner,
+                                              timeout: config.securitySpawnTimeout,
+                                              tracker: tracker)
         self.audit = audit
         self.sidecarWriter = sidecarWriter
         self.config = config
@@ -169,8 +176,8 @@ public actor MutationCoordinator {
 
         // S3 apply(각 spawn은 mechanism이 securitySpawnTimeout으로 감쌈).
         let intent = request.intent
-        let applyStep = await withDeadline(config.stuckDeadline) { [mechanism, childSpawner] in
-            do { return .value(try await mechanism.apply(intent, spawn: childSpawner)) }
+        let applyStep = await withDeadline(config.stuckDeadline) { [mechanism, boundSpawner] in
+            do { return .value(try await mechanism.apply(intent, spawn: boundSpawner)) }
             catch let fault as MutationFault { return .fault(fault) }
             catch { return .failed(String(describing: error)) }
         }
@@ -183,8 +190,8 @@ public actor MutationCoordinator {
             return await forwardFailure(reason: reason, request: request, startedAt: startedAt, trigger: .applyThrew)
         case .value(let applied):
             // S4 verify.
-            let verifyStep = await withDeadline(config.stuckDeadline) { [mechanism, childSpawner] in
-                do { try await mechanism.verify(intent, spawn: childSpawner); return .value(()) }
+            let verifyStep = await withDeadline(config.stuckDeadline) { [mechanism, boundSpawner] in
+                do { try await mechanism.verify(intent, spawn: boundSpawner); return .value(()) }
                 catch let fault as MutationFault { return .fault(fault) }
                 catch { return .failed(String(describing: error)) }
             }
@@ -221,8 +228,8 @@ public actor MutationCoordinator {
 
     /// S5 auto-rollback(rebind 실패 복구). 드리프트 단언 실패는 mechanism.rollback이 .rollbackRefusedLaneDrifted를 던진다.
     private func autoRollback(lane: LaneID, request: MutationRequest, startedAt: Date, trigger: RollbackTrigger) async -> MutationOutcome {
-        let step = await withDeadline(config.stuckDeadline) { [mechanism, childSpawner] in
-            do { return .value(try await mechanism.rollback(lane, spawn: childSpawner)) }
+        let step = await withDeadline(config.stuckDeadline) { [mechanism, boundSpawner] in
+            do { return .value(try await mechanism.rollback(lane, spawn: boundSpawner)) }
             catch let fault as MutationFault { return .fault(fault) }
             catch { return .failed(String(describing: error)) }
         }
@@ -242,8 +249,8 @@ public actor MutationCoordinator {
 
     /// RB 경로(사용자 undo). forward S1/S3/S4 우회. rollback → verify(.rollback).
     private func userRollbackPath(lane: LaneID, request: MutationRequest, startedAt: Date) async -> MutationOutcome {
-        let rollbackStep = await withDeadline(config.stuckDeadline) { [mechanism, childSpawner] in
-            do { return .value(try await mechanism.rollback(lane, spawn: childSpawner)) }
+        let rollbackStep = await withDeadline(config.stuckDeadline) { [mechanism, boundSpawner] in
+            do { return .value(try await mechanism.rollback(lane, spawn: boundSpawner)) }
             catch let fault as MutationFault { return .fault(fault) }
             catch { return .failed(String(describing: error)) }
         }
@@ -256,8 +263,8 @@ public actor MutationCoordinator {
             finish()
             return .fault(.rollbackFailedStateUnknown(RollbackFailure(lane: lane, stage: "user_rollback", underlying: reason)))
         case .value(let report):
-            let verifyStep = await withDeadline(config.stuckDeadline) { [mechanism, childSpawner] in
-                do { try await mechanism.verify(.rollback(lane: lane), spawn: childSpawner); return .value(()) }
+            let verifyStep = await withDeadline(config.stuckDeadline) { [mechanism, boundSpawner] in
+                do { try await mechanism.verify(.rollback(lane: lane), spawn: boundSpawner); return .value(()) }
                 catch let fault as MutationFault { return .fault(fault) }
                 catch { return .failed(String(describing: error)) }
             }
@@ -281,7 +288,11 @@ public actor MutationCoordinator {
     /// 데드라인 초과: 자식을 수확할 수 없으므로 락을 의도적으로 보유(release·markFinished 안 함).
     /// clock non-nil 유지 → watchdog가 시끄럽게. 이후 변형은 .lockHeldByStuckHolder로 거부.
     private func stuckExit(lane: LaneID?, request: MutationRequest, startedAt: Date) -> MutationOutcome {
-        let report = StuckHolderReport(lane: lane ?? .cc, childPid: 0, heldSince: startedAt)
+        // 가장 오래된 in-flight 자식을 싣는다. 한 스텝이 여러 번 spawn할 수 있으므로 원소가 여럿인
+        // 상황은 배제되지 않는다. 목록이 비면 0이며, 그 0은 "유기 시점에 in-flight 자식 없음"을
+        // 뜻한다(동결 필드라 sentinel을 바꿀 수 없다).
+        let childPid = childTracker.inFlightPids().first ?? 0
+        let report = StuckHolderReport(lane: lane ?? .cc, childPid: childPid, heldSince: startedAt)
         stuckHolder = report
         audit.append(event: "stuck_holder_lock_retained",
                      actor: request.actor,
