@@ -42,10 +42,21 @@ struct CanonJSONSafetyGateContractTests {
 
     /// 중복 키의 두 철자가 **다른 바이트**일 때도(첫 키는 `é` 6바이트 이스케이프, 둘째 키는
     /// 리터럴 UTF-8 `é`) 첫 키의 raw 토큰이 생존해 재방출 바이트가 원본과 달라진다.
-    @Test func dupKeyWithDifferentEscapeSpellingIsByteResidue() {
+    @Test func dupKeyWithDifferentEscapeSpellingIsByteResidue() throws {
         let src = "{\"caf\\u00e9\":1,\"café\":2}"
-        // 두 키의 소스 바이트가 실제로 다른지부터 확인 — 같으면 이 테스트는 공허하다.
-        #expect(src.utf8.contains(0x5C), "첫 키에 백슬래시 이스케이프가 없음")
+        // 공허 방지 가드 — 이 테스트의 이름이 약속하는 **두 성질을 각각** 고정한다. 백슬래시가
+        // 존재한다는 것만 확인하면 둘 중 어느 것도 증명되지 않는다.
+        // (1) 두 키의 소스 철자가 바이트로 다르다 — 하나는 ASCII 이스케이프 시퀀스, 다른 하나는
+        //     리터럴 U+00E9 스칼라라서 같은 이름을 서로 다른 바이트로 적고 있다.
+        #expect(src.contains("\\u00e9"), "첫 키가 이스케이프 철자가 아니면 '다른 철자'가 아니다")
+        #expect(src.unicodeScalars.contains("\u{e9}"), "둘째 키가 리터럴 철자가 아니면 '다른 철자'가 아니다")
+        // (2) 그럼에도 같은 이름으로 dedup되어 중복 키가 된다.
+        guard case .object(let parsed) = try CanonJSON.parse(Array(src.utf8)) else {
+            Issue.record("최상위가 객체가 아님")
+            return
+        }
+        #expect(parsed.keys == ["café"], "dedup되지 않으면 중복 키 시나리오가 아니다: \(parsed.keys)")
+
         for mode in [EmitMode.compact, .pretty] {
             let r = CanonJSON.roundTripCheck(Data(src.utf8), mode)
             #expect(r.parsed)
@@ -88,6 +99,23 @@ struct CanonJSONSafetyGateContractTests {
         #expect(dropped.category == .valueMismatch)
     }
 
+    /// `walk`의 타입 불일치(`default:`) 분기 중 **null 쪽 갈래**. 키는 양쪽에 있는데 한쪽만 null인
+    /// 경우로, 키가 통째로 사라지는 멤버십 갈래(`droppedNullHeadlinesAsAbsentNullDrift`)와는 다른
+    /// 코드 경로다. null 대 present는 이 코드베이스의 시그니처 위험이라(그래서 `Slot`·`setNull`이
+    /// 존재한다) 두 갈래를 각각 고정한다.
+    ///
+    /// 같은 `default:` 분기의 **비-null 갈래**는 `.valueMismatch`로 가며 그쪽은
+    /// `valueMismatchCoversItsThreeMeanings`가 든다 — 두 서술은 같은 분기의 서로 다른 갈래다.
+    @Test func walkTypeMismatchNullDriftIsReported() {
+        let nullToValue = CanonJSON.compare(Data(#"{"a":null}"#.utf8), Data(#"{"a":1}"#.utf8))
+        #expect(nullToValue.category == .absentNullDrift, "null→값이 \(nullToValue.category)로 분류됨")
+        #expect(!nullToValue.isProceedCosmetic)
+
+        let valueToNull = CanonJSON.compare(Data(#"{"a":1}"#.utf8), Data(#"{"a":null}"#.utf8))
+        #expect(valueToNull.category == .absentNullDrift, "값→null이 \(valueToNull.category)로 분류됨")
+        #expect(!valueToNull.isProceedCosmetic)
+    }
+
     /// 드롭된 null은 헤드라인이 `.absentNullDrift`여야 한다 — 예전에는 `.keyOrder`가 선점했다.
     @Test func droppedNullHeadlinesAsAbsentNullDrift() {
         let r = CanonJSON.compare(Data(#"{"x":null,"y":1}"#.utf8), Data(#"{"y":1}"#.utf8))
@@ -99,13 +127,61 @@ struct CanonJSONSafetyGateContractTests {
     // MARK: - 재파스 실패
 
     /// 우리 에미터 출력이 되파싱되지 않는 내부 불변식 위반. 중단 신호는 category가 아니라
-    /// `parsed == false`이며, category가 진행 집합인 `.none`이어도 진행해서는 안 된다.
+    /// `outcome != .ok`이며, category가 `.none`이어도 진행해서는 안 된다.
     @Test func reparseFailureIsNotProceed() {
         let r = CanonJSON.compare(Data(#"{"a":1}"#.utf8), Data("{invalid".utf8))
+        #expect(r.outcome == .reemitParseFailure, "재파스 실패가 입력 파스 실패와 뭉개짐: \(r.outcome)")
         #expect(!r.parsed)
         #expect(r.category == .none)
         #expect(!r.isProceedCosmetic, "category가 .none이라는 이유로 진행 집합에 샘")
         #expect(r.firstDivergenceOffset != nil)
+    }
+
+    /// `ParseOutcome` 세 케이스가 각각 **실제 코드 경로로** 생산되는지. 리포트를 손으로 구성하는
+    /// 것만으로는 그 분기가 도달 가능하다는 것이 증명되지 않는다. 이 테스트가 없으면 2단계에서
+    /// 나눈 guard를 다시 하나로 합쳐도 아무것도 실패하지 않는다.
+    @Test func parseOutcomeCasesAreEachProducedByRealPaths() {
+        // `.ok` — 정상 왕복(바이트 동일).
+        #expect(CanonJSON.roundTripCheck(Data(#"{"a":1}"#.utf8), .compact).outcome == .ok)
+
+        // `.inputParseFailure` — 공개 진입점에 잘린 입력.
+        #expect(CanonJSON.roundTripCheck(Data(#"{"a":1,"#.utf8), .compact).outcome == .inputParseFailure)
+
+        // `.reemitParseFailure` — 공개 진입점으로는 **구조적으로 도달 불가**하다(그 경로의 actual은
+        // 방금 파스에 성공한 트리를 우리 에미터가 방출한 바이트라, 발화하려면 에미터가 이미 깨져
+        // 있어야 한다). 그래서 internal `compare`에 파스 불가한 actual을 직접 넣어 분기를 점유한다.
+        #expect(CanonJSON.compare(Data(#"{"a":1}"#.utf8), Data("{invalid".utf8)).outcome
+                    == .reemitParseFailure)
+    }
+
+    /// 오프셋 **의미가 `outcome`에서 도출 가능**함을 고정한다. 핵심 단언은 상수가 아니라 계약이다:
+    /// 같은 `outcome`이면 같은 오프셋 의미.
+    ///
+    /// 픽스처 선택이 이 테스트의 전부다 — 두 후보 오프셋(파스가 깨지는 자리 대 첫 바이트 불일치
+    /// 자리)이 **증명적으로 달라야** 한다. 설계 과정에서 쓰였던 `{invalid` 대 `{"a":1}`은 두 자리가
+    /// 구조적으로 같아 어떤 guard 형태에서도 오프셋이 같았고, 즉 옳은 속성을 단언하면서도 **구조적으로
+    /// 실패할 수 없는** 테스트였다.
+    @Test func offsetMeaningIsDerivableFromOutcome() {
+        let bad = Data(#"{"a":1, bad}"#.utf8)      // 파스는 위치 8에서 깨진다
+        let good = Data(#"{"a":1}"#.utf8)          // 첫 바이트 불일치는 위치 6이다
+
+        // 공허 방지 가드 — 두 후보가 실제로 갈리는지 먼저 증명한다.
+        let parseErrorOffset = CanonJSON.roundTripCheck(bad, .compact).firstDivergenceOffset
+        var firstByteMismatch: Int?
+        for (i, pair) in zip([UInt8](bad), [UInt8](good)).enumerated() where pair.0 != pair.1 {
+            firstByteMismatch = i
+            break
+        }
+        #expect(parseErrorOffset != firstByteMismatch,
+                "두 후보 오프셋이 같으면 이 테스트는 구조적으로 실패할 수 없다")
+
+        // 계약: `.inputParseFailure`의 두 생산자가 같은 의미(파스-에러 오프셋)를 싣는다.
+        let viaPublicEntry = CanonJSON.roundTripCheck(bad, .compact)
+        let viaCompare = CanonJSON.compare(bad, good)
+        #expect(viaPublicEntry.outcome == .inputParseFailure)
+        #expect(viaCompare.outcome == .inputParseFailure)
+        #expect(viaPublicEntry.firstDivergenceOffset == viaCompare.firstDivergenceOffset,
+                "같은 outcome인데 오프셋 의미가 다르다: \(String(describing: viaPublicEntry.firstDivergenceOffset)) vs \(String(describing: viaCompare.firstDivergenceOffset))")
     }
 
     // MARK: - 헤드라인 = 최대 심각도
@@ -147,39 +223,142 @@ struct CanonJSONSafetyGateContractTests {
         #expect(!r.isProceedCosmetic)
     }
 
+    // MARK: - `severityRank` 계층
+
+    /// 소스가 논증한 심각도 경계를 **실행 가능하게** 고정한다. 이것이 없으면 경계를 반전시켜도
+    /// 전 스위트가 green인 채 헤드라인만 조용히 재라벨된다 — 자격증명 값 손상이 배열 개수 변화보다
+    /// 아래로 강등돼도 아무도 모른다.
+    ///
+    /// **진입점은 공개 `roundTripCheck`가 아니라 internal `compare`다.** 공개 경로에서는 로케이터
+    /// 목록이 한 원소를 넘지 않아 두 category를 함께 낼 수 없기 때문이다. 따라서 고정할 수 있는
+    /// 것은 **두 category를 동시에 발화시키는 바이트 쌍이 존재하는 경계**뿐이며, 인접 경계를 전부
+    /// 덮어 추이적으로 사슬을 잠근다.
+    ///
+    /// 각 행에 **공허 방지 가드 2개**를 건다 — 두 category가 실제로 함께 발화해야 순위 비교가
+    /// 의미를 갖는다.
+    ///
+    /// 고정 **불가능**한 셋(`.byteResidue`·`.structuralWhitespace`·`.none`)은 구조적 이유다:
+    /// 앞 둘은 `if divergences.isEmpty` 안에서만 append되어 항상 목록의 유일한 원소이고, `.none`은
+    /// 어떤 append 지점에서도 생산되지 않는다. 즉 다른 category와 결코 공기하지 않아 순위가
+    /// 참조되지 않는다. 이것은 **완전성 증명이지 커버리지 공백이 아니다** — 불가능한 행을 추가해
+    /// "고치지" 말 것.
+    ///
+    /// 동률인 `.escape`와 `.numberFormat` 사이는 **의도적으로 고정하지 않는다**. `max(by:)`가 DFS에서
+    /// 먼저 닿는 쪽을 반환하는 것은 결정적이지만 코드가 약속한 바가 아니라, 고정하면 구현 세부를
+    /// 동결하게 된다.
+    @Test func severityHierarchyIsPinnedByCoProducibleCategoryPairs() {
+        // (경계 이름, expected, actual, 낮은 쪽, 높은 쪽)
+        let rows: [(String, String, String, RoundTripReport.DivergenceCategory,
+                    RoundTripReport.DivergenceCategory)] = [
+            ("absentNullDrift > valueMismatch", #"{"a":null,"b":true}"#, #"{"b":false}"#,
+             .valueMismatch, .absentNullDrift),
+            ("valueMismatch > escape", #"{"a":"x","b":true}"#, #"{"a":"y","b":false}"#,
+             .escape, .valueMismatch),
+            ("escape > length", #"{"a":"x","b":[1]}"#, #"{"a":"y","b":[1,2]}"#,
+             .length, .escape),
+            ("numberFormat > length", #"{"a":1,"b":[1]}"#, #"{"a":2,"b":[1,2]}"#,
+             .length, .numberFormat),
+            ("escape > keyOrder", #"{"a":"x","b":1}"#, #"{"b":1,"a":"y"}"#,
+             .keyOrder, .escape),
+            ("numberFormat > keyOrder", #"{"a":1,"b":2}"#, #"{"b":2,"a":9}"#,
+             .keyOrder, .numberFormat),
+            ("length > keyOrder", #"{"a":[1],"b":2}"#, #"{"b":2,"a":[1,3]}"#,
+             .keyOrder, .length),
+            ("valueMismatch > numberFormat", #"{"a":true,"b":1}"#, #"{"a":"x","b":2}"#,
+             .numberFormat, .valueMismatch),
+        ]
+        for (name, expected, actual, lower, higher) in rows {
+            let r = CanonJSON.compare(Data(expected.utf8), Data(actual.utf8))
+            let produced = Set(r.divergences.map(\.category))
+            // 공허 방지 가드 2개 — 두 category가 실제로 공기해야 순위 비교가 의미를 갖는다.
+            #expect(produced.contains(lower), "\(name): 낮은 쪽 \(lower)이 발화하지 않음 → \(produced)")
+            #expect(produced.contains(higher), "\(name): 높은 쪽 \(higher)이 발화하지 않음 → \(produced)")
+            #expect(r.category == higher, "\(name): 헤드라인이 \(higher)가 아니라 \(r.category)")
+        }
+    }
+
     // MARK: - 동결 표면 핀
 
-    /// 케이스 집합과 진행 집합을 동결한다. 아래 `switch`는 exhaustive라서 케이스가 추가·삭제되면
-    /// **컴파일이 깨져** 동결이 조용히 풀리지 않는다.
+    /// 케이스 집합을 동결한다. 기수 단언 대상은 **enum 자신(`allCases`)**이지 손으로 쓴 리터럴이
+    /// 아니다 — 리터럴을 세면 그 단언은 enum이 아니라 네 줄 위 배열의 길이를 재는 거짓 증인이 되어,
+    /// 새 케이스가 판정에 한 번도 통과되지 않은 채 동결 표면에 합류한다.
+    ///
+    /// exhaustive `switch`는 **함께 유지한다** — 잡는 것이 다르다. 스위치는 케이스 *작성자*에게
+    /// 컴파일 타임 결정을 강제하고, `allCases`는 *테스트*에 런타임 실행을 강제한다.
     @Test func divergenceCategoryFrozenAtNineCases() {
-        let all: [RoundTripReport.DivergenceCategory] = [
-            .none, .structuralWhitespace, .escape, .numberFormat,
-            .absentNullDrift, .keyOrder, .length, .byteResidue, .valueMismatch,
-        ]
-        #expect(all.count == 9)
-        for category in all {
+        #expect(RoundTripReport.DivergenceCategory.allCases.count == 9)
+        for category in RoundTripReport.DivergenceCategory.allCases {
             switch category {
             case .none, .structuralWhitespace, .escape, .numberFormat,
                  .absentNullDrift, .keyOrder, .length, .byteResidue, .valueMismatch:
                 break
             }
         }
-        // 진행 집합은 정확히 `{.none, .structuralWhitespace}` 둘뿐이다.
-        let proceed = all.filter {
+    }
+
+    /// `ParseOutcome`도 같은 방식으로 동결한다. 이 커밋에서 표면에 합류하는 새 동결 enum이므로,
+    /// 손으로 쓴 리터럴로 고정하면 이 PR이 방금 문서화한 거짓 증인 패턴을 그대로 복제하게 된다.
+    @Test func parseOutcomeFrozenAtThreeCases() {
+        #expect(ParseOutcome.allCases.count == 3)
+        for outcome in ParseOutcome.allCases {
+            switch outcome {
+            case .ok, .inputParseFailure, .reemitParseFailure:
+                break
+            }
+        }
+    }
+
+    /// 진행 판정 술어를 **세 축으로 분리해** 고정한다. 한쪽만 고치면 새 조건이 **한 번도 평가되지
+    /// 않은 채** green이 되므로 분리가 load-bearing이다.
+    ///
+    /// **도달 불가 조합을 고정하는 것은 술어 형태 핀이지 도달성 주장이 아니다.** 축 2는 의도적으로
+    /// 도달 불가한 조합(`identical: true`인데 non-`.none` category)을 구성한다 — 나중에 누가 이걸
+    /// "정리"하지 않도록 여기 적어 둔다.
+    @Test func proceedTruthTableIsFrozenOnThreeAxes() {
+        let allCategories = RoundTripReport.DivergenceCategory.allCases
+
+        // 축 1 — `identical: false, outcome: .ok`에서 진행 가능한 category는 정확히 하나다.
+        let proceedWhenDiverged = allCategories.filter {
             RoundTripReport(
-                identical: false, parsed: true, firstDivergenceOffset: 0,
+                identical: false, outcome: .ok, firstDivergenceOffset: 0,
                 category: $0, divergences: []
             ).isProceedCosmetic
         }
-        #expect(proceed == [.none, .structuralWhitespace])
+        #expect(proceedWhenDiverged == [.structuralWhitespace])
 
-        // `parsed == false`면 category와 무관하게 진행 집합이 아니다.
-        for category in all {
-            let stopped = RoundTripReport(
-                identical: false, parsed: false, firstDivergenceOffset: 0,
+        // 축 2 — `identical: true, outcome: .ok`면 category와 무관하게 진행이다. `.none`에서만
+        // 단언하면 제거하려는 결합(`.none` ⟹ 바이트 동일)을 다시 인코딩하게 되므로 전수 순회한다.
+        for category in allCategories {
+            let identicalReport = RoundTripReport(
+                identical: true, outcome: .ok, firstDivergenceOffset: nil,
                 category: category, divergences: []
             )
-            #expect(!stopped.isProceedCosmetic)
+            #expect(identicalReport.isProceedCosmetic,
+                    "identical인데 진행이 아님: \(category)")
         }
+
+        // 축 3 — `outcome != .ok`면 무엇이든 진행 불가. **`identical`까지 순회**하는 것이
+        // load-bearing이다: `identical || (parsed && …)`라는 잘못된 묶기는 `identical: true`
+        // 행에서만 잡힌다. 2(identical) × 2(실패 outcome) × 9(category) = 36행.
+        //
+        // **outcome 목록은 두 원소 리터럴로 유지해야 한다.** 이 축은 *실패* outcome을 열거하는
+        // 것이지 전체 outcome이 아니므로, "일관성"을 위해 `ParseOutcome.allCases`로 바꾸면 `.ok`가
+        // 비-진행 단언 루프에 끌려 들어가 계약 위반처럼 보이지만 아닌 실패를 낸다.
+        let failureOutcomes: [ParseOutcome] = [.inputParseFailure, .reemitParseFailure]
+        var axis3Rows = 0
+        for identical in [true, false] {
+            for outcome in failureOutcomes {
+                for category in allCategories {
+                    let stopped = RoundTripReport(
+                        identical: identical, outcome: outcome, firstDivergenceOffset: 0,
+                        category: category, divergences: []
+                    )
+                    #expect(!stopped.isProceedCosmetic,
+                            "실패 outcome인데 진행: identical=\(identical) \(outcome) \(category)")
+                    axis3Rows += 1
+                }
+            }
+        }
+        #expect(axis3Rows == 36, "축 3이 36행을 돌지 않음: \(axis3Rows)")
     }
 }

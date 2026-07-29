@@ -49,10 +49,8 @@ struct CanonJSONRoundTripTests {
         guard let original = try? Data(contentsOf: path) else { return }  // skip-when-absent
         let report = CanonJSON.roundTripCheck(original, .pretty)
         #expect(report.parsed, "라이브 .claude.json 파스 실패 (offset \(report.firstDivergenceOffset ?? -1))")
-        // `identical`이 아니어도 진행 집합(`parsed && category ∈ {none, structuralWhitespace}`)이면
-        // cosmetic(후행 개행 등)이다. 그 밖은 중단 — 이 파일은 손으로 편집 가능한 실제
-        // `~/.claude.json`을 넣는 유일한 테스트라, 중복 키가 있으면 `.byteResidue`로 라우팅된다.
-        // 로컬 파일 상태에 따라 갈리므로 여기서는 `parsed`만 강제한다.
+        // 진행 여부는 `isProceedCosmetic`이 정한다. 로컬 파일 상태에 따라 갈리므로 여기서는
+        // 파스 성공만 강제한다.
     }
 
     /// 무작위 구조에 대한 파스/에미터 자기 일관성. 우리 canonical 출력 b에 대해

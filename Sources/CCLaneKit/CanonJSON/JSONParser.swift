@@ -1,5 +1,18 @@
 import Foundation
 
+/// JSON에서 **무의미한 whitespace**인 바이트인지. 파서의 토큰 사이 건너뛰기와 잔차 스캐너가
+/// **같은 술어를 호출한다** — 두 집합이 바이트 단위로 일치한다는 것이 "트리 동일 + 잔차
+/// whitespace-only ⟹ cosmetic"이라는 안전 판정의 정확성 논거이기 때문이다.
+///
+/// 값이 같은지 런타임에 확인하는 테이블 테스트 대신 술어를 하나로 둔 이유: 후자는 누군가 한쪽
+/// 집합을 바꾸면 테스트가 잡아주기를 기대하지만, 전자는 **바꿀 지점이 하나뿐이라 애초에
+/// 갈라지지 않는다**. 이 결정이 잔차 스캐너의 `inString` 상태 머신을 없애도 된다는 논거는
+/// **아니다** — 그쪽은 문자열 안팎을 구분해야 하고 이 술어는 바이트 하나만 본다.
+@inline(__always)
+func isInsignificantWhitespace(_ byte: UInt8) -> Bool {
+    byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
+}
+
 /// 파싱 실패. 바이트 오프셋 + 1-기반 line/column(바이트 열) + 사유.
 ///
 /// **이 타입은 입력 소스 바이트 하나를 payload에 담을 수 있다** — `Reason.unexpectedByte(UInt8)`가
@@ -39,11 +52,19 @@ final class JSONParser {
     private var pos: Int = 0
     private var depth: Int = 0
     // 깊이 캡의 목적은 적대적 문서가 재귀하강의 네이티브 스택을 넘치게 하는 것을 막는 것이다.
-    // 이 캡은 **release 빌드 기준으로** 안전하다 — 측정상 release는 객체 128 깊이를 문제없이
-    // 파싱한다. 반면 debug 빌드는 프레임이 커서 512KB 워커 스택에서 객체 깊이 ~105 부근에
-    // 오버플로가 난다(캡이 걸리기 전에 죽는다). 깊이 경계 테스트가 객체 파스를 8MB 스택
-    // 스레드에서 돌리는 이유가 이것이다. 실제 설정 파일 중첩은 한 자릿수 깊이다.
-    private let maxDepth = 128
+    // 따라서 캡은 **가장 프레임이 큰 구성의 스택 천장 아래**에 있어야 한다 — 위에 있으면 캡이
+    // 의도한 `.depthLimitExceeded`(진단 가능·복구 가능)가 아니라 진단 없는 프로세스 사망이
+    // 먼저 일어난다.
+    //
+    // 실측 천장(debug, swift-testing 기본 워커 스택)은 컨테이너마다 다르므로 하나로 적을 수
+    // 없다 — 객체는 깊이 104까지 파싱되고 105에서 죽고, 배열은 프레임이 싸서 천장이 157±3이다.
+    // 캡 48은 그중 최악인 객체 천장 아래이며, 실사용·코퍼스 문서의 최대 중첩 깊이가 5라 여유는
+    // 9.6배다.
+    //
+    // **구성별 조건부 캡(`#if DEBUG`)을 쓰지 않는다.** 깊이 실패를 만난 사람이 가장 먼저 손대는
+    // 곳이 여기이고 왜 틀렸는지가 자명하지 않아 적어 둔다 — 수용 경계가 빌드마다 달라지면
+    // 같은 문서에 대한 `parsed`가 구성에 따라 갈려 코퍼스·골든 스위트가 구성 민감해진다.
+    private let maxDepth = 48
 
     private init(_ bytes: [UInt8]) { self.bytes = bytes }
 
@@ -304,14 +325,16 @@ final class JSONParser {
     // MARK: - Whitespace / errors
 
     private func skipWhitespace() {
-        while pos < bytes.count {
-            switch bytes[pos] {
-            case 0x20, 0x09, 0x0A, 0x0D: pos += 1
-            default: return
-            }
+        while pos < bytes.count, isInsignificantWhitespace(bytes[pos]) {
+            pos += 1
         }
     }
 
+    // `byteOffset`은 `0...bytes.count`의 **위치**이며(끝점 포함 — 잘린 입력에서 실제로 닿는다)
+    // 그 계약은 `RoundTripReport.firstDivergenceOffset`에 동결돼 있다. 그런데 그것을 강제하는
+    // 단일 지점은 **없다** — 아래 `min`은 line/column 계산에만 쓰이고 `byteOffset`은 손대지
+    // 않는다. 계약은 약 30개 throw 지점이 각자 유지한다. **새 throw 지점을 추가하는 사람이
+    // 이 사실을 알아야 하므로** 문서가 아니라 여기 코드 옆에 적는다.
     private func error(_ reason: JSONParseError.Reason, at offset: Int) -> JSONParseError {
         var line = 1
         var column = 1

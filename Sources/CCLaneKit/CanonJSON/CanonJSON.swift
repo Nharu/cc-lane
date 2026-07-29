@@ -14,10 +14,21 @@ public enum CanonJSON {
     /// 바이트를 `JSONValue`로 파싱한다.
     ///
     /// **입력 신뢰 가정**: 이 파서는 로컬에서 우리가 읽는 파일(자기 소유 `.claude.json`·키체인
-    /// 블롭)을 대상으로 하며, 입력 크기·중첩 폭에 자체 상한을 두지 않는다(깊이만 캡). 또 raw
-    /// 리프를 소유 복사본으로 보관하므로 상주 메모리가 입력 대비 증폭된다 — 밀집 1바이트
-    /// 숫자 배열에서 ~48배, 문자열 위주 문서에서 ~7배(문자열은 raw 토큰과 디코드 문자열을
-    /// 이중 보관) 수준이 관측됐다.
+    /// 블롭)을 대상으로 하며, 입력 크기·중첩 폭에 자체 상한을 두지 않는다(깊이만 캡).
+    ///
+    /// 또 raw 리프를 소유 복사본으로 보관하므로 상주 메모리가 입력 대비 증폭된다. 아래 수치는
+    /// **peak resident / 입력 바이트**이며(live 힙 대역이 아니라 peak이다 — 한도를 정하는 데
+    /// 쓰이는 값은 무엇을 재는지 밝혀야 한다), fresh 프로세스에서 읽기+파스만 수행해 측정했다:
+    ///
+    /// - 밀집 1바이트 숫자 배열 `[1,1,1,…]` — **73.8배**(live 62.4배)
+    /// - 짧은 키 + 짧은 값 객체 — **23.9배**
+    /// - 문자열 값 40바이트 — **7.9배**. 값이 길수록 낮아진다(2바이트 30.7배 · 8바이트 15.0배 ·
+    ///   80바이트 6.2배) — 문자열은 raw 토큰과 디코드 문자열을 이중 보관하므로 고정 오버헤드가
+    ///   값 길이에 상대적으로 희석되기 때문이다.
+    /// - 발산 경로(`roundTripCheck`가 재방출까지 하는 경우)는 형태와 무관하게 **약 2배**를 더한다.
+    ///
+    /// read 경계에서 상한을 잡을 때 쓸 최악 실측값은 **158배**다(밀집 숫자 코퍼스를 발산 경로로
+    /// 통과시킨 단일 측정이며 두 수치를 곱한 합성값이 아니다).
     ///
     /// 따라서 **향후 신뢰할 수 없는 입력(원격 응답·타 프로세스 산출물 등)을 이 파서에 먹이려면
     /// 파싱 전에 read 경계에서 크기를 제한해야 한다** — 파서 자신은 그 방어를 하지 않는다.
@@ -45,14 +56,23 @@ public enum CanonJSON {
     /// `encodeToData(parse(original), mode)`가 `original`과 바이트로 같은지 검사한다. 유일한
     /// 공개 드리프트 도어.
     ///
-    /// **진행 조건은 두 조건의 결합이다**: `parsed == true` **그리고**
-    /// `category ∈ {.none, .structuralWhitespace}`. 이 결합이 곧 ``RoundTripReport/isProceedCosmetic``
-    /// 이며, 호출자는 산문을 재구현하지 말고 그 프로퍼티를 쓴다.
+    /// **진행 판정은 ``RoundTripReport/isProceedCosmetic`` 하나뿐이다.** 호출자는 조건을 산문에서
+    /// 재구현하지 말고 그 프로퍼티를 쓴다 — 이 문서를 포함해 어떤 산문도 판정의 사본이 아니다.
     ///
     /// 그 밖은 전부 **중단/경보**다:
-    /// - `parsed == false` — 원본 파스 실패 또는 재방출 재파스 실패(내부 불변식 위반).
+    /// - `outcome != .ok` — 입력 파스 실패(`.inputParseFailure`) 또는 재방출 재파스 실패
+    ///   (`.reemitParseFailure`, 내부 불변식 위반).
     /// - 나머지 category — 라운드트립이 값 있는 바이트를 바꿨다는 뜻이다(키 드롭·중복 키 붕괴,
     ///   null 드리프트, 값 변경, 설명되지 않은 non-whitespace 잔차).
+    ///
+    /// **판정의 적용 범위**: 이 판정은 `encodeToData(parse(original), mode)` — **수정되지 않은
+    /// 항등 왕복** — 위에서만 계산된다. `parse` → 수정 → `encodeToData` → write 경로에서 실제로
+    /// 쓰이는 바이트로는 **확장되지 않는다**. 즉 이 리포트가 진행이라고 말하는 것은 "이 코덱이
+    /// 이 입력을 손실 없이 왕복시킨다"이지 "당신이 곧 쓸 바이트가 안전하다"가 아니다.
+    ///
+    /// **잘린 파일**: 크래시나 부분 쓰기로 잘린 자격증명 파일은 `.inputParseFailure`로 오고, 그때
+    /// `firstDivergenceOffset`이 파일 끝을 가리킬 수 있다. `count`에 도달하는 파스 에러 이유는
+    /// `.unexpectedEnd`와 `.invalidNumber` 둘이다(예: `1e`).
     public static func roundTripCheck(_ original: Data, _ mode: EmitMode) -> RoundTripReport {
         let tree: JSONValue
         do {
@@ -60,7 +80,7 @@ public enum CanonJSON {
         } catch {
             return RoundTripReport(
                 identical: false,
-                parsed: false,
+                outcome: .inputParseFailure,
                 firstDivergenceOffset: error.byteOffset,
                 category: .none,
                 divergences: []
@@ -80,15 +100,35 @@ public enum CanonJSON {
     static func compare(_ expected: Data, _ actual: Data) -> RoundTripReport {
         guard let firstOffset = firstByteDivergence(expected, actual) else {
             return RoundTripReport(
-                identical: true, parsed: true, firstDivergenceOffset: nil,
+                identical: true, outcome: .ok, firstDivergenceOffset: nil,
                 category: .none, divergences: []
             )
         }
-        guard let expectedTree = try? parse(expected), let actualTree = try? parse(actual) else {
-            // 재파스 실패 = 내부 불변식 위반(우리 에미터 출력이 파스 불가). 중단 신호는 category가
-            // 아니라 `parsed == false`이므로 category는 원본-파스-실패 분기와 같은 `.none`을 쓴다.
+        // 두 파스를 **한 guard로 묶지 않는다.** 묶으면 어느 쪽이 깨졌는지 잃고, 오프셋 의미가
+        // `outcome`에서 도출되지 않는다.
+        //
+        // expected쪽은 `try?`가 아니라 `do/catch`로 받아 **파스-에러 오프셋**을 싣는다. 그래야
+        // `.inputParseFailure`의 두 생산자(여기, 그리고 `roundTripCheck`의 입력 파스)가 같은
+        // 의미의 오프셋을 실어 소비자가 `outcome`만 보고 해석할 수 있다.
+        let expectedTree: JSONValue
+        do {
+            expectedTree = try parse(expected)
+        } catch {
             return RoundTripReport(
-                identical: false, parsed: false, firstDivergenceOffset: firstOffset,
+                identical: false, outcome: .inputParseFailure,
+                firstDivergenceOffset: error.byteOffset,
+                category: .none, divergences: []
+            )
+        }
+        // actual쪽은 **`firstOffset`을 유지한다** — 비대칭이라 이유를 남긴다. actual의 파스-에러
+        // 오프셋은 호출자가 들고 있지도 않은 재방출 버퍼를 가리켜 쓸 수 없고, 입력 기준으로 남는
+        // 유일한 앵커가 첫 바이트 불일치 오프셋이다.
+        guard let actualTree = try? parse(actual) else {
+            // 우리 에미터 출력이 되파싱되지 않음 = 내부 불변식 위반. 중단 신호는 category가 아니라
+            // `outcome != .ok`이므로 category는 `.none`으로 둔다.
+            return RoundTripReport(
+                identical: false, outcome: .reemitParseFailure,
+                firstDivergenceOffset: firstOffset,
                 category: .none, divergences: []
             )
         }
@@ -96,8 +136,20 @@ public enum CanonJSON {
         walk(expectedTree, actualTree, path: [], into: &divergences)
         if divergences.isEmpty {
             // 트리는 동일한데 바이트가 다르다. 잔차가 문자열 토큰 밖 whitespace뿐이면 증명적
-            // cosmetic이고, 그 밖이면(오늘은 중복 키 붕괴가 유일한 원인) 설명되지 않은 바이트
-            // 드리프트다 — 후자를 cosmetic으로 흘려보내지 않는다.
+            // cosmetic이고, 그 밖이면 설명되지 않은 바이트 드리프트다 — 후자를 cosmetic으로
+            // 흘려보내지 않는다.
+            //
+            // 중복 키 붕괴가 오늘 관측되는 원인이지만 **유일한 원인이라고 단정하지 않는다**. 이
+            // 분기가 잡는 것은 원인이 아니라 "트리 동일 + non-whitespace 잔차"라는 조건 자체이며,
+            // 그 불변식 강제가 원인 열거보다 강한 것이 이 설계의 요점이다.
+            //
+            // 여기서 나오는 divergence는 **항상 빈 키 경로**로 방출된다. 트리 워크가 키를 이름으로만
+            // 비교하고 raw 토큰은 보지 않아, 키 철자 드리프트는 워크에 보이지 않고 로케이터 없는
+            // 잔차로만 드러나기 때문이다 — 즉 이 category는 "어느 키인가"를 제공할 수 없다.
+            //
+            // 이 블록은 목록이 비어 있을 때만 실행되므로 여기서 append되는 `.structuralWhitespace`·
+            // `.byteResidue`는 **항상 목록의 유일한 원소**다. 그래서 이 둘은 다른 category와 결코
+            // 공기하지 않고, 헤드라인 선택에서 순위가 참조될 일도 없다.
             let residueMatches =
                 stripInsignificantWhitespace(expected) == stripInsignificantWhitespace(actual)
             divergences.append(.init(
@@ -106,12 +158,19 @@ public enum CanonJSON {
         }
         // 헤드라인은 **캡 이전 전체 목록**의 최대 심각도다 — DFS 첫 항목을 쓰면 앞선 경미한
         // divergence가 뒤의 심각한 것을 가리고, 캡 밖으로 밀린 심각한 항목이 사라진다.
+        //
+        // 동률(`.escape`와 `.numberFormat`은 같은 순위)에서 `max(by:)`는 **먼저 닿은 쪽**, 즉 DFS
+        // 순서상 앞선 divergence를 반환한다. 결정적이지만 계약으로 약속한 바는 아니다.
+        //
+        // 폴백 팔은 **죽은 코드**다 — 바로 위 `if divergences.isEmpty` 블록이 목록을 비워두지
+        // 않기 때문이다. 그래도 `.none`이 아니라 `.byteResidue`를 쓴다: `.none`은 진행 집합
+        // 방향이라, 향후 누가 그 블록을 고쳐 목록이 빌 수 있게 만들면 조용히 진행으로 새어 나간다.
         let headline = divergences.map(\.category).max {
             severityRank($0) < severityRank($1)
-        } ?? .none
+        } ?? .byteResidue
         let capped = Array(divergences.prefix(32))
         return RoundTripReport(
-            identical: false, parsed: true, firstDivergenceOffset: firstOffset,
+            identical: false, outcome: .ok, firstDivergenceOffset: firstOffset,
             category: headline, divergences: capped
         )
     }
@@ -123,6 +182,16 @@ public enum CanonJSON {
     /// 토큰 바이트 비교 **또는** 디코드 값 비교라서 `"alice"→"bob"`·`1→2` 같은 진짜 스칼라 값
     /// 변경에도 발화한다. 즉 "철자만 다름"이 아니라 "리프 바이트가 다름"이며 자격증명 값 손상을
     /// 실어 나를 수 있으므로, 순수 구조 신호(배열 개수·키 순서)보다 심각하다.
+    ///
+    /// `.absentNullDrift`가 `.valueMismatch`보다 위인 이유: null 대 present는 이 코드베이스의
+    /// 시그니처 위험이다 — `Slot`과 `setNull`이 존재하는 이유가 그것이고, 부재를 값으로 뭉개는
+    /// 실수는 값 하나가 바뀌는 것과 달리 **키의 존재 자체**를 바꾼다. 둘이 공기하면 운영자가 먼저
+    /// 봐야 할 줄은 null 드리프트 쪽이다.
+    ///
+    /// `.byteResidue`·`.structuralWhitespace`·`.none`의 순위는 **참조되지 않는다**. 앞 둘은 잔차
+    /// 스캔 블록에서만 append되어 항상 목록의 유일한 원소이고, `.none`은 어떤 append 지점에서도
+    /// 생산되지 않는다 — 즉 다른 category와 결코 공기하지 않는다. 이것은 완전성 증명이지 커버리지
+    /// 공백이 아니다.
     private static func severityRank(_ category: RoundTripReport.DivergenceCategory) -> Int {
         switch category {
         case .absentNullDrift: return 8
@@ -136,16 +205,20 @@ public enum CanonJSON {
         }
     }
 
-    /// JSON에서 무의미한 whitespace(`0x20`·`0x09`·`0x0A`·`0x0D`)를 **문자열 토큰 밖에서만** 제거한다.
-    /// 문자열 안의 공백·따옴표·이스케이프 시퀀스는 그대로 보존한다.
+    /// 무의미한 whitespace를 **문자열 토큰 밖에서만** 제거한다. 어느 바이트가 무의미한지는 파서와
+    /// **공유하는 `isInsignificantWhitespace`**가 정한다 — 두 집합이 갈리면 아래 증명이 무너지므로
+    /// 판단 지점을 하나로 둔다. 문자열 안의 공백·따옴표·이스케이프 시퀀스는 그대로 보존한다.
     ///
     /// 두 유효 JSON 스트림 `x`·`y`에 대해 `S(x) == S(y)` ⟺ 둘의 차이가 무의미 whitespace뿐이므로,
     /// `compare`가 "트리는 같은데 바이트가 다르다"를 cosmetic으로 부를 자격이 있는지 증명하는 데 쓴다.
     ///
-    /// **`private`가 아니라 `internal`인 이유**: 이 가드를 `compare` 경유로만 테스트하면 공허하다
-    /// (그 분기에 도달하는 입력은 트리가 동일해 문자열 토큰 바이트도 이미 같으므로 naive strip과
-    /// 구별되지 않는다). 테스트가 `@testable import`로 직접 호출해야 하며, 같은 이유로 `compare`가
-    /// 이미 `internal`인 선례를 따른다.
+    /// **`private`가 아니라 `internal`인 이유**: 이 함수가 지키는 것은 **키 토큰까지 포함한** 문자열
+    /// 경계 처리인데, 트리 워크는 키를 **이름으로만** 비교하고 키의 raw 토큰 바이트는 보지 않는다.
+    /// 그래서 키 철자 드리프트는 워크에 보이지 않고 오직 이 잔차 스캔에만 나타나며, 이 함수의
+    /// 문자열 경계 판정이 틀리면 그 드리프트가 cosmetic으로 새어 나간다. 그런데 `compare` 경유로는
+    /// 그 오류를 시험할 수 없다 — 그 분기에 도달하는 입력은 트리가 동일해 naive strip과 구별되지
+    /// 않기 때문이다. 따라서 테스트가 `@testable import`로 **직접** 호출해야 하며, 같은 이유로
+    /// `compare`가 이미 `internal`인 선례를 따른다.
     static func stripInsignificantWhitespace(_ data: Data) -> [UInt8] {
         var out: [UInt8] = []
         out.reserveCapacity(data.count)
@@ -164,7 +237,7 @@ public enum CanonJSON {
             } else if byte == 0x22 {         // 문자열 시작
                 inString = true
                 out.append(byte)
-            } else if byte != 0x20, byte != 0x09, byte != 0x0A, byte != 0x0D {
+            } else if !isInsignificantWhitespace(byte) {
                 out.append(byte)
             }
         }
@@ -225,7 +298,12 @@ public enum CanonJSON {
         // `.keyOrder`는 **동일 키 집합·다른 순서**일 때만 발화한다. 멤버십 자체가 바뀐 경우
         // (키 드롭/추가)는 아래 per-key 핸들러가 `.absentNullDrift`/`.valueMismatch`로 분류하며,
         // 여기서 `.keyOrder`까지 얹으면 드롭된 null이 순서 문제로 오라벨된다.
-        if Set(expected.keys) == Set(actual.keys), expected.keys != actual.keys {
+        // 두 절 모두 순수 함수라 순서 교환은 의미를 보존한다. 싼 배열 비교를 앞에 두어 대부분의
+        // 경우 `Set` 구성 자체를 건너뛴다 — 성능 수정이 아니라 무위험 정리다(발산 경로 전체에서
+        // 이득은 1~3% 수준이며, `keys`는 호출마다 배열을 새로 만든다).
+        let expectedKeys = expected.keys
+        let actualKeys = actual.keys
+        if expectedKeys != actualKeys, Set(expectedKeys) == Set(actualKeys) {
             divergences.append(.init(keyPath: path, category: .keyOrder))
         }
         for entry in expected.entries {
@@ -268,6 +346,27 @@ public enum CanonJSON {
     }
 }
 
+// MARK: - ParseOutcome
+
+/// 라운드트립 검사에서 파스가 어떻게 끝났는지. 케이스는 생산 지점과 1:1이다.
+///
+/// **최상위 타입이다** — `RoundTripReport`에 중첩하지 않는다. 이것은 파스 시도의 성질이지
+/// 리포트의 성질이 아니고, 중첩하면 모든 소비자 스위치가 `RoundTripReport.ParseOutcome.`을
+/// 써야 한다.
+///
+/// 적합성 목록도 동결 대상이다(추가는 가능하지만 제거는 breaking). `Equatable`은
+/// `RoundTripReport.parsed`가 `outcome == .ok`로 정의되므로 필요하고, `Sendable`은 public
+/// 타입에 암묵 적용되지 않으므로 명시하지 않으면 `RoundTripReport: Sendable`이 성립하지 않는다.
+public enum ParseOutcome: Equatable, Sendable, CaseIterable {
+    /// 입력과 재방출이 모두 파스됐다. 바이트 동일 여부는 `identical`이 따로 말한다.
+    case ok
+    /// 입력이 파스되지 않았다 — 잘리거나 손상된 파일. 오프셋은 **파스-에러 오프셋**이다.
+    case inputParseFailure
+    /// 우리 에미터의 재방출이 되파싱되지 않았다 = 내부 불변식 위반. 오프셋은 **첫 바이트 불일치**다
+    /// (actual의 파스-에러 오프셋은 호출자가 갖고 있지 않은 버퍼를 가리켜 쓸 수 없다).
+    case reemitParseFailure
+}
+
 // MARK: - RoundTripReport
 
 /// 라운드트립 결과의 lean payload. 실제로 actionable한 것은 _어느 키가 어떤 종류로
@@ -276,11 +375,29 @@ public enum CanonJSON {
 public struct RoundTripReport: Equatable, Sendable {
     /// `encodeToData(parse(original), mode) == original`, 바이트 단위.
     public let identical: Bool
-    /// `false`면 cosmetic이 아니다 — 호출자는 쓰기를 중단해야 한다. 원본 파스 실패와 재방출
-    /// 재파스 실패(내부 불변식 위반) 두 경우에 `false`가 된다.
-    public let parsed: Bool
-    /// `original` 내 첫 불일치 오프셋. `identical`이면 nil. `!parsed`일 때는 **두 경우**로 갈린다:
-    /// 원본 파스 실패면 파스-에러 오프셋, 재파스 실패 분기면 첫 바이트 불일치 오프셋.
+    /// 파스가 어떻게 끝났는지. 세 상태를 구분하므로 소비자가 "입력 파일이 손상됐다"와 "우리
+    /// 에미터가 고장났다"를 갈라 볼 수 있다.
+    public let outcome: ParseOutcome
+    /// `outcome == .ok`의 축약. `false`면 cosmetic이 아니다 — 호출자는 쓰기를 중단해야 한다.
+    public var parsed: Bool { outcome == .ok }
+    /// `original` 기준 오프셋. 의미는 `outcome`에서 도출된다:
+    ///
+    /// | `outcome` | 의미 |
+    /// | --- | --- |
+    /// | `.ok` | 첫 바이트 불일치 오프셋 (`identical`이면 `nil`) |
+    /// | `.inputParseFailure` | **파스-에러 오프셋** — 입력이 깨진 자리 |
+    /// | `.reemitParseFailure` | 첫 바이트 불일치 오프셋 (재방출 버퍼의 파스-에러 위치가 아니다 — 호출자가 그 버퍼를 갖고 있지 않다) |
+    ///
+    /// **범위는 `0...expected.count`이며 인덱스가 아니라 위치다.** 이 경계는 행별이 아니라 필드
+    /// 전체에 대한 것이다 — 행마다 다르게 적으면 "흔한 성공 경로인 `.ok` 행은 바로 첨자 접근해도
+    /// 안전하다"는 정확히 틀린 추론을 부르는데, 실제로 `.ok` 행은 실패 분기들과 **같은 바인딩**을
+    /// 공유한다.
+    ///
+    /// 끝점(`count`)은 이론적 상한이 아니라 실제로 닿는 값이다. 거기 도달하는 파스 에러 이유는
+    /// `.unexpectedEnd`와 `.invalidNumber` 둘이며(예: `1e`), 이 부류의 입력 — 크래시나 부분
+    /// 쓰기로 **잘린 자격증명 파일** — 이 바로 이 게이트가 잡으라고 존재하는 주 용도다.
+    ///
+    /// **경계 확인 없이 호출자 버퍼를 이 값으로 첨자 접근하지 말 것.**
     public let firstDivergenceOffset: Int?
     /// **캡 이전 전체 divergence 목록의 최대 심각도** category. `identical`(또는 `!parsed`)이면
     /// `.none`. 32개 캡 밖으로 밀린 divergence도 이 헤드라인에는 반영된다.
@@ -289,13 +406,20 @@ public struct RoundTripReport: Equatable, Sendable {
     /// 바이트 앵커이고, `category`가 캡과 무관한 권위 있는 심각도다.
     public let divergences: [Divergence]
 
-    /// 이 리포트가 "진행해도 되는 cosmetic 드리프트"인지. **계약을 산문이 아니라 코드로 고정한다.**
+    /// 이 리포트가 "진행해도 되는 cosmetic 드리프트"인지. **계약을 산문이 아니라 코드로 고정한다
+    /// — 진행 판정은 이 프로퍼티 하나뿐이며, 다른 어떤 파일도 조건을 재서술하지 않는다.**
     ///
-    /// 진행 조건은 두 조건의 **결합**이며, 하류가 자연스럽게 쓸 두 단축은 모두 틀리다:
+    /// 진행은 `parsed`와 (`identical` 또는 `.structuralWhitespace`)의 **결합**이다. 하류가
+    /// 자연스럽게 쓸 두 단축은 모두 틀리다:
     /// - `parsed`만 보면 `.byteResidue`(중복 키 붕괴 — 파스는 되지만 중단해야 함)를 놓친다.
-    /// - `category`만 보면 재파스 실패 분기(`category == .none`이면서 `parsed == false`)를 놓친다.
+    /// - `category`만 보면 **둘**을 놓친다: 파스 실패 분기(`.none`이면서 `outcome != .ok`), 그리고
+    ///   `identical` 자체 — `.none`은 더 이상 바이트 동일을 함의하지 않는다.
+    ///
+    /// **`.none`을 판정 축에서 뺀 것이 이 술어가 하는 일이다.** 예전에는 `.none`이 진행 집합에
+    /// 있어서, 진행이 "`.none`이면 바이트 동일"이라는 문서화되지 않은 불변식에 의존했다. 그
+    /// 불변식을 강제하는 것은 아무것도 없었으므로 이제 `identical`을 직접 읽는다.
     public var isProceedCosmetic: Bool {
-        parsed && (category == .none || category == .structuralWhitespace)
+        parsed && (identical || category == .structuralWhitespace)
     }
 
     public struct Divergence: Equatable, Sendable {
@@ -308,18 +432,34 @@ public struct RoundTripReport: Equatable, Sendable {
         case index(Int)
     }
 
-    /// 9-case 분류. 진행 집합은 `{.none, .structuralWhitespace}`뿐이고 나머지는 전부 중단이다
-    /// (판정은 ``RoundTripReport/isProceedCosmetic``).
+    /// 9-case 분류. **진행/중단 판정은 이 enum이 아니라 ``RoundTripReport/isProceedCosmetic``이
+    /// 내린다** — category만으로는 판정할 수 없기 때문이다.
+    ///
+    /// 아래 8개 행에 붙은 화살표는 **도달 가능한 리포트에 한해** 정확하다. 도달 가능한 리포트에서
+    /// non-`.none` category는 `identical: false`를 함의하기 때문이다(어떤 divergence append
+    /// 지점도 `.none`을 내지 않고, `identical: true`는 `category: .none`을 하드코딩한 단 한 곳에서만
+    /// 반환된다). 손으로 구성한 리포트에는 이 함의가 없으므로 화살표를 **구성 가능한 모든 리포트에
+    /// 대한 약속으로 읽지 말 것** — 계약 테스트가 도달 불가 조합까지 순회하는 것은 술어의 *형태*를
+    /// 고정하기 위해서이지 그 조합이 발생한다는 주장이 아니다.
+    ///
+    /// `.none`만 판정 열이 없는 이유는 그것이 **구조적으로 다른 세 상황**에서 생산되기 때문이다:
+    /// 바이트 동일, 입력 파스 실패, 재방출 재파스 실패.
     ///
     /// raw 보존 + 순서 보존 맵 아래에서도 **유효한 입력이 중단 category를 낼 수 있다** — 중복 키
     /// 문서는 원본과 재방출이 같은 맵으로 dedup되어 트리는 동일하지만 바이트가 달라지므로
     /// `.byteResidue`가 된다. 나머지 케이스는 회귀 로케이터로서, 디코드된 이스케이프·강제 변환된
     /// 숫자·드롭된 null·재정렬된 키가 언젠가 shipping되면 정확히 지목한다.
-    public enum DivergenceCategory: Equatable, Sendable {
-        case none                  // identical 또는 !parsed                        → PROCEED
+    public enum DivergenceCategory: Equatable, Sendable, CaseIterable {
+        /// 보고할 divergence 없음. 세 상황에서 생산된다 — 바이트 동일, 입력 파스 실패, 재방출
+        /// 재파스 실패. 판정은 ``RoundTripReport/isProceedCosmetic``이 내린다.
+        case none
         case structuralWhitespace  // 트리 동일 + 잔차가 증명적 whitespace-only      → PROCEED
-        case escape                // 문자열 리프 바이트 드리프트(철자 또는 값)      → STOP
-        case numberFormat          // 숫자 리프 바이트 드리프트(철자 또는 값)        → STOP
+        /// **문자열 리프 값이 바뀌었을 수 있다**(예: `"alice"` → `"bob"`). raw 토큰 바이트 차이
+        /// **또는** 디코드 값 차이에 발화하므로 철자 문제로 한정되지 않는다 → STOP
+        case escape
+        /// **숫자 리프 값이 바뀌었을 수 있다**(예: `1` → `2`). raw 토큰 바이트 차이 **또는** 디코드
+        /// 값 차이에 발화하므로 포맷 문제로 한정되지 않는다 → STOP
+        case numberFormat
         case absentNullDrift       // null↔present 드리프트                          → STOP
         case keyOrder              // 동일 키 집합·다른 순서                         → STOP
         case length                // 배열 원소 개수 불일치                          → STOP

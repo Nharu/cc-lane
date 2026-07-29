@@ -54,8 +54,9 @@ extension JSONObject {
     /// 값을 설정한다. 존재하는 키면 제자리 갱신(위치·기존 키 바이트 유지), 없으면 꼬리 삽입.
     ///
     /// **새 키는 항상 정규 이스케이프로 mint되며, 특정 소스 철자를 지정해 삽입하는 공개 경로는
-    /// 없다** — 예컨대 `é`를 `é`로 적힌 키로 넣을 방법이 공개 API에는 없고, 언제나 이스케이퍼가
-    /// 정한 철자로 방출된다. 소스 철자를 보존해야 하는 파서만 internal `insertRawKey`를 쓴다.
+    /// 없다.** 예컨대 이름에 `é`가 든 키를 넣으면 이스케이퍼가 정한 철자 — 리터럴 UTF-8 2바이트
+    /// `c3 a9` — 로만 방출된다. 같은 이름을 백슬래시-u 이스케이프 6바이트로 적어 넣을 방법은 공개
+    /// API에 없다. 소스 철자를 보존해야 하는 파서만 internal `insertRawKey`를 쓴다.
     public mutating func set(_ name: String, _ value: JSONValue) {
         if let i = index[name] {
             entries[i].value = value

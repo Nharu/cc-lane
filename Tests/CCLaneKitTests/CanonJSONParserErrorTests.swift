@@ -91,7 +91,53 @@ struct CanonJSONParserErrorTests {
         }
     }
 
-    // MARK: - 깊이 캡 경계 (cap = 128)
+    // MARK: - 오프셋 위치 계약
+
+    /// `firstDivergenceOffset`은 `0..<count`의 **인덱스**가 아니라 `0...count`의 **위치**다.
+    ///
+    /// **절단 입력으로 끝점 도달을 먼저 고정한 뒤** 범위 단언을 코퍼스로 확장한다. 순서가
+    /// 중요하다 — 코퍼스 샘플은 전부 유효 JSON이라 `0..<count`든 `0...count`든 모두 통과하므로,
+    /// 스윕만으로는 두 경계를 구별하지 못해 **공허하다**.
+    ///
+    /// 끝점에 닿는 파스 에러 이유는 두 가지이며 둘 다 픽스처에 있다: `.unexpectedEnd`(절단)와
+    /// `.invalidNumber`(`"1e"`). 아무 잘못된 숫자나 되는 것이 아니다 — `"-"`는 오프셋 0이라 닿지
+    /// 않는다.
+    @Test func firstDivergenceOffsetIsAPositionNotAnIndex() {
+        var endpointHits = 0
+        for truncated in ["{\"a\":1,", "{\"a\":1", "[", "{", "", "   ", "1e"] {
+            let bytes = Array(truncated.utf8)
+            let report = CanonJSON.roundTripCheck(Data(bytes), .compact)
+            #expect(report.outcome == .inputParseFailure, "절단 입력이 파스됨: \(truncated)")
+            guard let offset = report.firstDivergenceOffset else {
+                Issue.record("절단 입력에 오프셋이 없음: \(truncated)")
+                continue
+            }
+            #expect(offset >= 0 && offset <= bytes.count,
+                    "위치 계약 위반: \(truncated) → \(offset) (count=\(bytes.count))")
+            if offset == bytes.count { endpointHits += 1 }
+        }
+        // 공허 방지 — 끝점에 실제로 닿는 픽스처가 있어야 이 테스트가 두 경계를 구별한다.
+        #expect(endpointHits > 0, "끝점에 도달한 픽스처가 없어 0..<count와 0...count를 구별하지 못한다")
+
+        // `.invalidNumber` 절반을 **명시적으로** 고정한다. 절단 6종은 전부 `.unexpectedEnd`라,
+        // 이 한 줄이 없으면 필드 문서가 함께 명시하는 두 번째 끝점 도달 이유에 테스트가 없다.
+        let oneE = CanonJSON.roundTripCheck(Data("1e".utf8), .compact)
+        #expect(oneE.outcome == .inputParseFailure)
+        #expect(oneE.firstDivergenceOffset == 2,
+                "1e가 끝점(count=2)에 도달하지 않음: \(String(describing: oneE.firstDivergenceOffset))")
+
+        // 확장 — 코퍼스 전체에서도 위치 계약이 유지된다.
+        for file in CanonJSONFixtures.files(in: "corpus/pretty", ext: "json") {
+            guard let data = try? Data(contentsOf: file) else { continue }
+            let report = CanonJSON.roundTripCheck(data, .pretty)
+            if let offset = report.firstDivergenceOffset {
+                #expect(offset >= 0 && offset <= data.count,
+                        "위치 계약 위반: \(file.lastPathComponent) → \(offset)")
+            }
+        }
+    }
+
+    // MARK: - 깊이 캡 경계 (cap = 48)
 
     private static func nestedArray(_ n: Int) -> String {
         String(repeating: "[", count: n) + String(repeating: "]", count: n)
@@ -101,52 +147,24 @@ struct CanonJSONParserErrorTests {
         String(repeating: #"{"a":"#, count: n - 1) + "{}" + String(repeating: "}", count: n - 1)
     }
 
-    /// 파스를 시도해 실패 사유만 돌려준다(성공이면 nil). 클로저 안에서는 typed throws 추론이
-    /// `any Error`로 넓어져 `.reason`에 닿지 못하므로, 파스·분류를 함수 본문에서 끝낸다.
-    private static func depthProbe(_ json: String) -> JSONParseError.Reason? {
-        do {
-            _ = try CanonJSON.parse(Array(json.utf8))
-            return nil
-        } catch {
-            return error.reason
-        }
-    }
-
-    /// 배열은 프레임이 작아 기본 워커 스택에서 안전하다.
-    @Test func arrayDepthBoundary() {
-        #expect(reason(Self.nestedArray(128)) == nil, "깊이 128 배열은 파싱돼야 함")
-        #expect(reason(Self.nestedArray(129)) == .depthLimitExceeded)
-    }
-
-    /// 객체는 프레임이 커서 **debug 빌드의 512KB 워커 스택에서는 깊이 ~105 부근에 스택
-    /// 오버플로**가 난다(캡이 걸리기 전에 죽는다). 그래서 파스 자체를 8MB 스택 스레드에서 돌린다.
+    /// 두 경계 테스트 모두 **기본 워커 스택**에서 돈다. 캡이 최악 구성(객체)의 실측 천장 104
+    /// 아래로 내려왔으므로 특수 스택이 필요 없다 — 마진은 객체 2.17배·배열 ~3.27배(천장 157±3)다.
     ///
-    /// **단언은 스레드 안에서 하지 않는다.** 스레드 본문의 `#expect` 실패는 해당 테스트에 귀속되지
-    /// 않고 `Test «unknown»`으로 기록돼(테스트·스위트는 passed로 보고됨) 어느 테스트가 깨졌는지
-    /// 알 수 없다. 그래서 스레드는 **결과만 수집**하고 단언은 본체에서 한다. 관측값이 아예
-    /// 수집되지 않은 경우(스레드 미실행·크래시)도 실패로 단언한다.
-    @Test func objectDepthBoundaryOnLargeStack() {
-        /// 스레드가 채우는 관측 상자. 세마포어가 happens-before를 주므로 데이터 경합은 없다.
-        final class Observations: @unchecked Sendable {
-            var completed = false
-            var parsed128 = false
-            var reason129: JSONParseError.Reason?
-        }
-        let box = Observations()
-        let done = DispatchSemaphore(value: 0)
-        let thread = Thread {
-            box.parsed128 = Self.depthProbe(Self.nestedObject(128)) == nil
-            box.reason129 = Self.depthProbe(Self.nestedObject(129))
-            box.completed = true
-            done.signal()
-        }
-        thread.stackSize = 8 << 20   // 8MB — debug 빌드의 512KB 워커 스택으로는 부족
-        thread.start()
-        done.wait()
+    /// 특수 스택 하네스를 걷어낸 것이 버는 것 셋: 무한 대기 경로 제거(세마포어 `wait`에 타임아웃이
+    /// 없어 실패가 아니라 행에 걸렸다), 공허한 단언 제거(스레드 완주 단언은 `wait`이 반환하는 모든
+    /// 경로에서 참이라 아무것도 검사하지 않았다), 그리고 격차를 감추는 것을 그만둠.
+    ///
+    /// 이 테스트들이 프레임 증가에 대한 **자기 검증**이 되는 성질은 실재하나 약하다 — 위 마진을
+    /// 넘는 증가에만 발화하므로 지역변수 하나 추가 같은 변화는 잡지 못한다. 진짜 천장 감시는
+    /// 깊이당 fresh process 사다리가 필요한데, 하드 스택 오버플로가 SIGSEGV라 in-process로
+    /// 관측할 수 없고 천장 자체가 ±3로 비결정적이라 CI 단언으로 만들면 깜빡인다.
+    @Test func arrayDepthBoundary() {
+        #expect(reason(Self.nestedArray(48)) == nil, "깊이 48 배열은 파싱돼야 함")
+        #expect(reason(Self.nestedArray(49)) == .depthLimitExceeded)
+    }
 
-        #expect(box.completed, "관측 스레드가 완주하지 못함 — 관측값 없음")
-        #expect(box.parsed128, "깊이 128 객체는 파싱돼야 함")
-        #expect(box.reason129 == .depthLimitExceeded,
-                "깊이 129 객체는 캡에 걸려야 함 (관측값: \(String(describing: box.reason129)))")
+    @Test func objectDepthBoundary() {
+        #expect(reason(Self.nestedObject(48)) == nil, "깊이 48 객체는 파싱돼야 함")
+        #expect(reason(Self.nestedObject(49)) == .depthLimitExceeded)
     }
 }
