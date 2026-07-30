@@ -6,13 +6,15 @@ import Foundation
 // 프로덕션 디코더·인코더·가드를 재사용해 관측 계약을 프로덕션 어댑터와 동형으로 유지한다.
 internal actor InMemoryKeychain: KeychainStore {
     private var store: [KeychainSlot: [UInt8]]   // slot → find -w가 낼 와이어 바이트
-    /// head-pop: 잠금 점검 1회가 원소 1개를 소비한다. 연산별 소비량은
-    /// `read` 1개, `write` 2개(자체 점검 + 내부 read-back), `probeLockStatus` 1개다.
+    /// head-pop: 잠금 점검 1회가 원소 1개를 소비한다. 끝까지 진행한 경우의 연산별 소비량은
+    /// `read` 1개, `write` 2개(자체 점검 + 내부 read-back), `probeLockStatus` 1개이며,
+    /// 중간에 던지면 그 뒤의 소비는 일어나지 않는다.
     private var lockScript: [Bool]
     private let stdinCliff: Int?                  // 무장 시 이 길이를 넘는 -i 라인은 절단된다
     private let keychainPath: String
-    /// 프로덕션이 `security`를 spawn했을 지점의 횟수. 연산별로
-    /// `read` 1회, `write` 2회(store + read-back), `probeLockStatus` 0회다.
+    /// 프로덕션이 `security`를 spawn했을 지점의 횟수. 끝까지 진행한 경우 연산별로
+    /// `read` 1회, `write` 2회(store + read-back), `probeLockStatus` 0회이며,
+    /// 중간에 던지면 그 지점까지만 센다(예: read-back에서 잠기면 write는 1회).
     private(set) var spawnCount = 0
 
     internal init(seed: [KeychainSlot: Data] = [:],

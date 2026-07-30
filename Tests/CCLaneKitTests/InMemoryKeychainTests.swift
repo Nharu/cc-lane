@@ -101,6 +101,17 @@ import Foundation
         #expect(try await kc.read(slot) == original)
     }
 
+    // 더블도 같은 순서다 — 시드 안 된 슬롯에 퇴화 blob이면 entryMissing이 아니라 blobRejected.
+    // 프로덕션·더블의 가드 순서 동형성이 사람 눈이 아니라 단언으로 고정되는 지점.
+    @Test func degenerateBlobRejectedBeforeMissingSlotCheck() async throws {
+        let absent = KeychainSlot(service: "svc-absent", account: "lane1")
+        let kc = InMemoryKeychain()
+        await #expect(throws: KeychainError.blobRejected(slot: absent)) {
+            try await kc.write(Data(), to: absent)
+        }
+        #expect(await kc.spawnCount == 0)
+    }
+
     // 관측 계약 고정 — 성공 write는 store + read-back 두 번 spawn한 것으로 센다.
     @Test func successfulWriteCountsTwoSpawns() async throws {
         let kc = InMemoryKeychain(seed: [slot: Data("{}".utf8)])

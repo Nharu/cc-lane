@@ -205,6 +205,19 @@ extension RealKeychainFixtureSuite {
         }
     }
 
+    // 왕복 가드가 pre-flight보다 앞이라는 순서를 고정한다. 시드 안 된 슬롯을 쓰므로 가드가 뒤로
+    // 밀리면 entryMissing이 돌아온다 — blobRejected 단언이 곧 버킷 배정(순수 입력 가드)의 고정이며,
+    // 퇴화 blob 탐침이 슬롯 존재 여부를 알 수 없다는 성질도 함께 고정한다.
+    @Test func degenerateBlobRejectedBeforeMissingSlotPreflight() async throws {
+        try await withSeededSlot([]) { kc, slot, spawner in
+            let absent = KeychainSlot(service: "svc-absent", account: slot.account)
+            await #expect(throws: KeychainError.blobRejected(slot: absent)) {
+                try await kc.write(Data(), to: absent)
+            }
+            #expect(await spawner.calls.count == 0)
+        }
+    }
+
     @Test func readBackEmptyResultIsRetaggedToWrite() async throws {
         try await withSeededSlot([.success(""), .success("")]) { kc, slot, _ in
             await #expect(throws: KeychainError.emptyReadResult(op: .write)) {

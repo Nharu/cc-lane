@@ -12,6 +12,8 @@ struct FixtureEnv: KeychainEnvironment {
 }
 
 // 결과를 버리지 않는다 — 하네스가 실패를 삼키면 픽스처 잔해가 사용자 search-list에 남는다.
+// stdin: 현재 이 인자를 넘기는 호출자가 없다. 따라서 아래 stdin 분기는 한 번도 실행된 적이
+// 없고 동작이 검증된 적도 없다 — 지원되는 경로로 신뢰하지 말 것. 시그니처 정리는 별도 과제다.
 func sh(_ launchPath: String, _ arguments: [String], stdin: String? = nil)
     -> (code: Int32, out: String, err: String)
 {
@@ -51,8 +53,13 @@ func shRequire(_ launchPath: String, _ arguments: [String], _ what: String,
 
 /// 경로 비교의 정규화. `/var`가 `private/var` 심링크라 `mktemp -d` 픽스처 경로는 목록에서
 /// `/private/var/…` 형태로 나타난다 — 양변을 같은 방식으로 해소해야 정확 일치가 성립한다.
+/// `resolvingSymlinksInPath()`의 `/private` 접두 제거는 해소 결과가 실존 파일일 때만 일어나므로
+/// 여기에 기대면 안 된다. 백킹 파일이 있을 때는 두 철자가 한 점으로 모이지만 파일이 사라지는
+/// 순간 갈라지므로, teardown 뒤에 남은 항목은 `mktemp` 철자에서 온 자기 경로와 절대 일치하지
+/// 않는다 — 간헐적 불일치가 아니라 상시 불일치다. 접두 제거를 존재와 무관하게 직접 수행한다.
 func canonicalPath(_ path: String) -> String {
-    URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+    let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+    return resolved.hasPrefix("/private/") ? String(resolved.dropFirst("/private".count)) : resolved
 }
 
 /// 사용자 user search-list에 등록된 경로 집합.
@@ -76,7 +83,14 @@ final class Fixture {
     let password = "testpw"
 
     init() {
-        dir = sh("/usr/bin/mktemp", ["-d"]).out.trimmingCharacters(in: .whitespacesAndNewlines)
+        // shRequire는 명령을 다시 실행하므로 여기서는 쓸 수 없다(임시 디렉토리가 두 개 생긴다).
+        // 대신 한 번 실행한 결과를 직접 판정한다 — 종료 코드와 출력 비어있음을 함께 본다.
+        let made = sh("/usr/bin/mktemp", ["-d"])
+        dir = made.out.trimmingCharacters(in: .whitespacesAndNewlines)
+        if made.code != 0 || dir.isEmpty {
+            let detail = made.err.trimmingCharacters(in: .whitespacesAndNewlines)
+            Issue.record("픽스처 임시 디렉토리 생성 실패 — exit \(made.code)\(detail.isEmpty ? "" : "; \(detail)")")
+        }
         keychainPath = "\(dir)/Library/Keychains/login.keychain-db"
         shRequire("/bin/mkdir", ["-p", "\(dir)/Library/Keychains"], "픽스처 디렉토리 생성")
         shRequire("/usr/bin/security", ["create-keychain", "-p", password, keychainPath], "픽스처 keychain 생성")
@@ -115,8 +129,9 @@ func account() -> String { "lane-" + UUID().uuidString.prefix(8).lowercased() }
 
 /// 실 keychain 픽스처를 쓰는 모든 스위트의 부모. `.serialized`가 중첩 스위트까지 재귀 적용되므로
 /// `Fixture`의 임계구역(사용자 search-list 변형)이 스위트 경계를 넘어 겹치지 않는다.
-/// 같은 프로세스 안의 경합만 닫는다 — 프로세스 간 동시 `swift test`는 하네스의 종료 코드 검사가
-/// 복구 불가 잔해 대신 시끄러운 실패로 강등시켜 다룬다.
+/// 닫는 것은 같은 프로세스 안의 경합뿐이며, 프로세스 간 동시 `swift test`는 닫지 못한다 —
+/// 두 프로세스가 서로의 search-list 갱신을 덮어쓰면 양쪽 delete-keychain이 각자 관점에서
+/// 성공해 모두 exit 0을 내므로, 종료 코드 검사에 걸리지 않은 채 항목만 남을 수 있다.
 @Suite(.serialized) struct RealKeychainFixtureSuite {}
 
 extension RealKeychainFixtureSuite {
@@ -234,6 +249,7 @@ extension RealKeychainFixtureSuite {
             ("ascii-boundary", Data([0x20, 0x7E])),
             ("control-lf", Data([0x7B, 0x0A, 0x7D])),
             ("control-nul", Data([0x00, 0x7B])),
+            ("control-del", Data([0x7B, 0x7F])),
             ("high-byte", Data([0x7B, 0x80, 0x7D])),
         ]
         for (name, payload) in cases {
@@ -248,14 +264,23 @@ extension RealKeychainFixtureSuite {
     }
 
     // create-keychain이 실 search-list를 오염하고 delete-keychain이 복구함을 하드 실패로 감시한다.
-    // 자기 경로 멤버십으로 보는 이유: 전역 개수는 병렬 실행과 합성되지 않아 거짓 신호를 낸다.
-    // 양성 대조를 먼저 두어 경로 비교가 어긋나면 음성 단언이 공허하게 통과하는 일을 막는다.
+    // 판정을 둘로 나눈다. 자기 경로 멤버십은 무엇이 잘못됐는지 이름을 대주고(진단성), 전후 집합
+    // 동등은 누수 항목을 이름 지을 필요가 없어 철자·정규화에 전혀 기대지 않는다(견고성).
+    // 후자가 없으면 판정이 경로 철자 하나에 매달리고, 그 철자는 백킹 파일이 사라진 뒤 항상
+    // 어긋난다. 집합 동등은 두 delete-keychain이 모두 exit 0을 내며 항목을 남기는 갈래를 잡는
+    // 유일한 형태이기도 하다. 부모 스위트가 같은 프로세스의 경합은 직렬화하지만, 프로세스 간
+    // 동시 `swift test`는 집합 동등을 거짓 실패시킬 수 있다 — 거짓 통과보다 안전한 방향이라 둔다.
     @Test func teardownRestoresUserSearchList() {
+        let before = userSearchListPaths()
         let fx = Fixture()
         let own = canonicalPath(fx.keychainPath)
-        #expect(userSearchListPaths().contains(own))
+        let during = userSearchListPaths()
+        #expect(during.contains(own))                    // 양성 대조: 등록이 실제로 관측된다
+        #expect(during == before.union([own]))           // 델타는 픽스처 항목 하나뿐
         fx.tearDown()
-        #expect(!userSearchListPaths().contains(own))
+        let after = userSearchListPaths()
+        #expect(!after.contains(own))
+        #expect(after == before)                         // 이름 짓지 않는 판정: 무엇이 남든 잡는다
     }
 }
 
