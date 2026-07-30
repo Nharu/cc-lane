@@ -148,12 +148,15 @@ internal struct SecuritySpawn: SecuritySpawner {
 
         // wedge 경보는 drain보다 **먼저** 무장한다. drain 뒤에 두면 정작 겨냥한 상황 — readToEnd()가
         // 반환하지 못하는 경우 — 에서 타이머가 생성조차 되지 않아 한 번도 발화하지 않는다.
+        // 이 배치의 결과로 경보 구간에는 남은 두 블로킹 지점(readToEnd()·waitUntilExit())이 모두
+        // 들어가므로 어느 쪽에 걸려도 발화한다 — 지배적 경로는 drain이지만 문구가 원인을 하나로
+        // 단정하지 않는 이유다.
         // 핸들러는 타이머 큐에서 돌므로 spawn 스레드가 readToEnd()에 묶여 있어도 영향을 받지 않는다.
         // 데드라인은 이 무장 시점 기준이다.
         let wedgeTimer = DispatchSource.makeTimerSource(queue: timerQueue)
         wedgeTimer.schedule(deadline: .now() + Self.dispatchInterval(deadline + grace + Self.wedgeMargin))
         wedgeTimer.setEventHandler {
-            Self.log.warning("security spawn wedged — drain not completing; pid \(pid, privacy: .public)")
+            Self.log.warning("security spawn wedged — drain or reap not completing; pid \(pid, privacy: .public)")
         }
         wedgeTimer.resume()
 
