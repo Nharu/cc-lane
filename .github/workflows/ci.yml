@@ -1,0 +1,341 @@
+name: CI
+
+# 이 워크플로가 `main` 에 서기 전까지 다른 브랜치의 「빌드·테스트 초록」이라는 수용 조건은
+# 존재하지 않는 게이트에 대한 진술이다. 그래서 잡 이름 넷(`build-test`·`keychain-fixture`·
+# `strict-pool-gate`·`strict-full-canary`)은 다른 변경들이 참조하는 고정 이름이며 개명하지 않는다.
+#
+# 전 잡에 걸친 규칙 하나: **어떤 수용 조건도 release 빌드만으로 충족되지 않는다.** release 전용
+# 게이트는 debug 상태가 알려지지 않은 브랜치에 초록을 보고한다. 러너 비용을 이유로 debug 잡을
+# 빼는 최적화가 언젠가 제안되므로 그 금지를 여기 적어 둔다 — 필수 잡 둘은 **둘 다 debug** 다.
+
+on:
+  # `push`를 main으로 좁힌 것은 **의도적으로 커버리지를 줄인 선택**이다. 이전에는
+  # `branches: ["**"]`와 `pull_request`가 함께 걸려 같은 커밋에 macOS 잡이 두 번 돌았다
+  # (실측: 같은 SHA에 대해 같은 초에 생성된 런 2개가 모두 완주). macOS 러너는 10배 과금이다.
+  #
+  # 아래 `concurrency`가 그 중복을 못 막는 이유는 그룹 키가 `github.ref`인데 두 이벤트의 ref가
+  # 다르기 때문이다(`refs/heads/...` 대 `refs/pull/N/merge`). **그래도 그룹 키를 고치지 않는다** —
+  # 고치면 두 런이 큐잉된 뒤 하나가 취소될 뿐 러너 비용은 그대로 남는다. 트리거를 좁히는 쪽이
+  # 비용을 실제로 없앤다. 다음 독자가 그룹 키를 "고치려" 들지 않도록 이 판단을 남긴다.
+  #
+  # 잃는 것: PR 개설 **전** 토픽 브랜치 푸시와 PR을 닫은 **뒤**의 푸시는 CI를 받지 않는다.
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # ── 커밋된 테스트 개수 상수 ────────────────────────────────────────────────
+  # 스킵이 조용히 커버리지를 지우는 것을 **스위트 이름이 아니라 선택 개수**로 잡는다.
+  # 이름이 아니라 개수에 거는 이유: 같은 38개가 스위트 수로는 5개로도 6개로도 세어지므로
+  # 스위트 수를 단언하는 게이트는 코드 이유 없이 빨개진다. 개수가 어긋나면 자식 이름을
+  # 명시적으로 열거하는 형태로 즉시 되돌릴 수 있다.
+  # 셋은 SKIP + FIXTURE == TOTAL 항등식으로 서로를 검산한다.
+  COUNT_TOTAL: "64"
+  COUNT_SKIP: "38"
+  COUNT_FIXTURE: "26"
+  COUNT_STRICT: "38"
+
+  # 스킵 대상은 **부모 스위트 이름 하나**다. 자식 이름을 나열하지 않는 이유는 그 부모가
+  # 존재하는 이유가 정확히 「실 픽스처 keychain을 쓰는 스위트의 모음」이어서, 나중에 추가되는
+  # 자식이 자동으로 덮이기 때문이다. 부모 이름이 자식의 FQN을 접두한다는 것은 측정됐다.
+  SKIP_SUITE: "RealKeychainFixtureSuite"
+
+  # 협조 풀 폭 1 게이트의 **커밋된 명시 목록**. 필수 게이트는 열거할 수 없는 집합 위에 세울 수
+  # 없으므로 스위트 다섯과 **어느 스위트에도 속하지 않는 자유 테스트 함수 다섯**을 모두 적는다.
+  #
+  # **후행 `$` 앵커를 쓰지 않는다 — 이것은 스타일이 아니라 측정된 제약이다.** `--filter` 가
+  # 대조하는 문자열은 목록이 인쇄하는 ID 로 끝나지 않아서, `\(\)$` 로 끝나는 가지는 자유 함수
+  # 다섯을 **조용히 하나도 고르지 않는다**(실측: 앵커 있으면 33개 실행, 없으면 38개 실행 —
+  # 목록 대조로는 양쪽 모두 38이라 이 차이가 드러나지 않는다). 아래 게이트가 목록 유도 개수와
+  # **실제 실행 개수를 둘 다** 단언하는 이유가 이것이다.
+  STRICT_FILTER: '^(CCLaneKitTests\.(InMemoryKeychainTests|KeychainDecodeTests|KeychainGuardTests|KeychainRoutingTests|SecuritySpawnTests)/|CCLaneKitTests\.(attributeQueryNeverReturnsData|containingKeychainRejectsNonItemRef|versionIsPlaceholder)\(\)|DifferentialTests\.engineIsReachable\(\)|LegacySwapOracle\.legacyGenerationKeyName\(\))'
+
+  # `-c release` 레그가 한정하는 바이트 충실 스위트. 오늘 이 트리에 0개이므로 레그는 건너뛴다.
+  # 손수 쓴 바이트 충실 코덱을 `-O` 에서 확인하는 것이 그 레그의 근거이고, 타이밍 스위트를
+  # 최적화 빌드에서 돌리는 것은 그 근거가 사지 않는 비결정성을 산다 — 그래서 넓히지 않는다.
+  RELEASE_FILTER: 'CanonJSON(Corpus|Golden)'
+
+jobs:
+  build-test:
+    name: build-test
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      # 가변 태그가 아니라 전체 SHA로 고정한다. **버전 업그레이드가 아니라 동작 변화 0의
+      # 강화**이며, 핀 시점에 `v4`가 가리키던 커밋 그대로다.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Show toolchain
+        run: swift --version
+
+      # macOS 러너에 GNU `timeout` 이 항상 있지는 않다. 잡 단위 `timeout-minutes` 만으로는
+      # 한 테스트의 행이 10배 과금 러너에서 20분을 태우고도 **어느 테스트인지 남기지 않으므로**,
+      # 모든 테스트 호출을 개별 상한으로 감싼다. 둘은 대체 관계가 아니라 층이 다르다.
+      - name: Resolve timeout binary
+        id: to
+        run: |
+          if command -v timeout >/dev/null 2>&1; then
+            echo "bin=timeout" >> "$GITHUB_OUTPUT"
+          elif command -v gtimeout >/dev/null 2>&1; then
+            echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
+          else
+            brew install coreutils
+            if command -v gtimeout >/dev/null 2>&1; then
+              echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::timeout 바이너리를 해소하지 못했습니다"
+              exit 1
+            fi
+          fi
+
+      # EngineGuards 프리빌드 플러그인이 여기서 함께 돈다(자격증명 파괴 패턴 스캔).
+      - name: Build
+        run: swift build --build-tests
+
+      # **선택 개수로 재고 통과 개수로 재지 않는다.** 스킵이 커버리지를 지웠는지에 답하는 것은
+      # 「통과 수」가 아니라 「선택 수」이고, 실행 요약을 파싱하면 실패한 실행에서 개수를 잃는다.
+      #
+      # 선택을 `swift test list` 의 전량 목록에 같은 정규식을 걸어 유도하는 이유: `list` 는
+      # `--skip`·`--filter` 를 **받지 않는다**(`error: Unknown option`, exit 64). 목록에 거는
+      # 필터는 실행이 고르는 것과 같은 정규식이므로 선택의 충실한 모델이다.
+      - name: Selection count check
+        run: |
+          L="$(swift test list 2>/dev/null)"
+          total=$(printf '%s\n' "$L" | grep -c . || true)
+          fixture=$(printf '%s\n' "$L" | grep -c "$SKIP_SUITE" || true)
+          skip=$(printf '%s\n' "$L" | grep -v "$SKIP_SUITE" | grep -c . || true)
+          echo "total=$total skip=$skip fixture=$fixture"
+          fail=0
+          [ "$total" = "$COUNT_TOTAL" ] || { echo "::error::전체 선택 수 $total != $COUNT_TOTAL"; fail=1; }
+          [ "$skip" = "$COUNT_SKIP" ] || { echo "::error::스킵 후 선택 수 $skip != $COUNT_SKIP"; fail=1; }
+          [ "$fixture" = "$COUNT_FIXTURE" ] || { echo "::error::픽스처 선택 수 $fixture != $COUNT_FIXTURE"; fail=1; }
+          [ "$((skip + fixture))" = "$total" ] || { echo "::error::항등식 위반: $skip + $fixture != $total"; fail=1; }
+          exit "$fail"
+
+      - name: Test (debug)
+        run: ${{ steps.to.outputs.bin }} 900 swift test --skip "$SKIP_SUITE"
+
+      # 세 검사 중 오늘 존재하는 것은 하나뿐이다. **없으면 건너뛰도록** 두는 이유는, 그렇게
+      # 하지 않으면 이 워크플로가 뒤에 올 변경이 저작할 파일을 참조한다는 이유로 첫날부터 빨개지기
+      # 때문이다. 각 스크립트를 저작하는 변경이 자기 쪽에서 그 단계를 필수로 뒤집는다.
+      # 있는데 실행 권한이 없는 것은 건너뜀이 아니라 실패다 — 조용한 무효화를 막는다.
+      - name: Scripts checks (skip if absent)
+        run: |
+          fail=0
+          for s in test-guards.sh check-access-levels.sh check-app-ownership.sh; do
+            p="./Scripts/$s"
+            if [ -x "$p" ]; then
+              echo "::group::$s"
+              "$p" || fail=1
+              echo "::endgroup::"
+            elif [ -f "$p" ]; then
+              echo "::error::$p 가 있으나 실행 권한이 없습니다"
+              fail=1
+            else
+              echo "::notice::$p 부재 — 건너뜁니다"
+            fi
+          done
+          exit "$fail"
+
+  keychain-fixture:
+    name: keychain-fixture
+    runs-on: macos-15
+    timeout-minutes: 25
+    # 이 스위트들은 `security create-keychain` 으로 실 search-list를 건드렸다가 teardown이
+    # 복구하는 구조라, 비대화형 셸에서는 잠금 해제가 exit 51로 실패하는 것이 개발 기기에서
+    # 관측됐다. 호스티드 러너는 코드 서명을 위해 일상적으로 keychain을 만들고 열므로 **개발
+    # 기기의 결과가 러너의 결과를 예측하지 않는다.** 그래서 처음에는 비차단이고, 연속 초록이
+    # 쌓이면 필수로 승격한다. 승격 전까지 이 커버리지의 상태는 「없음」이 아니라
+    # **「기계가 아직 확인하지 못함」** 이다.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Resolve timeout binary
+        id: to
+        run: |
+          if command -v timeout >/dev/null 2>&1; then
+            echo "bin=timeout" >> "$GITHUB_OUTPUT"
+          elif command -v gtimeout >/dev/null 2>&1; then
+            echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
+          else
+            brew install coreutils
+            if command -v gtimeout >/dev/null 2>&1; then
+              echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::timeout 바이너리를 해소하지 못했습니다"
+              exit 1
+            fi
+          fi
+
+      - name: Build
+        run: swift build --build-tests
+
+      - name: Selection count check
+        run: |
+          L="$(swift test list 2>/dev/null)"
+          fixture=$(printf '%s\n' "$L" | grep -c "$SKIP_SUITE" || true)
+          echo "fixture=$fixture"
+          [ "$fixture" = "$COUNT_FIXTURE" ] || { echo "::error::픽스처 선택 수 $fixture != $COUNT_FIXTURE"; exit 1; }
+
+      # 실행 전후의 search-list를 남긴다 — teardown이 사용자 검색 목록을 복구하는지가 이
+      # 스위트의 계약이고, 러너에서 그것이 지켜지는지는 아직 측정되지 않았다.
+      - name: Keychain search list (before)
+        run: security list-keychains
+
+      - name: Test (debug, fixture keychain)
+        run: ${{ steps.to.outputs.bin }} 900 swift test --filter "$SKIP_SUITE"
+
+      - name: Keychain search list (after)
+        if: always()
+        run: security list-keychains
+
+  strict-pool-gate:
+    name: strict-pool-gate
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Resolve timeout binary
+        id: to
+        run: |
+          if command -v timeout >/dev/null 2>&1; then
+            echo "bin=timeout" >> "$GITHUB_OUTPUT"
+          elif command -v gtimeout >/dev/null 2>&1; then
+            echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
+          else
+            brew install coreutils
+            if command -v gtimeout >/dev/null 2>&1; then
+              echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::timeout 바이너리를 해소하지 못했습니다"
+              exit 1
+            fi
+          fi
+
+      - name: Build
+        run: swift build --build-tests
+
+      - name: Strict selection count check
+        run: |
+          L="$(swift test list 2>/dev/null)"
+          n=$(printf '%s\n' "$L" | grep -E "$STRICT_FILTER" | grep -c . || true)
+          echo "strict_selected=$n"
+          [ "$n" = "$COUNT_STRICT" ] || { echo "::error::STRICT 선택 수 $n != $COUNT_STRICT"; exit 1; }
+          echo "::group::명시 목록이 덮지 않는 비픽스처 항목"
+          printf '%s\n' "$L" | grep -v "$SKIP_SUITE" | grep -Ev "$STRICT_FILTER" || true
+          echo "::endgroup::"
+
+      # **`--no-parallel` 의 값은 실패를 줄이는 것이 아니라 실패 집합을 결정적으로 만드는 것이다.**
+      # 깨끗한 체크아웃 실측에서 병렬 STRICT는 7/6/5로 흔들리고 `--no-parallel` STRICT는 7/7/7로
+      # 세 번 모두 같은 집합에 고정되며 실패가 한 건 늘어난다. 늘어난 한 건은 플래그가 만든 것이
+      # 아니라 플래그가 더 이상 감추지 않는 실재 결함이다. 스킵 목록 감사도 결정적 집합에서만
+      # 성립한다.
+      #
+      # 매 회 **실행 개수까지** 단언한다. 목록 유도만으로는 필터가 실제로는 더 적게 고르는
+      # 경우가 통과해 버리고, 그 형태의 결함이 이 목록에서 실제로 관측됐다.
+      - name: Strict pool gate (3 consecutive)
+        run: |
+          fail=0
+          for i in 1 2 3; do
+            echo "::group::strict run $i"
+            out=$(LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 ${{ steps.to.outputs.bin }} 900 \
+                    swift test --no-parallel --skip "$SKIP_SUITE" --filter "$STRICT_FILTER" 2>&1) || fail=1
+            printf '%s\n' "$out"
+            echo "::endgroup::"
+            n=$(printf '%s\n' "$out" | grep -Eo 'Test run with [0-9]+ test' | grep -Eo '[0-9]+' | tail -1)
+            if [ "$n" != "$COUNT_STRICT" ]; then
+              echo "::error::run $i 실행 개수 ${n:-없음} != $COUNT_STRICT"
+              fail=1
+            fi
+          done
+          exit "$fail"
+
+  strict-full-canary:
+    name: strict-full-canary
+    runs-on: macos-15
+    timeout-minutes: 40
+    # 비차단이다. 3회 연속 red면 이슈를 발행하거나 필수로 승격한다.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Resolve timeout binary
+        id: to
+        run: |
+          if command -v timeout >/dev/null 2>&1; then
+            echo "bin=timeout" >> "$GITHUB_OUTPUT"
+          elif command -v gtimeout >/dev/null 2>&1; then
+            echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
+          else
+            brew install coreutils
+            if command -v gtimeout >/dev/null 2>&1; then
+              echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::timeout 바이너리를 해소하지 못했습니다"
+              exit 1
+            fi
+          fi
+
+      - name: Build
+        run: swift build --build-tests
+
+      # 필수 게이트가 무엇을 덮지 않는지를 매 런 기록에 남긴다. 필수 잡이 좁은 명시 목록 위에
+      # 서 있으므로, 그 목록 밖에 무엇이 있는지가 어디에도 적히지 않으면 좁힘이 조용해진다.
+      - name: Skip-list audit
+        run: |
+          L="$(swift test list 2>/dev/null)"
+          echo "필수 STRICT 목록이 덮지 않는 항목:"
+          printf '%s\n' "$L" | grep -Ev "$STRICT_FILTER" || true
+
+      - name: Test (STRICT, full suite)
+        run: LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 ${{ steps.to.outputs.bin }} 1800 swift test
+
+  release-bytefidelity:
+    name: release-bytefidelity
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Resolve timeout binary
+        id: to
+        run: |
+          if command -v timeout >/dev/null 2>&1; then
+            echo "bin=timeout" >> "$GITHUB_OUTPUT"
+          elif command -v gtimeout >/dev/null 2>&1; then
+            echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
+          else
+            brew install coreutils
+            if command -v gtimeout >/dev/null 2>&1; then
+              echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::timeout 바이너리를 해소하지 못했습니다"
+              exit 1
+            fi
+          fi
+
+      - name: Build (debug, for selection)
+        run: swift build --build-tests
+
+      # **이 레그는 debug 잡을 대체하지 않는다** — 필수 잡 둘은 그대로 debug이고 이 레그는
+      # 그것들과 함께 설 뿐 갈음하지 않는다. 대상 스위트가 아직 0개인 동안은 건너뛴다.
+      # 대상이 생기는 변경이 이 필터를 실재 집합으로 채우고 건너뜀을 없앤다.
+      - name: Test (release, byte-fidelity only)
+        run: |
+          L="$(swift test list 2>/dev/null)"
+          n=$(printf '%s\n' "$L" | grep -Ec "$RELEASE_FILTER" || true)
+          echo "byte_fidelity_selected=$n"
+          if [ "$n" = "0" ]; then
+            echo "::notice::바이트 충실 스위트가 0개입니다 — release 레그를 건너뜁니다"
+            exit 0
+          fi
+          ${{ steps.to.outputs.bin }} 900 swift test -c release --filter "$RELEASE_FILTER"
