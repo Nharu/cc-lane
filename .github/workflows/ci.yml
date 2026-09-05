@@ -242,6 +242,126 @@ jobs:
       - name: Build
         run: swift build --build-tests
 
+      # **한시적 프로브다 — 판정하지 않고 비차단이며, 답이 나오면 통째로 회수된다.**
+      #
+      # 남은 질문: `--skip-build` 로 빌드를 떼어낸 뒤에도 STRICT 아래 `swift test` 는 러너에서
+      # 600초 동안 한 줄도 내지 않고 정지했다(실측: 11:34:52 시작, 11:44:52 상한, 출력 0줄).
+      # SwiftPM 은 컴파일을 건너뛰어도 빌드 그래프를 구성해 llbuild 에 들어가고, 앞선 스택이
+      # 보인 대기 지점이 정확히 그 llbuild Lane 이다. 그러므로 **llbuild 를 아예 열지 않는
+      # 경로가 도는가**가 다음 판별자이고, 이 스텝은 `.build` 아래 테스트 바이너리를 직접
+      # 실행해 그 하나만 잰다.
+      #
+      # - **경로 해소에는 STRICT 를 걸지 않는다.** 거는 것은 직접 실행뿐이어야 관측이 한
+      #   가지만 잰다.
+      # - 표집 시각 45초·150초는 임의값이 아니라 앞선 정지 판정이 쓴 두 시점이며, 같은
+      #   판별자(두 시점의 스택이 같은가)를 재현한다.
+      # - 첫 레그가 게이트와 같은 선택 플래그를 싣는 이유: 픽스처 keychain 스위트가 러너에서
+      #   통과하는지가 아직 미측정이라, 그것이 잠긴 keychain 앞에서 멈추면 이 프로브가 재려던
+      #   정지와 구별되지 않는 정지가 섞인다. 플래그가 거부되면 그 레그는 몇 초 만에 개수 없이
+      #   끝나므로, 그때만 무인자 레그를 한 번 더 돌아 「직접 실행이 애초에 도는가」를 따로
+      #   답한다.
+      - name: Probe — run test binary directly under STRICT (temporary, non-blocking)
+        continue-on-error: true
+        run: |
+          set +e
+          PROBE_CAP=180
+
+          echo "== 바이너리 경로 해소 =="
+          method="swift build --show-bin-path"
+          BINDIR="$(swift build --show-bin-path 2>/dev/null | tail -1)"
+          if [ -z "$BINDIR" ] || [ ! -d "$BINDIR" ]; then
+            method="find .build -maxdepth 3 -type d -name debug"
+            BINDIR="$(find .build -maxdepth 3 -type d -name debug 2>/dev/null | head -1)"
+          fi
+          echo "해소 방법: $method"
+          echo "해소 결과: ${BINDIR:-없음}"
+          if [ -z "$BINDIR" ] || [ ! -d "$BINDIR" ]; then
+            echo "::notice::bin path 미해소 — 프로브를 여기서 끝냅니다"
+            exit 0
+          fi
+          echo "== 후보 =="
+          ls -la "$BINDIR" | grep -E '\.xctest|\.swift-testing' || echo "(후보 없음)"
+
+          stack_of() {
+            if command -v sample >/dev/null 2>&1; then
+              sample "$1" 2 -mayDie 2>&1 | head -200
+            else
+              echo "(sample 미존재)"
+            fi
+            ps -M "$1" 2>&1 | head -40
+          }
+
+          LAST_RC=""
+          LAST_N=""
+          LAST_SEC=""
+          run_leg() {
+            leg="$1"; shift
+            log="$RUNNER_TEMP/probe-$leg.log"
+            echo "::group::direct run — $leg"
+            echo "argv: $*"
+            t0=$(date +%s)
+            LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 "$@" > "$log" 2>&1 &
+            pid=$!
+            el=0
+            while [ "$el" -lt "$PROBE_CAP" ]; do
+              kill -0 "$pid" 2>/dev/null || break
+              sleep 5
+              el=$((el + 5))
+              if [ "$el" = 45 ] || [ "$el" = 150 ]; then
+                if kill -0 "$pid" 2>/dev/null; then
+                  echo "--- 스택 표집 t=${el}s ---"
+                  stack_of "$pid"
+                fi
+              fi
+            done
+            if kill -0 "$pid" 2>/dev/null; then
+              echo "--- 상한 ${PROBE_CAP}초 초과: 종료 직전 스택 ---"
+              stack_of "$pid"
+              kill -9 "$pid" 2>/dev/null
+              wait "$pid" 2>/dev/null
+              rc="killed(상한 ${PROBE_CAP}초)"
+            else
+              wait "$pid"
+              rc="$?"
+            fi
+            t1=$(date +%s)
+            LAST_SEC=$((t1 - t0))
+            lines=$(grep -c . "$log")
+            echo "--- 출력 마지막 60줄 (총 ${lines}줄) ---"
+            tail -60 "$log"
+            n=$(grep -Eo 'Test run with [0-9]+ test' "$log" | grep -Eo '[0-9]+' | tail -1)
+            [ -n "$n" ] || n=$(grep -Eo 'Executed [0-9]+ test' "$log" | grep -Eo '[0-9]+' | tail -1)
+            echo "결과: 레그=$leg 종료코드=$rc 소요=${LAST_SEC}초 실행된_테스트_개수=${n:-미검출} 출력줄수=$lines"
+            echo "::endgroup::"
+            LAST_RC="$rc"
+            LAST_N="$n"
+          }
+
+          CAND=""
+          for c in "$BINDIR"/*.swift-testing; do
+            [ -x "$c" ] && CAND="$c" && break
+          done
+          if [ -n "$CAND" ]; then
+            run_leg "swift-testing-selected" "$CAND" --no-parallel --skip "$SKIP_SUITE" --filter "$STRICT_FILTER"
+            if [ "$LAST_RC" != "0" ] && [ -z "$LAST_N" ] && [ "$LAST_SEC" -lt 15 ]; then
+              echo "::notice::선택 플래그 레그가 15초 미만에 개수 없이 끝났습니다 — 플래그 거부일 수 있어 무인자 레그를 한 번 더 돕니다"
+              run_leg "swift-testing-bare" "$CAND"
+            fi
+          else
+            echo "::notice::.swift-testing 실행 파일 후보 없음"
+          fi
+
+          XC=""
+          for c in "$BINDIR"/*.xctest; do
+            [ -e "$c" ] && XC="$c" && break
+          done
+          if [ -n "$XC" ] && command -v xcrun >/dev/null 2>&1 && [ -z "$CAND" ]; then
+            run_leg "xctest" xcrun xctest "$XC"
+          fi
+
+          echo "프로브 종료 — 이 스텝은 판정하지 않습니다"
+          exit 0
+
       - name: Strict selection count check
         run: |
           L="$(swift test list 2>/dev/null)"
@@ -261,17 +381,25 @@ jobs:
       # 매 회 **실행 개수까지** 단언한다. 목록 유도만으로는 필터가 실제로는 더 적게 고르는
       # 경우가 통과해 버리고, 그 형태의 결함이 이 목록에서 실제로 관측됐다.
       #
-      # **회당 상한과 잡 상한은 서로를 구속한다.** 고정 오버헤드를 O, 회당 소요를 T 라 하면
-      # 이 스텝이 완주할 조건은 `O + 3T ≤ timeout-minutes` 다. 900초 × 3 = 45분은 잡 상한
-      # 35분을 넘어 내부 상한이 **발화할 기회 자체가 없었고**, 이 잡이 실제로 35분 13초에
-      # 취소됐다 — 취소는 실패와 달리 `::error::` 주석을 하나도 남기지 않아 인프라 문제로
-      # 오진된다. 600초로 낮춰 `O + 30분 ≤ 35분` 을 닫는다.
+      # **회당 상한과 잡 상한은 서로를 구속한다.** 고정 오버헤드를 O, 회당 소요를 T, 같은
+      # 잡에 들어 있는 한시적 프로브의 상한을 P 라 하면 이 스텝이 완주할 조건은
+      # `O + P + 3T ≤ timeout-minutes` 다. 900초 × 3 = 45분은 잡 상한 35분을 넘어 내부 상한이
+      # **발화할 기회 자체가 없었고**, 이 잡이 실제로 35분 13초에 취소됐다 — 취소는 실패와
+      # 달리 `::error::` 주석을 하나도 남기지 않아 인프라 문제로 오진된다. 600초로 낮춰
+      # `O + P + 30분 ≤ 35분` 을 닫는다.
       #
       # 관측된 `O` 는 세 런에서 각각 28·31·50초로 **모두 1분 미만**이며, 이 잡의 스텝 시각
-      # (잡 시작 → 게이트 스텝 시작, 게이트 스텝 종료 → 잡 종료)에서 잰 값이다. 그러므로
-      # `O + 3T ≤ 35분` 은 4분 이상 여유를 두고 닫힌다. **바로 위의 「35분 13초」를 `O` 로
-      # 읽지 말 것** — 그 수는 취소된 런의 잡 전체 벽시계 시간이지 고정 오버헤드가 아니다.
-      # **둘 중 하나를 바꾸면 다른 하나를 반드시 다시 계산할 것.**
+      # (잡 시작 → 게이트 스텝 시작, 게이트 스텝 종료 → 잡 종료)에서 잰 값이다. `P` 는 위
+      # 프로브 스텝의 `PROBE_CAP` 180초 = 3분이고, 그 값은 임의로 고른 것이 아니라 잡 상한
+      # 35분에서 `3T` 30분과 `O` 1분을 뺀 여유에서 역산했다. 따라서 `1 + 3 + 30 = 34 ≤ 35`
+      # 로 닫힌다. **바로 위의 「35분 13초」를 `O` 로 읽지 말 것** — 그 수는 취소된 런의 잡
+      # 전체 벽시계 시간이지 고정 오버헤드가 아니다. **셋 중 하나를 바꾸면 나머지를 반드시
+      # 다시 계산할 것.**
+      #
+      # 프로브가 회수되면 `P` 항이 사라지고 부등식은 `O + 3T ≤ timeout-minutes` 로 돌아간다.
+      # **`timeout-minutes: 35` 는 프로브 때문에 올리지 않았다** — 한시적 스텝 하나 때문에 잡
+      # 상한을 움직이면, 그 스텝을 걷어낼 때 되돌리는 것을 잊는 자리가 하나 더 생긴다.
+      # 그래서 상한을 올리는 대신 `P` 를 기존 예산 안에 들어오는 값으로 골랐다.
       #
       # **출력을 버퍼링하지 않는다.** 명령 치환으로 전량 버퍼링하면 회당 상한만큼 로그가
       # 완전히 침묵하고, 잡이 그 사이에 죽으면 그 회차의 출력이 셸과 함께 사라진다. 어느
