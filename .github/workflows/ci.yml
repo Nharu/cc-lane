@@ -242,16 +242,42 @@ jobs:
       #
       # 매 회 **실행 개수까지** 단언한다. 목록 유도만으로는 필터가 실제로는 더 적게 고르는
       # 경우가 통과해 버리고, 그 형태의 결함이 이 목록에서 실제로 관측됐다.
+      #
+      # **회당 상한과 잡 상한은 서로를 구속한다.** 고정 오버헤드를 O, 회당 소요를 T 라 하면
+      # 이 스텝이 완주할 조건은 `O + 3T ≤ timeout-minutes` 다. 900초 × 3 = 45분은 잡 상한
+      # 35분을 넘어 내부 상한이 **발화할 기회 자체가 없었고**, 이 잡이 실제로 35분 13초에
+      # 취소됐다 — 취소는 실패와 달리 `::error::` 주석을 하나도 남기지 않아 인프라 문제로
+      # 오진된다. 600초로 낮춰 `O + 30분 ≤ 35분` 을 닫는다(관측된 O 는 약 1분).
+      # **둘 중 하나를 바꾸면 다른 하나를 반드시 다시 계산할 것.**
+      #
+      # **출력을 버퍼링하지 않는다.** 명령 치환으로 전량 버퍼링하면 회당 상한만큼 로그가
+      # 완전히 침묵하고, 잡이 그 사이에 죽으면 그 회차의 출력이 셸과 함께 사라진다. 어느
+      # 테스트가 협조 풀 폭 1 아래에서 멈추는지는 그 로그로만 답할 수 있다.
+      #
+      # 종료 코드를 파일로 되받는 이유: 이 워크플로는 `shell:` 를 지정하지 않아 기본 셸이
+      # `bash -e`(pipefail 없음)이므로 `| tee` 파이프라인의 상태는 `tee` 의 0 이 되어
+      # **거짓 초록**이 된다. 반대로 나중에 `shell: bash` 가 붙으면 pipefail 이 켜져 `-e` 가
+      # 스텝을 그 자리에서 죽인다. 아래 형태는 어느 쪽에서도 정확하다.
       - name: Strict pool gate (3 consecutive)
         run: |
           fail=0
           for i in 1 2 3; do
             echo "::group::strict run $i"
-            out=$(LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 ${{ steps.to.outputs.bin }} 900 \
-                    swift test --no-parallel --skip "$SKIP_SUITE" --filter "$STRICT_FILTER" 2>&1) || fail=1
-            printf '%s\n' "$out"
+            ( set +e
+              LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 ${{ steps.to.outputs.bin }} 600 \
+                swift test --no-parallel --skip "$SKIP_SUITE" --filter "$STRICT_FILTER" 2>&1
+              echo "$?" > "$RUNNER_TEMP/strict-rc-$i"
+            ) | tee "$RUNNER_TEMP/strict-run-$i.log"
+            rc=$(cat "$RUNNER_TEMP/strict-rc-$i")
             echo "::endgroup::"
-            n=$(printf '%s\n' "$out" | grep -Eo 'Test run with [0-9]+ test' | grep -Eo '[0-9]+' | tail -1)
+            if [ "$rc" = "124" ]; then
+              echo "::error::run $i 회당 상한 600초 초과 — 행이 걸린 실행을 반복해도 새 정보가 없어 중단합니다"
+              fail=1
+              break
+            fi
+            [ "$rc" = "0" ] || { echo "::error::run $i 실패(exit $rc)"; fail=1; }
+            n=$(grep -Eo 'Test run with [0-9]+ test' "$RUNNER_TEMP/strict-run-$i.log" \
+                  | grep -Eo '[0-9]+' | tail -1 || true)
             if [ "$n" != "$COUNT_STRICT" ]; then
               echo "::error::run $i 실행 개수 ${n:-없음} != $COUNT_STRICT"
               fail=1
