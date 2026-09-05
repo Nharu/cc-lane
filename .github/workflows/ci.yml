@@ -365,3 +365,145 @@ jobs:
             exit 0
           fi
           ${{ steps.to.outputs.bin }} 900 swift test -c release --filter "$RELEASE_FILTER"
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # **한시적 진단 잡 — 원인 축이 확정되는 즉시 이 블록을 통째로 지운다.**
+  # 지우는 단위는 이 파일 꼬리의 이 잡 하나이고, 위의 다섯 잡은 이 블록과 아무것도
+  # 공유하지 않는다. 이 잡은 어떤 수용 게이트도 참조하지 않는 비차단 잡이다.
+  #
+  # 무엇을 답하려는가: `LIBDISPATCH_COOPERATIVE_POOL_STRICT=1` 아래 같은 명령이
+  # 개발 기기(18코어)에서는 38개를 0.53초에 통과하고 러너에서는 600초 동안 한 줄도
+  # 출력하지 않는다. 그 변수는 코어 수와 무관하게 협조 풀을 폭 1 로 고정하므로
+  # (이 OS 의 libdispatch 가 읽는 환경변수를 전수 조사한 결과 폭을 숫자로 받는 변수는
+  # 존재하지 않고, 그 변수 하나가 18코어에서 동시 실행 정점을 1 로 떨어뜨린다)
+  # 폭은 두 환경에서 이미 같다. 남은 차이는 러너의 코어 수·툴체인 판본·`--no-parallel`
+  # 경로다.
+  #
+  # 판정표 — 두 레그의 결과가 축을 가른다.
+  #   `--no-parallel` 행 + 무플래그 통과 → `--no-parallel` 경로가 원인.
+  #   둘 다 행                          → 러너 자체(코어 수·툴체인)가 원인.
+  #   둘 다 통과                        → 명령이 아니라 게이트 잡의 실행 형태가 원인.
+  # 셋째 줄을 살 수 있도록 이 레그들은 게이트와 달리 파이프라인 없이 stdout 으로 바로
+  # 흘린다 — 게이트의 `( … ) | tee` 형태를 물려받으면 그 형태를 용의선상에서 뺄 수 없다.
+  #
+  # **이 잡은 설계가 못박은 `--no-parallel` 을 완화하지 않는다.** 무플래그 레그는
+  # 게이트가 아니라 대조군이며, 필수 잡 `strict-pool-gate` 의 명령·개수 상수·3회 연속은
+  # 한 바이트도 바뀌지 않았다.
+  temp-hang-diagnostic:
+    name: temp-hang-diagnostic
+    runs-on: macos-15
+    # 비차단. 진단은 판정하지 않는다.
+    continue-on-error: true
+    # 예산: 체크아웃·timeout 해소·러너 사실·빌드·목록이 약 8분, 레그 2회 × 상한 300초가
+    # 10분, 스택 캡처가 약 1분 — 합 약 19분. 레그 상한을 바꾸면 이 값을 다시 계산할 것.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Resolve timeout binary
+        id: to
+        run: |
+          if command -v timeout >/dev/null 2>&1; then
+            echo "bin=timeout" >> "$GITHUB_OUTPUT"
+          elif command -v gtimeout >/dev/null 2>&1; then
+            echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
+          else
+            brew install coreutils
+            if command -v gtimeout >/dev/null 2>&1; then
+              echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::timeout 바이너리를 해소하지 못했습니다"
+              exit 1
+            fi
+          fi
+
+      # 축 1·2 의 원자료. 개발 기기의 값과 나란히 놓고 읽도록 한자리에 모은다.
+      - name: Runner facts (cores, toolchain)
+        run: |
+          echo "::group::코어 수"
+          sysctl hw.ncpu hw.logicalcpu hw.physicalcpu hw.memsize
+          echo "::endgroup::"
+          echo "::group::툴체인"
+          sw_vers
+          uname -a
+          swift --version
+          xcrun --find swift
+          echo "::endgroup::"
+
+      - name: Build
+        run: swift build --build-tests
+
+      # 러너에서 필터가 개발 기기와 같은 집합을 고르는지 본다 — 다르면 두 환경의 차이가
+      # 「실행」이 아니라 「선택」에 있고 아래 레그의 해석이 통째로 달라진다.
+      - name: Strict selection on this runner
+        run: |
+          L="$(swift test list 2>/dev/null)"
+          n=$(printf '%s\n' "$L" | grep -E "$STRICT_FILTER" | grep -c . || true)
+          echo "strict_selected=$n (기대 $COUNT_STRICT)"
+
+      - name: A/B (--no-parallel) + hang stack
+        run: |
+          # 기본 셸이 `bash -e` 다. 아래는 비영 종료 코드를 값으로 읽는 것이 일이므로
+          # `-e` 를 끄고 마지막에 명시적으로 0 을 반환한다 — 진단은 판정하지 않는다.
+          set +e
+          cap=300   # 레그당 상한. 같은 명령이 개발 기기에서 0.53초에 끝난다.
+          p1=45     # 첫 스택. 러너 관측이 「600초 무출력」이라 교착은 기동 직후에 선다.
+          p2=150    # 둘째 스택. 첫 것과 같으면 느린 진행이 아니라 정지다.
+
+          # swift test 는 실제 테스트를 자식 프로세스에서 돌린다. 드라이버만 떠서는
+          # 교착 지점이 보이지 않으므로 자손을 너비 우선으로 모은다.
+          descendants() {
+            queue="$1"; out=""
+            while [ -n "$queue" ]; do
+              nxt=""
+              for p in $queue; do
+                out="$out $p"
+                nxt="$nxt $(pgrep -P "$p" 2>/dev/null | tr '\n' ' ')"
+              done
+              queue="$nxt"
+            done
+            echo "$out"
+          }
+
+          snap() {
+            echo "::group::스택 t=$2초 — leg $3"
+            for p in $(descendants "$1"); do
+              echo "--- pid $p :: $(ps -o command= -p "$p" 2>/dev/null | cut -c1-200)"
+              ps -M -p "$p" 2>/dev/null
+              f="$RUNNER_TEMP/sample-$3-$2-$p.txt"
+              if sample "$p" 3 -file "$f" >/dev/null 2>&1; then
+                cat "$f"
+              else
+                echo "(sample 실패 — lldb 로 재시도)"
+                lldb -p "$p" --batch -o 'thread backtrace all' 2>&1 | head -200
+              fi
+            done
+            echo "::endgroup::"
+          }
+
+          leg() {
+            nm="$1"; shift
+            echo "=== leg $nm 시작: $* ==="
+            t0=$(date +%s)
+            "$@" &
+            pid=$!
+            ( sleep "$p1"; kill -0 "$pid" 2>/dev/null && snap "$pid" "$p1" "$nm"
+              sleep $(( p2 - p1 )); kill -0 "$pid" 2>/dev/null && snap "$pid" "$p2" "$nm"
+            ) &
+            w=$!
+            wait "$pid"; rc=$?
+            kill "$w" 2>/dev/null; wait "$w" 2>/dev/null
+            echo "::notice::leg $nm rc=$rc 소요=$(( $(date +%s) - t0 ))초 (124=상한 ${cap}초 초과)"
+            eval "rc_$nm=$rc"
+          }
+
+          leg noparallel env LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 \
+            ${{ steps.to.outputs.bin }} "$cap" \
+            swift test --no-parallel --skip "$SKIP_SUITE" --filter "$STRICT_FILTER"
+
+          leg parallel env LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 \
+            ${{ steps.to.outputs.bin }} "$cap" \
+            swift test --skip "$SKIP_SUITE" --filter "$STRICT_FILTER"
+
+          echo "::notice::판정 — noparallel rc=$rc_noparallel / parallel rc=$rc_parallel"
+          exit 0
