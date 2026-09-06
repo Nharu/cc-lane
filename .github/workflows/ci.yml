@@ -315,17 +315,59 @@ jobs:
           echo "BUNDLE=$BUNDLE"
           echo "TESTBIN=$TESTBIN"
 
+          # `swift test` 는 번들을 적재하기 전에 프레임워크 검색 경로를 세워 주지만 helper 를
+          # 직접 부르면 그것이 없다. 러너에서 관측된 실패가 정확히 그것이다 — 세 회차 모두
+          # `Failed to open test bundle` 로 죽고 dlopen 이
+          # `Library not loaded: @rpath/Testing.framework/Versions/A/Testing` 를 내며 exit 133
+          # 이다. 로그에 찍힌 rpath 후보 여덟 개(번들 상대 둘, 툴체인 아래 여섯)가 전부
+          # no such file 이므로 번들도 helper 도 이 프레임워크에 닿는 rpath 를 갖고 있지 않다.
+          # 그래서 위치를 여기서 실제로 재어 그 디렉터리를 dyld 검색 경로로 넘긴다.
+          #
+          # 후보 목록이 빗나가도 조용히 빨개지지 않도록 유계 `find` 로 되받는다. 그 되받기는
+          # 후보가 전부 빗나간 경우에만 도는데, 그때 상한 120초가 고정 오버헤드 `O` 에 더해져도
+          # `3 + 30 = 33 ≤ 35` 로 아래 예산 부등식이 그대로 닫힌다.
+          DEVDIR="$(xcode-select -p)"
+          FWDIR=""
+          for c in \
+            "$DEVDIR/Platforms/MacOSX.platform/Developer/Library/Frameworks" \
+            "$DEVDIR/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/macosx" \
+            "$(dirname "$(xcrun --find swift-build)")/../lib/swift/macosx"; do
+            if [ -f "$c/Testing.framework/Versions/A/Testing" ]; then
+              FWDIR="$c"
+              break
+            fi
+          done
+          if [ -z "$FWDIR" ]; then
+            echo "::warning::후보 목록에서 Testing.framework 를 찾지 못했습니다 — $DEVDIR 아래를 훑습니다"
+            for c in $(${{ steps.to.outputs.bin }} 120 find "$DEVDIR" -maxdepth 8 -type d -name 'Testing.framework' 2>/dev/null); do
+              if [ -f "$c/Versions/A/Testing" ]; then
+                FWDIR="$(dirname "$c")"
+                echo "::warning::후보 목록 밖에서 찾았습니다 — 후보 목록을 이 경로로 갱신할 것: $FWDIR"
+                break
+              fi
+            done
+          fi
+          echo "FWDIR=$FWDIR"
+
           miss=0
           [ -x "$HELPER" ] || { echo "::error::HELPER 부재 또는 실행 불가: $HELPER"; miss=1; }
           [ -d "$BUNDLE" ]  || { echo "::error::BUNDLE 부재: $BUNDLE"; miss=1; }
           [ -f "$TESTBIN" ] || { echo "::error::TESTBIN 부재: $TESTBIN"; miss=1; }
+          [ -n "$FWDIR" ] && [ -f "$FWDIR/Testing.framework/Versions/A/Testing" ] \
+            || { echo "::error::Testing.framework 미해소 — dlopen 이 요구하는 @rpath/Testing.framework/Versions/A/Testing 를 러너에서 찾지 못했습니다"; miss=1; }
           [ "$miss" = 0 ] || exit 1
 
           fail=0
           for i in 1 2 3; do
             echo "::group::strict run $i"
             ( set +e
-              LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 ${{ steps.to.outputs.bin }} 600 \
+              # dyld 가 `DYLD_*` 를 무시하는 경우가 하나 있다 — 적재하는 실행 파일이 제약된
+              # (setuid·라이브러리 검증) 바이너리일 때다. 그때는 위에서 인쇄한 `FWDIR` 이 실재하는데도
+              # 같은 `@rpath/Testing.framework` 실패가 그대로 재현된다. **그 조합(FWDIR 해소 성공 +
+              # 동일 dlopen 실패)이 다음 가설의 판별자다** — 그 경우 남는 수단은 검색 경로가 아니라
+              # 번들 자신의 rpath 를 손대는 것(`install_name_tool -add_rpath`)이다.
+              LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 DYLD_FRAMEWORK_PATH="$FWDIR" \
+                ${{ steps.to.outputs.bin }} 600 \
                 "$HELPER" --test-bundle-path "$TESTBIN" \
                 --no-parallel --skip "$SKIP_SUITE" --filter "$STRICT_FILTER" 2>&1
               echo "$?" > "$RUNNER_TEMP/strict-rc-$i"
