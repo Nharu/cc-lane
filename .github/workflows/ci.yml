@@ -366,9 +366,22 @@ jobs:
               # 같은 `@rpath/Testing.framework` 실패가 그대로 재현된다. **그 조합(FWDIR 해소 성공 +
               # 동일 dlopen 실패)이 다음 가설의 판별자다** — 그 경우 남는 수단은 검색 경로가 아니라
               # 번들 자신의 rpath 를 손대는 것(`install_name_tool -add_rpath`)이다.
+              #
+              # helper 는 `--test-bundle-path` 하나만 자기 인자로 알고 나머지 argv 를 dlopen 한
+              # 번들의 진입점으로 그대로 넘긴다(helper 바이너리에 있는 `--` 문자열이 그 하나뿐이고
+              # 심벌은 dlopen·dlsym 이며, 번들 쪽에 `--testing-library` 문자열과 swift-testing 의
+              # `__swiftPMEntryPoint` 심벌이 있다). 그 진입점이 어느 테스트 라이브러리를 돌릴지
+              # 고르는 인자가 `--testing-library` 이고 **주지 않으면 기본값이 XCTest 다.**
+              # 이 패키지의 테스트는 전부 swift-testing 이라 XCTest 쪽에는 한 건도 없다 — 그래서
+              # 이 인자가 빠지면 helper 가 출력 한 줄 없이 exit 0 으로 끝난다. 개발 기기 실측:
+              # 인자 없이 부른 것과 `--testing-library xctest` 로 부른 것이 둘 다 출력 0줄 ·
+              # exit 0 으로 동일했고, `--testing-library swift-testing` 을 준 것만
+              # `Test run with 38 tests in 5 suites passed` 를 인쇄했다. 그 조용한 초록을 잡은
+              # 것이 아래 개수 대조다.
               LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 DYLD_FRAMEWORK_PATH="$FWDIR" \
                 ${{ steps.to.outputs.bin }} 600 \
                 "$HELPER" --test-bundle-path "$TESTBIN" \
+                --testing-library swift-testing \
                 --no-parallel --skip "$SKIP_SUITE" --filter "$STRICT_FILTER" 2>&1
               echo "$?" > "$RUNNER_TEMP/strict-rc-$i"
             ) | tee "$RUNNER_TEMP/strict-run-$i.log"
