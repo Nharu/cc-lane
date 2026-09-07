@@ -5,11 +5,13 @@ import CCLaneKit
 
 /// self-bounding `run`의 수용 게이트. 전 경로 tmp — 자격증명 무접촉.
 @Suite struct ProcessGroupSpawnerTests {
+    private let trash = FixtureTrash()
+
     private func tmpDir() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("cc-lane-spawner-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
+        return trash.track(dir)
     }
 
     /// 선언된 벽시계 바운드(`timeout + 0.90s`). 측정 여유를 넉넉히 얹어 CI 지터에 흔들리지 않게 한다.
@@ -31,8 +33,8 @@ import CCLaneKit
         #expect(result.exitCode == 42)
     }
 
-    /// P1-1 회귀. 자식이 stdout write-end를 상속한 손자를 남기고 즉시 정상 종료한다.
-    /// 수정 전에는 EOF가 오지 않아 `group.wait()`가 끝내 반환하지 않았다(영구 hang).
+    /// 자식이 stdout write-end를 상속한 손자를 남기고 즉시 정상 종료한다.
+    /// 수정 전에는 EOF가 오지 않아 배리어가 끝내 반환하지 않았다(영구 hang).
     /// 수정 후에는 정상 종료 경로의 무조건 그룹 kill이 손자를 거둬 즉시 EOF가 온다.
     @Test func residualGrandchildInGroupDoesNotHang() throws {
         let spawner = ProcessGroupSpawner()
@@ -41,19 +43,30 @@ import CCLaneKit
         let elapsed = Date().timeIntervalSince(start)
         #expect(result.exitCode == 0)
         #expect(elapsed < boundSeconds(timeoutSeconds: 3))
-        // 자식은 5ms에 수확되므로 timeout(3s)을 소모하지 않아야 한다.
+        // 자식은 즉시 수확되므로 timeout(3s)을 소모하지 않아야 한다.
         #expect(elapsed < 3.0)
     }
 
-    /// 타임아웃 경로가 선언된 바운드 안에서 종단한다.
-    @Test func timeoutPathTerminatesWithinBound() throws {
+    /// **타임아웃으로 죽인 자식은 정상 형상으로 반환되지 않는다.**
+    ///
+    /// 수정 전에는 시그널 종료 코드(143/137)를 담은 `ChildProcessResult`가 그대로 반환됐고,
+    /// 그 값은 "도구가 143으로 끝났다"와 구별되지 않아 하류가 실패를 성공으로 소비했다.
+    @Test func timeoutPathThrowsKilledByTimeoutWithinBound() throws {
         let spawner = ProcessGroupSpawner()
         let start = Date()
-        let result = try spawner.run("/bin/sleep", arguments: ["30"], timeout: .milliseconds(300))
+        var thrown: Error?
+        do {
+            _ = try spawner.run("/bin/sleep", arguments: ["30"], timeout: .milliseconds(300))
+        } catch {
+            thrown = error
+        }
         let elapsed = Date().timeIntervalSince(start)
         #expect(elapsed < boundSeconds(timeoutSeconds: 0.3))
         #expect(elapsed >= 0.3)
-        #expect(result.exitCode != 0)   // 시그널 종료
+        guard case ChildSpawnError.killedByTimeout = try #require(thrown) else {
+            Issue.record("expected killedByTimeout, got \(String(describing: thrown))")
+            return
+        }
     }
 
     /// 절단 계약. 손자가 **그룹 밖으로 탈출**해 stdout write-end를 쥐면 사다리가 끝까지 가도
@@ -72,7 +85,6 @@ import CCLaneKit
         """
         // timeout은 손자가 자리를 잡을 시간보다 넉넉해야 한다 — 짧으면 부모 sh가 타임아웃에 먼저
         // 죽어 손자가 탈출하기도 전에 시나리오가 무너진다(그러면 이 테스트는 아무것도 검증하지 않는다).
-        // 넉넉히 두면 부모가 정상 종료하는 arm, 즉 "정상 종료 + 그룹 밖 손자"가 재현된다.
         let spawner = ProcessGroupSpawner()
         let start = Date()
         var thrown: Error?
@@ -87,19 +99,39 @@ import CCLaneKit
         let pidText = (try? String(contentsOf: pidfile, encoding: .utf8)) ?? ""
         let escapedPid = pid_t(pidText.trimmingCharacters(in: .whitespacesAndNewlines))
         if let escapedPid { kill(escapedPid, SIGKILL) }
-        try? FileManager.default.removeItem(at: dir)
 
         // 전제 확인: 손자가 실제로 탈출했어야 이 테스트가 의미를 갖는다.
         #expect(escapedPid != nil, "손자가 pidfile을 남기지 못해 탈출 arm이 재현되지 않았다")
 
-        guard case ProcessGroupSpawner.SpawnError.outputDrainTimedOut = try #require(thrown) else {
+        guard case ChildSpawnError.outputDrainTimedOut(_, _, let killedByTimeout) = try #require(thrown) else {
             Issue.record("expected outputDrainTimedOut, got \(String(describing: thrown))")
             return
         }
+        // 부모가 스스로 종료한 arm이므로 우리가 죽인 것이 아니다 — 이 Bool이 두 arm을 가른다.
+        #expect(killedByTimeout == false)
         #expect(elapsed < boundSeconds(timeoutSeconds: 5))
     }
 
-    /// 복구 가능한 실행은 절단으로 오탐되지 않는다(V12가 배제한 실패 모드).
+    /// 상한 초과는 절단이 아니라 **실패**다 — 상한에 걸린 출력을 반환하는 경로는 존재하지 않는다.
+    @Test func outputBeyondCapIsFailureNotTruncatedReturn() throws {
+        let spawner = ProcessGroupSpawner()
+        // 스트림당 상한(8 MiB)을 확실히 넘기는 20 MiB.
+        var thrown: Error?
+        do {
+            _ = try spawner.run("/bin/dd", arguments: ["if=/dev/zero", "bs=1048576", "count=20"],
+                                timeout: .seconds(20))
+        } catch {
+            thrown = error
+        }
+        guard case ChildSpawnError.outputTooLarge(_, _, let limit) = try #require(thrown) else {
+            Issue.record("expected outputTooLarge, got \(String(describing: thrown))")
+            return
+        }
+        // limit은 이 에러가 생성된 시점의 상한이며, 감사 레코드는 상수 변경보다 오래 산다.
+        #expect(limit == 8 * 1024 * 1024)
+    }
+
+    /// 복구 가능한 실행은 절단으로 오탐되지 않는다.
     @Test func recoverableRunIsNotFalseFlaggedAsTruncated() throws {
         let spawner = ProcessGroupSpawner()
         // 출력을 내고 잠깐 뒤 정상 종료 — 사다리 1단계 안에서 EOF가 온다.
@@ -110,7 +142,7 @@ import CCLaneKit
 
     @Test func spawnFailureOnMissingExecutable() {
         let spawner = ProcessGroupSpawner()
-        #expect(throws: ProcessGroupSpawner.SpawnError.self) {
+        #expect(throws: ChildSpawnError.self) {
             _ = try spawner.run("/nonexistent/cc-lane-missing", arguments: [], timeout: .seconds(2))
         }
     }
@@ -132,6 +164,26 @@ import CCLaneKit
         _ = try? spawner.run("/nonexistent/cc-lane-missing", arguments: [], timeout: .seconds(2),
                              onSpawn: { box.record($0) })
         #expect(box.pids.isEmpty)
+    }
+
+    /// 택소노미의 두 파생값이 케이스마다 옳다.
+    ///
+    /// `childMayHaveRun`은 곧 "부작용이 일어났을 수 있는가"이므로, 새 케이스가 이 축에서 잘못
+    /// 분류되면 하류가 되돌릴 필요가 없다고 판단해 반쯤 적용된 상태를 남긴다.
+    @Test func spawnErrorTaxonomyCarriesSideEffectAxisAndStableCodes() {
+        #expect(!ChildSpawnError.pipeFailed(errno: 1).childMayHaveRun)
+        #expect(!ChildSpawnError.spawnFailed(rc: 2).childMayHaveRun)
+        #expect(ChildSpawnError.waitFailed(errno: 3).childMayHaveRun)
+        #expect(ChildSpawnError.outputTooLarge(pid: 1, exitCode: 141, limit: 1).childMayHaveRun)
+        #expect(ChildSpawnError.outputDrainTimedOut(pid: 1, exitCode: 0, killedByTimeout: false).childMayHaveRun)
+        #expect(ChildSpawnError.killedByTimeout(pid: 1).childMayHaveRun)
+
+        #expect(ChildSpawnError.pipeFailed(errno: 1).errorCode == "SPAWN_PIPE_FAILED")
+        #expect(ChildSpawnError.spawnFailed(rc: 2).errorCode == "SPAWN_FAILED")
+        #expect(ChildSpawnError.waitFailed(errno: 3).errorCode == "SPAWN_WAIT_FAILED")
+        #expect(ChildSpawnError.outputTooLarge(pid: 1, exitCode: 141, limit: 1).errorCode == "SPAWN_OUTPUT_TOO_LARGE")
+        #expect(ChildSpawnError.outputDrainTimedOut(pid: 1, exitCode: 0, killedByTimeout: true).errorCode == "SPAWN_OUTPUT_TRUNCATED")
+        #expect(ChildSpawnError.killedByTimeout(pid: 1).errorCode == "SPAWN_TIMED_OUT")
     }
 }
 

@@ -5,11 +5,13 @@ import CCLaneKit
 
 /// PR 리뷰가 지적한 개별 하드닝 항목들의 회귀 게이트.
 @Suite struct HardeningTests {
+    private let trash = FixtureTrash()
+
     private func tmpDir() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("cc-lane-hard-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
+        return trash.track(dir)
     }
 
     // MARK: - LaneID 닫힌 도메인
@@ -20,6 +22,18 @@ import CCLaneKit
         #expect(LaneID(rawValue: "ccx") == nil)
         #expect(LaneID(rawValue: "") == nil)
         #expect(LaneID.all == [.cc, .cci])
+    }
+
+    /// 닫힌 도메인은 자기 인코딩을 소유한다 — 하류가 각자 인코딩을 발명하면 그 표현이 디스크에
+    /// 남는 순간 사실상 되돌릴 수 없다. 미지 값은 조용히 통과하지 않고 손상으로 던진다.
+    @Test func laneIDRoundTripsAndRejectsUnknownOnDecode() throws {
+        let encoded = try JSONEncoder().encode([LaneID.cc, .cci])
+        #expect(String(decoding: encoded, as: UTF8.self) == #"["cc","cci"]"#)
+        #expect(try JSONDecoder().decode([LaneID].self, from: encoded) == [.cc, .cci])
+
+        #expect(throws: DecodingError.self) {
+            _ = try JSONDecoder().decode(LaneID.self, from: Data(#""ccx""#.utf8))
+        }
     }
 
     // MARK: - BoundedRing 클램프 + 디코드 불변식 복원
@@ -75,12 +89,12 @@ import CCLaneKit
     @Test func probeDoesNotReleaseHeldLock() throws {
         let vault = try tmpDir()
         let lock = try LaneLock(vaultDirectory: vault)
-        try lock.acquireExclusive()
+        #expect(try lock.acquireExclusive(within: .seconds(2)) == .acquired)
 
         #expect(lock.probe() == .heldByOther)   // 자기 자신도 다른 description에서 보면 점유 상태
 
         // probe 뒤에도 외부 프로세스는 여전히 락을 못 가져가야 한다.
-        let script = try FlockHelper.materialize()
+        let script = try FlockHelper.materialize(trash: trash)
         let lockPath = vault.appendingPathComponent("cc-lane.lock").path
         #expect(try FlockHelper.probe(scriptURL: script, lockPath: lockPath) == "BUSY")
 
@@ -102,7 +116,18 @@ import CCLaneKit
         #expect(log.droppedAppends == 2)
     }
 
-    // MARK: - 회전이 임계 미만에서는 일어나지 않는다
+    /// 유실 카운터는 seam 요구사항이다 — 프로토콜 뒤에 있는 conformer도 반드시 답한다.
+    /// 기본 구현을 주면 유실을 세지 않는 conformer가 "유실 없음"을 검사 없이 주장하게 된다.
+    @Test func droppedAppendsIsReachableThroughSeam() throws {
+        let unwritable = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cc-lane-missing-\(UUID().uuidString)")
+            .appendingPathComponent("log.jsonl")
+        let seam: any AuditLogWriting = AuditLog(path: unwritable)
+        seam.append(event: "x", actor: .unattended, fields: [:])
+        #expect(seam.droppedAppends == 1)
+    }
+
+    // MARK: - 회전
 
     @Test func rotationSkipsBelowThreshold() throws {
         let dir = try tmpDir()
@@ -128,5 +153,27 @@ import CCLaneKit
         }
         #expect(FileManager.default.fileExists(atPath: path.appendingPathExtension("1").path))
         #expect(FileManager.default.fileExists(atPath: path.appendingPathExtension("2").path))
+    }
+
+    /// **시프트는 멱등이다.** 앞선 회전이 세대 시프트를 마치고 현재 로그를 옮기기 직전에 죽은
+    /// 형상(`.1` 부재·`.2` 존재)에서 재개하면, 남은 이관만 수행하고 이미 밀어 둔 세대는 건드리지
+    /// 않는다. 멱등하지 않은 구현은 `.2`를 `.3`으로 한 칸 더 밀어 **가장 오래된 세대를 조기
+    /// 파괴하고 중간에 구멍을 남긴다.**
+    @Test func rotationResumesInterruptedShiftWithoutDestroyingGenerations() throws {
+        let dir = try tmpDir()
+        let path = dir.appendingPathComponent("cc-lane.log.jsonl")
+        let log = AuditLog(path: path, rotateAtBytes: 50, keptGenerations: 3)
+
+        try Data("gen2".utf8).write(to: path.appendingPathExtension("2"))
+        try Data("gen3".utf8).write(to: path.appendingPathExtension("3"))
+        for i in 0..<20 { log.append(AuditEvent(event: "e\(i)", actor: .cli, fields: [:])) }
+        log.rotateIfNeeded()
+
+        #expect(FileManager.default.fileExists(atPath: path.appendingPathExtension("1").path),
+                "중단 지점부터 재개하지 않아 현재 로그가 이관되지 않았다")
+        #expect(try String(contentsOf: path.appendingPathExtension("2"), encoding: .utf8) == "gen2",
+                "이미 밀어 둔 세대를 한 칸 더 밀었다")
+        #expect(try String(contentsOf: path.appendingPathExtension("3"), encoding: .utf8) == "gen3",
+                "가장 오래된 세대가 조기 파괴됐다")
     }
 }

@@ -7,16 +7,43 @@ import os
 /// `run`은 *취소 가능*이 아니라 **자기 바운드**다 — 벽시계 상한은 `timeout + 0.90s`이고, 그 상한은
 /// 아래 상수들의 합에서 나온다. 자식이 정상 종료해도 손자가 파이프 write-end를 상속하면 EOF가 오지
 /// 않으므로, 수확 후 drain을 무바운드로 두면 영구 hang이 된다.
-public struct ProcessGroupSpawner: ChildProcessSpawning {
-    public enum SpawnError: Error, Equatable, Sendable {
-        case pipeFailed(errno: Int32)
-        case spawnFailed(rc: Int32)
-        /// 단일 tail reap 실패. 미상 결과이므로 exit 0으로 읽어선 안 된다.
-        case waitFailed(errno: Int32)
-        /// 출력이 불완전하다. exitCode는 자식의 실제 종료 코드이나 출력이 절단됐으므로
-        /// 성공으로 읽어선 안 되며, 부분 데이터는 첨부하지 않는다.
-        case outputDrainTimedOut(pid: pid_t, exitCode: Int32)
-    }
+///
+/// bounded-run 계약:
+///  (iv)  수확 실패는 exit 0이 아니라 타입 있는 실패다(`ChildSpawnError.waitFailed(errno:)`)
+///  (v)   `run`은 불완전한 출력을 정상 반환하지 않는다 — **부분 데이터는 어떤 실패 경로에서도
+///        첨부하지 않는다**. 불완전의 사유는 셋이며 각각 별도 케이스로 구분된다:
+///          · 캡처가 스트림당 상한을 넘었다              → `outputTooLarge(pid:exitCode:limit:)`
+///          · drain이 EOF 없이 데드라인·읽기 실패로 이탈 → `outputDrainTimedOut(pid:exitCode:killedByTimeout:)`
+///          · 하드 타임아웃으로 우리가 그룹을 종료시켰다 → `killedByTimeout(pid:)`
+///        둘 이상이 동시에 성립하면 **위 순서로 우선한다** — 상위가 하위를 설명하지 못할 때
+///        하위가 이긴다. `killedByTimeout`은 출력이 상한 미만이고 정상 EOF인 경우에도 발생한다:
+///        우리가 자식을 죽이면 커널이 write-end를 닫아 drain이 정상 EOF를 보므로, 절단 플래그만
+///        으로는 잡히지 않는다. 반대로 `killedByTimeout=true`인데도 EOF가 오지 않았다면 그것은
+///        타임아웃으로 설명되지 않는 잉여 정보이므로 `outputDrainTimedOut`이 이긴다.
+///        `exitCode`는 케이스마다 뜻이 다르다 — `outputTooLarge`의 141(SIGPIPE) 대 143(우리
+///        SIGTERM)은 "도구가 우리 파이프 닫힘에 죽었는가"를 갈라내므로 도구의 성질이다. 반면
+///        `killedByTimeout`은 우리가 어느 단계에서 죽였는지만 알려주므로 exitCode를 **싣지
+///        않는다**. `outputDrainTimedOut`의 exitCode는 143(우리 SIGTERM)과 도구의 실제 코드로
+///        갈리며, 그 둘을 구분하는 유일한 수단이 `killedByTimeout` 플래그다.
+///        이 조항이 덮는 것은 **불완전한 출력**이다. 빈 출력은 부분 데이터가 아니므로 이 조항을
+///        위반하지 않으면서 정상 완료와 구분되지 않는다: 부모의 fd 1·2가 닫힌 채로 spawn되면
+///        파이프가 1·2에 착지해 file_actions의 addclose가 방금 dup2한 자식의 표준 스트림을 닫고,
+///        자식의 write가 EBADF로 실패한다. 그러면 drain은 0바이트 EOF를 정상 종단으로 보고
+///        `run`은 빈 출력을 성공으로 반환한다. **`DrainOutcome`은 이 arm을 탐지하지 못한다** —
+///        0바이트 EOF는 출력이 없는 정상 자식과 같은 값을 만들므로 어떤 케이스를 추가해도
+///        구분되지 않는다. 따라서 이 타입을 "모든 절단 표면을 덮는다"고 인용해선 안 된다. 이 arm은
+///        탐지가 아니라 제거로 닫는다 — spawn 전에 네 파이프 fd를 `F_DUPFD_CLOEXEC`로 3 이상에
+///        정규화하면 조건 자체가 성립하지 않는다.
+///  (vii) 캡처 상한은 **스트림당 누적 바이트**다 — 두 스트림의 합이 아니며, 상주 메모리(RSS)가
+///        아니다(압축 가능 출력에서 RSS는 적재 바이트를 과소표시한다). 판정은 읽기 단위로 하므로
+///        실제 캡처는 상한을 **최대 한 읽기 버퍼만큼** 초과할 수 있다. 상한 초과는 절단이 아니라
+///        **실패**다 — 상한에 걸린 출력을 반환하는 경로는 존재하지 않는다.
+///
+/// (v)의 "부분 데이터는 어떤 실패 경로에서도 첨부하지 않는다"와 (vii)의 "상한 초과는 절단이 아니라
+/// 실패다"는 **약화 불가**다 — 이 둘이 함께 `run`의 반환 경로를 "완전한 출력" 하나로 못박으며,
+/// 어느 한쪽이라도 "…할 수 있다"로 완화되면 `ChildProcessResult`에 절단 여부 필드가 없다는 사실이
+/// 곧 하류의 무신호 오소비가 된다.
+package struct ProcessGroupSpawner: ChildProcessSpawning {
 
     /// 타임아웃 경로에서 SIGTERM 후 SIGKILL까지의 유예.
     private static let terminationGrace: TimeInterval = 0.2
@@ -27,20 +54,41 @@ public struct ProcessGroupSpawner: ChildProcessSpawning {
     /// 마지막 단계 여유.
     private static let slack: TimeInterval = 0.05
 
-    public init() {}
+    /// 스트림당 캡처 상한.
+    ///
+    /// **비공개 상수이며 동결 표면이 아니다** — 설정 가능하게 만들면 하류가 상한을 낮춰 정상
+    /// 자격증명 출력을 잘라낼 수 있고, 그 실패는 `outputTooLarge`로 나타나 도구 문제로 오독된다.
+    /// `ChildSpawnError.outputTooLarge`의 `limit` 페이로드가 "이 에러가 생성된 시점에 걸려 있던
+    /// 상한"인 이유는 설정 가능해서가 아니라 **상수가 릴리스 간에 바뀔 수 있고 감사 레코드는
+    /// 그보다 오래 살기 때문**이다.
+    private static let maxCaptureBytes = 8 * 1024 * 1024
+
+    package init() {}
 
     /// 유일한 실제 구현(3-arg 호출 표면은 프로토콜 extension이 위임으로 제공한다 —
     /// 두 개의 독립 spawn 경로를 만들지 않는다). `onSpawn`은 spawn 성공 직후·모든 blocking 이전에 정확히 한 번 호출되며,
     /// throw 경로에서는 호출되지 않는다. 콜백은 이 스레드에서 동기 호출되므로 논블로킹이어야 한다.
-    public func run(_ launchPath: String, arguments: [String], timeout: Duration,
-                    onSpawn: @Sendable (pid_t) -> Void) throws -> ChildProcessResult {
+    package func run(_ launchPath: String, arguments: [String], timeout: Duration,
+                     onSpawn: @Sendable (pid_t) -> Void) throws -> ChildProcessResult {
         var outPipe: [Int32] = [-1, -1]
         var errPipe: [Int32] = [-1, -1]
-        if pipe(&outPipe) != 0 { throw SpawnError.pipeFailed(errno: errno) }
+        if pipe(&outPipe) != 0 { throw ChildSpawnError.pipeFailed(errno: errno) }
         if pipe(&errPipe) != 0 {
             let captured = errno
             close(outPipe[0]); close(outPipe[1])
-            throw SpawnError.pipeFailed(errno: captured)
+            throw ChildSpawnError.pipeFailed(errno: captured)
+        }
+        // 네 파이프 fd를 3 이상으로 정규화한다. 0/1/2에 착지하면 아래 file_actions의 addclose가
+        // 방금 adddup2한 자식의 표준 스트림을 닫아 자식의 write가 EBADF로 실패하고, drain은
+        // 0바이트 EOF를 정상 종단으로 본다 — 무신호 붕괴다. 이 정규화는 그 arm을 **탐지하지 않고
+        // 발생 조건을 없앤다**(런타임 신호는 존재하지 않으므로 사다리에 넣을 것이 없다).
+        // `adddup2` 호출 시점에 네 fd가 모두 3 이상임이 여기서 보장된다.
+        for index in 0..<2 {
+            if !Self.normalize(&outPipe[index]) || !Self.normalize(&errPipe[index]) {
+                let captured = errno
+                for fd in [outPipe[0], outPipe[1], errPipe[0], errPipe[1]] where fd >= 0 { close(fd) }
+                throw ChildSpawnError.pipeFailed(errno: captured)
+            }
         }
         // 파이프 fd에 close-on-exec을 건다. 이 프로세스에서 **동시에 일어나는 다른 spawn**은 자기
         // file_actions에서 자기 파이프만 닫으므로, close-on-exec이 없으면 그 자식이 이쪽 파이프의
@@ -57,13 +105,13 @@ public struct ProcessGroupSpawner: ChildProcessSpawning {
 
         // 준비 단계의 모든 반환값을 검사한다. adddup2가 조용히 실패하면 자식이 부모 stdout을
         // 상속해 자격증명 출력이 엉뚱한 곳으로 간다.
-        func abortPreparation(_ rc: Int32) -> SpawnError {
+        func abortPreparation(_ rc: Int32) -> ChildSpawnError {
             posix_spawn_file_actions_destroy(&fileActions)
             posix_spawnattr_destroy(&attr)
             for pointer in argv where pointer != nil { free(pointer) }
             close(outPipe[0]); close(outPipe[1])
             close(errPipe[0]); close(errPipe[1])
-            return SpawnError.spawnFailed(rc: rc)
+            return ChildSpawnError.spawnFailed(rc: rc)
         }
 
         var rc = posix_spawn_file_actions_init(&fileActions)
@@ -102,7 +150,7 @@ public struct ProcessGroupSpawner: ChildProcessSpawning {
 
         if spawnRc != 0 {
             close(outPipe[0]); close(errPipe[0])
-            throw SpawnError.spawnFailed(rc: spawnRc)
+            throw ChildSpawnError.spawnFailed(rc: spawnRc)
         }
 
         onSpawn(pid)
@@ -127,6 +175,9 @@ public struct ProcessGroupSpawner: ChildProcessSpawning {
         Self.startDrainThread(fd: outRead, deadline: deadline, into: outBox, group: group)
         Self.startDrainThread(fd: errRead, deadline: deadline, into: errBox, group: group)
 
+        // 우리가 하드 타임아웃으로 그룹을 죽였는가. 사다리에서 `outputDrainTimedOut`과
+        // `killedByTimeout`을 가르는 유일한 사실이다.
+        var killedByTimeout = false
         let waitDeadline = Date().addingTimeInterval(timeout.asTimeInterval)
         while true {
             if Self.hasExited(pid) {
@@ -136,6 +187,7 @@ public struct ProcessGroupSpawner: ChildProcessSpawning {
                 break
             }
             if Date() >= waitDeadline {
+                killedByTimeout = true
                 Self.terminateGroup(pid: pid)
                 break
             }
@@ -163,17 +215,40 @@ public struct ProcessGroupSpawner: ChildProcessSpawning {
             let r = waitpid(pid, &status, 0)
             if r >= 0 { break }
             if errno == EINTR { continue }
-            throw SpawnError.waitFailed(errno: errno)
+            throw ChildSpawnError.waitFailed(errno: errno)
         }
 
         let out = outBox.result
         let err = errBox.result
         let code = Self.exitCode(from: status)
-        // 한 스트림만 절단돼도 보수적으로 throw한다.
+
+        // 사다리 진입점(캡 검사보다 앞). 분기하지 않고 진단만 낸다.
+        if out.outcome == .unrecorded || err.outcome == .unrecorded {
+            assertionFailure("drain 결말이 기록되지 않은 채 사다리에 도달했다 — box.finish가 group.leave()보다 선행하고 group.wait()가 무계라는 두 불변식 중 하나가 깨졌다")
+        }
+
+        // 사다리 = outputTooLarge > outputDrainTimedOut > killedByTimeout. 통일 규칙은
+        // **설명 잉여 순**이다 — 상위 케이스가 하위를 설명하지 못할 때 하위가 이긴다.
+        if out.outcome == .capped || err.outcome == .capped {
+            throw ChildSpawnError.outputTooLarge(pid: pid, exitCode: code, limit: Self.maxCaptureBytes)
+        }
         if out.truncated || err.truncated {
-            throw SpawnError.outputDrainTimedOut(pid: pid, exitCode: code)
+            throw ChildSpawnError.outputDrainTimedOut(pid: pid, exitCode: code, killedByTimeout: killedByTimeout)
+        }
+        if killedByTimeout {
+            throw ChildSpawnError.killedByTimeout(pid: pid)
         }
         return ChildProcessResult(exitCode: code, stdout: out.data, stderr: err.data, pid: pid)
+    }
+
+    /// pipe(2)가 배정한 fd를 3 이상으로 옮긴다. 이미 3 이상이면 그대로 둔다.
+    private static func normalize(_ fd: inout Int32) -> Bool {
+        if fd >= 3 { return true }
+        let moved = fcntl(fd, F_DUPFD_CLOEXEC, 3)
+        if moved < 0 { return false }
+        close(fd)
+        fd = moved
+        return true
     }
 
     /// 자식이 종료했는지 관측만 하고 수확하지 않는다 — 좀비 리더가 pgid를 고정해, 뒤이은
@@ -201,14 +276,34 @@ public struct ProcessGroupSpawner: ChildProcessSpawning {
         kill(-pid, SIGKILL)
     }
 
+    /// drain 결말.
+    ///
+    /// 초기값 `unrecorded`는 **정상 실행에서 관측되지 않는다** — 워커가 `box.finish`를
+    /// `group.leave()`보다 무조건 먼저 부르고 `run`은 무계 `group.wait()` 배리어를 통과해야
+    /// 사다리에 닿기 때문이다. 원인을 단정하는 이름을 쓰지 않는 이유는, 그 원인이 검출 불가능한데도
+    /// 케이스가 처리된 것처럼 보이게 만들기 때문이다. 이 케이스는 사다리 진입점의 비-분기
+    /// `assertionFailure`를 통해 **리팩터 트립와이어**로만 존재한다.
+    private enum DrainOutcome: Sendable, Equatable {
+        case unrecorded
+        /// EOF에 도달했다는 사실이며 **출력이 논리적으로 완전하다는 뜻이 아니다.** 자식의 stdout이
+        /// 애초에 우리 파이프에 연결되지 않았다면 write-end 보유자가 없어 즉시 EOF가 오고 이 값이
+        /// 된다 — 그 arm은 이 enum이 탐지하지 못하며 파이프 fd를 3 이상으로 정규화하는 것만이
+        /// 발생 조건을 없앤다.
+        case complete
+        case deadline
+        case readFailed
+        case capped
+    }
+
     /// drain 결과. `truncated`가 false인 경로는 정상 EOF 하나뿐이다.
     private struct DrainResult: Sendable {
         var data: Data
-        var truncated: Bool
+        var outcome: DrainOutcome
+        var truncated: Bool { outcome != .complete }
     }
 
     private final class DrainBox: Sendable {
-        private let state = OSAllocatedUnfairLock(initialState: DrainResult(data: Data(), truncated: true))
+        private let state = OSAllocatedUnfairLock(initialState: DrainResult(data: Data(), outcome: .unrecorded))
         func finish(_ result: DrainResult) { state.withLock { $0 = result } }
         var result: DrainResult { state.withLock { $0 } }
     }
@@ -234,28 +329,36 @@ public struct ProcessGroupSpawner: ChildProcessSpawning {
         thread.start()
     }
 
-    /// 자기 데드라인을 갖는 drain. **정상 EOF에서만** `truncated = false`로 내리고, 데드라인 만료·
-    /// poll 비-EINTR 실패·read 비-EINTR 실패 등 EOF가 아닌 모든 조기 이탈은 절단으로 표시해
-    /// 부분 데이터를 완전한 것처럼 반환하는 경로를 남기지 않는다.
+    /// 자기 데드라인을 갖는 drain. **정상 EOF에서만** `.complete`로 내리고, 데드라인 만료·
+    /// poll 비-EINTR 실패·read 비-EINTR 실패·상한 초과 등 EOF가 아닌 모든 조기 이탈은 자기 사유로
+    /// 표시해 부분 데이터를 완전한 것처럼 반환하는 경로를 남기지 않는다.
     ///
     /// 단 O_NONBLOCK 하의 EAGAIN/EWOULDBLOCK은 오류가 아니라 정상 상태이므로 이탈이 아니라
     /// poll로 복귀한다 — 이것을 이탈로 처리하면 건강한 spawn이 전부 빈 출력 + 절단 throw가 된다.
     private static func drain(_ fd: Int32, deadline: DeadlineBox, into box: DrainBox) {
         var data = Data()
-        var truncated = true
+        var outcome: DrainOutcome = .deadline
         var buffer = [UInt8](repeating: 0, count: 64 * 1024)
 
         // 논블로킹 + poll 조합이라야 데드라인이 실효한다(블로킹 read는 EOF까지 돌아오지 않는다).
+        // **설정 실패를 삼키지 않는다** — 삼키면 아래 read가 블로킹으로 돌아 자기 바운드가 조용히
+        // 무효화되고 실패 모드가 영구 hang이 된다. fail-closed로 즉시 이탈한다.
         let flags = fcntl(fd, F_GETFL, 0)
-        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+        if flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 {
+            close(fd)
+            box.finish(DrainResult(data: Data(), outcome: .readFailed))
+            return
+        }
 
-        /// 지금 읽을 수 있는 만큼 모두 읽는다.
-        enum Pump { case eof, wouldBlock, failed }
+        /// 지금 읽을 수 있는 만큼 모두 읽는다. 상한은 **누적 바이트**로 판정하며 읽기 단위이므로
+        /// 실제 캡처는 상한을 최대 한 버퍼만큼 초과할 수 있다.
+        enum Pump { case eof, wouldBlock, failed, capped }
         func pump() -> Pump {
             while true {
                 let n = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
                 if n > 0 {
                     data.append(contentsOf: buffer[0..<n])
+                    if data.count >= maxCaptureBytes { return .capped }
                     continue
                 }
                 if n == 0 { return .eof }
@@ -272,28 +375,34 @@ public struct ProcessGroupSpawner: ChildProcessSpawning {
             // 절단으로 오탐한다.
             switch pump() {
             case .eof:
-                truncated = false      // 유일한 비-절단 경로
+                outcome = .complete    // 유일한 비-절단 경로
                 break poll
             case .failed:
+                outcome = .readFailed
+                break poll
+            case .capped:
+                outcome = .capped
                 break poll
             case .wouldBlock:
                 break
             }
 
             let remaining = deadline.current.timeIntervalSinceNow
-            if remaining <= 0 { break poll }
+            if remaining <= 0 { outcome = .deadline; break poll }
             var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             // 데드라인이 도중에 조여질 수 있으므로 짧게 끊어 재확인한다.
             let waitMillis = Int32(max(1, min(remaining * 1000, 50)))
             let ready = Darwin.poll(&descriptor, 1, waitMillis)
             if ready < 0 {
                 if errno == EINTR { continue poll }
+                outcome = .readFailed
                 break poll
             }
         }
 
         close(fd)
-        box.finish(DrainResult(data: data, truncated: truncated))
+        // 상한에 걸린 출력은 반환되지 않으므로 부분 데이터를 싣지 않는다.
+        box.finish(DrainResult(data: outcome == .complete ? data : Data(), outcome: outcome))
     }
 
     private static func exitCode(from status: Int32) -> Int32 {

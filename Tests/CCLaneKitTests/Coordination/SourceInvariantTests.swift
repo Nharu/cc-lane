@@ -1,0 +1,121 @@
+import Testing
+import Foundation
+import CCLaneKit
+
+/// 소스 자체를 대상으로 하는 불변식 검사.
+///
+/// 여기서 재는 것들은 런타임에 관측되지 않는다 — `default:` 절이 하나 생기면 새 케이스가 조용히
+/// 기존 분기로 접히고, 그 접힘은 어떤 값도 틀리게 만들지 않으면서 "새 케이스를 처리했는가"라는
+/// 질문만 사라지게 한다. 그래서 판정 대상이 동작이 아니라 텍스트다.
+@Suite struct SourceInvariantTests {
+    private var coordinationDirectory: URL {
+        packageRootDirectory()
+            .appendingPathComponent("Sources")
+            .appendingPathComponent("CCLaneKit")
+            .appendingPathComponent("Coordination")
+    }
+
+    private func swiftFiles(in directory: URL) throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "swift" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    private func source(_ name: String) throws -> String {
+        try String(contentsOf: coordinationDirectory.appendingPathComponent(name), encoding: .utf8)
+    }
+
+    /// `case` 패턴 줄에 등장하는 열거 케이스 토큰.
+    ///
+    /// **케이스마다 별도의 줄을 요구하지 않는다.** 같은 동작을 갖는 케이스를 한 줄에 묶어 적는
+    /// 형태(`case .a, .b:`)가 이 소스의 정상 형태이고, 줄 단위로 `case .이름` 문자열을 찾는 술어는
+    /// 그 형태에서 첫 케이스만 인정한다 — 그러면 검사가 불변식이 아니라 **줄바꿈 스타일**을
+    /// 강제하게 되고, 스타일을 맞추려 줄을 쪼개도 지켜지는 불변식은 하나도 늘지 않는다.
+    ///
+    /// 토큰 경계까지 읽는 이유는 접두 우연 일치 때문이다 — 경계가 없으면 `.cli` 가 `.client` 에
+    /// 매치해 실재하지 않는 케이스를 처리된 것으로 센다.
+    private func casePatternTokens(in text: String) -> Set<String> {
+        var tokens: Set<String> = []
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("case ") else { continue }
+            var rest = Substring(trimmed)
+            while let dot = rest.firstIndex(of: ".") {
+                let after = rest.index(after: dot)
+                let name = rest[after...].prefix { $0.isLetter || $0.isNumber || $0 == "_" }
+                if !name.isEmpty { tokens.insert(String(name)) }
+                rest = rest[after...]
+            }
+        }
+        return tokens
+    }
+
+    /// 검사 대상 디렉터리가 실제로 읽혔는지 먼저 확인한다. 경로가 빗나가면 아래 검사들이 실패가
+    /// 아니라 **아무것도 읽지 않은 통과**가 되고, 그것이 이 부류에서 가장 조용한 실패다.
+    @Test func coordinationSourcesAreReachableFromTests() throws {
+        let files = try swiftFiles(in: coordinationDirectory)
+        #expect(files.count >= 10, "조율 소스를 찾지 못했다 — 경로 유도가 빗나갔다: \(coordinationDirectory.path)")
+    }
+
+    /// 닫힌 열거를 스위치하는 엔진 코드에 `default:` 절이 없다.
+    ///
+    /// 검사 범위를 조율 디렉터리로 좁힌다 — keychain 쪽의 세 `default:`는 스위치 대상이 `Int32`
+    /// exit code와 `OSStatus`, 즉 열거가 아니라 **열린 정수 도메인**이라 Swift가 `default:`를
+    /// 요구하는 자리다. 소스 전역 0건을 요구하면 그 세 곳 때문에 결정적으로 실패한다.
+    @Test func closedEnumSwitchesKeepNoDefaultClause() throws {
+        var offenders: [String] = []
+        for file in try swiftFiles(in: coordinationDirectory) {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            for (index, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated()
+            where line.trimmingCharacters(in: .whitespaces).hasPrefix("default:") {
+                offenders.append("\(file.lastPathComponent):\(index + 1)")
+            }
+        }
+        #expect(offenders.isEmpty, "조율 소스에 default: 절이 있다 — 새 케이스가 조용히 접힌다: \(offenders)")
+    }
+
+    /// 감사 행위자 열거의 **모든** 케이스가 망라적 스위치에 등장한다.
+    @Test func auditActorSwitchEnumeratesEveryCase() throws {
+        let tokens = casePatternTokens(in: try source("Audit.swift"))
+        for actor in AuditActor.allCases {
+            #expect(tokens.contains(actor.rawValue),
+                    "AuditActor.\(actor.rawValue)가 망라적 스위치에 없다")
+        }
+        #expect(AuditActor.allCases.contains(.unattended))
+    }
+
+    /// 변형 의도 열거의 마이그레이션 케이스가 엔진의 모든 스위치 지점에 착지했다.
+    ///
+    /// 케이스를 더하면 그 지점들이 **컴파일 에러가 되는 것**이 일차 안전장치이고, 이 검사는 그
+    /// 안전장치가 `default:` 도입으로 무력화되지 않았음을 텍스트로 확인한다.
+    @Test func mutationIntentMigrateCaseReachesEveryEngineSwitch() throws {
+        let text = try source("MutationCoordinator.swift")
+        let sites = text.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { $0.hasPrefix("case ") && casePatternTokens(in: $0).contains("migrate") }
+        #expect(sites.count >= 5,
+                """
+                마이그레이션 케이스를 다루는 스위치 지점이 \(sites.count)곳뿐이다 — \
+                실행 경로·실패 경로·큐 축약·레인 귀속·사이드카 slug 가 모두 필요하다: \(sites)
+                """)
+    }
+
+    /// 상태 봉투 스키마 열거의 모든 판본이 망라적 스위치에 등장한다.
+    @Test func stateSchemaSwitchEnumeratesEveryVersion() throws {
+        let text = try source("StateStore.swift")
+        for schema in StateSchema.allCases {
+            #expect(text.contains("case .v\(schema.rawValue)"),
+                    "StateSchema.v\(schema.rawValue)가 망라적 스위치에 없다")
+        }
+        #expect(StateSchema.current == .v2, "봉투 스키마가 올라가지 않았다")
+    }
+
+    /// 코디네이터 본문에 취소 전파형 대기가 남아 있지 않다.
+    ///
+    /// 데드라인 대기가 협력 타이머에서 오프풀 타이머로 옮겨졌으므로 그 잔재가 0이어야 한다.
+    /// 하나라도 남으면 유기 계약("취소는 스텝을 끊지 않는다")이 컴파일 신호 없이 깨진다.
+    @Test func coordinatorHasNoCancellationPropagatingSleep() throws {
+        let text = try source("MutationCoordinator.swift")
+        #expect(!text.contains("Task.sleep"), "코디네이터에 Task.sleep 잔재가 남아 있다")
+    }
+}

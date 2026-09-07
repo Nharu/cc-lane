@@ -4,24 +4,24 @@ import Foundation
 /// 공유 원자 쓰기 프리미티브. mkstemp(대상 같은 디렉토리) → write → fsync/F_FULLFSYNC → fchmod
 /// → rename(2) → 디렉토리 fsync 순으로, 기존 파일을 전부-옛/전부-새로 교체한다.
 /// temp가 대상과 같은 디렉토리에 있어 rename이 intra-filesystem·원자적이다. JSONSerialization 미사용.
-public enum StoreIO {
+package enum StoreIO {
 
     /// POSIX 파일 모드. 락·상태·로그 파일은 0600, 디렉토리는 0700.
-    public struct FilePermissions: Sendable, Equatable {
-        public let raw: mode_t
-        public init(raw: mode_t) { self.raw = raw }
-        public static let ownerReadWrite = FilePermissions(raw: 0o600)
-        public static let ownerAll = FilePermissions(raw: 0o700)
+    package struct FilePermissions: Sendable, Equatable {
+        package let raw: mode_t
+        package init(raw: mode_t) { self.raw = raw }
+        package static let ownerReadWrite = FilePermissions(raw: 0o600)
+        package static let ownerAll = FilePermissions(raw: 0o700)
     }
 
     /// 이중 durability tier. .standard=plain fsync(드라이브 캐시까지), .full=F_FULLFSYNC(플래터 배리어).
     /// state.json만 .full, 그 외 우리 파일은 .standard.
-    public enum Durability: Sendable { case standard, full }
+    package enum Durability: Sendable { case standard, full }
 
     /// 대상 파일을 원자적으로 교체 기록한다. 실패 시 temp를 unlink하고 던진다.
-    public static func writeAtomic(_ data: Data, to url: URL,
-                                   permissions: FilePermissions = .ownerReadWrite,
-                                   durability: Durability = .standard) throws {
+    package static func writeAtomic(_ data: Data, to url: URL,
+                                    permissions: FilePermissions = .ownerReadWrite,
+                                    durability: Durability = .standard) throws {
         let dir = url.deletingLastPathComponent()
         var template = Array(dir.appendingPathComponent("tmp.XXXXXX").path.utf8CString)
         let fd = template.withUnsafeMutableBufferPointer { mkstemp($0.baseAddress!) }
@@ -85,7 +85,7 @@ public enum StoreIO {
     }
 
     /// mkdir -p. 이미 존재하면 무해.
-    public static func ensureDirectory(at url: URL, permissions: FilePermissions = .ownerAll) throws {
+    package static func ensureDirectory(at url: URL, permissions: FilePermissions = .ownerAll) throws {
         try FileManager.default.createDirectory(
             at: url,
             withIntermediateDirectories: true,
@@ -93,7 +93,7 @@ public enum StoreIO {
     }
 
     /// 파일 바이트를 읽는다. 부재 → nil, 존재하나 못 읽음 → throw.
-    public static func readData(at url: URL) throws -> Data? {
+    package static func readData(at url: URL) throws -> Data? {
         let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC)
         if fd < 0 {
             if errno == ENOENT { return nil }
@@ -117,7 +117,7 @@ public enum StoreIO {
 
 /// StoreIO 실패 타입. MutationFault.store의 payload라 Equatable 필수 — 그래서 decode 실패는
 /// Error가 아니라 String 이유로 담아 Equatable을 유지한다.
-public enum StoreError: Error, Equatable, Sendable {
+package enum StoreError: Error, Equatable, Sendable {
     case tempCreateFailed(errno: Int32)
     case writeFailed(errno: Int32)
     case fsyncFailed(errno: Int32)
@@ -129,7 +129,7 @@ public enum StoreError: Error, Equatable, Sendable {
     case schemaMismatch(found: Int, expected: Int)
 
     /// 오라클 error_code 패리티 문자열.
-    public var code: String {
+    package var code: String {
         switch self {
         case .tempCreateFailed, .writeFailed, .fsyncFailed, .renameFailed, .permissionSetFailed, .readFailed:
             return "IO_FAILED"

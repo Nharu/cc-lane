@@ -22,10 +22,13 @@ enum FlockHelper {
             sys.stdout.write("BUSY\\n"); sys.stdout.flush()
     """
 
-    static func materialize() throws -> URL {
+    /// 스크립트를 tmp에 실체화한다. `trash`에 등록해 스위트가 끝나면 함께 지운다 —
+    /// 등록하지 않으면 실행마다 파일이 하나씩 쌓인다.
+    static func materialize(trash: FixtureTrash? = nil) throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("cc-lane-flock-\(UUID().uuidString).py")
         try Data(script.utf8).write(to: url)
+        trash?.track(url)
         return url
     }
 

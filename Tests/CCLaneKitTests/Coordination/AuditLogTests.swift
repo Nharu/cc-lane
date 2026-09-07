@@ -4,10 +4,12 @@ import Dispatch
 import CCLaneKit
 
 @Suite struct AuditLogTests {
+    private let trash = FixtureTrash()
+
     private func tmpDir() throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cc-lane-audit-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
+        return trash.track(dir)
     }
 
     @Test func appendWritesParseableJsonLines() throws {
@@ -25,6 +27,21 @@ import CCLaneKit
         #expect(first.actor == .menubar)
         #expect(first.pid == 4242)
         #expect(!first.ts.isEmpty)
+    }
+
+    /// 무인 행위자 토큰이 jsonl을 왕복한다 — 새 케이스가 인코딩 층에서 조용히 사라지지 않는다.
+    @Test func unattendedActorRoundTripsThroughJsonl() throws {
+        let dir = try tmpDir()
+        let path = dir.appendingPathComponent("cc-lane.log.jsonl")
+        let log = AuditLog(path: path, rotateAtBytes: 1 << 30, pid: 7)
+        log.append(AuditEvent(event: "migrate_started", actor: .unattended, fields: ["lane": .null]))
+
+        let line = String(decoding: try Data(contentsOf: path), as: UTF8.self)
+            .split(separator: "\n", omittingEmptySubsequences: true)[0]
+        let record = try JSONDecoder().decode(AuditRecord.self, from: Data(line.utf8))
+        #expect(record.actor == .unattended)
+        // 부재를 `.null`로 내보내는 것이 스키마 변경이 아님을 왕복으로 고정한다.
+        #expect(record.fields["lane"] == .null)
     }
 
     @Test func rotationShiftsGenerationsAndResetsCurrent() throws {

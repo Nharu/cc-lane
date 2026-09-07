@@ -3,8 +3,8 @@ import Foundation
 import os
 
 /// submit이 반환하는 핸들. outcome은 continuation 기반으로 non-blocking await한다.
-public struct MutationHandle: Sendable {
-    public let id: UUID
+package struct MutationHandle: Sendable {
+    package let id: UUID
     private let box: OutcomeBox
 
     init(id: UUID, box: OutcomeBox) {
@@ -12,12 +12,18 @@ public struct MutationHandle: Sendable {
         self.box = box
     }
 
-    public var outcome: MutationOutcome {
+    /// 이 요청의 종단 결과. **축약된 요청은 대상 변형의 결과를 그대로 받는다** — 축약 술어가
+    /// intent·precondition 동일성이므로 대상의 결과가 곧 이 요청이 원한 결과다. 따라서 이 값은
+    /// 대상이 종단할 때까지 해소되지 않으며, 대상이 실패하면 같은 fault·같은 exit code가 나온다.
+    package var outcome: MutationOutcome {
         get async { await box.value() }
     }
 }
 
 /// MutationHandle의 결과 전달 상자. 프로듀서 1(코디네이터)·컨슈머 N(await) 안전.
+///
+/// 해소된 값을 계속 들고 있으므로 **이미 끝난 변형의 상자를 뒤늦게 await해도 즉시 반환한다** —
+/// 축약 체이닝이 대상의 완료 시점과 무관하게 성립하는 근거가 이 성질이다.
 final class OutcomeBox: Sendable {
     private struct Waiting {
         var resolved: MutationOutcome?
@@ -52,11 +58,11 @@ final class OutcomeBox: Sendable {
 /// open file description을 통과한다.
 ///
 /// 전용 DispatchSerialQueue 실행자가 덮는 것은 **액터 상태 전이와 코디네이터 자신이 발행하는
-/// blocking**(flock, 동기 observe)이다. 자격증명 서브프로세스의 blocking은 nonisolated 데드라인
-/// 헬퍼 안에서 협력 스레드풀 위에 실행되므로 이 실행자가 덮지 않는다. 동시 blocking을 1로 묶는 것은
+/// blocking**(flock)이다. 자격증명 서브프로세스의 blocking은 `BoundChildSpawner`가 전용 스레드로
+/// 오프로드하므로 이 실행자도 협력 스레드풀도 덮지 않는다. 동시 blocking을 1로 묶는 것은
 /// 실행자가 아니라 아래 in-process 게이트다 — actor isolation은 await 경계를 가로지르는 상호배제를
 /// 주지 않기 때문이다.
-public actor MutationCoordinator {
+package actor MutationCoordinator {
     private let laneLock: LaneLock
     private let mechanism: any MutationMechanism
     /// 자격증명 서브프로세스 seam. timeout이 값에 바인딩돼 있어 mechanism은 그것을 공급할 수 없다.
@@ -71,7 +77,22 @@ public actor MutationCoordinator {
     private let _clock = MutationClock()
 
     private let queue = DispatchSerialQueue(label: "cc-lane.coordinator")
-    public nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+    package nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+
+    /// 데드라인 타이머 전용 큐. **타입 단위 1개이고 직렬이다.**
+    ///
+    /// 이 큐의 이벤트 핸들러는 절대 blocking하지 않는다 — 타입 단위 공유 직렬 큐이므로 핸들러가
+    /// 블록하면 다른 코디네이터 인스턴스의 데드라인까지 함께 지연된다. 핸들러가 하는 일은
+    /// 락 갱신 두 번뿐이며 어떤 blocking도 발행하지 않는다.
+    private static let deadlineQueue = DispatchQueue(label: "cc-lane.coordinator.deadline")
+
+    /// 데드라인 발화 **시점의** 사실을 담는 증인. 라이브 tracker를 유기 이후에 읽으면 그 사이
+    /// 늦게 끝난 스텝이 미러를 비워 "자식 없음"으로 보고된다.
+    private struct DeadlineWitness: Sendable {
+        var operationStarted = false
+        var inFlightPids: [pid_t] = []
+    }
+    private let deadlineWitness = OSAllocatedUnfairLock(initialState: DeadlineWitness())
 
     /// 직전 변형이 자식 수확 불가로 락을 의도적으로 보유 중이면 세팅. 이후 변형은 즉시
     /// .lockHeldByStuckHolder로 거부된다.
@@ -79,9 +100,17 @@ public actor MutationCoordinator {
     /// **종단이다 — 한 번 세팅되면 nil로 돌아가지 않는다.** 유기된 오퍼레이션이 아직 자식을 쥔 채
     /// 실행 중일 수 있으므로 in-process 해제 경로를 두지 않으며, 회복은 프로세스 종료로만 일어난다
     /// (커널이 flock을 해제한다). 게이트 봉인이 이 종단성 위에 서 있다.
+    ///
+    /// 감사 이벤트의 `step_started == false`를 **봉인 해제 허가로 취급해서는 안 된다** — 유기된
+    /// 태스크는 뒤늦게 시작해 변형을 수행할 수 있다. "아직 아무 일도 없었으니 풀어도 된다"는
+    /// 최적화가 곧 single-writer 붕괴의 재구성이다.
     private var stuckHolder: StuckHolderReport?
     /// 디바운스 원장(메뉴바 submit 한정).
     private var debounceTable: [CoalescingKey: DebounceEntry] = [:]
+    /// 이미 경고로 보고한 감사 유실 누적치. 같은 유실을 변형마다 반복 경고하지 않는다.
+    private var reportedDroppedAppends = 0
+
+    private static let logger = Logger(subsystem: "cc-lane", category: "coordinator")
 
     // MARK: - in-process 큐잉 게이트
     //
@@ -102,6 +131,7 @@ public actor MutationCoordinator {
     private struct GateWaiter {
         let id: UUID
         let request: MutationRequest
+        let box: OutcomeBox
         let continuation: CheckedContinuation<GateAdmission, Never>
     }
 
@@ -114,7 +144,8 @@ public actor MutationCoordinator {
     private enum GateOutcome {
         case admitted
         case refusedStuckHolder
-        case coalesced(into: UUID)
+        /// 대상의 결과 상자. 축약된 요청은 이 상자가 해소하는 값을 그대로 자기 결과로 삼는다.
+        case coalesced(into: OutcomeBox)
     }
 
     private struct DebounceEntry {
@@ -122,6 +153,7 @@ public actor MutationCoordinator {
         let at: Date
         let intent: MutationIntent
         let precondition: MutationPrecondition
+        let box: OutcomeBox
     }
 
     /// 변형의 종단 처리 분류. 케이스마다 종단 동작이 다르다.
@@ -146,14 +178,14 @@ public actor MutationCoordinator {
     }
 
     /// vaultDirectory는 holder 사이드카(cc-lane.lock.holder) 경로를 도출하는 데 쓴다.
-    public init(vaultDirectory: URL,
-                laneLock: LaneLock,
-                mechanism: any MutationMechanism,
-                childSpawner: any ChildProcessSpawning,
-                audit: any AuditLogWriting,
-                sidecarWriter: any AtomicFileWriting,
-                config: CoordinatorConfig = .init(),
-                now: @escaping @Sendable () -> Date = Date.init) {
+    package init(vaultDirectory: URL,
+                 laneLock: LaneLock,
+                 mechanism: any MutationMechanism,
+                 childSpawner: any ChildProcessSpawning,
+                 audit: any AuditLogWriting,
+                 sidecarWriter: any AtomicFileWriting,
+                 config: CoordinatorConfig = .init(),
+                 now: @escaping @Sendable () -> Date = Date.init) {
         self.vaultDirectory = vaultDirectory
         self.laneLock = laneLock
         self.mechanism = mechanism
@@ -172,27 +204,32 @@ public actor MutationCoordinator {
 
     /// 앱 진입: enqueue, 즉시 반환. nonisolated ⇒ 호출자가 락 취득에 절대 suspend 안 됨.
     @discardableResult
-    public nonisolated func submit(_ request: MutationRequest) -> MutationHandle {
+    package nonisolated func submit(_ request: MutationRequest) -> MutationHandle {
         let id = UUID()
         let box = OutcomeBox()
         Task.detached { [self] in
-            let outcome = await run(request, id: id, allowDebounce: true)
+            let outcome = await run(request, id: id, box: box, allowDebounce: true)
             box.fulfill(outcome)
         }
         return MutationHandle(id: id, box: box)
     }
 
     /// CLI 진입: 취득까지 대기 후 실행. 같은 직렬 execute. 디바운스 우회.
-    public func runBlocking(_ request: MutationRequest) async -> MutationOutcome {
-        await run(request, id: UUID(), allowDebounce: false)
+    package func runBlocking(_ request: MutationRequest) async -> MutationOutcome {
+        // 상자를 만들어 주는 이유는 이 요청이 축약의 **대상**이 될 수 있기 때문이다. 축약 술어에서
+        // actor는 제외되므로 같은 스왑을 앱이 뒤이어 요청하면 이 요청으로 병합된다.
+        let box = OutcomeBox()
+        let outcome = await run(request, id: UUID(), box: box, allowDebounce: false)
+        box.fulfill(outcome)
+        return outcome
     }
 
     /// out-of-actor 타임스탬프 미러. watchdog·종료 경로가 non-blocking으로 읽는다.
-    public nonisolated var clock: MutationClock { _clock }
+    package nonisolated var clock: MutationClock { _clock }
 
     // MARK: - 디바운스 + 디스패치
 
-    private func run(_ request: MutationRequest, id: UUID, allowDebounce: Bool) async -> MutationOutcome {
+    private func run(_ request: MutationRequest, id: UUID, box: OutcomeBox, allowDebounce: Bool) async -> MutationOutcome {
         if allowDebounce {
             let t = now()
             pruneDebounceTable(asOf: t)
@@ -203,12 +240,12 @@ public actor MutationCoordinator {
                t.timeIntervalSince(prior.at) < config.debounceWindow.asTimeInterval,
                prior.intent == request.intent,
                prior.precondition == request.precondition {
-                return .debounced(coalescedInto: prior.id)
+                return await prior.box.value()
             }
             debounceTable[request.coalescingKey] = DebounceEntry(
-                id: id, at: t, intent: request.intent, precondition: request.precondition)
+                id: id, at: t, intent: request.intent, precondition: request.precondition, box: box)
         }
-        return await execute(request, id: id, allowDebounce: allowDebounce)
+        return await execute(request, id: id, box: box, allowDebounce: allowDebounce)
     }
 
     /// 만료 항목 정리. 장기 데몬에서 서로 다른 refresh(slug:) 키가 무한 누적되는 것을 막는다.
@@ -219,40 +256,66 @@ public actor MutationCoordinator {
 
     // MARK: - 상태 기계
 
-    private func execute(_ request: MutationRequest, id: UUID, allowDebounce: Bool) async -> MutationOutcome {
+    private func execute(_ request: MutationRequest, id: UUID, box: OutcomeBox, allowDebounce: Bool) async -> MutationOutcome {
         // 게이트 취득은 **디바운스 검사 이후**여야 한다. 앞으로 옮기면 디바운스 조기 반환이
         // hand-off 없이 게이트를 들고 나가 이후 모든 변형이 영구 파킹된다(컴파일 신호 없음).
-        switch await acquireGate(request, id: id, allowDebounce: allowDebounce) {
-        case .coalesced(let into):
+        switch await acquireGate(request, id: id, box: box, allowDebounce: allowDebounce) {
+        case .coalesced(let target):
             // 게이트를 취득하지 않았으므로 Disposition 대상이 아니다.
-            return .debounced(coalescedInto: into)
+            return await target.value()
         case .refusedStuckHolder:
             return terminate(Step(.fault(.lockHeldByStuckHolder), .refusedAtGate), owner: id)
         case .admitted:
             break
         }
 
+        // L1 관측성 — 미러는 **락 취득 이전에** 찍는다. 취득 이후에 찍으면 락 대기가 watchdog에
+        // 보이지 않아, 다른 프로세스가 락을 붙들고 있는 동안 이 프로세스가 "변형 없음"으로 보고된다.
+        let beganAt = now()
+        _clock.markStarted(beganAt)
+        // P2-4 — 데드라인은 **변형 단위 절대값**이다. 스텝마다 새로 주면 apply→verify→
+        // auto-rollback이 각각 전액을 받아 소비자 관점 상한이 세 배가 된다.
+        let mutationDeadline = beganAt.addingTimeInterval(config.stuckDeadline.asTimeInterval)
+
+        let acquisition: LaneLockAcquisition
         do {
-            try laneLock.acquireExclusive()
+            acquisition = try laneLock.acquireExclusive(within: config.lockAcquireBudget)
+        } catch let error as LockError {
+            // 프리미티브 고장이며 경합이 아니다. 하나로 뭉개면 "다른 프로세스가 쥐고 있다"와
+            // "flock이 고장났다"가 같은 exit code·같은 문장으로 보고된다.
+            audit.append(event: "lane_lock_primitive_failed",
+                         actor: request.actor,
+                         fields: ["error": .string(String(describing: error))])
+            return terminate(Step(.fault(.laneLockUnavailable(error)), .abortedBeforeLock), owner: id)
         } catch {
-            return terminate(Step(.fault(.lockHeldByStuckHolder), .abortedBeforeLock), owner: id)
+            return terminate(Step(.fault(.configCorrupt), .abortedBeforeLock), owner: id)
         }
-        let startedAt = now()
-        _clock.markStarted(startedAt)
-        writeSidecar(request, startedAt: startedAt)
+
+        if acquisition == .timedOut {
+            let contention = readHolderSidecar(waitedFor: config.lockAcquireBudget)
+            audit.append(event: "lane_lock_contended",
+                         actor: request.actor,
+                         fields: ["waited_ms": .int(Int(config.lockAcquireBudget.asTimeInterval * 1000)),
+                                  "holder_pid": contention.map { .int(Int($0.holderPid)) } ?? .null])
+            return terminate(Step(.fault(.lockHeldByOtherProcess(contention)), .abortedBeforeLock), owner: id)
+        }
+
+        let lockedAt = now()
+        writeSidecar(request, startedAt: lockedAt)
 
         let step: Step
         switch request.intent {
         case .rollback(let lane):
-            step = await userRollbackPath(lane: lane, request: request, startedAt: startedAt)
-        case .rebind, .refresh:
-            step = await forwardPath(request: request, startedAt: startedAt)
+            step = await userRollbackPath(lane: lane, request: request, startedAt: lockedAt, deadline: mutationDeadline)
+        case .rebind, .refresh, .migrate:
+            step = await forwardPath(request: request, startedAt: lockedAt, deadline: mutationDeadline)
         }
         return terminate(step, owner: id)
     }
 
-    private func forwardPath(request: MutationRequest, startedAt: Date) async -> Step {
+    private func forwardPath(request: MutationRequest, startedAt: Date, deadline: Date) async -> Step {
         // S1 forward CAS — rebind + .expect일 때만. refresh/.none은 laneless라 observe 미호출.
+        // migrate는 대상 slug가 없어 비교할 기대값 자체가 없다.
         if case .rebind(let lane, _) = request.intent, case .expect(let expectSlug, let expectGen) = request.precondition {
             let observation: LaneObservation
             do {
@@ -271,101 +334,123 @@ public actor MutationCoordinator {
 
         // S3 apply(각 spawn은 mechanism이 securitySpawnTimeout으로 감쌈).
         let intent = request.intent
-        let applyStep = await withDeadline(config.stuckDeadline) { [mechanism, boundSpawner] in
+        let applyStep = await withDeadline(until: deadline) { [mechanism, boundSpawner] in
             do { return .value(try await mechanism.apply(intent, spawn: boundSpawner)) }
             catch let fault as MutationFault { return .fault(fault) }
-            catch { return .failed(Self.redactedDescription(of: error)) }
+            catch { return .failed(Self.stepFailure(from: error)) }
         }
         switch applyStep {
         case .none:
-            return stuckExit(lane: lane(of: intent), request: request, startedAt: startedAt)
+            return stuckExit(request: request, startedAt: startedAt)
         case .fault(let fault):
             return Step(.fault(fault))
-        case .failed(let reason):
-            return await forwardFailure(reason: reason, request: request, startedAt: startedAt, trigger: .applyThrew)
+        case .failed(let cause):
+            return await forwardFailure(cause: cause, request: request, startedAt: startedAt,
+                                        deadline: deadline, trigger: .applyThrew)
         case .value(let applied):
             // S4 verify.
-            let verifyStep = await withDeadline(config.stuckDeadline) { [mechanism, boundSpawner] in
+            let verifyStep = await withDeadline(until: deadline) { [mechanism, boundSpawner] in
                 do { try await mechanism.verify(intent, spawn: boundSpawner); return .value(()) }
                 catch let fault as MutationFault { return .fault(fault) }
-                catch { return .failed(Self.redactedDescription(of: error)) }
+                catch { return .failed(Self.stepFailure(from: error)) }
             }
             switch verifyStep {
             case .none:
-                return stuckExit(lane: lane(of: intent), request: request, startedAt: startedAt)
+                return stuckExit(request: request, startedAt: startedAt)
             case .fault(let fault):
                 return Step(.fault(fault))
-            case .failed(let reason):
-                return await forwardFailure(reason: reason, request: request, startedAt: startedAt, trigger: .verifyFailed)
+            case .failed(let cause):
+                return await forwardFailure(cause: cause, request: request, startedAt: startedAt,
+                                            deadline: deadline, trigger: .verifyFailed)
             case .value:
                 switch applied {
-                case .rebound(let binding): return Step(.applied(binding))
-                case .refreshed(let slug): return Step(.refreshed(slug: slug))
+                case .rebound(let binding):  return Step(.applied(binding))
+                case .refreshed(let slug):   return Step(.refreshed(slug: slug))
+                case .migrated(let binding): return Step(.applied(binding))
                 }
             }
         }
     }
 
-    /// forward apply/verify 실패 복구. rebind → auto-rollback(S5), refresh → .refreshFailed(S5′, laneless).
-    private func forwardFailure(reason: String, request: MutationRequest, startedAt: Date, trigger: RollbackTrigger) async -> Step {
+    /// forward apply/verify 실패 복구. rebind·migrate → auto-rollback(S5), refresh → .refreshFailed(S5′, laneless).
+    private func forwardFailure(cause: StepFailure, request: MutationRequest, startedAt: Date,
+                                deadline: Date, trigger: RollbackTrigger) async -> Step {
         switch request.intent {
         case .refresh(let slug):
-            return Step(.fault(.refreshFailed(slug: slug, underlying: reason)))
+            return Step(.fault(.refreshFailed(slug: slug, cause: cause)))
         case .rebind(let lane, _):
-            return await autoRollback(lane: lane, request: request, startedAt: startedAt, trigger: trigger)
-        case .rollback:
-            return Step(.fault(.rollbackFailedStateUnknown(RollbackFailure(lane: .cc, stage: "forward", underlying: reason))))
+            return await autoRollback(lane: lane, request: request, startedAt: startedAt,
+                                      deadline: deadline, trigger: trigger, cause: cause)
+        case .migrate(let lane):
+            // 마이그레이션도 레인을 건드리므로 되돌릴 스냅샷이 있다 — rebind와 같은 복구 경로다.
+            return await autoRollback(lane: lane, request: request, startedAt: startedAt,
+                                      deadline: deadline, trigger: trigger, cause: cause)
+        case .rollback(let lane):
+            return Step(.fault(.rollbackFailedStateUnknown(
+                RollbackFailure(lane: lane, stage: "forward", cause: cause))))
         }
     }
 
-    /// S5 auto-rollback(rebind 실패 복구). 드리프트 단언 실패는 mechanism.rollback이 .rollbackRefusedLaneDrifted를 던진다.
-    private func autoRollback(lane: LaneID, request: MutationRequest, startedAt: Date, trigger: RollbackTrigger) async -> Step {
-        let step = await withDeadline(config.stuckDeadline) { [mechanism, boundSpawner] in
+    /// S5 auto-rollback(forward 실패 복구). 드리프트 단언 실패는 mechanism.rollback이 .rollbackRefusedLaneDrifted를 던진다.
+    private func autoRollback(lane: LaneID, request: MutationRequest, startedAt: Date,
+                              deadline: Date, trigger: RollbackTrigger, cause: StepFailure) async -> Step {
+        let step = await withDeadline(until: deadline) { [mechanism, boundSpawner] in
             do { return .value(try await mechanism.rollback(lane, spawn: boundSpawner)) }
             catch let fault as MutationFault { return .fault(fault) }
-            catch { return .failed(Self.redactedDescription(of: error)) }
+            catch { return .failed(Self.stepFailure(from: error)) }
         }
         switch step {
         case .none:
-            return stuckExit(lane: lane, request: request, startedAt: startedAt)
+            return stuckExit(request: request, startedAt: startedAt)
         case .fault(let fault):
             return Step(.fault(fault))   // .rollbackRefusedLaneDrifted → 스냅샷 보존, health 무변경
-        case .failed(let reason):
-            return Step(.fault(.rollbackFailedStateUnknown(RollbackFailure(lane: lane, stage: "auto_rollback", underlying: reason))))
+        case .failed(let rollbackCause):
+            return Step(.fault(.rollbackFailedStateUnknown(
+                RollbackFailure(lane: lane, stage: "auto_rollback", cause: rollbackCause))))
         case .value(let report):
-            return Step(.autoRolledBack(RollbackReport(lane: report.lane, restoredGeneration: report.restoredGeneration, reason: trigger)))
+            // 레인은 코디네이터의 권위값이다 — mechanism의 에코를 신뢰하지 않는다.
+            return Step(.autoRolledBack(RollbackReport(lane: lane,
+                                                       restoredGeneration: report.restoredGeneration,
+                                                       reason: trigger,
+                                                       cause: cause)))
         }
     }
 
     /// RB 경로(사용자 undo). forward S1/S3/S4 우회. rollback → verify(.rollback).
-    private func userRollbackPath(lane: LaneID, request: MutationRequest, startedAt: Date) async -> Step {
-        let rollbackStep = await withDeadline(config.stuckDeadline) { [mechanism, boundSpawner] in
+    private func userRollbackPath(lane: LaneID, request: MutationRequest, startedAt: Date, deadline: Date) async -> Step {
+        let rollbackStep = await withDeadline(until: deadline) { [mechanism, boundSpawner] in
             do { return .value(try await mechanism.rollback(lane, spawn: boundSpawner)) }
             catch let fault as MutationFault { return .fault(fault) }
-            catch { return .failed(Self.redactedDescription(of: error)) }
+            catch { return .failed(Self.stepFailure(from: error)) }
         }
         switch rollbackStep {
         case .none:
-            return stuckExit(lane: lane, request: request, startedAt: startedAt)
+            return stuckExit(request: request, startedAt: startedAt)
         case .fault(let fault):
             return Step(.fault(fault))
-        case .failed(let reason):
-            return Step(.fault(.rollbackFailedStateUnknown(RollbackFailure(lane: lane, stage: "user_rollback", underlying: reason))))
+        case .failed(let cause):
+            return Step(.fault(.rollbackFailedStateUnknown(
+                RollbackFailure(lane: lane, stage: "user_rollback", cause: cause))))
         case .value(let report):
-            let verifyStep = await withDeadline(config.stuckDeadline) { [mechanism, boundSpawner] in
+            let verifyStep = await withDeadline(until: deadline) { [mechanism, boundSpawner] in
                 do { try await mechanism.verify(.rollback(lane: lane), spawn: boundSpawner); return .value(()) }
                 catch let fault as MutationFault { return .fault(fault) }
-                catch { return .failed(Self.redactedDescription(of: error)) }
+                catch { return .failed(Self.stepFailure(from: error)) }
             }
             switch verifyStep {
             case .none:
-                return stuckExit(lane: lane, request: request, startedAt: startedAt)
+                return stuckExit(request: request, startedAt: startedAt)
             case .fault(let fault):
                 return Step(.fault(fault))
-            case .failed(let reason):
-                return Step(.fault(.rollbackFailedStateUnknown(RollbackFailure(lane: lane, stage: "user_rollback_verify", underlying: reason))))
+            case .failed(let cause):
+                return Step(.fault(.rollbackFailedStateUnknown(
+                    RollbackFailure(lane: lane, stage: "user_rollback_verify", cause: cause))))
             case .value:
-                return Step(.rolledBack(RollbackReport(lane: report.lane, restoredGeneration: report.restoredGeneration, reason: .userRequested)))
+                // 사용자 의도 롤백에는 촉발한 forward 실패가 없다 — 원인을 지어내지 않는다.
+                return Step(.rolledBack(RollbackReport(lane: lane,
+                                                       restoredGeneration: report.restoredGeneration,
+                                                       reason: .userRequested,
+                                                       cause: nil)))
             }
         }
     }
@@ -375,7 +460,7 @@ public actor MutationCoordinator {
     /// 게이트 입장. 진행 중이면 FIFO로 파킹하고 자기 차례에 **전체 본문**을 실행한다.
     /// 파킹 continuation의 실패 타입은 `Never`이고 취소 핸들러를 달지 않는다 — 취소가 여기로
     /// 전달되면 자격증명 변형이 반쯤 적용된 채 끊길 수 있고, 그 보장에는 컴파일 신호가 없다.
-    private func acquireGate(_ request: MutationRequest, id: UUID, allowDebounce: Bool) async -> GateOutcome {
+    private func acquireGate(_ request: MutationRequest, id: UUID, box: OutcomeBox, allowDebounce: Bool) async -> GateOutcome {
         if stuckHolder != nil { return .refusedStuckHolder }
 
         if gateHolder == nil {
@@ -384,17 +469,19 @@ public actor MutationCoordinator {
         }
 
         // 큐 내 동일 키 축약. CLI(runBlocking)는 디바운스를 의도적으로 우회하는 진입점이므로
-        // 축약도 걸지 않는다 — 걸면 명시적 CLI 변형이 무동작 exit 0이 되어 계약이 뚫린다.
+        // 축약도 걸지 않는다 — 걸면 명시적 CLI 변형이 무동작이 되어 계약이 뚫린다.
         if allowDebounce, let target = coalescingTarget(for: request) {
-            // 실행되지 않는 변형의 id가 후속 .debounced의 대상이 되지 않도록 원장을 병합 대상으로
-            // 다시 쓴다(타임스탬프는 최신 도착 시각 유지).
-            debounceTable[request.coalescingKey] = DebounceEntry(
-                id: target, at: now(), intent: request.intent, precondition: request.precondition)
             return .coalesced(into: target)
         }
 
+        // 대기열 깊이에 상한을 두지 않는다 — 상한은 "지금 필요한 변형"을 버리는 장치가 된다.
+        // 대신 깊이를 관측 가능하게 남겨, 무한 성장이 사후에라도 드러나게 한다.
+        audit.append(event: "gate_parked",
+                     actor: request.actor,
+                     fields: ["queue_depth": .int(gateWaiters.count + 1)])
+
         let admission = await withCheckedContinuation { (continuation: CheckedContinuation<GateAdmission, Never>) in
-            gateWaiters.append(GateWaiter(id: id, request: request, continuation: continuation))
+            gateWaiters.append(GateWaiter(id: id, request: request, box: box, continuation: continuation))
         }
         switch admission {
         case .admitted: return .admitted
@@ -402,31 +489,35 @@ public actor MutationCoordinator {
         }
     }
 
-    /// 축약 대상 waiter를 찾는다. 술어는 키 동일성이 아니라 **요청 동일성**이다.
+    /// 축약 대상 waiter의 결과 상자를 찾는다. 술어는 키 동일성이 아니라 **요청 동일성**이다.
     ///
     /// 키만 비교하면 대상이 다른 스왑이 조용히 삼켜진다(CoalescingKey는 rebind/rollback에서 대상을
     /// 담지 않는다). 술어를 요청 동일성으로 좁힌 결과 같은 키를 가진 waiter가 여럿 파킹돼 있는 것이
     /// 정상 상태이므로, 판정은 인덱스 조회 1회가 아니라 **대기열 전체 스캔**이어야 한다 — 인덱스
-    /// 하나로는 큐 뒤쪽의 일치 waiter를 놓쳐 같은 스왑이 두 번 실행된다(둘 다 exit 0이라 무신호).
+    /// 하나로는 큐 뒤쪽의 일치 waiter를 놓쳐 같은 스왑이 두 번 실행된다.
     ///
     /// `actor`는 술어에서 제외한다 — 포함하면 같은 스왑을 앱과 CLI가 각각 요청했을 때 병합되지 않아
     /// 축약의 목적이 무너진다.
-    ///
-    /// `.rollback`은 병합하지 않는다: 병합 술어의 숨은 전제는 intent가 **멱등**이라는 것인데 롤백은
-    /// 상태 상대적이고 레인 외에 구분자가 없어 연속된 두 롤백이 항상 동일하게 비교되어 항상 병합된다.
-    /// 롤백의 멱등성은 mechanism 소관이라 여기서 정산할 수 없으므로 보수적으로 제외한다.
-    /// **이 제외는 큐 축약에만 적용되고 400ms 디바운스 조회에는 적용하지 않는다** — 제외의 근거가
-    /// "병합 창이 무상한 게이트 대기로 넓어졌다"는 것인데 디바운스 창은 더블클릭 규모라 그 근거가
-    /// 성립하지 않고, 오히려 짧은 창 안의 롤백 두 번은 병합하는 편이 안전하다.
-    private func coalescingTarget(for request: MutationRequest) -> UUID? {
-        if case .rollback = request.intent { return nil }
+    private func coalescingTarget(for request: MutationRequest) -> OutcomeBox? {
+        switch request.intent {
+        case .rollback, .migrate:
+            // 병합 술어의 숨은 전제는 intent가 **멱등**이라는 것인데 이 둘은 상태 상대적이고 레인
+            // 외에 구분자가 없어 연속된 두 요청이 항상 동일하게 비교되어 항상 병합된다. 멱등성은
+            // mechanism 소관이라 여기서 정산할 수 없으므로 보수적으로 제외한다.
+            // **이 제외는 큐 축약에만 적용되고 디바운스 창 조회에는 적용하지 않는다** — 제외의
+            // 근거가 "병합 창이 무상한 게이트 대기로 넓어졌다"인데 디바운스 창은 더블클릭 규모라
+            // 그 근거가 성립하지 않는다.
+            return nil
+        case .rebind, .refresh:
+            break
+        }
         // 현재 holder는 병합 대상이 아니다 — 이미 실행 중인 변형이 그 뒤에 제출된 요청까지
         // 대변한다고 볼 수 없다. 여럿이 일치하면 가장 앞(가장 오래 기다린) waiter로 병합한다.
         return gateWaiters.first {
             $0.request.coalescingKey == request.coalescingKey
                 && $0.request.intent == request.intent
                 && $0.request.precondition == request.precondition
-        }?.id
+        }?.box
     }
 
     /// 다음 waiter에게 게이트를 넘긴다. **direct hand-off** — resume 이전에 `gateHolder`를 대입해
@@ -456,17 +547,28 @@ public actor MutationCoordinator {
 
     /// 데드라인 초과: 자식을 수확할 수 없으므로 락을 의도적으로 보유(release·markFinished 안 함).
     /// clock non-nil 유지 → watchdog가 시끄럽게. 이후 변형은 .lockHeldByStuckHolder로 거부.
-    private func stuckExit(lane: LaneID?, request: MutationRequest, startedAt: Date) -> Step {
-        // 가장 오래된 in-flight 자식을 싣는다. 한 스텝이 여러 번 spawn할 수 있으므로 원소가 여럿인
-        // 상황은 배제되지 않는다. 목록이 비면 0이며, 그 0은 "유기 시점에 in-flight 자식 없음"을
-        // 뜻한다(동결 필드라 sentinel을 바꿀 수 없다).
-        let childPid = childTracker.inFlightPids().first ?? 0
-        let report = StuckHolderReport(lane: lane ?? .cc, childPid: childPid, heldSince: startedAt)
+    private func stuckExit(request: MutationRequest, startedAt: Date) -> Step {
+        // 라이브 tracker가 아니라 **데드라인 발화 시점의 증인**을 읽는다. 라이브 값을 유기 이후에
+        // 읽으면 그 사이 늦게 끝난 스텝이 미러를 비워 "자식 없음"으로 보고된다.
+        let witnessed = deadlineWitness.withLock { $0 }
+        let report = StuckHolderReport(lane: lane(of: request.intent),
+                                       slug: slug(of: request.intent),
+                                       childPid: witnessed.inFlightPids.first,
+                                       heldSince: startedAt)
         stuckHolder = report
-        audit.append(event: "stuck_holder_lock_retained",
-                     actor: request.actor,
-                     fields: ["lane": .string((lane ?? .cc).rawValue),
-                              "held_since": .string(Self.iso(startedAt))])
+
+        var fields: [String: AuditValue] = [
+            // 부재 시 키를 생략하지 않고 `.null`로 내보낸다 — 키 누락은 "이 버전이 그 필드를 쓰지
+            // 않는다"와 구분되지 않는다.
+            "lane": report.lane.map { AuditValue.string($0.rawValue) } ?? .null,
+            "held_since": .string(Self.iso(startedAt)),
+            // 두 `nil`의 구분은 여기서 해소한다 — "자식 없음"과 "스텝 미시작(관측 불가)".
+            "step_started": .bool(witnessed.operationStarted),
+            "human_initiated": .bool(request.actor.isHumanInitiated),
+        ]
+        if let slug = report.slug { fields["slug"] = .string(slug) }
+        if let childPid = report.childPid { fields["child_pid"] = .int(Int(childPid)) }
+        audit.append(event: "stuck_holder_lock_retained", actor: request.actor, fields: fields)
         return Step(.fault(.unreapableChildLockRetained(report)), .lockRetained)
     }
 
@@ -478,11 +580,10 @@ public actor MutationCoordinator {
         case .completed:
             // 순서 고정: 회전 → release → 미러·사이드카 → hand-off.
             //
-            // hand-off가 release보다 앞서면 다음 변형이 같은 프로세스에서 acquireExclusive()를
-            // 호출하는데, 그것은 **같은 open file description 재취득이라 rc=0 no-op**이다. 두 변형이
-            // 임계 구역에 동시에 들어가고, 이어지는 두 번의 LOCK_UN 중 첫 번째가 description 전체를
-            // 해제해 cross-process 배제까지 무너진다 — 이 커밋이 닫은 재진입 결함의 재구성이며
-            // 컴파일 신호가 전혀 없다. 리팩터가 release를 위로 올리지 않도록 주석으로 못박는다.
+            // hand-off가 release보다 앞서면 다음 변형이 같은 프로세스에서 락을 취득하는데, 그것은
+            // **같은 open file description 재취득이라 rc=0 no-op**이다. 두 변형이 임계 구역에
+            // 동시에 들어가고, 이어지는 두 번의 LOCK_UN 중 첫 번째가 description 전체를 해제해
+            // cross-process 배제까지 무너진다 — 컴파일 신호가 전혀 없다.
             //
             // 회전이 락 보유 구간 안에 있어야 하는 이유도 같은 축이다: 회전 자체가 내재 배제를
             // 갖추기 전까지는 레인 락이 유일한 교차프로세스 회전 가드다.
@@ -490,12 +591,18 @@ public actor MutationCoordinator {
             try? laneLock.release()
             _clock.markFinished()
             clearSidecar()
+            warnIfAuditDropped()
             handOffGate(from: owner)
         case .abortedBeforeLock:
             // 게이트는 보유했으나 락을 취득하지 못한 경로. 여기서 rotateIfNeeded()를 부르면
             // 락 미보유 회전이 되어 가드가 조용히 사라지고, 취득한 적 없는 락에 LOCK_UN을
-            // 발행하게 된다. markStarted·사이드카 쓰기 이전이라 미러·사이드카 정리도 불필요하다.
-            // 반면 게이트는 정상 취득된 상태이므로 hand-off는 **필수**다 — 빠뜨리면 후속 변형이
+            // 발행하게 된다. 사이드카는 락 취득 이후에만 쓰이므로 정리할 것이 없다.
+            //
+            // 반면 미러는 **반드시 내린다** — L1이 `markStarted`를 락 취득 이전으로 옮겼으므로
+            // 이 경로도 미러를 켠 채 도달한다. 빠뜨리면 watchdog이 끝난 변형을 영원히 in-flight로
+            // 읽고, 그 오보가 바로 L1이 만든 새 창이다.
+            _clock.markFinished()
+            // 게이트는 정상 취득된 상태이므로 hand-off는 **필수**다 — 빠뜨리면 후속 변형이
             // 영구 파킹된다.
             handOffGate(from: owner)
         case .refusedAtGate:
@@ -511,17 +618,21 @@ public actor MutationCoordinator {
         return step.outcome
     }
 
+    /// 감사 유실이 새로 생겼으면 한 번 경고한다. `droppedAppends`를 읽는 곳이 없으면 그 카운터는
+    /// 존재만 하고 아무것도 알리지 않는다.
+    private func warnIfAuditDropped() {
+        let dropped = audit.droppedAppends
+        guard dropped > reportedDroppedAppends else { return }
+        reportedDroppedAppends = dropped
+        Self.logger.warning("감사 append 유실 누적 \(dropped, privacy: .public)건 — 추적에 구멍이 있다")
+    }
+
+    // MARK: - 사이드카
+
     private func writeSidecar(_ request: MutationRequest, startedAt: Date) {
-        var slug = ""
-        var laneRaw = ""
-        switch request.intent {
-        case .rebind(let lane, let targetSlug): laneRaw = lane.rawValue; slug = targetSlug
-        case .rollback(let lane): laneRaw = lane.rawValue
-        case .refresh(let s): slug = s
-        }
         let holder: [String: AuditValue] = [
-            "slug": .string(slug),
-            "lane": .string(laneRaw),
+            "slug": .string(slug(of: request.intent) ?? ""),
+            "lane": .string(lane(of: request.intent)?.rawValue ?? ""),
             "actor": .string(request.actor.rawValue),
             "startedAt": .string(Self.iso(startedAt)),
             "pid": .int(Int(getpid())),
@@ -536,46 +647,62 @@ public actor MutationCoordinator {
         try? FileManager.default.removeItem(at: sidecarURL)
     }
 
+    /// 홀더 사이드카에서 경합 관측값을 읽는다. **읽히지 않으면 값을 지어내지 않고 nil을 돌려준다** —
+    /// 추정한 pid·시각은 실재하는 형태를 갖고 있어 하류에서 관측값과 구별되지 않는다.
+    private func readHolderSidecar(waitedFor: Duration) -> LaneLockContention? {
+        let read: Data?
+        do { read = try StoreIO.readData(at: sidecarURL) } catch { return nil }
+        guard let data = read else { return nil }
+        guard let holder = try? JSONDecoder().decode([String: AuditValue].self, from: data) else { return nil }
+        guard case .int(let pid)? = holder["pid"] else { return nil }
+        guard case .string(let started)? = holder["startedAt"], let heldSince = Self.parseISO(started) else { return nil }
+        return LaneLockContention(holderPid: pid_t(pid), heldSince: heldSince, waitedFor: waitedFor)
+    }
+
     private var sidecarURL: URL { vaultDirectory.appendingPathComponent("cc-lane.lock.holder") }
+
+    // MARK: - intent 투영
 
     private func lane(of intent: MutationIntent) -> LaneID? {
         switch intent {
         case .rebind(let lane, _): return lane
         case .rollback(let lane): return lane
+        case .migrate(let lane): return lane
         case .refresh: return nil
         }
     }
 
-    /// 감사 로그·CLI에 실리기 전에 에러 서술을 정리한다.
-    ///
-    /// mechanism 에러에는 자격증명이 섞여 들어올 수 있다(토큰을 담은 서브프로세스 출력이 그대로
-    /// 감싸이는 경우). 이 문자열은 감사 jsonl에 영속되고 CLI stderr로 나가므로, 알려진 비밀 형태를
-    /// 가리고 길이를 제한한다. 완전한 해법은 mechanism 에러의 타입화이며 그것은 별도 과제다.
-    static func redactedDescription(of error: Error) -> String {
-        var text = String(describing: error)
-        for pattern in Self.secretPatterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern.expression) else { continue }
-            text = regex.stringByReplacingMatches(
-                in: text, range: NSRange(text.startIndex..., in: text), withTemplate: pattern.template)
+    private func slug(of intent: MutationIntent) -> String? {
+        switch intent {
+        case .rebind(_, let targetSlug): return targetSlug
+        case .refresh(let slug): return slug
+        // 마이그레이션은 이미 그 레인에 묶여 있는 계정을 옮기므로 대상 slug가 없다. 롤백도 같다.
+        case .rollback, .migrate: return nil
         }
-        if text.count > Self.maxDescriptionLength {
-            text = String(text.prefix(Self.maxDescriptionLength)) + "…(truncated)"
-        }
-        return text
     }
 
-    private static let maxDescriptionLength = 512
-    private static let secretPatterns: [(expression: String, template: String)] = [
-        ("(?i)(bearer\\s+)[A-Za-z0-9._~+/=-]{8,}", "$1<redacted>"),
-        ("(?i)((?:password|passwd|secret|token|api[_-]?key)\\s*[:=]\\s*)\\S+", "$1<redacted>"),
-        ("[A-Za-z0-9_-]{32,}", "<redacted>"),
-    ]
+    /// 스텝 실패를 타입 있는 원인으로 접는다. 자식 계층 실패는 타입 그대로 싣고, 그 밖의 것만
+    /// 레드액션을 거친 문자열로 담는다.
+    static func stepFailure(from error: any Error) -> StepFailure {
+        if let spawnError = error as? ChildSpawnError { return .childSpawn(spawnError) }
+        return .other(ErrorRedaction.describe(error))
+    }
 
     private static func iso(_ date: Date) -> String {
+        makeISOFormatter().string(from: date)
+    }
+
+    private static func parseISO(_ text: String) -> Date? {
+        makeISOFormatter().date(from: text)
+    }
+
+    /// `ISO8601DateFormatter`는 `Sendable`이 아니므로 공유 인스턴스를 두지 않는다. 사이드카
+    /// 쓰기·읽기는 변형마다 한 번씩이라 재생성 비용이 문제되는 자리가 아니다.
+    private static func makeISOFormatter() -> ISO8601DateFormatter {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         formatter.timeZone = TimeZone(identifier: "UTC")
-        return formatter.string(from: date)
+        return formatter
     }
 
     // MARK: - 데드라인 레이스
@@ -583,7 +710,7 @@ public actor MutationCoordinator {
     private enum StepResult<T: Sendable>: Sendable {
         case value(T)
         case fault(MutationFault)
-        case failed(String)
+        case failed(StepFailure)
     }
 
     /// 1-producer/1-consumer 단일-resume relay. 프로듀서는 둘(오퍼레이션 완료·데드라인 만료)이지만
@@ -630,28 +757,52 @@ public actor MutationCoordinator {
         }
     }
 
-    /// mechanism 비동기 스텝을 코디네이터 내부 데드라인과 경쟁시킨다. 타임아웃이면 nil을 돌려주고
-    /// 오퍼레이션 태스크는 **취소하지 않고 버린다(abandon)** — 취소는 협력적일 뿐이라 blocking
-    /// 시스콜 안의 스텝을 선점하지 못하며, 억지로 끊으면 자격증명 변형이 반쯤 적용된 채 남는다.
-    /// 유기된 태스크는 뒤늦게 자기 I/O를 마치며, 그때 락은 여전히 보유·게이트는 봉인 상태라
-    /// 그것이 프로세스·시스템 통틀어 유일한 writer다.
+    /// mechanism 비동기 스텝을 코디네이터의 **변형 단위 절대 데드라인**과 경쟁시킨다. 타임아웃이면
+    /// nil을 돌려주고 오퍼레이션 태스크는 **취소하지 않고 버린다(abandon)** — 취소는 협력적일 뿐이라
+    /// blocking 시스콜 안의 스텝을 선점하지 못하며, 억지로 끊으면 자격증명 변형이 반쯤 적용된 채
+    /// 남는다. 유기된 태스크는 뒤늦게 자기 I/O를 마치며, 그때 락은 여전히 보유·게이트는 봉인
+    /// 상태라 그것이 프로세스·시스템 통틀어 유일한 writer다.
+    ///
+    /// **타이머는 협력 스레드풀 밖에 있다.** 풀이 포화되면 협력 태스크로 만든 타이머는 자기 시각에
+    /// 스케줄되지 못해 발화하지 않고, 감시 대상(취소 불응 blocking 스텝)이 바로 그 포화의 원인이라
+    /// 이 조합은 정상 동작에서 도달 가능하다. `DispatchSource` 타이머는 자기 큐를 가지므로 그 결합이
+    /// 끊어진다.
+    ///
+    /// **알려진 한계**: 협력 풀 폭이 1이거나 다른 blocking 협력 태스크가 있는 폭 ≥ 2에서 오퍼레이션
+    /// 태스크가 데드라인 발화 **이후에** 시작하면 증인이 비어 `childPid`가 `nil`이 된다. 그 `nil`은
+    /// "자식 없음"이 아니라 **미상**이며, 감사 이벤트의 `step_started`가 둘을 가른다.
     ///
     /// 변형 본문에는 **취소를 전파하는 suspension point가 없어야 한다** — mechanism 스텝을 감싸는
-    /// 유일한 대기 지점이 이 relay여야 하며, 취소 전파형 await(`Task.sleep`·취소 인지 I/O)를
-    /// 본문에 추가하면 위 보장이 컴파일 신호 없이 깨진다.
+    /// 유일한 대기 지점이 이 relay여야 하며, 취소 전파형 await를 본문에 추가하면 위 보장이 컴파일
+    /// 신호 없이 깨진다.
     ///
     /// nonisolated — 코디네이터의 전용 직렬 실행자에 올라타지 않는다. operation 파라미터 타입은
     /// `@escaping @Sendable`로 고정한다(`sending`으로 완화하면 캡처에 걸린 `Sendable` 강제가
     /// 조용히 사라진다).
     private nonisolated func withDeadline<T: Sendable>(
-        _ timeout: Duration,
+        until absolute: Date,
         _ operation: @escaping @Sendable () async -> StepResult<T>
     ) async -> StepResult<T>? {
         let relay = StepRelay<T>()
-        Task.detached { relay.fulfill(await operation()) }
-        Task.detached {
-            try? await Task.sleep(for: timeout)
+        let witness = deadlineWitness
+        let tracker = childTracker
+        witness.withLock { $0 = DeadlineWitness() }
+
+        let timer = DispatchSource.makeTimerSource(queue: Self.deadlineQueue)
+        // 승자가 확정되면 타이머를 회수한다. 없으면 유기된 타이머가 계속 살아 큐를 점유한다.
+        defer { timer.cancel() }
+        timer.schedule(deadline: .now() + max(0, absolute.timeIntervalSinceNow))
+        timer.setEventHandler {
+            // 이 핸들러는 blocking하지 않는다 — 락 갱신 두 번이 전부다.
+            let pids = tracker.inFlightPids()
+            witness.withLock { $0.inFlightPids = pids }
             relay.timedOut()
+        }
+        timer.resume()
+
+        Task.detached {
+            witness.withLock { $0.operationStarted = true }
+            relay.fulfill(await operation())
         }
         return await relay.wait()
     }

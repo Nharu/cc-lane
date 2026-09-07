@@ -1,7 +1,43 @@
+import Dispatch
 import Foundation
 import CCLaneKit
 
+/// 현재 코드가 도는 디스패치 큐의 레이블. 실행자 정체를 재는 테스트가 쓴다.
+func currentQueueLabel() -> String {
+    String(cString: __dispatch_queue_get_label(nil))
+}
+
+/// 세마포어가 신호될 때까지 **제자리에서** 블록한다.
+///
+/// 협력 워커를 점유하는 것이 목적인 자리에서 쓴다 — 그런 홀더의 해제는 새 enqueue를 요구하지
+/// 않고 이미 점유한 스레드 위에서 깨어나야 하며, 완전 포화 상태에서 그 성질이 없으면 해제 자체가
+/// 진행되지 않는다. 동기 함수로 감싸는 것은 async 문맥에서의 직접 호출 금지를 우회하기 위한
+/// 것이며, 점유가 의도된 동작이라는 사실을 이름으로 남긴다.
+func blockUntilSignalled(_ semaphore: DispatchSemaphore) {
+    semaphore.wait()
+}
+
 // 테스트 타깃 내부 페이크 — 엔진 바이너리에 미탑재. 하류는 동결 프로토콜에 자기 conformer를 제공한다.
+
+/// 테스트가 만든 임시 픽스처를 스위트 인스턴스 소멸 시 지운다.
+///
+/// 정리하지 않으면 실행마다 `$TMPDIR`에 디렉터리가 쌓이고, 그 누적은 픽스처 누수를 재는 CI 검사를
+/// 첫 실행부터 결정적으로 실패시킨다. 각 스위트의 `tmpDir()`류 헬퍼는 그대로 두고 정리만 이 타입이
+/// 맡는다 — 생성 헬퍼 통합은 별개 과제다.
+final class FixtureTrash: @unchecked Sendable {
+    private let lock = NSLock()
+    private var urls: [URL] = []
+
+    @discardableResult
+    func track(_ url: URL) -> URL {
+        lock.lock(); urls.append(url); lock.unlock()
+        return url
+    }
+
+    deinit {
+        for url in urls { try? FileManager.default.removeItem(at: url) }
+    }
+}
 
 /// 설정 가능한 MutationMechanism 페이크. 호출 카운트를 기록해 "CAS 불일치 시 apply 미호출" 같은 단언을 지원.
 final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
@@ -11,11 +47,19 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
         var applyResult: MutationApplyResult = .rebound(LaneBinding(lane: .cc, slug: "slug-b", boundAccountUuid: "uuid-b", generationAfter: 2))
         var applyError: Error?
         var applyDelay: Duration?
+        /// true면 apply의 대기가 **협력 워커 위에서** 일어난다.
+        ///
+        /// 기본값이 false인 이유는 프로덕션 seam이 자식 blocking을 전용 스레드로 오프로드하기
+        /// 때문이다 — 페이크가 기본으로 워커를 점유하면 프로덕션보다 나쁜 형상을 재현하게 된다.
+        /// 반대로 **풀 포화 자체를 재는 하네스**에서는 워커 점유가 재현하려는 조건의 일부이므로
+        /// 그때만 켠다.
+        var applyBlocksOnPool = false
         /// true면 apply가 실제로 spawn seam을 통과한다 — tracker에 pid가 등록돼
         /// 유기 시점의 in-flight 자식 보고를 관측할 수 있다.
         var spawnsDuringApply = false
         var verifyError: Error?
-        var rollback = RollbackEffect(lane: .cc, restoredGeneration: 1)
+        var verifyDelay: Duration?
+        var rollback = RollbackEffect(restoredGeneration: 1)
         var rollbackError: Error?
         var rollbackDelay: Duration?
         /// apply에 동시에 들어와 있는 변형 수와 그 최대치. 게이트가 실제로 동시성을 1로
@@ -28,6 +72,9 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
         var observeCount = 0
         var verifyCount = 0
         var rollbackCount = 0
+        /// `observe`가 실행된 디스패치 큐의 레이블. `observe`는 데드라인 밖에서 액터 격리 상태로
+        /// 호출되는 유일한 훅이라, 여기서 관측한 레이블이 코디네이터 실행자의 정체다.
+        var observeQueueLabels: [String] = []
     }
 
     private let lock = NSLock()
@@ -37,28 +84,30 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
     func read<T>(_ body: (State) -> T) -> T { lock.lock(); defer { lock.unlock() }; return body(state) }
 
     func observe(_ lane: LaneID) throws -> LaneObservation {
+        let label = currentQueueLabel()
         lock.lock(); defer { lock.unlock() }
         state.observeCount += 1
+        state.observeQueueLabels.append(label)
         if let error = state.observeError { throw error }
         return state.observation
     }
 
     func apply(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws -> MutationApplyResult {
-        let (delay, error, result, spawns): (Duration?, Error?, MutationApplyResult, Bool) = {
+        let (delay, error, result, spawns, onPool): (Duration?, Error?, MutationApplyResult, Bool, Bool) = {
             lock.lock(); defer { lock.unlock() }
             state.applyCount += 1
-            return (state.applyDelay, state.applyError, state.applyResult, state.spawnsDuringApply)
+            return (state.applyDelay, state.applyError, state.applyResult,
+                    state.spawnsDuringApply, state.applyBlocksOnPool)
         }()
         configure {
             $0.concurrentApply += 1
             $0.peakApply = max($0.peakApply, $0.concurrentApply)
         }
         defer { configure { $0.concurrentApply -= 1 } }
-        if spawns { _ = try? spawn.run("/usr/bin/true", arguments: []) }
-        // 취소 체크포인트 없는 폴 루프. Task.sleep으로 두면 페이크가 취소에 즉시 응답해
-        // 데드라인 테스트가 "잘못된 이유로" 통과한다 — 실제 mechanism의 blocking spawn은
-        // 취소에 응답하지 않으므로, 유기 경로를 재현하려면 페이크도 응답하지 않아야 한다.
-        if let delay { blockUncancellably(for: delay) }
+        if spawns { _ = try? await spawn.run("/usr/bin/true", arguments: []) }
+        if let delay {
+            if onPool { blockUncancellably(for: delay) } else { await blockOffPool(for: delay) }
+        }
         configure { $0.applyCompletedCount += 1 }
         if let error { throw error }
         return result
@@ -70,17 +119,18 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
             state.rollbackCount += 1
             return (state.rollbackDelay, state.rollbackError, state.rollback)
         }()
-        if let delay { blockUncancellably(for: delay) }
+        if let delay { await blockOffPool(for: delay) }
         if let error { throw error }
         return report
     }
 
     func verify(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws {
-        let error: Error? = {
+        let (delay, error): (Duration?, Error?) = {
             lock.lock(); defer { lock.unlock() }
             state.verifyCount += 1
-            return state.verifyError
+            return (state.verifyDelay, state.verifyError)
         }()
+        if let delay { await blockOffPool(for: delay) }
         if let error { throw error }
     }
 }
@@ -103,12 +153,26 @@ final class InMemoryAuditLog: AuditLogWriting, @unchecked Sendable {
     private let lock = NSLock()
     private var events: [AuditEvent] = []
     private var rotateCount = 0
+    private var dropped = 0
 
     func append(_ event: AuditEvent) { lock.lock(); events.append(event); lock.unlock() }
     func rotateIfNeeded() { lock.lock(); rotateCount += 1; lock.unlock() }
 
+    /// 페이크는 유실하지 않으므로 0이지만, 프로토콜이 기본 구현을 주지 않으므로 여기서 명시한다.
+    /// 기본값이 있었다면 이 페이크가 "유실 없음"을 검사 없이 주장하게 된다.
+    var droppedAppends: Int { lock.lock(); defer { lock.unlock() }; return dropped }
+
+    /// 유실을 인위적으로 만들어 상위 계층의 경고 경로를 관측할 때 쓴다.
+    func simulateDrop(_ count: Int) { lock.lock(); dropped += count; lock.unlock() }
+
     func recorded() -> [AuditEvent] { lock.lock(); defer { lock.unlock() }; return events }
     func rotations() -> Int { lock.lock(); defer { lock.unlock() }; return rotateCount }
+
+    /// 이름이 같은 마지막 이벤트. 종단 시점의 사실을 단언할 때 쓴다.
+    func last(event name: String) -> AuditEvent? {
+        lock.lock(); defer { lock.unlock() }
+        return events.last { $0.event == name }
+    }
 }
 
 /// writeAtomic 호출을 기록하는 AtomicFileWriting 페이크.
@@ -136,14 +200,54 @@ func blockUncancellably(for duration: Duration) {
     while Date() < deadline { usleep(2000) }
 }
 
+/// 협력 워커를 점유하지 않는 취소 불응 대기.
+///
+/// 프로덕션 seam이 자식 프로세스의 blocking을 전용 스레드로 오프로드하므로, 페이크가 협력 워커
+/// 위에서 블록하면 페이크가 프로덕션보다 **더 나쁜** 형상을 재현하게 된다. 그 차이는 조작이 아니라
+/// 충실도 문제다 — 협력 풀 폭이 좁은 실행에서 페이크가 감시자와 워커를 다퉈, 재려던 결함이 아니라
+/// 페이크의 점유를 재게 된다.
+///
+/// `withCheckedContinuation`은 취소를 관측하지 않으므로 유기 경로의 "취소되지 않고 뒤늦게 완주"라는
+/// 성질은 그대로 유지된다.
+func blockOffPool(for duration: Duration) async {
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        let thread = Thread {
+            blockUncancellably(for: duration)
+            continuation.resume()
+        }
+        thread.name = "cc-lane.test.offpool"
+        thread.stackSize = 512 * 1024
+        thread.start()
+    }
+}
+
 /// onSpawn 후 취소 불응으로 블록하는 스포너 페이크. 코디네이터가 데드라인에 스텝을 유기하는
 /// 시점에 자식이 여전히 in-flight로 남아 있는 상황을 재현한다.
+///
+/// **등록 시각을 기록하는 것이 전제 단언의 근거다.** 자식이 데드라인 발화보다 늦게 등록되면
+/// 유기 시점에 in-flight 자식이 없었던 것이므로 `childPid`가 `nil`인 것이 옳은 동작이고, 그때
+/// 값을 단언하면 부하가 걸린 러너에서 결함이 없는데도 빨개진다. 코디네이터의 감사 이벤트가 나르는
+/// `step_started`로는 이것을 가를 수 없다 — 그 플래그는 `apply` 본문이 돌기 **전에** 켜지므로
+/// "태스크가 시작했다"만 말하고 "자식이 등록됐다"는 말하지 않는다.
 struct BlockingChildSpawner: ChildProcessSpawning {
+    /// 참조 상자여야 한다 — 이 타입은 struct이고 seam을 통과하며 복사되므로, 값 저장 프로퍼티에
+    /// 적으면 테스트가 들고 있는 복사본에는 기록이 남지 않는다.
+    final class SpawnRecord: @unchecked Sendable {
+        private let lock = NSLock()
+        private var at: Date?
+
+        /// 첫 등록만 기록한다. 재시도로 여러 번 불려도 전제가 성립한 시점은 처음 한 번이다.
+        func mark() { lock.lock(); if at == nil { at = Date() }; lock.unlock() }
+        var spawnedAt: Date? { lock.lock(); defer { lock.unlock() }; return at }
+    }
+
     var pid: pid_t = 4242
     var block: Duration = .seconds(2)
+    let record = SpawnRecord()
 
     func run(_ launchPath: String, arguments: [String], timeout: Duration,
              onSpawn: @Sendable (pid_t) -> Void) throws -> ChildProcessResult {
+        record.mark()
         onSpawn(pid)
         blockUncancellably(for: block)
         return ChildProcessResult(exitCode: 0, stdout: Data(), stderr: Data(), pid: pid)
@@ -175,4 +279,47 @@ final class TimeoutRecordingSpawner: ChildProcessSpawning, @unchecked Sendable {
     }
 
     var timeouts: [Duration] { lock.lock(); defer { lock.unlock() }; return seen }
+}
+
+/// 타입 있는 자식 실패를 던지는 스포너 페이크 — `StepFailure.childSpawn` 경로를 관측한다.
+struct FailingChildSpawner: ChildProcessSpawning {
+    var error: ChildSpawnError = .killedByTimeout(pid: 4242)
+
+    func run(_ launchPath: String, arguments: [String], timeout: Duration,
+             onSpawn: @Sendable (pid_t) -> Void) throws -> ChildProcessResult {
+        throw error
+    }
+}
+
+/// 종단 결과를 넘겨받는 상자. **무계 `await`를 유계 폴링으로 바꾸는 데 쓴다** — 술어가 깨진
+/// 구현에서 `handle.outcome`을 그대로 기다리면 실패가 아니라 hang이 되고, hang은 어느 명제가
+/// 깨졌는지 말해 주지 않는다.
+final class OutcomeSink: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: MutationOutcome?
+
+    func set(_ outcome: MutationOutcome) { lock.lock(); stored = outcome; lock.unlock() }
+    var value: MutationOutcome? { lock.lock(); defer { lock.unlock() }; return stored }
+
+    /// 상한 안에 값이 도착하면 그 값을, 아니면 nil을 돌려준다.
+    func wait(upTo seconds: TimeInterval) async -> MutationOutcome? {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if let value { return value }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return value
+    }
+}
+
+/// 이 패키지의 소스 트리 루트. 소스 자체를 대상으로 하는 불변식 검사가 쓴다.
+///
+/// `#filePath`에서 거슬러 올라간다 — 작업 디렉터리에 기대면 러너와 개발 기기에서 서로 다른 곳을
+/// 가리키고, 그때 검사는 실패가 아니라 **아무것도 읽지 않은 통과**가 된다.
+func packageRootDirectory(from filePath: String = #filePath) -> URL {
+    URL(fileURLWithPath: filePath)          // .../Tests/CCLaneKitTests/Support/InMemoryFakes.swift
+        .deletingLastPathComponent()        // .../Support
+        .deletingLastPathComponent()        // .../CCLaneKitTests
+        .deletingLastPathComponent()        // .../Tests
+        .deletingLastPathComponent()        // 패키지 루트
 }

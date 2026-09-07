@@ -7,7 +7,13 @@ import os
 /// 회전은 회전마다 여는 fresh open file description 위의 `flock`으로 스스로 배제한다. 그 배타 구역이
 /// 교차프로세스와 in-process 양쪽을 동시에 직렬화하므로(같은 프로세스가 두 description을 열면 서로
 /// 충돌한다) 주입 배제 프리미티브가 필요 없다.
-public final class AuditLog: AuditLogWriting, Sendable {
+///
+/// **이 conformer가 프로토콜보다 강하게 보장하는 것**: 회전은 `N` 세대의 파일 시프트로 수행되고,
+/// 시프트는 **멱등**이라 홀더가 시프트 도중 죽어도 다음 호출자가 그 지점부터 이어서 완주한다.
+/// 따라서 크래시 창에서 보존 세대가 얕아지거나 중간 세대에 구멍이 생기지 않는다. 이 문장은 세대
+/// 파일 시프트를 쓰는 이 구현의 사실이며 `AuditLogWriting`의 요구가 아니다 — 프로토콜로 올리면
+/// 다른 방식으로 회전하는 conformer가 거짓 계약을 상속한다.
+package final class AuditLog: AuditLogWriting, Sendable {
     private let path: URL
     /// **soft threshold**다. 경합 시 회전은 skip되고 다음 호출자가 수행하므로 로그는 이 값을
     /// 오버슈트할 수 있다. 보장되는 불변식은 "로그가 무한히 자라지 않는다"이지
@@ -19,10 +25,10 @@ public final class AuditLog: AuditLogWriting, Sendable {
     /// 조용히 사라진 기록의 존재는 이 카운터로만 관측된다(앱의 대응 정책은 상위 계층 소관).
     private let dropped = OSAllocatedUnfairLock<Int>(initialState: 0)
 
-    public init(path: URL,
-                rotateAtBytes: Int = 1 << 20,
-                keptGenerations: Int = 3,
-                pid: Int32 = ProcessInfo.processInfo.processIdentifier) {
+    package init(path: URL,
+                 rotateAtBytes: Int = 1 << 20,
+                 keptGenerations: Int = 3,
+                 pid: Int32 = ProcessInfo.processInfo.processIdentifier) {
         self.path = path
         self.rotateAtBytes = rotateAtBytes
         self.keptGenerations = keptGenerations
@@ -30,7 +36,7 @@ public final class AuditLog: AuditLogWriting, Sendable {
     }
 
     /// 유실된 append 수. 0이 아니면 감사 추적에 구멍이 있다는 뜻이다.
-    public var droppedAppends: Int { dropped.withLock { $0 } }
+    package var droppedAppends: Int { dropped.withLock { $0 } }
 
     /// best-effort append. `O_WRONLY|O_APPEND` fd에 대한 **한 줄을 한 번의 write로** 내보내므로
     /// 커널이 그 write를 EOF에 원자적으로 배치한다 — 교차프로세스에도 인터리브·찢김이 없고 flock이
@@ -39,7 +45,7 @@ public final class AuditLog: AuditLogWriting, Sendable {
     ///
     /// NON-FATAL: 실패를 삼켜 경고로 처리하고 변형 exit code에 영향을 주지 않는다. 대신 유실을
     /// `droppedAppends`로 관측 가능하게 남긴다. nonisolated sync — lock-free이며 액터 홉이 없다.
-    public func append(_ event: AuditEvent) {
+    package func append(_ event: AuditEvent) {
         let record = AuditRecord(ts: Self.isoTimestamp(Date()),
                                  actor: event.actor,
                                  event: event.event,
@@ -66,7 +72,7 @@ public final class AuditLog: AuditLogWriting, Sendable {
     private func recordDrop() { dropped.withLock { $0 += 1 } }
 
     /// 크기가 임계를 넘으면 회전한다. 배제는 파생 락 파일 위의 per-rotation `flock`이 제공한다.
-    public func rotateIfNeeded() {
+    package func rotateIfNeeded() {
         // (A) 순수 syscall 필터 — 정합성 역할은 없다. 권위 있는 판정은 배타 구역 안의 (C)다.
         guard currentSize() >= rotateAtBytes else { return }
 
@@ -88,14 +94,33 @@ public final class AuditLog: AuditLogWriting, Sendable {
         // fstat이 아니라 **경로 stat**이어야 한다 — 보유 fd는 rename 이전 inode를 가리킨다.
         guard currentSize() >= rotateAtBytes else { return }
 
-        var generation = keptGenerations - 1
-        while generation >= 1 {
-            _ = rename(rotatedPath(generation).path, rotatedPath(generation + 1).path)
-            generation -= 1
+        // (D) 시프트는 멱등이다. `.1`이 없는데 `.2`가 있으면 앞선 회전이 세대 시프트를 마치고
+        // 현재 로그를 `.1`로 옮기기 **직전에** 죽은 것이다. 그 상태에서 시프트를 다시 돌면
+        // 방금 밀어 둔 세대를 한 칸 더 밀어 가장 오래된 세대를 조기 파괴하고 중간에 구멍을 남긴다.
+        // 그래서 중단 흔적을 감지해 그 지점부터 재개한다.
+        if !interruptedAfterShift() {
+            var generation = keptGenerations - 1
+            while generation >= 1 {
+                _ = rename(rotatedPath(generation).path, rotatedPath(generation + 1).path)
+                generation -= 1
+            }
         }
         _ = rename(path.path, rotatedPath(1).path)
 
         _ = flock(fd, LOCK_UN)   // close도 해제하지만 의도를 남긴다
+    }
+
+    /// 세대 시프트는 끝났고 현재 로그 이관만 남은 중단 상태인가.
+    ///
+    /// `keptGenerations`가 1이면 시프트 자체가 없으므로 중단 상태도 없다.
+    private func interruptedAfterShift() -> Bool {
+        guard keptGenerations >= 2 else { return false }
+        return !exists(rotatedPath(1)) && exists(rotatedPath(2))
+    }
+
+    private func exists(_ url: URL) -> Bool {
+        var info = stat()
+        return stat(url.path, &info) == 0
     }
 
     /// 경로 기준 현재 크기. 부재는 0으로 본다.
