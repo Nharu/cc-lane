@@ -7,6 +7,26 @@ name: CI
 # 전 잡에 걸친 규칙 하나: **어떤 수용 조건도 release 빌드만으로 충족되지 않는다.** release 전용
 # 게이트는 debug 상태가 알려지지 않은 브랜치에 초록을 보고한다. 러너 비용을 이유로 debug 잡을
 # 빼는 최적화가 언젠가 제안되므로 그 금지를 여기 적어 둔다 — 필수 잡 둘은 **둘 다 debug** 다.
+#
+# ── 이 파일에서 「필수」가 뜻하는 것 ──────────────────────────────────────────
+# **「필수」는 오늘의 강제 상태가 아니라 지정 의도다.** 강제 기전은 둘뿐이고 2026-09-07 실측에서
+# 둘 다 부재였다 — 클래식 분기 보호는 `GET repos/Nharu/cc-lane/branches/main/protection` 이 404
+# `Branch not protected` 를 내고, 룰셋은 `GET repos/Nharu/cc-lane/rulesets` 가 `[]` 를 낸다.
+# 「필수」는 저장소 설정의 성질이라 어떤 워크플로 파일로도 만들 수 없고 이 파일은 그것을 만들지
+# 않는다. 그러므로 아래에서 「필수」·「필수 승격」이라고 쓴 자리는 전부 **어느 잡을 필수 체크로
+# 지정하려는 의도**를 진술하며, 오늘 그 잡들은 빨개져도 어떤 머지도 막지 못한다. 잡의 건전성을
+# 논하는 주석들(「필수 게이트가 초록을 보고한다」 류)도 그 지정이 이뤄진 뒤의 상태를 말한다.
+#
+# **켜는 순서가 있다.** 이 글을 쓰는 시점에 이 레포는 Actions 과금이 차단돼 잡이 스텝을 한 개도
+# 실행하지 못한 채 실패한다. 그 상태에서 필수 체크를 켜면 보고되지 않는 체크가 모든 PR 을
+# 「Expected — waiting for status to be reported」에 영구히 묶는다. 과금이 복구되고 `main` 에
+# 대해 런이 한 번 완주한 다음에 켠다 — GitHub 은 최근 보고된 체크 이름만 후보로 제시하므로 런이
+# 설정보다 먼저여야 한다.
+#
+# **「보고된 체크를 전부 필수로」 방식으로 켜지 말 것.** 잡 수준 `continue-on-error: true` 는
+# 워크플로 런의 결론만 가릴 뿐 그 잡 자신의 체크런은 `failure` 로 남는다(이 레포에서 잡이 스텝을
+# 실제로 실행한 런에서 `strict-full-canary` 의 잡 결론이 `failure` 였다). 그 방식은 비차단으로
+# 둔 두 잡을 함께 쓸어 담아 통과 불가능한 잡을 필수로 승격시킨다.
 
 on:
   # `push`를 main으로 좁힌 것은 **의도적으로 커버리지를 줄인 선택**이다. 이전에는
@@ -37,6 +57,26 @@ env:
   # 스위트 수를 단언하는 게이트는 코드 이유 없이 빨개진다. 개수가 어긋나면 자식 이름을
   # 명시적으로 열거하는 형태로 즉시 되돌릴 수 있다.
   # 셋은 SKIP + FIXTURE == TOTAL 항등식으로 서로를 검산한다.
+  #
+  # **넷 다 커밋된 채로 남고 넷 다 계속 대조되지만, 대조의 방향이 둘로 갈린다.**
+  #   정확 동등 — `COUNT_FIXTURE`(`build-test`·`keychain-fixture` 양쪽), 그리고 항등식
+  #               `skip + fixture == total`.
+  #   하한(`>=`) — `COUNT_TOTAL`·`COUNT_SKIP`·`COUNT_STRICT`.
+  # 가른 기준은 「스킵이 커버리지를 지우는가」 하나다. 픽스처 선택 수가 **커지는 것**이 곧 스킵이
+  # 넓어져 커버리지를 지우는 것이므로 그 자리가 하중을 지고 정확 동등으로 남는다. 항등식도 스킵
+  # 표적이 빗나갔는지를 재는 자리라 정확 동등이다. 반대로 전체·비픽스처·STRICT 선택 수가
+  # **늘어나는 것**은 테스트가 추가됐다는 뜻이고 그것은 정상이다 — 이 파일을 편집하지 않기로 된
+  # 뒤의 작업이 자기 의무대로 테스트를 더했다는 이유만으로 차단 잡을 빨갛게 만들고, 정작 그
+  # 작업에게는 고칠 권한이 없는 상태가 되어서는 안 된다.
+  #
+  # **하한이 포기하는 것을 적어 둔다.** 테스트가 지워지고 같은 수만큼 더해지는 경우는 이제
+  # 잡히지 않는다. 그것까지 잡으려면 개수가 아니라 이름 집합을 얼려야 하는데, 그것은 이 게이트를
+  # 이름이 아니라 개수에 걸기로 한 위 판단을 뒤집는 일이다.
+  #
+  # `COUNT_STRICT` 와 `COUNT_SKIP` 이 오늘 둘 다 38인 것은 우연이 아니라 아래 `STRICT_FILTER`
+  # 의 명시 목록이 비픽스처 전체를 덮는 **집합 동등**이기 때문이다. 비픽스처 테스트가 하나만
+  # 늘어도 둘은 갈라진다 — 새 테스트는 `COUNT_SKIP` 쪽 계수에만 들어가고 명시 목록에는 들어가지
+  # 않는다. 둘 다 하한이므로 그 갈라짐 자체는 게이트를 깨지 않는다.
   COUNT_TOTAL: "64"
   COUNT_SKIP: "38"
   COUNT_FIXTURE: "26"
@@ -113,8 +153,12 @@ jobs:
           skip=$(printf '%s\n' "$L" | grep -v "$SKIP_SUITE" | grep -c . || true)
           echo "total=$total skip=$skip fixture=$fixture"
           fail=0
-          [ "$total" = "$COUNT_TOTAL" ] || { echo "::error::전체 선택 수 $total != $COUNT_TOTAL"; fail=1; }
-          [ "$skip" = "$COUNT_SKIP" ] || { echo "::error::스킵 후 선택 수 $skip != $COUNT_SKIP"; fail=1; }
+          # 전체·비픽스처는 하한이다 — 뒤의 작업이 테스트를 더하는 것은 정상이고, 줄어드는 것만
+          # 결함이다. 정확 동등이면 테스트를 하나 더한 첫 커밋이 이 잡을 빨갛게 만드는데 그
+          # 작업에게는 이 파일을 고칠 권한이 없다.
+          [ "$total" -ge "$COUNT_TOTAL" ] || { echo "::error::전체 선택 수 $total < $COUNT_TOTAL"; fail=1; }
+          [ "$skip" -ge "$COUNT_SKIP" ] || { echo "::error::스킵 후 선택 수 $skip < $COUNT_SKIP"; fail=1; }
+          # 픽스처 수와 항등식은 정확 동등이다 — 이 둘이 「스킵이 실제로 걸렸는가」를 판정한다.
           [ "$fixture" = "$COUNT_FIXTURE" ] || { echo "::error::픽스처 선택 수 $fixture != $COUNT_FIXTURE"; fail=1; }
           [ "$((skip + fixture))" = "$total" ] || { echo "::error::항등식 위반: $skip + $fixture != $total"; fail=1; }
           exit "$fail"
@@ -152,8 +196,9 @@ jobs:
     # 복구하는 구조라, 비대화형 셸에서는 잠금 해제가 exit 51로 실패하는 것이 개발 기기에서
     # 관측됐다. 호스티드 러너는 코드 서명을 위해 일상적으로 keychain을 만들고 열므로 **개발
     # 기기의 결과가 러너의 결과를 예측하지 않는다.** 그래서 처음에는 비차단이고, 연속 초록이
-    # 쌓이면 필수로 승격한다. 승격 전까지 이 커버리지의 상태는 「없음」이 아니라
-    # **「기계가 아직 확인하지 못함」** 이다.
+    # 쌓이면 필수로 승격한다(그 승격은 저장소 설정 작업이라 이 파일이 하지 못한다 — 파일 머리의
+    # 「이 파일에서 「필수」가 뜻하는 것」 참조). 승격 전까지 이 커버리지의 상태는 「없음」이
+    # 아니라 **「기계가 아직 확인하지 못함」** 이다.
     continue-on-error: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -250,7 +295,9 @@ jobs:
           L="$(swift test list 2>/dev/null)"
           n=$(printf '%s\n' "$L" | grep -E "$STRICT_FILTER" | grep -c . || true)
           echo "strict_selected=$n"
-          [ "$n" = "$COUNT_STRICT" ] || { echo "::error::STRICT 선택 수 $n != $COUNT_STRICT"; exit 1; }
+          # 하한이다. 실측된 결함(후행 `$` 앵커가 38 대신 33을 고르는 것)은 하한이 그대로 잡고,
+          # 뒤의 작업이 명시 목록에 새 이름을 더해 이 수가 늘어나는 것은 정상이다.
+          [ "$n" -ge "$COUNT_STRICT" ] || { echo "::error::STRICT 선택 수 $n < $COUNT_STRICT"; exit 1; }
           echo "::group::명시 목록이 덮지 않는 비픽스처 항목"
           printf '%s\n' "$L" | grep -v "$SKIP_SUITE" | grep -Ev "$STRICT_FILTER" || true
           echo "::endgroup::"
@@ -395,8 +442,15 @@ jobs:
             [ "$rc" = "0" ] || { echo "::error::run $i 실패(exit $rc)"; fail=1; }
             n=$(grep -Eo 'Test run with [0-9]+ test' "$RUNNER_TEMP/strict-run-$i.log" \
                   | grep -Eo '[0-9]+' | tail -1 || true)
-            if [ "$n" != "$COUNT_STRICT" ]; then
-              echo "::error::run $i 실행 개수 ${n:-없음} != $COUNT_STRICT"
+            # 개수 줄의 **부재**와 개수의 **부족**은 다른 실패다. 줄이 아예 없다는 것은 테스트를
+            # 한 건도 적재하지 못했다는 뜻이라 하한과 무관하게 실패이고, 줄이 있는데 수가 모자란
+            # 것은 필터가 조용히 덜 골랐다는 뜻이다. 수가 더 많은 것은 명시 목록이 넓어진
+            # 정상 경로다.
+            if [ -z "$n" ]; then
+              echo "::error::run $i 실행 개수 줄(Test run with N tests)이 없습니다 — 테스트를 한 건도 적재하지 못한 실행입니다"
+              fail=1
+            elif [ "$n" -lt "$COUNT_STRICT" ]; then
+              echo "::error::run $i 실행 개수 $n < $COUNT_STRICT"
               fail=1
             fi
           done
@@ -406,7 +460,8 @@ jobs:
     name: strict-full-canary
     runs-on: macos-15
     timeout-minutes: 40
-    # 비차단이다. 3회 연속 red면 이슈를 발행하거나 필수로 승격한다.
+    # 비차단이다. 3회 연속 red면 이슈를 발행하거나 필수로 승격한다(그 승격은 저장소 설정 작업이라
+    # 이 파일이 하지 못한다 — 파일 머리의 「이 파일에서 「필수」가 뜻하는 것」 참조).
     continue-on-error: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -428,6 +483,11 @@ jobs:
             fi
           fi
 
+      # 아래 게이트 명령의 **짝**이지 워밍업이 아니다. 게이트는 `swift test` 를 부르지 않고 이미
+      # 만들어진 테스트 번들을 helper 에 직접 먹이므로, 산출물을 만드는 것은 이 스텝뿐이고 이
+      # 스텝을 지우면 게이트는 먹일 번들을 찾지 못한다. 여기에도
+      # `LIBDISPATCH_COOPERATIVE_POOL_STRICT` 를 걸지 않는다 — 그 이유는 `strict-pool-gate` 의
+      # 같은 스텝 주석에 적혀 있고, 이 잡에서도 같다.
       - name: Build
         run: swift build --build-tests
 
@@ -439,8 +499,128 @@ jobs:
           echo "필수 STRICT 목록이 덮지 않는 항목:"
           printf '%s\n' "$L" | grep -Ev "$STRICT_FILTER" || true
 
+      # **진입점만 바뀌었고 이 잡이 재는 대상은 종전과 같다.** 종전 명령은
+      # `LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 <timeout> 1800 swift test` 였는데, 그것은 이 파일이
+      # `strict-pool-gate` 의 빌드 스텝 주석에 실측으로 적어 둔 정지 조합 그 자체였다 — STRICT 를
+      # 건 `swift test` 는 3코어 러너에서 테스트 바이너리를 기동하기도 전에 llbuild 안에 정지한다.
+      # 추론이 아니다: 이 레포에서 잡이 스텝을 실제로 실행한 유일한 런에서 이 잡은 30분 55초를
+      # 태우고 `failure` 로 끝났고, 그 소요는 `timeout 1800` 에 빌드 약 55초를 더한 값과 맞아
+      # rc=124 외의 결과와 양립하지 않는다. `strict-pool-gate` 는 그 관측에 맞춰 helper 직접
+      # 실행으로 재작성됐는데 이 잡만 재작성 이전 형태로 남아 있었다.
+      #
+      # 그래서 경로 해소·사전 점검·실행 형태를 `strict-pool-gate` 와 같게 맞춘다. **다른 점이
+      # 셋 있고 전부 의도된 것이다** — `--filter` 를 주지 않고(이 잡의 정의가 「필수 목록 밖까지
+      # 포함한 전체 스위트」다), `--skip` 도 주지 않으며, `--no-parallel` 도 주지 않는다(그 플래그는
+      # 실패 집합을 결정적으로 만들라는 필수 잡의 요구이지 이 카나리아의 요구가 아니다).
+      #
+      # **`--testing-library swift-testing` 은 생략 불가다.** helper 는 이 인자를 dlopen 한 번들의
+      # 진입점에 그대로 넘기고 그 기본값이 XCTest 인데, 이 패키지의 테스트는 전부 swift-testing
+      # 이라 XCTest 쪽에는 한 건도 없다. 빠지면 helper 가 출력 한 줄 없이 exit 0 으로 끝난다.
+      #
+      # **예산.** 회당 상한 1800초(30분)에 관측된 고정 오버헤드 1분 미만을 더해 `1 + 30 = 31 ≤ 40`
+      # 으로 잡 상한 `timeout-minutes: 40` 안에 닫힌다. 둘 중 하나를 바꾸면 다른 하나를 반드시 다시
+      # 계산할 것. 후보 목록이 빗나가 아래 유계 `find` 가 도는 경우에도 상한 120초가 더해져
+      # `3 + 30 = 33 ≤ 40` 으로 그대로 닫힌다.
       - name: Test (STRICT, full suite)
-        run: LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 ${{ steps.to.outputs.bin }} 1800 swift test
+        run: |
+          HELPER="$(dirname "$(xcrun --find swift-build)")/../libexec/swift/pm/swiftpm-testing-helper"
+          BINDIR="$(swift build --show-bin-path)"
+          echo "HELPER=$HELPER"
+          echo "BINDIR=$BINDIR"
+          if [ ! -d "$BINDIR" ]; then
+            echo "::error::bin path 미해소 — swift build --show-bin-path 출력: $BINDIR"
+            exit 1
+          fi
+
+          # 글롭이 정확히 하나로 해소되지 않으면 테스트를 돌리기 전에 끝낸다. 매치가 0개면 셸이
+          # 패턴 자체를 남기므로 개수가 1이어도 -e 가 거짓이 되어 같은 가지에서 잡힌다.
+          set -- "$BINDIR"/*.xctest
+          if [ "$#" -ne 1 ] || [ ! -e "$1" ]; then
+            echo "::error::*.xctest 글롭이 정확히 하나로 해소되지 않았습니다 (해소 항목 수 $#)"
+            for c in "$@"; do echo "  후보: $c"; done
+            exit 1
+          fi
+          BUNDLE="$1"
+          # 인자는 번들 디렉터리가 아니라 번들 안쪽 바이너리다 — `.xctest` 디렉터리를 주면
+          # `dlopen ... (not a file)` 로 거부된다.
+          TESTBIN="$BUNDLE/Contents/MacOS/$(basename "$BUNDLE" .xctest)"
+          echo "BUNDLE=$BUNDLE"
+          echo "TESTBIN=$TESTBIN"
+
+          # `swift test` 는 번들을 적재하기 전에 프레임워크 검색 경로를 세워 주지만 helper 를 직접
+          # 부르면 그것이 없어 dlopen 이 `@rpath/Testing.framework/Versions/A/Testing` 를 찾지
+          # 못한다. 그래서 위치를 여기서 실제로 재어 dyld 검색 경로로 넘긴다.
+          DEVDIR="$(xcode-select -p)"
+          FWDIR=""
+          for c in \
+            "$DEVDIR/Platforms/MacOSX.platform/Developer/Library/Frameworks" \
+            "$DEVDIR/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/macosx" \
+            "$(dirname "$(xcrun --find swift-build)")/../lib/swift/macosx"; do
+            if [ -f "$c/Testing.framework/Versions/A/Testing" ]; then
+              FWDIR="$c"
+              break
+            fi
+          done
+          if [ -z "$FWDIR" ]; then
+            echo "::warning::후보 목록에서 Testing.framework 를 찾지 못했습니다 — $DEVDIR 아래를 훑습니다"
+            for c in $(${{ steps.to.outputs.bin }} 120 find "$DEVDIR" -maxdepth 8 -type d -name 'Testing.framework' 2>/dev/null); do
+              if [ -f "$c/Versions/A/Testing" ]; then
+                FWDIR="$(dirname "$c")"
+                echo "::warning::후보 목록 밖에서 찾았습니다 — 후보 목록을 이 경로로 갱신할 것: $FWDIR"
+                break
+              fi
+            done
+          fi
+          echo "FWDIR=$FWDIR"
+
+          miss=0
+          [ -x "$HELPER" ] || { echo "::error::HELPER 부재 또는 실행 불가: $HELPER"; miss=1; }
+          [ -d "$BUNDLE" ]  || { echo "::error::BUNDLE 부재: $BUNDLE"; miss=1; }
+          [ -f "$TESTBIN" ] || { echo "::error::TESTBIN 부재: $TESTBIN"; miss=1; }
+          [ -n "$FWDIR" ] && [ -f "$FWDIR/Testing.framework/Versions/A/Testing" ] \
+            || { echo "::error::Testing.framework 미해소 — dlopen 이 요구하는 @rpath/Testing.framework/Versions/A/Testing 를 러너에서 찾지 못했습니다"; miss=1; }
+          [ "$miss" = 0 ] || exit 1
+
+          # 종료 코드를 파일로 되받는 이유는 `strict-pool-gate` 와 같다 — 기본 셸이
+          # `bash -e`(pipefail 없음)라 `| tee` 파이프라인의 상태가 `tee` 의 0 이 되어 거짓 초록이
+          # 되고, 나중에 `shell: bash` 가 붙으면 반대로 pipefail 이 켜져 `-e` 가 그 자리에서
+          # 스텝을 죽인다. 아래 형태는 어느 쪽에서도 정확하다.
+          ( set +e
+            LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 DYLD_FRAMEWORK_PATH="$FWDIR" \
+              ${{ steps.to.outputs.bin }} 1800 \
+              "$HELPER" --test-bundle-path "$TESTBIN" \
+              --testing-library swift-testing 2>&1
+            echo "$?" > "$RUNNER_TEMP/canary-rc"
+          ) | tee "$RUNNER_TEMP/canary-run.log"
+          rc=$(cat "$RUNNER_TEMP/canary-rc" 2>/dev/null || echo missing)
+
+          # rc=124 를 번역한다. 종전 형태는 단일 명령이라 `timeout` 의 124 가 그대로 스텝 종료
+          # 코드로 나가 GitHub 이 `Process completed with exit code 124` 만 표시했고, 이 잡이 상시
+          # 빨강이던 동안 그 빨강은 자기 이유를 남기지 않았다.
+          if [ "$rc" = "124" ]; then
+            echo "::error::상한 1800초 초과 — STRICT 전체 스위트가 시간 안에 끝나지 않았습니다"
+            exit 1
+          fi
+
+          # 개수 줄의 부재는 「테스트를 한 건도 적재하지 못한 실행」이고 이 잡에서 가장 조용한
+          # 실패다. 개수 자체는 하한으로 본다 — 이 잡은 전체 스위트를 돌리므로 뒤의 작업이
+          # 테스트를 더하면 그 수는 늘어난다.
+          n=$(grep -Eo 'Test run with [0-9]+ test' "$RUNNER_TEMP/canary-run.log" \
+                | grep -Eo '[0-9]+' | tail -1 || true)
+          if [ -z "$n" ]; then
+            echo "::error::실행 개수 줄(Test run with N tests)이 없습니다 — 테스트를 한 건도 적재하지 못했습니다"
+            exit 1
+          fi
+          echo "strict_full_executed=$n"
+          if [ "$n" -lt "$COUNT_TOTAL" ]; then
+            echo "::error::STRICT 전체 실행 개수 $n < $COUNT_TOTAL"
+            exit 1
+          fi
+
+          # 이 잡은 카나리아이므로 여기서의 빨강은 「협조 풀 폭 1 아래에서 전체 스위트가 무엇을
+          # 드러내는가」라는 정보다. 그 빨강이 상한 초과나 조용한 미적재와 구별되도록 위 두 가지를
+          # 먼저 갈라 놓았다.
+          [ "$rc" = "0" ] || { echo "::error::STRICT 전체 스위트 실패(exit $rc)"; exit 1; }
 
   release-bytefidelity:
     name: release-bytefidelity
