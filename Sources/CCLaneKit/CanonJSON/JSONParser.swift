@@ -19,13 +19,13 @@ func isInsignificantWhitespace(_ byte: UInt8) -> Bool {
 /// 실패 지점의 바이트를 그대로 싣는다. 입력이 자격증명 파일이면 그 바이트는 자격증명에서 온
 /// 것이므로, 이 에러를 **원문 그대로 로깅·전송하는 호출자는 1바이트를 노출**하게 된다(코덱 자신은
 /// 로깅하지 않고, `roundTripCheck`는 오프셋만 노출한다).
-public struct JSONParseError: Error, Equatable, Sendable {
-    public let byteOffset: Int
-    public let line: Int
-    public let column: Int
-    public let reason: Reason
+struct JSONParseError: Error, Equatable, Sendable {
+    let byteOffset: Int
+    let line: Int
+    let column: Int
+    let reason: Reason
 
-    public enum Reason: Equatable, Sendable {
+    enum Reason: Equatable, Sendable {
         case unexpectedByte(UInt8)
         case unexpectedEnd
         case invalidNumber
@@ -331,10 +331,18 @@ final class JSONParser {
     }
 
     // `byteOffset`은 `0...bytes.count`의 **위치**이며(끝점 포함 — 잘린 입력에서 실제로 닿는다)
-    // 그 계약은 `RoundTripReport.firstDivergenceOffset`에 동결돼 있다. 그런데 그것을 강제하는
-    // 단일 지점은 **없다** — 아래 `min`은 line/column 계산에만 쓰이고 `byteOffset`은 손대지
-    // 않는다. 계약은 약 30개 throw 지점이 각자 유지한다. **새 throw 지점을 추가하는 사람이
-    // 이 사실을 알아야 하므로** 문서가 아니라 여기 코드 옆에 적는다.
+    // 그 계약은 `RoundTripReport.firstDivergenceOffset`에 동결돼 있다. 그런데 그것을 이 파일에서
+    // 강제하는 단일 지점은 **없다** — 아래 `min`은 line/column 계산에만 쓰이고 `byteOffset`은
+    // 손대지 않는다. 이 팩토리를 경유하는 throw 지점 **30개**가 각자 계약을 유지하며, 바이패스는
+    // 0곳이다.
+    //
+    // **강제하는 주체는 코드가 아니라 테스트다.** `CanonJSONParserErrorTests`의 위치 계약 테스트가
+    // 절단 입력으로 끝점 도달을 고정하고 코퍼스 전체로 범위를 스윕하며, 시드 고정 퍼저가 던져진
+    // 에러 전량에 대해 `0...count`를 단언한다. 런타임 장치(`assert`·클램프)를 넣지 않는 것은
+    // 측정된 결정이다 — 클램프는 위반을 무음으로 수리하고, `assert`는 debug 실행을 비결정적으로
+    // 만들면서 요약 줄을 지워 위반 보고를 3/3에서 0/3으로 깎았다.
+    //
+    // **새 throw 지점을 추가하는 사람이 이 사실을 알아야 하므로** 문서가 아니라 여기 코드 옆에 적는다.
     private func error(_ reason: JSONParseError.Reason, at offset: Int) -> JSONParseError {
         var line = 1
         var column = 1

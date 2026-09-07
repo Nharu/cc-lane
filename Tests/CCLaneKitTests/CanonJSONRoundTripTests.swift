@@ -48,7 +48,8 @@ struct CanonJSONRoundTripTests {
         let path = URL(fileURLWithPath: home).appendingPathComponent(".claude.json")
         guard let original = try? Data(contentsOf: path) else { return }  // skip-when-absent
         let report = CanonJSON.roundTripCheck(original, .pretty)
-        #expect(report.parsed, "라이브 .claude.json 파스 실패 (offset \(report.firstDivergenceOffset ?? -1))")
+        #expect(report.parsed,
+                "라이브 .claude.json 파스 실패 (offset \(report.firstDivergenceOffset?.byteOffset ?? -1))")
         // 진행 여부는 `isProceedCosmetic`이 정한다. 로컬 파일 상태에 따라 갈리므로 여기서는
         // 파스 성공만 강제한다.
     }

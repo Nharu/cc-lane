@@ -108,7 +108,7 @@ struct CanonJSONParserErrorTests {
             let bytes = Array(truncated.utf8)
             let report = CanonJSON.roundTripCheck(Data(bytes), .compact)
             #expect(report.outcome == .inputParseFailure, "절단 입력이 파스됨: \(truncated)")
-            guard let offset = report.firstDivergenceOffset else {
+            guard let offset = report.firstDivergenceOffset?.byteOffset else {
                 Issue.record("절단 입력에 오프셋이 없음: \(truncated)")
                 continue
             }
@@ -123,14 +123,14 @@ struct CanonJSONParserErrorTests {
         // 이 한 줄이 없으면 필드 문서가 함께 명시하는 두 번째 끝점 도달 이유에 테스트가 없다.
         let oneE = CanonJSON.roundTripCheck(Data("1e".utf8), .compact)
         #expect(oneE.outcome == .inputParseFailure)
-        #expect(oneE.firstDivergenceOffset == 2,
+        #expect(oneE.firstDivergenceOffset?.byteOffset == 2,
                 "1e가 끝점(count=2)에 도달하지 않음: \(String(describing: oneE.firstDivergenceOffset))")
 
         // 확장 — 코퍼스 전체에서도 위치 계약이 유지된다.
         for file in CanonJSONFixtures.files(in: "corpus/pretty", ext: "json") {
             guard let data = try? Data(contentsOf: file) else { continue }
             let report = CanonJSON.roundTripCheck(data, .pretty)
-            if let offset = report.firstDivergenceOffset {
+            if let offset = report.firstDivergenceOffset?.byteOffset {
                 #expect(offset >= 0 && offset <= data.count,
                         "위치 계약 위반: \(file.lastPathComponent) → \(offset)")
             }
@@ -166,5 +166,51 @@ struct CanonJSONParserErrorTests {
     @Test func objectDepthBoundary() {
         #expect(reason(Self.nestedObject(48)) == nil, "깊이 48 객체는 파싱돼야 함")
         #expect(reason(Self.nestedObject(49)) == .depthLimitExceeded)
+    }
+
+    // MARK: - 오프셋 범위 퍼즈
+
+    /// 위치 계약 `0...count`를 **던져진 에러 전량**에 대해 친다.
+    ///
+    /// 이 파일의 다른 테스트들은 특정 사유를 골라 부르지만, 계약을 유지하는 것은 팩토리를 경유하는
+    /// 30개 throw 지점 각자다. 그중 범위 단언이 닿는 사유는 손으로 고른 몇 개뿐이라, 나머지 지점이
+    /// 계약을 깨도 아무것도 실패하지 않는다. **런타임 장치(`assert`·클램프) 대신 이 퍼저가 그 폭을
+    /// 산다** — 클램프는 위반을 무음으로 수리하고 `assert`는 debug 실행을 비결정적으로 만들면서
+    /// 위반 보고를 지운다는 것이 측정됐다.
+    ///
+    /// 단언을 회당이 아니라 누적으로 거는 이유: 2만 회 각각에 `#expect`를 걸면 실행 요약이 2만 건의
+    /// 통과로 뒤덮여 실패 하나를 읽기 어렵다. 대신 위반을 세고 **첫 위반의 전문을 기록**한다.
+    ///
+    /// **공허 방지 가드**: 던져진 건수 자체를 단언한다. 알파벳이 바뀌어 대부분의 입력이 파스에
+    /// 성공하게 되면 이 테스트는 아무것도 재지 않는데, 그 상태도 초록이기 때문이다.
+    @Test func parseErrorOffsetAlwaysInRange() {
+        let alphabet: [UInt8] = Array(#"{}[]",:0123456789abcdefnulstre\/ .-+eE"#.utf8)
+            + [0x00, 0x09, 0x0A, 0x80, 0xC3, 0xA9, 0xEF, 0xBB, 0xBF]
+        var rng = SeededGenerator(seed: 0xF00D_CAFE_1234_5678)
+        var thrown = 0
+        var violations = 0
+        var firstViolation: String?
+
+        for _ in 0..<20_000 {
+            let len = Int.random(in: 0...24, using: &rng)
+            var bytes: [UInt8] = []
+            bytes.reserveCapacity(len)
+            for _ in 0..<len { bytes.append(alphabet.randomElement(using: &rng)!) }
+            do {
+                _ = try CanonJSON.parse(bytes)
+            } catch {
+                thrown += 1
+                if error.byteOffset < 0 || error.byteOffset > bytes.count {
+                    violations += 1
+                    if firstViolation == nil {
+                        firstViolation = "reason=\(error.reason) offset=\(error.byteOffset) "
+                            + "count=\(bytes.count) bytes=\(bytes)"
+                    }
+                }
+            }
+        }
+
+        #expect(violations == 0, "위치 계약 위반 \(violations)건 — 첫 건: \(firstViolation ?? "-")")
+        #expect(thrown > 1000, "던져진 에러가 \(thrown)건뿐 — 알파벳이 계약을 시험하지 못한다")
     }
 }

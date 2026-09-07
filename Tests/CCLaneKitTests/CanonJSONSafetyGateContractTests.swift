@@ -137,9 +137,13 @@ struct CanonJSONSafetyGateContractTests {
         #expect(r.firstDivergenceOffset != nil)
     }
 
-    /// `ParseOutcome` 세 케이스가 각각 **실제 코드 경로로** 생산되는지. 리포트를 손으로 구성하는
-    /// 것만으로는 그 분기가 도달 가능하다는 것이 증명되지 않는다. 이 테스트가 없으면 2단계에서
-    /// 나눈 guard를 다시 하나로 합쳐도 아무것도 실패하지 않는다.
+    /// `ParseOutcome` **네 케이스**가 각각 **실제 코드 경로로** 생산되는지. 리포트를 손으로
+    /// 구성하는 것만으로는 그 분기가 도달 가능하다는 것이 증명되지 않는다. 이 테스트가 없으면
+    /// 2단계에서 나눈 guard를 다시 하나로 합쳐도 아무것도 실패하지 않는다.
+    ///
+    /// **동결 테스트와 함께 있어야 하는 이유**: 컴파일러와 `allCases` 기수 단언은 케이스의
+    /// **존재** 갱신은 강제하지만 그 케이스가 실제로 생산되는지는 아무것도 강제하지 않는다.
+    /// 케이스를 하나 더하고 아무 데서도 내지 않아도 전 스위트가 초록이 되는 것이 실측됐다.
     @Test func parseOutcomeCasesAreEachProducedByRealPaths() {
         // `.ok` — 정상 왕복(바이트 동일).
         #expect(CanonJSON.roundTripCheck(Data(#"{"a":1}"#.utf8), .compact).outcome == .ok)
@@ -147,11 +151,21 @@ struct CanonJSONSafetyGateContractTests {
         // `.inputParseFailure` — 공개 진입점에 잘린 입력.
         #expect(CanonJSON.roundTripCheck(Data(#"{"a":1,"#.utf8), .compact).outcome == .inputParseFailure)
 
+        // `.inputRejectedByLimit` — 구조적으로 유효한 깊이 49 문서. 손상이 아니라 우리 정책이
+        // 거부하는 것이므로 위 케이스와 갈라져야 한다.
+        #expect(CanonJSON.roundTripCheck(Data(Self.nestedObject(49).utf8), .compact).outcome
+                    == .inputRejectedByLimit)
+
         // `.reemitParseFailure` — 공개 진입점으로는 **구조적으로 도달 불가**하다(그 경로의 actual은
         // 방금 파스에 성공한 트리를 우리 에미터가 방출한 바이트라, 발화하려면 에미터가 이미 깨져
         // 있어야 한다). 그래서 internal `compare`에 파스 불가한 actual을 직접 넣어 분기를 점유한다.
         #expect(CanonJSON.compare(Data(#"{"a":1}"#.utf8), Data("{invalid".utf8)).outcome
                     == .reemitParseFailure)
+    }
+
+    /// 깊이 `n`의 중첩 객체 소스. `n == 1`이면 `{}`.
+    static func nestedObject(_ n: Int) -> String {
+        String(repeating: #"{"a":"#, count: n - 1) + "{}" + String(repeating: "}", count: n - 1)
     }
 
     /// 오프셋 **의미가 `outcome`에서 도출 가능**함을 고정한다. 핵심 단언은 상수가 아니라 계약이다:
@@ -166,7 +180,7 @@ struct CanonJSONSafetyGateContractTests {
         let good = Data(#"{"a":1}"#.utf8)          // 첫 바이트 불일치는 위치 6이다
 
         // 공허 방지 가드 — 두 후보가 실제로 갈리는지 먼저 증명한다.
-        let parseErrorOffset = CanonJSON.roundTripCheck(bad, .compact).firstDivergenceOffset
+        let parseErrorOffset = CanonJSON.roundTripCheck(bad, .compact).firstDivergenceOffset?.byteOffset
         var firstByteMismatch: Int?
         for (i, pair) in zip([UInt8](bad), [UInt8](good)).enumerated() where pair.0 != pair.1 {
             firstByteMismatch = i
@@ -296,13 +310,17 @@ struct CanonJSONSafetyGateContractTests {
         }
     }
 
-    /// `ParseOutcome`도 같은 방식으로 동결한다. 이 커밋에서 표면에 합류하는 새 동결 enum이므로,
-    /// 손으로 쓴 리터럴로 고정하면 이 PR이 방금 문서화한 거짓 증인 패턴을 그대로 복제하게 된다.
-    @Test func parseOutcomeFrozenAtThreeCases() {
-        #expect(ParseOutcome.allCases.count == 3)
-        for outcome in ParseOutcome.allCases {
+    /// `ParseOutcome`도 같은 방식으로 동결한다. 손으로 쓴 리터럴로 고정하면 이 파일이 바로 위에서
+    /// 문서화한 거짓 증인 패턴을 그대로 복제하게 된다.
+    ///
+    /// **`allCases`의 순서는 계약 밖이며 여기서도 단언하지 않는다.** 순서를 단언하면 구현 세부를
+    /// 동결하게 되고, 그것은 위 `divergenceCategoryFrozenAtNineCases` 주석이 경고하는 것과 같은
+    /// 부류의 거짓 증인이 된다 — 케이스 집합이 아니라 선언 순서를 재게 되기 때문이다.
+    @Test func parseOutcomeFrozenAtFourCases() {
+        #expect(RoundTripReport.ParseOutcome.allCases.count == 4)
+        for outcome in RoundTripReport.ParseOutcome.allCases {
             switch outcome {
-            case .ok, .inputParseFailure, .reemitParseFailure:
+            case .ok, .inputParseFailure, .inputRejectedByLimit, .reemitParseFailure:
                 break
             }
         }
@@ -320,7 +338,7 @@ struct CanonJSONSafetyGateContractTests {
         // 축 1 — `identical: false, outcome: .ok`에서 진행 가능한 category는 정확히 하나다.
         let proceedWhenDiverged = allCategories.filter {
             RoundTripReport(
-                identical: false, outcome: .ok, firstDivergenceOffset: 0,
+                identical: false, outcome: .ok, firstDivergenceOffset: BytePosition(0),
                 category: $0, divergences: []
             ).isProceedCosmetic
         }
@@ -339,18 +357,24 @@ struct CanonJSONSafetyGateContractTests {
 
         // 축 3 — `outcome != .ok`면 무엇이든 진행 불가. **`identical`까지 순회**하는 것이
         // load-bearing이다: `identical || (parsed && …)`라는 잘못된 묶기는 `identical: true`
-        // 행에서만 잡힌다. 2(identical) × 2(실패 outcome) × 9(category) = 36행.
+        // 행에서만 잡힌다. 2(identical) × 3(실패 outcome) × 9(category) = 54행.
         //
-        // **outcome 목록은 두 원소 리터럴로 유지해야 한다.** 이 축은 *실패* outcome을 열거하는
-        // 것이지 전체 outcome이 아니므로, "일관성"을 위해 `ParseOutcome.allCases`로 바꾸면 `.ok`가
-        // 비-진행 단언 루프에 끌려 들어가 계약 위반처럼 보이지만 아닌 실패를 낸다.
-        let failureOutcomes: [ParseOutcome] = [.inputParseFailure, .reemitParseFailure]
+        // **멤버십은 도출하고 행 수는 리터럴로 둔다 — 둘은 서로 다른 것을 지킨다.**
+        //   - 도출(`allCases.filter { $0 != .ok }`)이 지키는 것은 **커버리지**다. 리터럴 목록은
+        //     자라지 않으므로 다섯 번째 실패 케이스가 추가되면 그 케이스가 이 축을 **한 번도
+        //     통과하지 않은 채** 초록이 된다(실측: 리터럴 상태에서 5번째 케이스 fail-open 변이가
+        //     탐지 0). 맨 `allCases`로 두면 반대 방향으로 틀린다 — `.ok`가 비-진행 단언 루프에
+        //     끌려 들어가 계약 위반이 아닌 실패를 낸다. `filter`가 두 실패 모드를 동시에 피한다.
+        //   - 리터럴 행 수가 지키는 것은 **공허하지 않음**이다. 행 수를 목록에서 계산하면 좌우변이
+        //     같은 출처라 정의상 실패할 수 없다 — 도출식을 빈 목록으로 사보타주해도 계산형은
+        //     통과하고 리터럴만 발화하는 것이 실측됐다.
+        let failureOutcomes = RoundTripReport.ParseOutcome.allCases.filter { $0 != .ok }
         var axis3Rows = 0
         for identical in [true, false] {
             for outcome in failureOutcomes {
                 for category in allCategories {
                     let stopped = RoundTripReport(
-                        identical: identical, outcome: outcome, firstDivergenceOffset: 0,
+                        identical: identical, outcome: outcome, firstDivergenceOffset: BytePosition(0),
                         category: category, divergences: []
                     )
                     #expect(!stopped.isProceedCosmetic,
@@ -359,6 +383,6 @@ struct CanonJSONSafetyGateContractTests {
                 }
             }
         }
-        #expect(axis3Rows == 36, "축 3이 36행을 돌지 않음: \(axis3Rows)")
+        #expect(axis3Rows == 54, "축 3이 54행을 돌지 않음: \(axis3Rows)")
     }
 }

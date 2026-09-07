@@ -31,7 +31,7 @@ struct CanonJSONRoundTripCheckTests {
         #expect(!report.identical)
         #expect(report.parsed)
         #expect(report.category == .structuralWhitespace)
-        #expect(report.firstDivergenceOffset == 1)
+        #expect(report.firstDivergenceOffset?.byteOffset == 1)
     }
 
     @Test func trailingNewlineIsCosmetic() {
