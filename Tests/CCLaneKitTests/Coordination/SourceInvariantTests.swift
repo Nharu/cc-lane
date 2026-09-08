@@ -110,6 +110,25 @@ import CCLaneKit
         #expect(StateSchema.current == .v2, "봉투 스키마가 올라가지 않았다")
     }
 
+    /// 감사 로그가 취하는 `flock`은 전부 비블로킹이다.
+    ///
+    /// 블로킹 `LOCK_EX` 한 줄이면 대기가 다시 무계가 되는데, 그 회귀는 **홀더가 살아서 멈춰 있을
+    /// 때만** 드러난다 — 정상 경로에서는 배타 구역이 짧아 어떤 동작 테스트도 태우지 못하고, 죽은
+    /// 홀더는 커널이 놓아 주므로 crash-exact 테스트도 태우지 못한다. 그래서 판정 대상이 텍스트다.
+    ///
+    /// 주석 줄은 제외한다 — 이 파일의 산문이 `flock`의 성질을 설명하므로, 제외하지 않으면 검사가
+    /// 코드가 아니라 설명을 금지하게 된다.
+    @Test func auditLogTakesNoBlockingFlock() throws {
+        let offenders = try source("AuditLog.swift")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .enumerated()
+            .filter { !$0.element.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+            .filter { $0.element.contains("flock(") && !$0.element.contains("LOCK_NB") && !$0.element.contains("LOCK_UN") }
+            .map { "AuditLog.swift:\($0.offset + 1)" }
+        #expect(offenders.isEmpty,
+                "감사 로그에 블로킹 flock 이 있다 — 멈춘 홀더 앞에서 대기가 무계가 된다: \(offenders)")
+    }
+
     /// 코디네이터 본문에 취소 전파형 대기가 남아 있지 않다.
     ///
     /// 데드라인 대기가 협력 타이머에서 오프풀 타이머로 옮겨졌으므로 그 잔재가 0이어야 한다.

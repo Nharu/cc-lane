@@ -5,8 +5,10 @@ import os
 /// append-only jsonl + 크기 기반 O(1) 회전. actor가 아닌 final class — 액터 홉 없는 동기 append를 위해.
 ///
 /// **추가와 회전은 같은 파일 락 위에서 서로 배제된다.** 추가가 락을 취하는 이유는 순서가 아니라
-/// 되감기다 — 자세한 근거는 `append`의 주석에 있다. 배타 구역은 짧다(추가는 `write` 하나,
-/// 회전은 몇 번의 `rename`).
+/// 되감기다 — 자세한 근거는 `append`의 주석에 있다. 배타 구역의 본문은 짧다(추가는 `write` 하나,
+/// 회전은 몇 번의 `rename`) — 다만 그것은 **코드의 성질이지 대기 시간의 상한이 아니다**. 본문이
+/// 몇 개의 syscall이라는 사실은 그 syscall이 언제 돌아오는지를 말해 주지 않으므로, 짧음에 기대는
+/// 대신 두 취득 모두 유계로 둔다(추가는 예산 루프, 회전은 경합 시 skip).
 ///
 /// 회전은 회전마다 여는 fresh open file description 위의 `flock`으로 스스로 배제한다. 그 배타 구역이
 /// 교차프로세스와 in-process 양쪽을 동시에 직렬화하므로(같은 프로세스가 두 description을 열면 서로
@@ -25,6 +27,17 @@ package final class AuditLog: AuditLogWriting, Sendable {
     private let rotateAtBytes: Int
     private let keptGenerations: Int
     private let pid: Int32
+    /// 배제 취득에 쓸 예산. **무한 대기를 두지 않는 근거는 레인 락과 같다** — `flock`에는 대기
+    /// 큐가 없어 공정성이 없으므로 무한으로 두지 않는다. 여기서는 근거가 하나 더 있다:
+    /// `append`는 레인 락을 **보유한 채** 불리는 자리가 있어(`stuck_holder_lock_retained`),
+    /// 이 대기의 무계는 그 자리에서 곧바로 레인 락의 무계 보유가 된다. 같은 락을 레인 락 안에서
+    /// 만지는 다른 자리인 회전은 `LOCK_NB`라 애초에 막히지 않으므로, 유계로 만들 것이 남아
+    /// 있던 자리는 이 취득 하나였다.
+    private let lockBudget: Duration
+    /// 폴 간격. 레인 락의 20ms보다 두 자릿수 짧다 — 저쪽의 배타 구역은 자격증명 수술 한 번이고
+    /// 이쪽은 `write` 하나다. 같은 간격을 쓰면 대기가 배타 구역보다 세 자릿수 길어져, 다중 writer
+    /// 경합에서 예산이 **홀더 때문이 아니라 폴 간격 때문에** 소진되고 유실이 정상 부하에서 발생한다.
+    private let lockPollInterval: Duration
     /// append가 실패해 유실된 레코드 수. append는 계약상 throw하지 않으므로, 자원 압박에서
     /// 조용히 사라진 기록의 존재는 이 카운터로만 관측된다(앱의 대응 정책은 상위 계층 소관).
     private let dropped = OSAllocatedUnfairLock<Int>(initialState: 0)
@@ -38,12 +51,16 @@ package final class AuditLog: AuditLogWriting, Sendable {
                  rotateAtBytes: Int = 1 << 20,
                  keptGenerations: Int = 3,
                  pid: Int32 = ProcessInfo.processInfo.processIdentifier,
+                 lockBudget: Duration = .seconds(1),
+                 lockPollInterval: Duration = .microseconds(200),
                  writeBytes: @escaping @Sendable (Int32, UnsafeRawPointer, Int) -> Int
                      = { Darwin.write($0, $1, $2) }) {
         self.path = path
         self.rotateAtBytes = rotateAtBytes
         self.keptGenerations = keptGenerations
         self.pid = pid
+        self.lockBudget = lockBudget
+        self.lockPollInterval = lockPollInterval
         self.writeBytes = writeBytes
     }
 
@@ -78,12 +95,19 @@ package final class AuditLog: AuditLogWriting, Sendable {
         guard let line = Self.encodeLine(record) else { recordDrop(); return }
 
         // 회전이 쓰는 것과 **같은** 락 파일이다. 회전은 `LOCK_NB`로 경합 시 skip하므로 추가가
-        // 회전을 굶기지 않고, 회전이 쥔 동안의 추가는 몇 번의 `rename`만큼 기다린다. flock은
-        // crash-exact라 죽은 홀더가 이 대기를 무한으로 만들지 못한다.
+        // 회전을 굶기지 않는다.
+        //
+        // **이 대기는 유계다.** `flock`의 crash-exact는 홀더가 *죽었을* 때만 우리를 깨우고(커널이
+        // 놓는다), 살아 있으나 멈춘 홀더 — 디버거 정지·`SIGSTOP`·응답 없는 파일시스템 — 앞에서는
+        // 아무도 우리를 깨우지 않는다. 그 구멍이 이 자리에서 특히 무거운 이유는 호출부다:
+        // `stuck_holder_lock_retained`가 **레인 락을 보유한 채** 부르므로 여기서 막히면 그 프로세스는
+        // 레인 락을 쥔 채 영구히 멈추고 교차프로세스로 모든 변형이 BUSY가 되며 회복 경로가 프로세스
+        // 종료뿐이 된다. 그래서 레인 락과 같은 형태로 간다 — 비블로킹을 예산 안에서 재시도하고,
+        // 소진하면 쓰지 않는다.
         let lockFd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         if lockFd < 0 { recordDrop(); return }
         defer { close(lockFd) }
-        if flock(lockFd, LOCK_EX) != 0 { recordDrop(); return }
+        if !acquireLockExclusive(lockFd) { recordDrop(); return }
 
         let fd = Darwin.open(path.path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0o600)
         if fd < 0 { recordDrop(); return }
@@ -115,6 +139,27 @@ package final class AuditLog: AuditLogWriting, Sendable {
     }
 
     private func recordDrop() { dropped.withLock { $0 += 1 } }
+
+    /// `LOCK_EX|LOCK_NB`를 예산 안에서 재시도한다. 얻으면 true.
+    ///
+    /// **경합과 프리미티브 고장을 한 채널로 뭉갠다** — `LaneLock.acquireExclusive`는 둘을 갈라
+    /// 호출자에게 돌려주지만, 여기서 그 구분은 소비될 곳이 없다. `append`는 계약상 throw하지 않고
+    /// 두 경우의 처분이 동일하게 「쓰지 않고 유실로 센다」이므로, 가른 값을 만들면 아무도 읽지 않는
+    /// 채널이 하나 생길 뿐이다. 이 자리의 관측 창구는 `droppedAppends` 하나다.
+    private func acquireLockExclusive(_ fd: Int32) -> Bool {
+        let deadline = Date().addingTimeInterval(lockBudget.asTimeInterval)
+        let sleepMicroseconds = UInt32(max(1, min(lockPollInterval.asTimeInterval * 1_000_000, 1_000_000)))
+        while true {
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 { return true }
+            let captured = errno
+            if captured == EINTR { continue }
+            // 경합만 유계 대기로 흡수한다. 그 밖의 errno는 재시도해도 달라지지 않으므로 예산을
+            // 태우지 않고 즉시 접는다 — 태우면 `append` 한 번이 예산만큼 늦어지고 결말은 같다.
+            guard captured == EWOULDBLOCK || captured == EAGAIN else { return false }
+            if Date() >= deadline { return false }
+            usleep(sleepMicroseconds)
+        }
+    }
 
     /// 추가와 회전이 **같은** 파일 위에서 배제된다는 것이 이 배제의 전부이므로 경로를 한 곳에서만
     /// 만든다. 회전은 `path`와 `path.N`만 rename하고 이 파일은 건드리지 않으므로 락의 정체가

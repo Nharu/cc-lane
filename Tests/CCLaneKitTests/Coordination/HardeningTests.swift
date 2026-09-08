@@ -198,6 +198,94 @@ import CCLaneKit
         #expect(other.droppedAppends == 0, "끼어든 추가자가 자기 유실을 보고했다")
     }
 
+    // MARK: - 감사 배제의 유계 대기
+
+    /// **멈춘 홀더 앞에서 `append`가 예산 안에 돌아온다.**
+    ///
+    /// 홀더는 별도 프로세스이고 `SIGSTOP`으로 멈춘다 — 죽지 않았으므로 커널이 락을 놓지 않고,
+    /// `flock`의 crash-exact는 이 상태를 **덮지 못한다**. 같은 홀더를 `SIGKILL`하면 즉시 취득되는
+    /// 것이 그 비대칭의 증거이며, 무한 블로킹 취득이 영구히 막히던 자리가 정확히 여기다.
+    ///
+    /// 하한도 함께 잰다 — 상한만 재면 배제가 아예 서지 않아 즉시 돌아온 경우도 초록이 되고,
+    /// 그때 이 단언은 유계성이 아니라 배제의 부재를 통과시킨다.
+    @Test func appendReturnsWithinBudgetWhenHolderIsStopped() throws {
+        let dir = try tmpDir()
+        let path = dir.appendingPathComponent("cc-lane.log.jsonl")
+        let script = try FlockHelper.materialize(trash: trash)
+
+        let holder = try FlockHelper.startHolder(scriptURL: script,
+                                                 lockPath: path.appendingPathExtension("lock").path,
+                                                 seconds: 30)
+        #expect(kill(holder.processIdentifier, SIGSTOP) == 0)
+        defer {
+            // 멈춘 프로세스에는 SIGTERM이 전달돼도 처리되지 않는다 — 먼저 깨워야 수확된다.
+            kill(holder.processIdentifier, SIGCONT)
+            holder.terminate()
+            holder.waitUntilExit()
+        }
+
+        let log = AuditLog(path: path, lockBudget: .milliseconds(200))
+        let started = Date()
+        log.append(AuditEvent(event: "blocked", actor: .cli, fields: [:]))
+        let elapsed = Date().timeIntervalSince(started)
+
+        #expect(elapsed < 5, "멈춘 홀더 앞에서 예산 안에 돌아오지 않았다 — \(elapsed)초")
+        #expect(elapsed >= 0.2, "예산을 기다린 흔적이 없다 — 배제가 서지 않았을 수 있다: \(elapsed)초")
+        #expect(log.droppedAppends == 1, "예산 소진이 유실로 세어지지 않았다")
+        let text = (try? String(contentsOf: path, encoding: .utf8)) ?? ""
+        #expect(!text.contains("blocked"), "배제를 얻지 못하고도 썼다 — fail-closed가 깨졌다: \(text)")
+    }
+
+    /// **레인 락을 보유한 감사 추가가 멈춘 홀더 앞에서 프로세스를 잠그지 않는다.**
+    ///
+    /// `stuck_holder_lock_retained`는 레인 락을 **의도적으로 보유한 채** 기록된다. 그 자리의 감사
+    /// 대기가 무계면 프로세스는 레인 락을 쥔 채 영구히 멈추고, 교차프로세스로 모든 변형이 BUSY가
+    /// 되며 회복 경로가 프로세스 종료뿐이 된다. 이 단언이 재는 것은 유실 여부가 아니라 **전진**이다.
+    ///
+    /// 회귀 시 이 테스트는 빨개지는 것이 아니라 **멈춘다** — 결함이 무한 대기이므로 그것이 결함의
+    /// 정직한 표현이다. 팔을 되돌려 판정력을 잴 때는 바깥에서 상한을 걸고 재야 한다.
+    @Test func stuckHolderAuditDoesNotWedgeWhileLaneLockIsHeld() async throws {
+        let vault = try tmpDir()
+        let script = try FlockHelper.materialize(trash: trash)
+        let auditPath = vault.appendingPathComponent("cc-lane.log.jsonl")
+        let audit = AuditLog(path: auditPath, lockBudget: .milliseconds(200))
+
+        let holder = try FlockHelper.startHolder(scriptURL: script,
+                                                 lockPath: auditPath.appendingPathExtension("lock").path,
+                                                 seconds: 30)
+        #expect(kill(holder.processIdentifier, SIGSTOP) == 0)
+        defer {
+            kill(holder.processIdentifier, SIGCONT)
+            holder.terminate()
+            holder.waitUntilExit()
+        }
+
+        let mech = FakeMutationMechanism()
+        mech.configure { $0.applyDelay = .milliseconds(800) }
+        let coord = MutationCoordinator(vaultDirectory: vault,
+                                        laneLock: try LaneLock(vaultDirectory: vault),
+                                        mechanism: mech,
+                                        childSpawner: NoopChildSpawner(),
+                                        audit: audit,
+                                        sidecarWriter: InMemoryAtomicWriter(),
+                                        config: CoordinatorConfig(stuckDeadline: .milliseconds(50)))
+
+        let started = Date()
+        let outcome = await coord.runBlocking(MutationRequest(intent: .rebind(lane: .cc, targetSlug: "b"),
+                                                              precondition: .none,
+                                                              actor: .menubar,
+                                                              coalescingKey: .rebind(.cc)))
+        let elapsed = Date().timeIntervalSince(started)
+
+        // 데드라인 유기에 도달하지 못하면 이 테스트는 그 append를 태우지 못한 채 초록이 된다.
+        guard case .fault(.unreapableChildLockRetained) = outcome else {
+            Issue.record("데드라인 유기에 도달하지 못해 감사 대기를 재지 못했다: \(outcome)")
+            return
+        }
+        #expect(elapsed < 5, "레인 락을 쥔 채 감사 락을 기다리다 전진이 멈췄다 — \(elapsed)초")
+        #expect(audit.droppedAppends >= 1, "예산 소진이 유실로 세어지지 않았다")
+    }
+
     // MARK: - 회전
 
     @Test func rotationSkipsBelowThreshold() throws {
