@@ -3,7 +3,7 @@
 # exit 0 ONLY on a clean scan of >=1 file.
 set -u
 MODE=engine
-if [ "${1:-}" = "--tests" ]; then MODE=tests; shift; fi   # 테스트 모드: 패턴 1-3만
+if [ "${1:-}" = "--tests" ]; then MODE=tests; shift; fi   # 테스트 모드: 패턴 1-3만 (4·5·6 제외)
 if [ "$#" -eq 0 ]; then                       # 빈 argv = 배선 실패, 조용한 통과 금지
     echo "error: EngineGuards scanned 0 files — failing closed" >&2
     exit 2
@@ -22,6 +22,9 @@ awk -v mode="$MODE" '
     report("ccSwapGeneration is ceded to legacy; the engine writes ccSwapLaneGeneration. The one legal READ belongs only in Generation/LegacyGenerationProbe.swift") }
   mode == "engine" && match($0, /import[ \t]+((class|struct|enum|protocol|func|var|let|typealias)[ \t]+)?(AppKit|SwiftUI|Cocoa)([^A-Za-z0-9_]|$)/) {
     report("the engine (CCLaneKit) must not link AppKit/SwiftUI/Cocoa — the headless differential-testing invariant; UI belongs in CCLaneApp, not the engine") }
+  # 패턴 6 (엔진 전용; 테스트 모드에서 제외 — 테스트 타깃은 환경변수를 정당하게 읽는다)
+  mode == "engine" && match($0, /ProcessInfo[ \t]*(\.[ \t]*processInfo)?[ \t]*\.[ \t]*environment/) {
+    report("the engine must not resolve its own root from the process environment; take the roots by injection as EngineEnv. Only the executable composition root reads the environment") }
   END { exit hit ? 10 : 0 }
 ' "$@"
 rc=$?

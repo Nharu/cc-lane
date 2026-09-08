@@ -79,7 +79,7 @@ check_err() {
     _record "$label" "$ok" "$rc" "$err"
 }
 
-# ── 엔진 모드 (플래그 없음; 5패턴 전부 + carve-out) ──────────────────────────
+# ── 엔진 모드 (플래그 없음; 6패턴 전부 + carve-out) ──────────────────────────
 CLEAN=$(mkfile "Clean.swift" 'let answer = 42')
 check "engine/clean"                    0 no  -- "$CLEAN"
 
@@ -161,10 +161,30 @@ MA=$(mkfile "MultiA.swift" "$(printf 'let a = 1\nlet b = 2')")
 MB=$(mkfile "MultiB.swift" "$(printf 'let ok = 1\nlet h = NSHomeDirectory()')")
 check_err "engine/multi-file FNR reset" 1 "$MB:2:9: error:" -- "$MA" "$MB"
 
+# 패턴 6 (엔진이 프로세스 환경으로 자기 루트를 해석하는 것 — 엔진 전용)
+P6=$(mkfile "P6.swift" 'let e = ProcessInfo.processInfo.environment["HOME"]')
+check "engine/pattern6 ProcessInfo.environment" 1 yes -- "$P6"
+
+# 축약 형태(중간 processInfo 없음)도 잡힌다
+P6B=$(mkfile "P6b.swift" 'let e = ProcessInfo.environment')
+check "engine/pattern6 bare ProcessInfo.environment" 1 yes -- "$P6B"
+
+# 칸 완전일치: `let e = ProcessInfo...`의 ProcessInfo는 1행 9칸 (RSTART 정확성)
+P6COL=$(mkfile "P6col.swift" 'let e = ProcessInfo.processInfo.environment["HOME"]')
+check_err "engine/pattern6 exact col :1:9:" 1 "$P6COL:1:9: error:" -- "$P6COL"
+
+# ProcessInfo 없는 environment 접근자는 오탐하지 않음
+P6ENV=$(mkfile "P6env.swift" 'let e = shell.environment')
+check "engine/pattern6 unrelated environment (no false positive)" 0 no -- "$P6ENV"
+
+# ProcessInfo의 다른 멤버는 오탐하지 않음
+P6OTHER=$(mkfile "P6other.swift" 'let n = ProcessInfo.processInfo.processorCount')
+check "engine/pattern6 ProcessInfo other member (no false positive)" 0 no -- "$P6OTHER"
+
 # 빈 argv → 배선 실패, exit 2
 check "engine/empty argv"               2 no  --
 
-# ── 테스트 모드 (--tests; 패턴 1-3만, 4·5 제외) ──────────────────────────────
+# ── 테스트 모드 (--tests; 패턴 1-3만, 4·5·6 제외) ────────────────────────────
 T1=$(mkfile "T1.swift" 'func b() -> String { NSHomeDirectory() }')
 check "tests/pattern1 home-dir API"     1 yes -- --tests "$T1"
 
@@ -179,6 +199,10 @@ check "tests/ccSwapGeneration excluded" 0 no  -- --tests "$TGEN"
 
 TUI=$(mkfile "TUI.swift" 'import AppKit')
 check "tests/UI import excluded"        0 no  -- --tests "$TUI"
+
+# 테스트 타깃은 환경변수를 정당하게 읽는다(협력풀 포화 테스트가 그 예다) — 패턴 6은 엔진 전용
+TENV=$(mkfile "TEnv.swift" 'let e = ProcessInfo.processInfo.environment["HOME"]')
+check "tests/ProcessInfo.environment excluded" 0 no -- --tests "$TENV"
 
 # 테스트 모드에서도 빈 argv는 배선 실패 → exit 2
 check "tests/empty argv"                2 no  -- --tests
