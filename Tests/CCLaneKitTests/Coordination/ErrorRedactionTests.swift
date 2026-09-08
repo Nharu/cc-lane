@@ -55,6 +55,34 @@ import CCLaneKit
         #expect(!redacted.contains("aGVsbG93b3JsZG5vZGlnaXRz"))
     }
 
+    /// **값 문자류의 네 구멍.** 넷 다 「패턴이 값 자리를 겨냥하는데 그 자리의 문자 분포를 좁게
+    /// 잡았다」는 한 계급이고, 앞선 코퍼스는 값이 전부 공백 없는 단일 토큰이라 그 축을 비워 두었다.
+    /// 각 arm 은 대응하는 패턴 하나를 되돌리면 홀로 빨개진다.
+    @Test(arguments: [
+        // (이름, 코퍼스, 남아 있으면 안 되는 조각)
+        // 값이 첫 공백에서 끊겨 네 단어 중 세 단어가 남던 자리. keychain 패스프레이즈는 공백을 담는다.
+        ("공백 포함 값", "passphrase: correct horse battery staple", "battery staple"),
+        ("따옴표로 감싼 공백 포함 값", "password=\"correct horse\"", "correct horse"),
+        // 어근 뒤에 구분자로 마디가 붙은 키. 옛 열거는 어근 뒤에 곧바로 `:`·`=` 를 요구했다.
+        ("접두 복합 키", "secret_key = \"hunter2\"", "hunter2"),
+        ("접두 복합 키 + 공백 포함 값", "vault_passphrase: my long phrase", "long phrase"),
+        // URL 기본 인증. 비밀번호가 어느 키 이름 뒤에도 오지 않아 키=값 패턴이 닿지 못하던 자리.
+        ("URL 기본 인증", "https://svc:hunter2@example.com/callback", "hunter2"),
+        ("URL 기본 인증 + UUID 비밀번호", "https://svc:550e8400-e29b-41d4-a716-446655440000@h.example/x",
+         "550e8400-e29b-41d4-a716-446655440000"),
+        // 헤더 값. base64 꼬리 패턴의 16자 하한에 못 미치는 짧은 페이로드.
+        ("짧은 Basic 값", "Authorization: Basic YWxhZGRpbg==", "YWxhZGRpbg"),
+        ("Proxy-Authorization", "Proxy-Authorization: Basic YWJjZA==", "YWJjZA"),
+        ("헤더 안 사설 스킴", "authorization = Token abcd1234efgh", "abcd1234efgh"),
+    ])
+    func valueShapesWithSpacesCompoundKeysAndUrlsAreRedacted(
+        _ arm: (name: String, corpus: String, leak: String)
+    ) {
+        let redacted = ErrorRedaction.redact(arm.corpus)
+        #expect(!redacted.contains(arm.leak), "\(arm.name): 비밀이 통과했다 — \(redacted)")
+        #expect(redacted.contains("<redacted>"), "\(arm.name): 가려진 자리가 없다 — \(redacted)")
+    }
+
     // MARK: - 진단 어휘는 보존된다
 
     /// camelCase 진단 어휘 6종은 **가려지지 않는다**. 패턴 5를 2클래스로 넓히면 이 여섯이 함께
@@ -70,6 +98,31 @@ import CCLaneKit
     func diagnosticVocabularySurvives(_ term: String) {
         let redacted = ErrorRedaction.redact("failure in \(term) while applying")
         #expect(redacted.contains(term), "진단 어휘가 가려졌다: \(redacted)")
+    }
+
+    /// **넓힌 네 패턴이 비밀 아닌 값을 가리지 않는다.** 각 arm 은 넓힐 때 실제로 검토하고 기각한
+    /// 더 넓은 형태 하나에 대응하며, 그 형태를 택했다면 홀로 빨개진다 — 실측으로 확인했다.
+    /// 레드액션이 넓기만 하면 감사 로그가 쓸모없어지므로, 커버리지와 이 방향은 같은 무게로 잰다.
+    @Test(arguments: [
+        // (이름, 코퍼스, 사라지면 안 되는 조각)
+        // 키 복합을 camelCase 까지 넓혔다면 이 둘이 가려진다. 구분자를 요구하는 것이 그 선이다.
+        ("camelCase 진단 키", "tokenCount = 5", "tokenCount = 5"),
+        ("camelCase 진단 키 2", "refreshTokenExpiresAt: 2026-09-30", "refreshTokenExpiresAt: 2026-09-30"),
+        // 짧은 헤더 값을 스킴 열거(`bearer|basic`)로 넓혔다면 이 둘이 가려진다. 헤더 이름에
+        // 앵커하면 매치 자리가 헤더 값으로 한정돼 산문과 챌린지 헤더에 닿지 않는다.
+        ("산문 속 Basic", "Basic authentication required by host", "Basic authentication required"),
+        ("챌린지 헤더의 realm", "WWW-Authenticate: Basic realm=cc", "realm=cc"),
+        // 짧은 헤더 값을 base64 꼬리의 전역 하한을 낮춰 잡았다면 이 둘이 가려진다.
+        ("짧은 base64 조각", "ver=v2 sha=abcd12==", "abcd12=="),
+        ("등호로 끝나는 진단 키", "lane=cc generation=7", "lane=cc generation=7"),
+        // URL 패턴이 `://` 를 요구하지 않았다면 ssh 리모트의 사용자 이름 자리가 가려진다.
+        ("ssh 리모트", "git@github.com:Nharu/cc-lane.git", "git@github.com:Nharu/cc-lane.git"),
+    ])
+    func nonSecretValuesSurviveTheWidenedPatterns(
+        _ arm: (name: String, corpus: String, keep: String)
+    ) {
+        let redacted = ErrorRedaction.redact(arm.corpus)
+        #expect(redacted.contains(arm.keep), "\(arm.name): 비밀이 아닌 값이 가려졌다 — \(redacted)")
     }
 
     /// UUID 상관 식별자는 보존된다. 보호 패스가 없으면 길이 하한 패턴이 통째로 삼킨다.
