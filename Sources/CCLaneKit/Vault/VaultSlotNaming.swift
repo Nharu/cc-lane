@@ -15,20 +15,20 @@ enum VaultSlotNaming {
     static let usageNamespace = "usage-"
 
     /// 계정 파킹 슬롯의 서비스명.
-    static func accountService(slug: String) -> String {
-        servicePrefix + accountNamespace + slug
+    static func accountService(slug: AccountSlug) -> String {
+        servicePrefix + accountNamespace + slug.rawValue
     }
 
     /// 사용량 전용 슬롯의 서비스명.
-    static func usageService(slug: String) -> String {
-        servicePrefix + usageNamespace + slug
+    static func usageService(slug: AccountSlug) -> String {
+        servicePrefix + usageNamespace + slug.rawValue
     }
 
-    static func accountSlot(slug: String, account: String) -> KeychainSlot {
+    static func accountSlot(slug: AccountSlug, account: String) -> KeychainSlot {
         KeychainSlot(service: accountService(slug: slug), account: account)
     }
 
-    static func usageSlot(slug: String, account: String) -> KeychainSlot {
+    static func usageSlot(slug: AccountSlug, account: String) -> KeychainSlot {
         KeychainSlot(service: usageService(slug: slug), account: account)
     }
 
@@ -43,6 +43,10 @@ enum VaultSlotNaming {
     /// slug 가 서비스명에 실릴 수 있는지. 어댑터의 쓰기 경로가 서비스명에 이름 가드를 걸므로,
     /// 가드를 통과하지 못하는 slug 는 읽을 수는 있으나 쓸 수는 없는 슬롯을 만든다 — 그 비대칭을
     /// 슬롯을 만드는 자리에서 미리 잡는다.
+    ///
+    /// **이 술어의 유일한 소비자는 ``AccountSlug`` 의 이니셜라이저다.** 술어를 직접 부르는
+    /// 호출부를 두지 않는 것이 요점이다 — 그렇게 두면 부르는 것을 잊은 진입점이 곧 구멍이 되고,
+    /// 값역으로 막으면 잊을 자리 자체가 없다.
     static func isValidSlug(_ slug: String) -> Bool {
         !slug.isEmpty && slug.allSatisfy { c in
             c.isASCII && (c.isLetter || c.isNumber || c == "-")

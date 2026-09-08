@@ -23,8 +23,12 @@ struct AccountSnapshot: Equatable, Sendable {
 extension AccountSnapshot {
     /// 문서에서 17키를 캡처한다.
     ///
-    /// **keychain 을 만지지 않는다.** 이 함수도, 이 함수를 감싼 저장 경로도 `KeychainStore` 를
-    /// 인자로 받지 않으므로 읽기 전용 캡처가 라이브 슬롯을 만드는 일은 서명 수준에서 불가능하다.
+    /// **keychain 을 만지지 않는다.** 이 함수도, 이 함수를 감싼 저장 경로도 시크릿 store 를
+    /// 추상한 프로토콜을 인자로 받지 않으므로, 읽기 전용 캡처가 라이브 슬롯을 만드는 일은 서명
+    /// 수준에서 불가능하다.
+    ///
+    /// 그 이름을 여기 문면으로 적지 않는 것은 우연이 아니다 — 이 성질을 지키는 소스 레벨 게이트가
+    /// 이 디렉터리의 파일 전체 문자열을 훑으므로, 주석이 그 이름을 담으면 게이트가 주석에 걸린다.
     static func capture(from document: JSONObject) -> AccountSnapshot {
         var present = JSONObject()
         for key in AccountKeys.canonical {

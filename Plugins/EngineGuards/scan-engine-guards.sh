@@ -23,7 +23,21 @@ awk -v mode="$MODE" '
   mode == "engine" && match($0, /import[ \t]+((class|struct|enum|protocol|func|var|let|typealias)[ \t]+)?(AppKit|SwiftUI|Cocoa)([^A-Za-z0-9_]|$)/) {
     report("the engine (CCLaneKit) must not link AppKit/SwiftUI/Cocoa — the headless differential-testing invariant; UI belongs in CCLaneApp, not the engine") }
   # 패턴 6 (엔진 전용; 테스트 모드에서 제외 — 테스트 타깃은 환경변수를 정당하게 읽는다)
-  mode == "engine" && match($0, /ProcessInfo[ \t]*(\.[ \t]*processInfo)?[ \t]*\.[ \t]*environment/) {
+  #
+  # 6a. C 환경 접근자. 자기 루트를 환경에서 꺼내는 C 경로이고 정당한 용례가 없다.
+  #     `environ` 자체는 넣지 않는다 — posix_spawn 에 자식의 환경으로 넘기는 정당한 용례가
+  #     실재하며(t1 의 프로세스 그룹 스포너), 특정 변수를 읽으려면 결국 getenv 를 거쳐야 한다.
+  mode == "engine" && match($0, /(getenv|setenv|putenv|unsetenv)([^A-Za-z0-9_]|$)/) {
+    report("the engine must not read the process environment through the C accessors; take the roots by injection as EngineEnv") }
+  # 6b. ProcessInfo 인스턴스 획득. `.environment` 와의 인접을 요구하던 앞 판본은 네 형태로
+  #     빠져나갔다 — 2단 별칭(let pi = ProcessInfo.processInfo 다음 줄의 pi.environment),
+  #     ProcessInfo() 직접 초기화, 그리고 줄바꿈으로 나눈 체이닝(줄 단위 스캐너가 원리적으로
+  #     볼 수 없다). 그래서 인접이 아니라 **인스턴스를 얻는 것 자체**를 금지하고, 그 자리에서
+  #     안전한 멤버로 곧장 소비하는 형태만 면제한다. 별칭은 안전 멤버로 끝나지 않으므로 별칭이
+  #     만들어지는 줄에서 걸리고, 그래서 다음 줄의 .environment 를 볼 필요가 없다.
+  #     면제 목록이 값역을 좁히는 방향이라 새 멤버는 기본이 금지다 — 넓히려면 여기 적어야 한다.
+  #     match 를 마지막에 두어 RSTART 가 ProcessInfo 첫 칸을 가리키게 한다(진단 칸 정확도).
+  mode == "engine" && $0 !~ /ProcessInfo[ \t]*\.[ \t]*processInfo[ \t]*\.[ \t]*(processIdentifier|processName|processorCount|activeProcessorCount|physicalMemory|systemUptime|hostName|globallyUniqueString|operatingSystemVersion|operatingSystemVersionString|thermalState|isLowPowerModeEnabled)([^A-Za-z0-9_]|$)/ && match($0, /ProcessInfo/) {
     report("the engine must not resolve its own root from the process environment; take the roots by injection as EngineEnv. Only the executable composition root reads the environment") }
   END { exit hit ? 10 : 0 }
 ' "$@"

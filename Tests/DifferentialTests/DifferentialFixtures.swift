@@ -68,27 +68,49 @@ enum DifferentialFixtures {
 
     // MARK: - 격리 루트
 
+    /// 픽스처 레인 이름. 어느 레인이 어떤 소비자인지는 정책이라 픽스처가 정하지 않는다 —
+    /// 여기서 필요한 것은 **둘 이상의 서로 다른 레인**이라는 사실뿐이다.
+    static let fixtureLanes = ["cc", "cci"]
+
     /// 임시 루트 아래를 겨눈 `EngineEnv` 와 그 정리 클로저.
     ///
     /// **모든 vault 테스트가 이 헬퍼를 거친다.** 그래야 어떤 테스트도 사용자의 실제 자격증명
     /// 디렉터리를 겨눌 수 없다 — 엔진 쪽 방어(루트를 해석하지 않고 주입받는다)를 테스트 쪽에서도
     /// 규율이 아니라 구조로 만든다.
-    static func makeFixtureEnv() -> (env: EngineEnv, cleanup: () -> Void) {
+    ///
+    /// **세 루트가 전부 한 임시 루트 아래에 있다.** 레인 설정 디렉터리까지 포함해야 위 문단이
+    /// 약속하는 격리가 실제로 성립한다 — 그 루트가 봉투 밖에 있으면 그것을 쓰는 코드는 경로를
+    /// 따로 받아야 하고, 그 순간 격리는 다시 호출부의 규율이 된다.
+    static func makeFixtureEnv(
+        lanes: [String] = fixtureLanes
+    ) -> (env: EngineEnv, cleanup: () -> Void) {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("cc-lane-diff-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let lanesRoot = root.appendingPathComponent("lanes", isDirectory: true)
+        var laneConfigRoots: [String: URL] = [:]
+        for lane in lanes {
+            laneConfigRoots[lane] = lanesRoot.appendingPathComponent(lane, isDirectory: true)
+        }
         let env = EngineEnv(
             vaultRoot: root.appendingPathComponent("vault", isDirectory: true),
-            runStateRoot: root.appendingPathComponent("run", isDirectory: true)
+            runStateRoot: root.appendingPathComponent("run", isDirectory: true),
+            laneConfigRoots: laneConfigRoots
         )
         return (env, { try? FileManager.default.removeItem(at: root) })
     }
 
-    static func withFixtureEnv<T>(_ body: (EngineEnv) throws -> T) rethrows -> T {
-        let (env, cleanup) = makeFixtureEnv()
+    static func withFixtureEnv<T>(
+        lanes: [String] = fixtureLanes,
+        _ body: (EngineEnv) throws -> T
+    ) rethrows -> T {
+        let (env, cleanup) = makeFixtureEnv(lanes: lanes)
         defer { cleanup() }
         return try body(env)
     }
+
+    /// 테스트가 쓰는 검증된 slug. 리터럴이 값역을 통과한다는 사실 자체를 한 자리에 고정한다.
+    static let workSlug = AccountSlug("work")!
 
     enum FixtureError: Error, Equatable {
         case laneBaseNotAnObject

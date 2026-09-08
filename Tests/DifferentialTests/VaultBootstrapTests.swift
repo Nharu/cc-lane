@@ -7,6 +7,36 @@ import Foundation
 /// 모든 테스트가 `DifferentialFixtures.withFixtureEnv` / `makeFixtureEnv` 로 만든 임시 루트
 /// 아래에서만 돈다 — 어떤 테스트도 실제 자격증명 디렉터리를 겨눌 수 없다.
 struct VaultBootstrapTests {
+    /// **정책값을 리터럴로 고정한다.**
+    ///
+    /// 아래 모드 검사들은 관측값을 프로덕션 상수와 비교한다 — 진단 메시지가 유용해지지만, 기대값과
+    /// 피검값이 같은 상수라 그 상수가 무엇이든 참이 된다. 실제로 `directoryMode` 를 `0o755` 로
+    /// 바꾸고 전 스위트를 돌려도 한 건도 빨개지지 않았다. 그런데 이 값들은 구현이 자유롭게 고를
+    /// 상수가 아니다 — 설계가 vault 를 `0700` 으로 문서에 못박고 수용 게이트가 그 값을 지명한다.
+    /// 그래서 관측 대조와는 **별도로** 값 자체를 여기서 고정한다.
+    @Test func vaultPolicyConstantsAreFixed() {
+        #expect(VaultLayout.directoryMode == 0o700)
+        #expect(VaultLayout.fileMode == 0o600)
+        #expect(VaultLayout.backupDirName == "backups")
+    }
+
+    /// 레이아웃이 계산하는 이름도 같은 자기참조 부류였다 — 생성과 검사가 같은 프로퍼티를 쓰면
+    /// 이름이 무엇으로 바뀌어도 초록이다. 이름을 리터럴로 고정한다.
+    @Test func vaultLayoutNamesAreFixed() {
+        let (env, cleanup) = DifferentialFixtures.makeFixtureEnv()
+        defer { cleanup() }
+        let layout = VaultLayout(env)
+        #expect(layout.poolFile.lastPathComponent == "pool.json")
+        #expect(layout.accountsDir.lastPathComponent == "accounts")
+        #expect(layout.backupDir.lastPathComponent == "backups")
+        #expect(layout.laneLockFile.lastPathComponent == "cc-lane.lock")
+        #expect(layout.daemonLockFile.lastPathComponent == "daemon.lock")
+        #expect(layout.logFile.lastPathComponent == "cc-lane.log.jsonl")
+        #expect(layout.stateFile.lastPathComponent == "state.json")
+        #expect(layout.snapshotFile(slug: DifferentialFixtures.workSlug).lastPathComponent
+                == "work.keys.json")
+    }
+
     @Test func bootstrapCreatesTheTreeWithOwnerOnlyMode() throws {
         try DifferentialFixtures.withFixtureEnv { env in
             let layout = VaultLayout(env)
@@ -74,37 +104,52 @@ struct VaultBootstrapTests {
                 #expect(!FileManager.default.fileExists(atPath: absent.path),
                         "\(absent.lastPathComponent) 를 부트스트랩이 만들었다")
             }
-            #expect(layout.snapshotFile(slug: "work").lastPathComponent == "work.keys.json")
-            #expect(layout.snapshotFile(slug: "work").deletingLastPathComponent() == layout.accountsDir)
+            #expect(layout.snapshotFile(slug: DifferentialFixtures.workSlug).lastPathComponent
+                    == "work.keys.json")
+            #expect(layout.snapshotFile(slug: DifferentialFixtures.workSlug)
+                    .deletingLastPathComponent() == layout.accountsDir)
         }
     }
 
-    /// **읽기 전용 캡처가 라이브 슬롯을 만들지 않는다.**
+    /// **읽기 전용 캡처가 만드는 것은 스냅샷 파일 하나뿐이다.**
     ///
-    /// 캡처 흐름 전체가 `KeychainStore` 를 인자로 받지 않으므로 이 성질은 서명 수준에서 이미
-    /// 참이다. 그럼에도 관측으로 다시 고정하는 이유는, 서명이 나중에 넓어지는 편집이 조용히
-    /// 통과하지 않게 하기 위해서다 — 그 편집은 이 테스트를 컴파일 에러가 아니라 **실패**로 만든다.
-    @Test func readOnlyCaptureCreatesNoLiveSlot() async throws {
+    /// 「라이브 슬롯을 만들지 않는다」를 오늘 지키는 것은 **타입 서명 하나**다 — 캡처 흐름 전체가
+    /// 시크릿 store 추상을 인자로 받지 않으므로 라이브 슬롯을 만들 방법 자체가 없다. 앞 판본은 그
+    /// 성질을 런타임 단언으로 다시 고정하려 했으나 셋이 항진식이었다: 테스트가 만든 keychain
+    /// 더블은 피검 경로로 전달될 자리가 없어 도달 불가능했고, 도달하지 않는 객체를 읽는 단언은
+    /// 캡처가 무엇을 하든 값이 바뀌지 않는다. 더블을 배선해도 고쳐지지 않는다 — 그 더블은 검사
+    /// 대상 불변식을 자기 안에 내장해 던지므로 이 게이트에 구조적으로 부적합한 계측기다.
+    ///
+    /// **그래서 앞 판본의 주석이 약속한 것은 양방향 모두에서 거짓이었다.** 필수 인자를 더하면
+    /// 호출부가 컴파일 에러가 되고(주석이 부정한 바로 그것), 기본값 있는 선택 인자를 더하면
+    /// 테스트가 그 인자를 넘기지 않으므로 여전히 항진식으로 초록이다. 서명이 넓어지는 편집을
+    /// 실제로 잡는 것은 `EngineInjectionGateTests` 의 소스 레벨 게이트이며, 그쪽은 선택 인자
+    /// 추가까지 잡는다.
+    ///
+    /// 그래서 이 테스트에 남는 의무는 다른 것이다 — 캡처가 파일시스템에 남기는 것이 정확히
+    /// 스냅샷 파일 하나뿐임을 잰다. 이 단언은 **실패할 수 있다**: 캡처가 파일을 하나라도 더
+    /// 만들거나 엉뚱한 자리에 쓰면 델타가 달라져 빨개진다.
+    @Test func readOnlyCaptureWritesOnlyTheSnapshotFile() throws {
         let (env, cleanup) = DifferentialFixtures.makeFixtureEnv()
         defer { cleanup() }
         let layout = VaultLayout(env)
         try VaultBootstrap.ensure(layout)
 
-        let liveSlot = KeychainSlot(service: "Claude Code-credentials-78fe1aed", account: "fixture")
-        let vaultSlot = VaultSlotNaming.accountSlot(slug: "work", account: "fixture")
-        let keychain = InMemoryKeychain(seed: [liveSlot: Data("{\"live\":1}".utf8)])
-
-        let liveBefore = try await keychain.entryExists(liveSlot)
-        let vaultBefore = try await keychain.entryExists(vaultSlot)
+        // 픽스처 임시 루트 전체를 잰다 — vault 밖에 쓰는 회귀도 델타에 잡히게 하려면 vault
+        // 루트만 보아서는 안 된다.
+        let fixtureRoot = env.vaultRoot.deletingLastPathComponent()
+        let before = Self.tree(under: fixtureRoot)
 
         let store = AccountSnapshotStore(layout: layout)
-        try store.captureAndSave(from: try DifferentialFixtures.laneBaseDocument(), slug: "work")
+        try store.captureAndSave(from: try DifferentialFixtures.laneBaseDocument(),
+                                 slug: DifferentialFixtures.workSlug)
 
-        #expect(await keychain.spawnCount == 0, "읽기 전용 캡처가 keychain 을 spawn 했다")
-        #expect(try await keychain.entryExists(liveSlot) == liveBefore)
-        #expect(try await keychain.entryExists(vaultSlot) == vaultBefore,
-                "캡처가 vault 슬롯을 만들었다 — 캡처는 파일만 쓴다")
-        #expect(store.snapshotExists(slug: "work"), "캡처가 스냅샷 파일을 쓰지 않았다")
+        let created = Self.tree(under: fixtureRoot).subtracting(before)
+        let snapshot = layout.snapshotFile(slug: DifferentialFixtures.workSlug)
+        #expect(created == [snapshot.standardizedFileURL.path],
+                "캡처가 스냅샷 파일 말고 다른 것을 만들었다: \(created.sorted())")
+        #expect(store.snapshotExists(slug: DifferentialFixtures.workSlug),
+                "캡처가 스냅샷 파일을 쓰지 않았다")
     }
 
     /// 캡처한 스냅샷은 파일을 왕복하고 문서에 되적용된다.
@@ -115,10 +160,11 @@ struct VaultBootstrapTests {
             let store = AccountSnapshotStore(layout: layout)
             let document = try DifferentialFixtures.laneBaseDocument()
 
-            let saved = try store.captureAndSave(from: document, slug: "work")
-            let loaded = try store.load(slug: "work")
+            let saved = try store.captureAndSave(from: document, slug: DifferentialFixtures.workSlug)
+            let loaded = try store.load(slug: DifferentialFixtures.workSlug)
             #expect(loaded == saved)
-            #expect(Self.mode(of: layout.snapshotFile(slug: "work")) == VaultLayout.fileMode)
+            #expect(Self.mode(of: layout.snapshotFile(slug: DifferentialFixtures.workSlug))
+                    == VaultLayout.fileMode)
 
             var stripped = document
             for key in AccountKeys.canonical { stripped.remove(key) }
@@ -152,26 +198,77 @@ struct VaultBootstrapTests {
             let suffix = String(live.dropFirst(VaultSlotNaming.servicePrefix.count))
             #expect(!suffix.hasPrefix(VaultSlotNaming.accountNamespace))
             #expect(!suffix.hasPrefix(VaultSlotNaming.usageNamespace))
-            for slug in ["78fe1aed", "a41affa8", "work", "spare-1"] {
+            for raw in ["78fe1aed", "a41affa8", "work", "spare-1"] {
+                let slug = AccountSlug(raw)!
                 #expect(VaultSlotNaming.accountService(slug: slug) != live)
                 #expect(VaultSlotNaming.usageService(slug: slug) != live)
             }
         }
-        #expect(VaultSlotNaming.isVaultManaged(service: VaultSlotNaming.accountService(slug: "work")))
-        #expect(VaultSlotNaming.isVaultManaged(service: VaultSlotNaming.usageService(slug: "work")))
-        #expect(VaultSlotNaming.accountService(slug: "work") == "Claude Code-credentials-acct-work")
-        #expect(VaultSlotNaming.usageService(slug: "work") == "Claude Code-credentials-usage-work")
+        let work = DifferentialFixtures.workSlug
+        #expect(VaultSlotNaming.isVaultManaged(service: VaultSlotNaming.accountService(slug: work)))
+        #expect(VaultSlotNaming.isVaultManaged(service: VaultSlotNaming.usageService(slug: work)))
+        #expect(VaultSlotNaming.accountService(slug: work) == "Claude Code-credentials-acct-work")
+        #expect(VaultSlotNaming.usageService(slug: work) == "Claude Code-credentials-usage-work")
+        // 슬롯 생성자도 같은 대수를 쓴다 — 서비스명만 고정하면 슬롯 쪽 회귀가 새어 나간다.
+        #expect(VaultSlotNaming.accountSlot(slug: work, account: "fixture")
+                == KeychainSlot(service: "Claude Code-credentials-acct-work", account: "fixture"))
+        #expect(VaultSlotNaming.usageSlot(slug: work, account: "fixture")
+                == KeychainSlot(service: "Claude Code-credentials-usage-work", account: "fixture"))
     }
 
     /// slug 가드 — 어댑터의 쓰기 경로 이름 가드를 통과하지 못하는 slug 를 슬롯을 만드는 자리에서
     /// 미리 잡는다. 놓치면 「읽을 수는 있으나 쓸 수는 없는」 슬롯이 만들어진다.
     @Test func slugGuardMatchesTheAdapterNameGuard() {
         for good in ["work", "spare-1", "A9"] {
-            #expect(VaultSlotNaming.isValidSlug(good))
-            #expect(SecurityCLIKeychain.isValidService(VaultSlotNaming.accountService(slug: good)))
+            let slug = AccountSlug(good)
+            #expect(slug != nil, "\(good.debugDescription) 가 값역에서 거부됐다")
+            #expect(SecurityCLIKeychain.isValidService(VaultSlotNaming.accountService(slug: slug!)))
         }
         for bad in ["", "with_underscore", "with.dot", "with space"] {
-            #expect(!VaultSlotNaming.isValidSlug(bad), "\(bad.debugDescription) 가 통과했다")
+            #expect(AccountSlug(bad) == nil, "\(bad.debugDescription) 가 통과했다")
+        }
+    }
+
+    /// **경로 탈출은 값역에서 막힌다.** `appendingPathComponent` 는 `..` 를 정규화하지 않고
+    /// 착지시키는 `rename(2)` 는 커널이 해소하므로, 이 slug 들이 값이 되면 vault 밖에 파일이
+    /// 쓰인다. 그래서 이 단언들이 뒤집히면 그 순간 경로 탈출이 실재한다.
+    @Test func pathTraversingSlugsCannotBeConstructed() {
+        for hostile in ["../../OUTSIDE/pwned", "..", "a/b", "/", "", ".hidden"] {
+            #expect(AccountSlug(hostile) == nil, "\(hostile.debugDescription) 가 값역을 통과했다")
+        }
+    }
+
+    /// 값역을 통과한 slug 는 반드시 계정 디렉터리 **안**에 착지한다. 위 테스트가 거부 목록을
+    /// 고정한다면 이쪽은 통과 목록의 귀결을 고정한다.
+    @Test func validSlugsLandInsideTheAccountsDirectory() {
+        let (env, cleanup) = DifferentialFixtures.makeFixtureEnv()
+        defer { cleanup() }
+        let layout = VaultLayout(env)
+        for raw in ["work", "spare-1", "A9"] {
+            let file = layout.snapshotFile(slug: AccountSlug(raw)!).standardizedFileURL
+            #expect(file.deletingLastPathComponent() == layout.accountsDir.standardizedFileURL,
+                    "\(raw) 가 계정 디렉터리 밖에 착지했다: \(file.path)")
+        }
+    }
+
+    /// 주입 봉투가 레인 설정 디렉터리를 담는다 — 레인 대칭이고, 모르는 레인은 조용히 흘리지 않는다.
+    @Test func theEnvelopeCarriesLaneConfigRoots() throws {
+        let (env, cleanup) = DifferentialFixtures.makeFixtureEnv(lanes: ["cc", "cci", "third"])
+        defer { cleanup() }
+
+        #expect(env.lanes == ["cc", "cci", "third"], "레인 열거가 이름순 결정적이지 않다")
+        let fixtureRoot = env.vaultRoot.deletingLastPathComponent().standardizedFileURL
+        for lane in env.lanes {
+            let root = try env.laneConfigRoot(lane).standardizedFileURL
+            #expect(root.path.hasPrefix(fixtureRoot.path + "/"),
+                    "\(lane) 의 설정 루트가 픽스처 루트 밖이다: \(root.path)")
+            #expect(try env.laneConfig(lane).documentFile.lastPathComponent == ".claude.json")
+        }
+        // 레인 둘의 설정 루트는 서로 다르다 — 하나로 접히면 이 필드가 있으나 마나다.
+        #expect(try env.laneConfigRoot("cc") != env.laneConfigRoot("cci"))
+
+        #expect(throws: EngineEnvError.unknownLane("absent", known: ["cc", "cci", "third"])) {
+            try env.laneConfigRoot("absent")
         }
     }
 
@@ -186,5 +283,15 @@ struct VaultBootstrapTests {
     private static func mode(of url: URL) -> Int? {
         let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
         return (attributes?[.posixPermissions] as? NSNumber)?.intValue
+    }
+
+    /// `root` 아래 모든 항목의 절대 경로 집합. 캡처 전후를 빼서 실제로 생긴 것을 얻는 데 쓴다.
+    private static func tree(under root: URL) -> Set<String> {
+        guard let enumerator = FileManager.default.enumerator(
+            at: root, includingPropertiesForKeys: nil
+        ) else {
+            return []
+        }
+        return Set(enumerator.compactMap { ($0 as? URL)?.standardizedFileURL.path })
     }
 }

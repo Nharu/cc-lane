@@ -31,8 +31,11 @@ struct VaultLayout: Sendable, Equatable {
     var stateFile: URL { root.appendingPathComponent("state.json") }
 
     /// 계정 스냅샷 파일. 17키 스냅샷 하나가 계정 하나에 대응한다.
-    func snapshotFile(slug: String) -> URL {
-        accountsDir.appendingPathComponent("\(slug).keys.json")
+    ///
+    /// slug 를 문자열이 아니라 ``AccountSlug`` 로 받는다 — `appendingPathComponent` 는 `..` 를
+    /// 정규화하지 않으므로, 검증되지 않은 문자열을 받으면 이 함수가 vault 밖을 겨눌 수 있다.
+    func snapshotFile(slug: AccountSlug) -> URL {
+        accountsDir.appendingPathComponent("\(slug.rawValue).keys.json")
     }
 
     /// 부트스트랩이 만드는 디렉터리 전부. **순서가 계약이다** — 루트를 먼저 만들어야 자식이
