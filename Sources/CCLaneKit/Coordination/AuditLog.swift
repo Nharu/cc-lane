@@ -62,7 +62,19 @@ package final class AuditLog: AuditLogWriting, Sendable {
                 let n = write(fd, base, buffer.count)
                 if n == buffer.count { return true }
                 if n < 0 && errno == EINTR { continue }
-                // 부분 write는 원자성 전제가 깨진 것이므로 성공으로 셈하지 않는다.
+                // 부분 write는 원자성 전제가 깨진 것이므로 성공으로 셈하지 않는다. 그리고 **이미
+                // 들어간 앞부분을 되감는다** — 남겨 두면 다음 레코드가 잘린 꼬리에 이어붙어 실제
+                // 손상이 둘(잘린 레코드 + 뒤엉킨 다음 레코드)이 되는데 `droppedAppends`는 하나만
+                // 센다. 그 카운터가 감사 유실의 유일한 관측 창구라 과소 계상은 계약 자체를 깬다.
+                //
+                // 되감을 위치는 `O_APPEND` write가 끝난 자리에서 쓴 바이트 수를 뺀 값이다 —
+                // write 이전에 잰 크기가 아니다. `O_APPEND`는 write 시점의 EOF에 배치하므로
+                // 그 사이 다른 writer가 끼어들었으면 사전 측정값은 그 writer의 레코드를 함께
+                // 잘라낸다.
+                if n > 0 {
+                    let end = lseek(fd, 0, SEEK_CUR)
+                    if end >= 0 { _ = ftruncate(fd, end - off_t(n)) }
+                }
                 return false
             }
         }

@@ -87,6 +87,43 @@ import CCLaneKit
         #expect(!redacted.contains("abc123def456ghi789jkl000"))
     }
 
+    // MARK: - 보호 대상이 비밀의 자리에 오는 교차곱
+
+    /// **UUID 형상 토큰이 비밀의 자리에 있으면 가려진다.**
+    ///
+    /// 앞선 코퍼스는 「UUID는 보존된다」와 「비밀은 가려진다」를 각각 쟀을 뿐 **두 축이 만나는 칸을
+    /// 비워 두었다.** 그래서 UUID 보호 패스가 값 위치를 겨냥한 패턴을 무력화하는 회귀
+    /// (`Authorization: Bearer <UUID>`가 한 글자도 바뀌지 않는다)를 통과시켰다. 자리표시자의
+    /// 문자류가 다시 패턴 2의 값 문자류 밖으로 나가면 이 칸이 먼저 빨개진다.
+    @Test(arguments: [
+        // (이름, 코퍼스, 남아 있으면 안 되는 조각)
+        ("Bearer 뒤의 맨 UUID", "Authorization: Bearer 550e8400-e29b-41d4-a716-446655440000",
+         "550e8400-e29b-41d4-a716-446655440000"),
+        ("Bearer 뒤의 접두 붙은 UUID", "Authorization: Bearer sk-550e8400-e29b-41d4-a716-446655440000",
+         "550e8400-e29b-41d4-a716-446655440000"),
+        ("대문자 UUID + 소문자 bearer", "authorization: bearer 550E8400-E29B-41D4-A716-446655440000",
+         "550E8400-E29B-41D4-A716-446655440000"),
+        ("key=value 자리의 UUID", "token=550e8400-e29b-41d4-a716-446655440000",
+         "550e8400-e29b-41d4-a716-446655440000"),
+        ("JSON 값 자리의 UUID", #"{"access_token":"550e8400-e29b-41d4-a716-446655440000"}"#,
+         "550e8400-e29b-41d4-a716-446655440000"),
+    ])
+    func uuidShapedSecretsAreRedacted(_ arm: (name: String, corpus: String, leak: String)) {
+        let redacted = ErrorRedaction.redact(arm.corpus)
+        #expect(!redacted.contains(arm.leak), "\(arm.name): UUID 형상 비밀이 통과했다 — \(redacted)")
+        #expect(redacted.contains("<redacted>"), "\(arm.name): 가려진 자리가 없다 — \(redacted)")
+    }
+
+    /// 자리표시자 자신이 출력에 남지 않는다. 남으면 복원이 빠진 것이고, 상관 식별자가 깨진 채로
+    /// 감사 로그에 실린다 — 가려진 것도 보존된 것도 아닌 제3의 상태다.
+    @Test func placeholdersNeverSurviveIntoOutput() {
+        let corpus = "request 550e8400-e29b-41d4-a716-446655440000 failed for "
+            + "id=6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+        let redacted = ErrorRedaction.redact(corpus)
+        #expect(!redacted.contains("~~UUID"))
+        #expect(!redacted.contains("<uuid-"))
+    }
+
     // MARK: - 길이
 
     /// 절단은 **복원 이후**에 일어난다. 순서를 뒤집으면 자리표시자가 잘린 채 남아 상관 식별자가 깨진다.

@@ -74,27 +74,39 @@ import CCLaneKit
         #expect(freed)
     }
 
-    /// O_CLOEXEC — 락 보유 중 자식을 spawn한 뒤 부모가 놓고 fd를 닫으면, 자식이 description을
-    /// 상속하지 않았으므로 락은 free다(상속했다면 자식 수명 내내 heldByOther로 남는다).
+    /// `O_CLOEXEC` — 락 fd는 자식에게 상속되지 않는다.
+    ///
+    /// **자식을 프로덕션 스포너로 띄우는 것이 이 테스트의 전제다.** 앞선 판본은 Foundation
+    /// `Process`로 띄웠는데, Darwin의 `Process`는 `posix_spawn`에
+    /// `POSIX_SPAWN_CLOEXEC_DEFAULT`를 걸어 표준 스트림 밖의 모든 fd를 자식에서 닫는다. 그래서
+    /// 상속 자체가 일어나지 않아 그 형태는 **원리적으로 실패할 수 없었고**, `LaneLock`의
+    /// `O_CLOEXEC` 네 곳을 전량 지워도 초록이었다. `ProcessGroupSpawner`는 그 플래그를 세우지
+    /// 않고 `addclose`도 자기 파이프 넷만 덮으므로 프로덕션과 같은 상속 조건을 준다.
+    ///
+    /// 판정은 자식이 한다 — `fcntl(fd, F_GETFD)` 실패가 주 단언이고, 성공했을 때 무관한 파일이
+    /// 같은 번호를 차지한 경우를 가르는 오탐 방어가 `fstat`의 `st_dev`/`st_ino` 쌍이다.
+    /// `F_GETPATH` 문자열 비교는 쓰지 않는다.
     @Test func lockFdIsCloseOnExec() throws {
         let vault = try tmpVault()
-        var lock: LaneLock? = try LaneLock(vaultDirectory: vault)
-        #expect(try lock!.acquireExclusive(within: .seconds(2)) == .acquired)
+        let lock = try LaneLock(vaultDirectory: vault)
+        #expect(try lock.acquireExclusive(within: .seconds(2)) == .acquired)
+        defer { try? lock.release() }
 
-        let child = Process()
-        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
-        child.arguments = ["30"]
-        try child.run()
+        let lockPath = vault.appendingPathComponent("cc-lane.lock").path
+        let identity = try #require(CloexecProbe.identity(ofPath: lockPath), "락 파일을 stat하지 못했다")
+        let script = try CloexecProbe.materialize(trash: trash)
 
-        try lock!.release()
-        lock = nil   // deinit이 fd를 close
+        let result = try ProcessGroupSpawner().run(
+            "/usr/bin/env",
+            arguments: ["python3", script.path, String(lock.descriptor), identity.dev, identity.ino],
+            timeout: .seconds(20))
 
-        let probe = try LaneLock(vaultDirectory: vault)
-        var freed = false
-        for _ in 0..<100 { if probe.probe() == .free { freed = true; break }; usleep(20_000) }
-        kill(child.processIdentifier, SIGKILL)
-        child.waitUntilExit()
-        #expect(freed)
+        let verdict = String(decoding: result.stdout, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(result.exitCode == 0,
+                "탐침이 비정상 종료했다 — \(String(decoding: result.stderr, as: UTF8.self))")
+        #expect(verdict == CloexecProbe.notInherited,
+                "락 fd가 자식에게 상속됐다 — 판정 '\(verdict)'")
     }
 
     /// DaemonLock: 아무도 안 쥐면 .down, 앱이 보유 중이면 .alive.

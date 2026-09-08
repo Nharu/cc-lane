@@ -49,23 +49,27 @@ import CCLaneKit
         #expect(result.pid == 12)
     }
 
-    /// **자식의 blocking은 협력 워커 위에서 일어나지 않는다.**
+    /// **자식의 blocking은 호출자의 협력 워커 위에서 일어나지 않는다.**
     ///
     /// 이 표면이 동기이거나 오프로드가 빠지면 최대 `timeout + 0.9초`의 blocking이 호출자의 워커를
-    /// 점유하고, 그 점유가 곧 데드라인 감시자가 발화하지 못하는 조건이다. 자식이 블록하는 동안에도
-    /// 협력 태스크가 계속 돌아야 한다.
+    /// 점유하고, 그 점유가 곧 데드라인 감시자가 발화하지 못하는 조건이다.
+    ///
+    /// **판정을 스레드 동일성으로 한다.** 앞선 판본은 `for _ in 0..<10` 안에서 센 `ticks == 10`을
+    /// 유일한 단언으로 삼았는데, 그 값은 반복 횟수라 **어떤 구현에서도 10**이었다. 시간 상한도
+    /// 없어 「협력 태스크가 계속 돌았는가」를 재는 술어가 실질적으로 없었고, 오프로드를 제거해도
+    /// 스위트가 초록이었다. 벽시계를 더하는 것으로는 부족하다 — 협력 풀 폭이 넓은 실행에서는
+    /// 오프로드가 사라져도 호출자 태스크가 다른 워커에서 계속 돌기 때문이다. 스레드 동일성은
+    /// 폭에 의존하지 않으므로 러너와 개발 기기가 같은 것을 잰다.
     @Test func childBlockingDoesNotOccupyCallerCooperativeWorker() async throws {
-        let bound = BoundChildSpawner(spawner: BlockingChildSpawner(pid: 4242, block: .milliseconds(400)),
-                                      timeout: .seconds(2))
-        async let spawned = bound.run("/usr/bin/true", arguments: [])
+        let recorder = ThreadRecordingSpawner(block: .milliseconds(200))
+        let bound = BoundChildSpawner(spawner: recorder, timeout: .seconds(2))
 
-        // 자식이 블록하는 동안 협력 태스크가 도는지 본다. 대기는 유계다.
-        var ticks = 0
-        for _ in 0..<10 {
-            try await Task.sleep(for: .milliseconds(20))
-            ticks += 1
-        }
-        #expect(ticks == 10)
-        _ = try await spawned
+        // `async let`으로 감싸지 않는다 — 자식 태스크로 보내면 blocking이 그 태스크의 워커에서
+        // 일어나 이 스레드와 다른 것이 당연해지고, 오프로드가 없어도 동일성 비교가 통과한다.
+        let caller = currentThreadIdentity()
+        _ = try await bound.run("/usr/bin/true", arguments: [])
+
+        let ran = try #require(recorder.runThread, "스포너가 호출되지 않았다")
+        #expect(ran != caller, "자식 blocking이 호출자 스레드에서 일어났다 — 오프풀 오프로드가 없다")
     }
 }

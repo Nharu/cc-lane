@@ -74,11 +74,28 @@ package enum StoreIO {
         // rename 전에 닫히므로, rename 뒤에 file-fd 배리어를 다시 거는 것은 불가능하다(EBADF).
         // 따라서 .full tier가 커밋된 이름까지 플래터 durability를 얻으려면 이 디렉토리 fd에
         // F_FULLFSYNC를 발행해야 한다 — plain fsync(dir)만으로는 드라이브 캐시까지다.
+        //
+        // **.full은 실패를 삼키지 않는다.** 이 배리어가 그 tier에서 커밋된 이름이 플래터에 닿는
+        // 유일한 경로이므로, open이나 fcntl이 실패했는데 성공을 반환하면 durable하지 않은 상태를
+        // durable하다고 주장하게 된다. .full은 state.json 전용이고 그것이 authoritative durable이다.
+        // .standard는 드라이브 캐시까지가 계약이라 best-effort로 둔다.
+        //
+        // 이 지점의 throw는 rename이 **이미 끝난 뒤**이므로 "쓰기가 일어나지 않았다"가 아니라
+        // "쓰기는 커밋됐고 durability를 입증하지 못했다"는 뜻이다. temp를 unlink하지 않는 것도
+        // 그래서다 — 되돌릴 temp가 남아 있지 않다.
         let dirFd = Darwin.open(dir.path, O_RDONLY | O_CLOEXEC)
-        if dirFd >= 0 {
+        if dirFd < 0 {
+            if durability == .full { throw StoreError.fsyncFailed(errno: errno) }
+        } else {
+            let dirSyncRc: Int32
             switch durability {
-            case .standard: _ = fsync(dirFd)
-            case .full: _ = fcntl(dirFd, F_FULLFSYNC)
+            case .standard: dirSyncRc = fsync(dirFd)
+            case .full: dirSyncRc = fcntl(dirFd, F_FULLFSYNC)
+            }
+            if dirSyncRc != 0 && durability == .full {
+                let captured = errno
+                close(dirFd)
+                throw StoreError.fsyncFailed(errno: captured)
             }
             close(dirFd)
         }

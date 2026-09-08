@@ -1,3 +1,4 @@
+import Darwin
 import Dispatch
 import Foundation
 import CCLaneKit
@@ -5,6 +6,14 @@ import CCLaneKit
 /// 현재 코드가 도는 디스패치 큐의 레이블. 실행자 정체를 재는 테스트가 쓴다.
 func currentQueueLabel() -> String {
     String(cString: __dispatch_queue_get_label(nil))
+}
+
+/// 현재 스레드의 mach 포트. 스레드 동일성 판정에 쓴다.
+///
+/// `Thread.current`의 객체 동일성을 쓰지 않는 이유는, Foundation 밖에서 만들어진 스레드에서는
+/// 래퍼 객체가 호출마다 새로 나올 수 있어 동일성 비교가 신뢰되지 않기 때문이다.
+func currentThreadIdentity() -> mach_port_t {
+    pthread_mach_thread_np(pthread_self())
 }
 
 /// 세마포어가 신호될 때까지 **제자리에서** 블록한다.
@@ -264,6 +273,32 @@ struct ThrowingChildSpawner: ChildProcessSpawning {
         onSpawn(pid)
         throw Boom()
     }
+}
+
+/// `run`이 **어느 스레드에서** 실행됐는지 기록하는 스포너 페이크.
+///
+/// 「자식의 blocking이 호출자의 협력 워커를 점유하지 않는다」를 **협력 풀 폭과 무관하게** 재기
+/// 위한 것이다. 벽시계나 tick 계수로는 이 성질을 잴 수 없다 — 폭이 넓은 실행에서는 오프로드가
+/// 사라져도 호출자 태스크가 다른 워커에서 계속 돌아 차이가 관측되지 않으므로, 그 형태의 단언은
+/// 어떤 구현에서도 통과한다. 스레드 동일성은 폭에 의존하지 않아 러너와 개발 기기가 같은 것을 잰다.
+final class ThreadRecordingSpawner: ChildProcessSpawning, @unchecked Sendable {
+    private let lock = NSLock()
+    private var seen: mach_port_t?
+    private let block: Duration
+
+    init(block: Duration = .zero) { self.block = block }
+
+    func run(_ launchPath: String, arguments: [String], timeout: Duration,
+             onSpawn: @Sendable (pid_t) -> Void) throws -> ChildProcessResult {
+        let identity = currentThreadIdentity()
+        lock.lock(); seen = identity; lock.unlock()
+        onSpawn(4242)
+        // 실제 conformer가 여기서 동기 blocking한다. 그 blocking이 어느 스레드를 먹는지가 논점이다.
+        blockUncancellably(for: block)
+        return ChildProcessResult(exitCode: 0, stdout: Data(), stderr: Data(), pid: 4242)
+    }
+
+    var runThread: mach_port_t? { lock.lock(); defer { lock.unlock() }; return seen }
 }
 
 /// 전달받은 timeout을 기록하는 스포너 페이크 — 바인딩된 값이 실제로 흘러가는지 관측한다.

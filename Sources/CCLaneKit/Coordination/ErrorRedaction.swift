@@ -40,11 +40,21 @@ package enum ErrorRedaction {
 
     package static let maxLength = 512
 
-    /// UUID를 어떤 패턴에도 걸리지 않는 자리표시자로 치환한다.
+    /// UUID를 자리표시자로 치환해 길이 하한 패턴이 상관 식별자를 삼키는 것을 막는다.
+    /// UUID 자신은 36자 `[A-Za-z0-9-]` 런이라 보호가 없으면 catch-all에 그대로 먹힌다.
     ///
-    /// 자리표시자는 `<`·`>`를 포함해 고엔트로피 런 패턴의 문자류 밖으로 나가고, 길이도 하한
-    /// 20자·32자 어디에도 닿지 않는다. UUID 자신은 36자 `[A-Za-z0-9-]` 런이라 보호가 없으면
-    /// catch-all에 그대로 먹힌다.
+    /// **자리표시자의 문자류 선택이 이 패스의 계약이다.** `~`는 값 위치를 겨냥한 패턴 2의 값
+    /// 문자류 `[A-Za-z0-9._~+/=-]` **안에** 있고, 고엔트로피 런 패턴 5·7의 문자류
+    /// `[A-Za-z0-9+/_-]` **밖에** 있다. 이 비대칭이 두 방향을 동시에 준다 — UUID가 `Bearer`
+    /// 뒤처럼 비밀이 오는 자리에 있으면 자리표시자째로 가려져 복원할 자리가 사라지고, 맨 산문에
+    /// 있으면 어느 런 패턴에도 걸리지 않아 원문으로 복원된다. 자리표시자 본문도 5자 남짓이라
+    /// 20자·32자 하한 어디에도 닿지 않는다.
+    ///
+    /// **"어떤 패턴에도 걸리지 않는 자리표시자"는 틀린 설계였다.** 그 형태(`<uuid-N>`)는
+    /// catch-all 패턴만 검토하고 값 위치를 겨냥한 표적 패턴을 검토하지 않았다. `<`가 패턴 2의 값
+    /// 문자류에 없어 `Authorization: Bearer <UUID>`의 매치가 구조적으로 실패했고, 이어지는 무조건
+    /// 복원이 원문을 되돌려 놓아 **보호 패스가 레드액션을 무력화했다** — 가려지던 자리가 새는
+    /// 커버리지 순감이다.
     private static func protectingUUIDs(in text: String) -> (String, [(String, String)]) {
         guard let regex = try? NSRegularExpression(pattern: uuidExpression) else { return (text, []) }
         let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
@@ -56,7 +66,7 @@ package enum ErrorRedaction {
         for (offset, match) in matches.enumerated().reversed() {
             guard let range = Range(match.range, in: working) else { continue }
             let original = String(working[range])
-            let placeholder = "<uuid-\(offset)>"
+            let placeholder = "~~UUID\(offset)~~"
             working.replaceSubrange(range, with: placeholder)
             restorations.append((placeholder, original))
         }

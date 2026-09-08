@@ -42,6 +42,17 @@ package final class LaneLock {
     private let fd: Int32
     private let path: String
 
+    /// 이 락이 보유한 open file description의 기술자.
+    ///
+    /// **회귀 방어가 이 값을 요구한다.** close-on-exec이 실제로 걸렸는지는 자식이 그 번호를 직접
+    /// 들여다봐야 판정되고, 판정 주체가 자식이어야 하는 이유는 상속이 exec 경계에서만 일어나기
+    /// 때문이다. 부모에서 `F_GETFD`를 읽는 형태는 플래그가 세워졌다는 것만 말하고 자식이 무엇을
+    /// 물려받았는지는 말하지 않는다.
+    ///
+    /// **시그널 대상도 조작 대상도 아니다** — 자식에게 번호를 건네 상속 여부를 되묻는 용도뿐이다.
+    /// 이 fd에 `close`나 `flock`을 직접 거는 것은 락의 수명 계약을 밖에서 깨는 것이다.
+    package var descriptor: Int32 { fd }
+
     /// 이 프로세스에서 락 경로의 유일한 open(). 없으면 0600 생성. 락을 취득하지는 않는다.
     /// O_CLOEXEC는 open(2) 플래그로 직접 지정한다(fcntl 후처리 아님) — 없으면 락 보유 중 spawn된
     /// 자식이 description을 상속해 부모 사망 후에도 flock이 해제되지 않아 crash-exact가 깨진다.
