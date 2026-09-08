@@ -37,6 +37,15 @@ package struct EngineEnv: Sendable, Equatable {
     /// 이 봉투가 아는 레인 이름. 이름순이라 열거가 결정적이다.
     package var lanes: [String] { laneConfigRoots.keys.sorted() }
 
+    /// vault 루트의 경로 대수.
+    ///
+    /// 봉투에서 갈라지는 두 경로 대수를 같은 모양으로 내놓는다 — 레인 쪽만 실행 타깃에 보이면
+    /// 상태 봉투의 writer·reader 로 지명된 실행 타깃이 그 파일 경로를 얻을 자리가 없어진다.
+    /// 레인 쪽과 달리 이름으로 조회하지 않으므로 실패할 수 없고, 그래서 던지지 않는다.
+    /// ``VaultLayout`` 자체는 멤버를 하나만 넓게 두므로 이 접근자가 vault 표면 전체를 여는 것은
+    /// 아니다.
+    package var vault: VaultLayout { VaultLayout(self) }
+
     /// 레인의 설정 디렉터리.
     ///
     /// 모르는 레인을 조용히 `nil` 로 흘리지 않고 시끄럽게 실패한다 — 조용한 `nil` 은 호출부가

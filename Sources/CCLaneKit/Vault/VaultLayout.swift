@@ -4,7 +4,14 @@ import Foundation
 ///
 /// 경로 이름은 동결 도구와의 소유권 분리표에서 온다 — 두 도구는 서로의 영역을 건드리지 않으며,
 /// 그 분리는 위생 문제가 아니라 세 가지 독립적 부패 경로를 막는 것이다.
-struct VaultLayout: Sendable, Equatable {
+/// **타입만 `package` 이고 멤버는 하나만 넓다.** 접근 수준 규칙이 「두 실행 타깃이 불러야 하는
+/// 시그니처에 등장하는 심벌만 `package`」이므로 넓히는 집합은 설계가 실제로 지명한 소비자에서
+/// 온다 — 상태 봉투(`state.json`)의 writer 는 앱이고 reader 는 최소 CLI 와 사람이며, 그 경로를
+/// 아는 자리가 이 타입의 ``stateFile`` 하나다. 나머지 경로(풀 파일·계정 스냅샷·백업·락 둘·로그)의
+/// 소비자는 전부 엔진 안이고, 이니셜라이저도 넓히지 않는다 — 실행 타깃은 이 값을 스스로 만들지
+/// 않고 ``EngineEnv/vault`` 봉투에서 받는다. 전부 넓히면 이 슬라이스가 방금 세운 소유권 분리가
+/// 그 자리에서 사라진다.
+package struct VaultLayout: Sendable, Equatable {
     let env: EngineEnv
 
     init(_ env: EngineEnv) {
@@ -28,7 +35,11 @@ struct VaultLayout: Sendable, Equatable {
     /// 감사 로그.
     var logFile: URL { root.appendingPathComponent("cc-lane.log.jsonl") }
     /// 표현 계층이 읽는 상태 봉투. `0600`.
-    var stateFile: URL { root.appendingPathComponent("state.json") }
+    ///
+    /// 이 타입에서 유일하게 `package` 인 멤버다 — 이 파일의 writer(앱)와 reader(최소 CLI, 사람)가
+    /// 둘 다 실행 타깃이라 그 경로가 엔진 밖에서 보여야 하고, 보이지 않으면 실행 타깃이 경로를
+    /// 직접 적게 되어 이 타입이 존재하는 이유가 규율로 내려앉는다.
+    package var stateFile: URL { root.appendingPathComponent("state.json") }
 
     /// 계정 스냅샷 파일. 17키 스냅샷 하나가 계정 하나에 대응한다.
     ///

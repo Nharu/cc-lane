@@ -225,6 +225,37 @@ check "engine/pattern6 safe member processIdentifier (no false positive)" 0 no -
 P6ALIASBARE=$(mkfile "P6aliasbare.swift" 'let pi = ProcessInfo.processInfo')
 check "engine/pattern6 bare instance alias" 1 yes -- "$P6ALIASBARE"
 
+# ── 면제는 줄이 아니라 출현 단위다 ───────────────────────────────────────────
+# 면제가 줄 전체에 걸려 있던 판본에서는 안전 멤버 이름을 같은 줄에 적기만 하면 위반이 통째로
+# 면제됐고, 그렇게 통과하는 형태에 우회 의도가 필요하지 않았다. 아래 셋이 그 축을 든다 —
+# 앞의 케이스들은 전부 「같은 줄에 안전 멤버가 없는」 쪽이라 이 축을 한 건도 덮지 않는다.
+P6COMMA=$(mkfile "P6comma.swift" 'let n = ProcessInfo.processInfo.processorCount, h = ProcessInfo.processInfo.environment["HOME"]')
+check "engine/pattern6 safe member and violation on one line" 1 yes -- "$P6COMMA"
+
+# 칸 완전일치: 진단이 면제된 첫 출현이 아니라 **면제되지 않은** 출현을 가리켜야 한다.
+# 안전 형태를 길이 보존으로 덮는 구현이라야 이 팔이 산다(지워 버리면 칸이 밀린다).
+check_err "engine/pattern6 column points at the unexempted occurrence" 1 "$P6COMMA:1:53: error:" -- "$P6COMMA"
+
+P6TRAIL=$(mkfile "P6trail.swift" 'let h = ProcessInfo.processInfo.environment["HOME"] // mirrors ProcessInfo.processInfo.processName')
+check "engine/pattern6 trailing comment naming a safe member" 1 yes -- "$P6TRAIL"
+
+P6LOG=$(mkfile "P6log.swift" 'log("host=\(ProcessInfo.processInfo.hostName) home=\(ProcessInfo.processInfo.environment["HOME"] ?? ""))")')
+check "engine/pattern6 interpolated log mixing safe and unsafe" 1 yes -- "$P6LOG"
+
+# 반대 방향 — 한 줄에 안전 소비가 여럿이어도 전부 면제된다. 출현 단위 판정이 오탐하지 않는
+# 축이며, 여기가 뒤집히면 여러 값을 한 줄에서 읽는 정당한 코드가 빌드되지 않는다.
+P6TWOSAFE=$(mkfile "P6twosafe.swift" 'let n = ProcessInfo.processInfo.processorCount, m = ProcessInfo.processInfo.physicalMemory')
+check "engine/pattern6 two safe members on one line (no false positive)" 0 no -- "$P6TWOSAFE"
+
+# 모듈 한정자가 앞에 붙어도 그 뒤가 안전 소비면 면제다.
+P6QUAL=$(mkfile "P6qual.swift" 'let n = Foundation.ProcessInfo.processInfo.activeProcessorCount')
+check "engine/pattern6 module-qualified safe member (no false positive)" 0 no -- "$P6QUAL"
+
+# 안전 이름의 접미 확장은 안전 이름이 아니다. 면제가 이름 경계를 잃고 접두 일치로 내려앉으면
+# 여기서 새고, 그 형태는 안전 멤버 이름을 그대로 담고 있어 눈으로는 정당해 보인다.
+P6SUFFIX=$(mkfile "P6suffix.swift" 'let n = ProcessInfo.processInfo.processorCountX')
+check "engine/pattern6 safe-name suffix extension is not exempt" 1 yes -- "$P6SUFFIX"
+
 # 빈 argv → 배선 실패, exit 2
 check "engine/empty argv"               2 no  --
 

@@ -272,6 +272,25 @@ struct VaultBootstrapTests {
         }
     }
 
+    /// 봉투에서 갈라지는 두 경로 대수가 **같은 자리에서** 나온다.
+    ///
+    /// 레인 쪽만 봉투에 나오면 상태 봉투의 경로를 아는 자리가 봉투 밖에만 남고, 그 파일의
+    /// writer 와 reader 는 둘 다 엔진 밖에 있다. 그러면 그쪽이 경로를 직접 조립하게 되어
+    /// ``VaultLayout`` 이 존재하는 이유가 규율로 내려앉는다.
+    @Test func theEnvelopeExposesTheVaultPathAlgebra() throws {
+        let (env, cleanup) = DifferentialFixtures.makeFixtureEnv(lanes: ["cc", "cci"])
+        defer { cleanup() }
+
+        #expect(env.vault == VaultLayout(env), "봉투가 내놓는 대수가 직접 만든 것과 다르다")
+        #expect(env.vault.root.standardizedFileURL == env.vaultRoot.standardizedFileURL,
+                "봉투가 내놓는 vault 대수의 루트가 주입된 루트가 아니다")
+        #expect(env.vault.stateFile.standardizedFileURL
+                == env.vaultRoot.appendingPathComponent("state.json").standardizedFileURL,
+                "상태 봉투 경로가 vault 루트 바로 아래의 state.json 이 아니다")
+        // 두 대수는 서로 다른 루트를 겨눈다 — 접히면 레인 설정과 vault 가 같은 자리를 쓴다.
+        #expect(try env.vault.root != env.laneConfigRoot("cc"))
+    }
+
     // MARK: - 헬퍼
 
     private static func isDirectory(_ url: URL) -> Bool {

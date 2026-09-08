@@ -10,6 +10,20 @@ if [ "$#" -eq 0 ]; then                       # 빈 argv = 배선 실패, 조용
 fi
 awk -v mode="$MODE" '
   function report(msg) { printf "%s:%d:%d: error: %s\n", FILENAME, FNR, RSTART, msg > "/dev/stderr"; hit=1 }
+  # 6b 의 면제가 재는 잔여를 만든다 — 안전 형태를 **길이를 보존하며** 공백으로 덮는다.
+  # 지우지 않고 덮는 이유는 RSTART 가 원본 줄의 칸이어야 진단이 위반한 그 출현을 가리키기
+  # 때문이다. 한 줄에 안전 형태와 위반이 함께 있으면 안전 형태만 덮이고 위반이 남는다.
+  # 덮기는 문자를 지우기만 하므로 덮기가 없던 위반을 새로 만들 수는 없다.
+  function maskSafeProcessInfo(line,   out, rest, pad, i) {
+    out = ""; rest = line
+    while (match(rest, /ProcessInfo[ \t]*\.[ \t]*processInfo[ \t]*\.[ \t]*(processIdentifier|processName|processorCount|activeProcessorCount|physicalMemory|systemUptime|hostName|globallyUniqueString|operatingSystemVersion|operatingSystemVersionString|thermalState|isLowPowerModeEnabled)([^A-Za-z0-9_]|$)/)) {
+      pad = ""
+      for (i = 0; i < RLENGTH; i++) pad = pad " "
+      out = out substr(rest, 1, RSTART - 1) pad
+      rest = substr(rest, RSTART + RLENGTH)
+    }
+    return out rest
+  }
   # 패턴 1-3 (자격증명 파괴; 엔진·테스트 공통)
   match($0, /NSHomeDirectory|homeDirectoryForCurrentUser|expandingTildeInPath|NSSearchPathForDirectoriesInDomains|getpw(uid|nam)|URL\.(home|applicationSupport|library|documents|desktop|downloads|user)Directory|\.urls?\(for:[ \t]*\.(home|applicationSupport|library|documents|desktop|downloads|user)Directory/) {
     report("home-directory API ignores $HOME and returns the real /Users; inject the root via EngineEnv (prod root = ProcessInfo.environment[\"HOME\"])") }
@@ -36,8 +50,15 @@ awk -v mode="$MODE" '
   #     안전한 멤버로 곧장 소비하는 형태만 면제한다. 별칭은 안전 멤버로 끝나지 않으므로 별칭이
   #     만들어지는 줄에서 걸리고, 그래서 다음 줄의 .environment 를 볼 필요가 없다.
   #     면제 목록이 값역을 좁히는 방향이라 새 멤버는 기본이 금지다 — 넓히려면 여기 적어야 한다.
-  #     match 를 마지막에 두어 RSTART 가 ProcessInfo 첫 칸을 가리키게 한다(진단 칸 정확도).
-  mode == "engine" && $0 !~ /ProcessInfo[ \t]*\.[ \t]*processInfo[ \t]*\.[ \t]*(processIdentifier|processName|processorCount|activeProcessorCount|physicalMemory|systemUptime|hostName|globallyUniqueString|operatingSystemVersion|operatingSystemVersionString|thermalState|isLowPowerModeEnabled)([^A-Za-z0-9_]|$)/ && match($0, /ProcessInfo/) {
+  #
+  #     **면제는 줄이 아니라 출현 단위다.** 「이 줄 어딘가에 안전 멤버 이름이 있는가」로 재던
+  #     앞 판본은 위반과 안전 이름을 같은 줄에 적기만 하면 위반을 통째로 면제했고, 통과하는
+  #     형태에 우회 의도가 필요 없었다 — 한 줄에 두 선언, 후행 주석 하나, 호스트명과 홈 경로를
+  #     함께 찍는 로그 한 줄이 전부 통과했다. 지금은 안전 형태를 덮은 잔여에서 찾으므로
+  #     「이 줄의 출현이 **전부** 안전 소비인가」를 잰다.
+  #     덮기가 길이를 보존하므로 RSTART 는 여전히 원본 줄의 칸이고, 첫 출현이 아니라 면제되지
+  #     않은 첫 출현을 가리킨다 — 진단 칸이 위반한 그 자리를 짚는다.
+  mode == "engine" && match(maskSafeProcessInfo($0), /ProcessInfo/) {
     report("the engine must not resolve its own root from the process environment; take the roots by injection as EngineEnv. Only the executable composition root reads the environment") }
   END { exit hit ? 10 : 0 }
 ' "$@"
