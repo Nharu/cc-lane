@@ -10,7 +10,8 @@ import Foundation
 ///
 /// **라이브 코퍼스와 무작위 문서의 하중은 서로 다르다.** 라이브 파일은 맨 CI 에 구조적으로
 /// 부재하므로 그쪽 커버리지는 CI 에서 비어 있고, 그때 하중을 지는 것은 무작위 생성 문서다.
-/// 그래서 생성기는 시드를 고정하고 **건수를 단언**해 그쪽이 조용히 0건이 되지 않게 한다.
+/// 그래서 생성기는 시드를 고정하고 **서로 다른 문서의 수를 단언**해 그쪽이 조용히 0건이 되거나
+/// 한 문서를 반복하는 상태로 퇴화하지 않게 한다.
 struct CanonJSONCorpusTests {
     // MARK: - 라이브 코퍼스
 
@@ -37,20 +38,26 @@ struct CanonJSONCorpusTests {
             return
         }
 
-        var checked = 0
         let report = CanonJSON.roundTripCheck(original, .pretty)
         let offset = report.firstDivergenceOffset?.byteOffset ?? -1
         #expect(report.outcome == .ok, "라이브 코퍼스가 파스되지 않음: \(report.outcome) at \(offset)")
         #expect(report.identical,
                 "라이브 코퍼스가 바이트 충실 왕복하지 않음 — category=\(report.category) offset=\(offset)")
-        checked += 1
 
         // 관측값은 단언이 아니라 기록이다 — 이 파일은 실행 사이에도 바뀐다.
         var topKeys = -1
         if case .object(let root) = try CanonJSON.parse(original) { topKeys = root.count }
         print("[liveCorpus] bytes=\(original.count) topKeys=\(topKeys) identical=\(report.identical)")
 
-        #expect(checked > 0, "라이브 파일이 있었는데 단언이 0건 돌았다 — 테스트가 공허해졌다")
+        // **「있었는데 잰 것이 없다」는 실패할 수 있는 입력을 가져야 한다.** 앞선 형태는
+        // `var checked = 0` 을 선언한 뒤 곧바로 1로 올리고 `checked > 0` 을 단언했는데, 두
+        // 부재 경로가 그 선언보다 **먼저 반환**하므로 이 줄에 도달하면 값이 언제나 1이었다 —
+        // 어떤 라이브 파일에 대해서도 실패하지 않는, 문법만 단언인 줄이었다.
+        // 지금 형태는 파일 자신의 성질을 잰다. 위 두 단언이 실제로 무언가를 왕복시키려면
+        // 최상위가 객체이고 키가 하나 이상이어야 한다 — `{}` 도 `[]` 도 읽기에는 성공하지만
+        // 잴 구조가 없으므로 여기서 빨개진다.
+        #expect(topKeys > 0,
+                "라이브 파일을 읽었으나 최상위 객체 키가 \(topKeys)개 — 왕복이 공허하다")
     }
 
     // MARK: - 무작위 생성 문서
@@ -58,22 +65,35 @@ struct CanonJSONCorpusTests {
     /// 시드 고정 무작위 문서 전량에 대해 `emit(parse(b)) == b`.
     ///
     /// 라이브 코퍼스가 CI 에서 구조적으로 비므로 바이트 충실 커버리지의 하중은 여기에 있다.
-    /// 그래서 **검증 건수를 단언**한다 — 생성기가 조용히 0건을 내면 이 테스트는 아무것도 재지
-    /// 않으면서 초록이 된다.
+    /// 그래서 **서로 다른 문서의 수를 단언**한다 — 생성기가 조용히 0건을 내거나 같은 문서를
+    /// 반복하면 이 테스트는 아무것도 재지 않으면서 초록이 된다.
     @Test func randomDocumentsRoundTripByte() throws {
         var rng = SeededGenerator(seed: 0x5EED_0C0F_FEE0_1234)
-        var checked = 0
+        var distinct = Set<[UInt8]>()
         for _ in 0..<2_000 {
             let value = RandomJSON.value(depth: 0, &rng)
+            distinct.insert(CanonJSON.encode(value, .compact))
             for mode in [EmitMode.compact, .pretty] {
                 let bytes = CanonJSON.encode(value, mode)
                 let reparsed = try CanonJSON.parse(bytes)
                 #expect(CanonJSON.encode(reparsed, mode) == bytes,
                         "무작위 문서 왕복 불일치(\(mode))")
-                checked += 1
             }
         }
-        #expect(checked == 4_000, "검증 건수가 \(checked)건 — 생성기가 조용히 줄었다")
+        print("[randomDocuments] distinct=\(distinct.count)")
+
+        // **건수를 세는 것으로는 퇴화를 잡지 못한다.** 앞선 형태는 `checked == 4_000` 을
+        // 단언했는데, 4,000 은 네 줄 위 리터럴 `2_000` 과 두 원소 배열을 곱해 다시 적은 값이라
+        // 좌우변이 같은 출처였다 — 생성기가 상수를 내도록 퇴화해도 루프는 같은 횟수를 돌아
+        // 그 등식이 그대로 성립했다. 즉 실패할 수 있는 입력이 없었다.
+        // 지금 재는 것은 횟수가 아니라 **생성기가 실제로 서로 다른 문서를 냈는가**다. 상수로
+        // 퇴화하면 이 집합이 한 원소로 붕괴하고, 루프가 0회 돌면 비어서, 두 퇴화 모두 여기서
+        // 빨개진다. 하한 800 은 이 시드의 실측값 1,134(2026-09-08) 아래로 여유를 두고 잡았다 —
+        // 축소만이 결함이고 생성기가 더 다양해지는 것은 정상이므로 하한이 맞는 형태다. 값 종류
+        // 여섯 중 `bool`·`null` 이 각각 2·1 개의 문서로 붕괴하므로 서로 다른 문서 수는 생성
+        // 건수보다 구조적으로 작다 — 4,000 이나 2,000 을 여기 적으면 그것이 곧 실패한다.
+        #expect(distinct.count >= 800,
+                "서로 다른 무작위 문서가 \(distinct.count)건 — 생성기가 상수로 퇴화했거나 조용히 줄었다")
     }
 
     // MARK: - 값 벡터

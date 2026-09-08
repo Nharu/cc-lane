@@ -10,7 +10,8 @@ import Foundation
 struct CanonJSONRoundTripCheckTests {
     @Test func stableOnCorpus() throws {
         let files = CanonJSONFixtures.files(in: "corpus/pretty", ext: "json")
-        #expect(!files.isEmpty)
+        #expect(files.count >= CanonJSONFixtureCounts.prettyCorpus,
+                "pretty 코퍼스가 \(files.count)개 — 하한 \(CanonJSONFixtureCounts.prettyCorpus)개 미만이다")
         for file in files {
             let report = CanonJSON.roundTripCheck(try Data(contentsOf: file), .pretty)
             #expect(report.identical, "코퍼스가 stable하지 않음: \(file.lastPathComponent)")
@@ -21,9 +22,16 @@ struct CanonJSONRoundTripCheckTests {
         }
     }
 
+    /// **픽스처가 없으면 이 테스트는 픽스처가 없다는 이유로 통과한다** — 그래서 적재를 먼저
+    /// 단언한다. 로더는 실패 시 던지지 않고 빈 `Data()` 로 강등되는데, 빈 입력을 두 번
+    /// `roundTripCheck` 하면 양쪽이 **같은 파스 실패 리포트로 붕괴**해 등식이 성립한다. 재려던
+    /// 성질(같은 입력에 대해 리포트가 결정적이다)은 그때 한 번도 시험되지 않는다.
     @Test func reportIsEquatableAndIdempotent() {
         let original = CanonJSONFixtures.data("corpus/compact/present_null.json")
-        #expect(CanonJSON.roundTripCheck(original, .compact) == CanonJSON.roundTripCheck(original, .compact))
+        #expect(!original.isEmpty, "픽스처 corpus/compact/present_null.json 을 적재하지 못했다")
+        let report = CanonJSON.roundTripCheck(original, .compact)
+        #expect(report.parsed, "픽스처가 파스되지 않아 등식이 파스 실패 위에서 성립한다")
+        #expect(report == CanonJSON.roundTripCheck(original, .compact))
     }
 
     @Test func whitespaceDriftIsCosmetic() {

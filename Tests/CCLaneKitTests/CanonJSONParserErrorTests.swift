@@ -126,8 +126,12 @@ struct CanonJSONParserErrorTests {
         #expect(oneE.firstDivergenceOffset?.byteOffset == 2,
                 "1e가 끝점(count=2)에 도달하지 않음: \(String(describing: oneE.firstDivergenceOffset))")
 
-        // 확장 — 코퍼스 전체에서도 위치 계약이 유지된다.
-        for file in CanonJSONFixtures.files(in: "corpus/pretty", ext: "json") {
+        // 확장 — 코퍼스 전체에서도 위치 계약이 유지된다. 픽스처 트리가 사라지면 이 스윕은 0회
+        // 순회하고 위 주장이 조용히 공허해지므로 개수를 먼저 단언한다.
+        let corpus = CanonJSONFixtures.files(in: "corpus/pretty", ext: "json")
+        #expect(corpus.count >= CanonJSONFixtureCounts.prettyCorpus,
+                "pretty 코퍼스가 \(corpus.count)개 — 하한 \(CanonJSONFixtureCounts.prettyCorpus)개 미만이라 이 확장이 공허하다")
+        for file in corpus {
             guard let data = try? Data(contentsOf: file) else { continue }
             let report = CanonJSON.roundTripCheck(data, .pretty)
             if let offset = report.firstDivergenceOffset?.byteOffset {

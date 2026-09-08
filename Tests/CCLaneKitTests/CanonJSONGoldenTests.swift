@@ -10,7 +10,8 @@ struct CanonJSONGoldenTests {
     /// C0 전수 + 특수문자(`"`·`\`·`/`·DEL·U+2028/9·비ASCII·emoji) + 무작위.
     @Test func stringEscaperGoldens() throws {
         let ins = CanonJSONFixtures.files(in: "strings", ext: "in")
-        #expect(!ins.isEmpty)
+        #expect(ins.count >= CanonJSONFixtureCounts.stringGoldens,
+                "문자열 골든이 \(ins.count)개 — 하한 \(CanonJSONFixtureCounts.stringGoldens)개 미만이다")
         for inFile in ins {
             let content = String(decoding: try Data(contentsOf: inFile), as: UTF8.self)
             let name = inFile.deletingPathExtension().lastPathComponent
@@ -37,14 +38,16 @@ struct CanonJSONGoldenTests {
             #expect(actual == String(parts[1]), "정수 골든 불일치: \(value)")
             checked += 1
         }
-        #expect(checked > 0, "ints.tsv에서 검증된 케이스가 0건 — 픽스처 누락 또는 손상")
+        #expect(checked >= CanonJSONFixtureCounts.intGoldens,
+                "ints.tsv에서 검증된 케이스가 \(checked)건 — 하한 \(CanonJSONFixtureCounts.intGoldens)건 미만이다")
     }
 
     /// 민트-키 골든: 공개 `JSONObject.set(name, …)`이 민트한 키 → `emitKey` → 이스케이퍼 경로가
     /// `json.dumps` 바이트와 같은지. 값 문자열 골든과 달리 이 경로는 **키** 방출을 태운다.
     @Test func mintKeyGoldens() throws {
         let ins = CanonJSONFixtures.files(in: "mint-keys", ext: "in")
-        #expect(!ins.isEmpty, "민트-키 픽스처가 비어 있음 — generate.py를 돌렸는지 확인")
+        #expect(ins.count >= CanonJSONFixtureCounts.mintKeyGoldens,
+                "민트-키 픽스처가 \(ins.count)개 — 하한 \(CanonJSONFixtureCounts.mintKeyGoldens)개 미만이다")
         for inFile in ins {
             let key = String(decoding: try Data(contentsOf: inFile), as: UTF8.self)
             let name = inFile.deletingPathExtension().lastPathComponent
