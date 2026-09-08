@@ -4,3 +4,7 @@ DerivedData/
 *.xcodeproj
 *.xcworkspace
 .DS_Store
+
+# CanonJSON 골든 벡터. .out은 흔히 빌드 산출물로 전역 무시되지만, 여기 .out은
+# Python이 생성한 커밋 대상 기대 출력이므로 되살린다.
+!Tests/CCLaneKitTests/Fixtures/CanonJSON/strings/*.out
