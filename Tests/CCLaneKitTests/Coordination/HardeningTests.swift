@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import Dispatch
 import Darwin
 import CCLaneKit
 
@@ -125,6 +126,76 @@ import CCLaneKit
         let seam: any AuditLogWriting = AuditLog(path: unwritable)
         seam.append(event: "x", actor: .unattended, fields: [:])
         #expect(seam.droppedAppends == 1)
+    }
+
+    // MARK: - 부분 write 되감기
+
+    /// **단일 writer 되감기 산술.** 부분 write 뒤에 잘린 꼬리가 남지 않고 유실이 정확히 1 로
+    /// 세어진다. 이 가지는 자원 압박에서만 실행되므로 `writeBytes` 이음매 없이는 어떤 테스트도
+    /// 태우지 못한다 — 이음매를 도입한 이유가 그것이고, 이 단언이 그 이음매의 첫 소비자다.
+    @Test func partialWriteRewindLeavesNoTruncatedTail() throws {
+        let dir = try tmpDir()
+        let path = dir.appendingPathComponent("cc-lane.log.jsonl")
+
+        let seed = AuditLog(path: path)
+        seed.append(AuditEvent(event: "seed", actor: .cli, fields: [:]))
+        let sizeAfterSeed = try Data(contentsOf: path).count
+        #expect(sizeAfterSeed > 0, "기준 레코드가 쓰이지 않아 이 테스트가 아무것도 재지 못한다")
+
+        // 절반만 내보내고 그 짧은 반환값을 그대로 돌려주는 이음매 — 부분 write 그 자체다.
+        let log = AuditLog(path: path, writeBytes: { fd, buf, count in
+            Darwin.write(fd, buf, max(1, count / 2))
+        })
+        log.append(AuditEvent(event: "partialrecord", actor: .cli, fields: [:]))
+
+        #expect(log.droppedAppends == 1)
+        let text = try String(contentsOf: path, encoding: .utf8)
+        #expect(!text.contains("partialrecord"), "잘린 꼬리가 남았다 — \(text)")
+        #expect(try Data(contentsOf: path).count == sizeAfterSeed,
+                "되감기가 우리 바이트를 정확히 걷어내지 않았다")
+    }
+
+    /// **되감기가 동시 추가자의 완주 레코드를 지우지 않는다.**
+    ///
+    /// 이음매가 우리 부분 write 와 `ftruncate` **사이**에 실제 추가자를 끼워 넣는다 — 리뷰가
+    /// C 로 재현한 syscall 순서를 이 프로세스 안에서 그대로 만든 것이다. 배제가 없으면 그
+    /// 추가자의 레코드는 `end` 보다 뒤에 놓여 `ftruncate(end - n)` 에 함께 잘려 나가고,
+    /// 피해자의 `write` 는 성공을 반환했으므로 **어느 카운터에도 잡히지 않는다.**
+    ///
+    /// 이 단언의 초록은 벽시계에 의존하지 않는다 — 배제가 있으면 끼어든 추가자는 우리가
+    /// 락을 놓은 뒤에 쓰므로 순서와 무관하게 살아남는다. 아래 `sleep` 은 배제를 지웠을 때
+    /// **빨개지는 쪽**을 확실히 하기 위한 것이지 초록의 조건이 아니다.
+    @Test func rewindDoesNotEraseConcurrentAppendersCompletedRecord() throws {
+        let dir = try tmpDir()
+        let path = dir.appendingPathComponent("cc-lane.log.jsonl")
+
+        let seed = AuditLog(path: path)
+        seed.append(AuditEvent(event: "seed", actor: .cli, fields: [:]))
+
+        let other = AuditLog(path: path)
+        let done = DispatchSemaphore(value: 0)
+
+        let log = AuditLog(path: path, writeBytes: { fd, buf, count in
+            let n = Darwin.write(fd, buf, max(1, count / 2))
+            let thread = Thread {
+                other.append(AuditEvent(event: "interloper", actor: .cli, fields: [:]))
+                done.signal()
+            }
+            thread.start()
+            Thread.sleep(forTimeInterval: 0.05)
+            return n
+        })
+        log.append(AuditEvent(event: "partialrecord", actor: .cli, fields: [:]))
+
+        #expect(done.wait(timeout: .now() + .seconds(10)) == .success,
+                "끼어든 추가자가 상한 안에 끝나지 않았다")
+
+        let text = try String(contentsOf: path, encoding: .utf8)
+        #expect(text.contains("interloper"), "완주한 추가자의 레코드가 흔적 없이 사라졌다 — \(text)")
+        #expect(text.contains("seed"), "우리보다 먼저 완주한 레코드가 사라졌다 — \(text)")
+        #expect(!text.contains("partialrecord"), "잘린 꼬리가 남았다 — \(text)")
+        #expect(log.droppedAppends == 1)
+        #expect(other.droppedAppends == 0, "끼어든 추가자가 자기 유실을 보고했다")
     }
 
     // MARK: - 회전

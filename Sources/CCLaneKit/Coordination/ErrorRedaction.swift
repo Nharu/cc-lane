@@ -117,10 +117,31 @@ package enum ErrorRedaction {
         ("(?i)\\b([a-z][a-z0-9+.-]*://)([^/?#\\s:@]+):([^/?#\\s@]+)@", "$1$2:<redacted>@"),
         // 4 — 키=값 형태. 정본은 단일 행이며 개행·들여쓰기를 실으면 리터럴 공백이 패턴에 섞인다.
         //
-        // **키는 구분자로 이어붙인 복합까지 덮는다.** 어근 앞뒤로 `_`·`.`·`-` 로 이어진 마디를
-        // 허용하므로 `secret_key`·`vault.token`·`x-api-key` 가 걸린다. camelCase 를 허용하지 않는
-        // 것은 의도다 — `secretKey` 를 잡으려면 `tokenCount`·`refreshTokenExpiresAt` 같은 진단 키도
-        // 함께 잡아야 하고, 둘은 구조가 같아 구별할 수단이 없다. 구분자를 요구하면 그 선이 그어진다.
+        // **키는 두 철자를 덮는다 — 구분자 복합과 camelCase.**
+        //
+        // ① 구분자 가지: 어근 앞뒤로 `_`·`.`·`-` 로 이어진 마디를 허용하므로 `secret_key`·
+        //    `vault.token`·`x-api-key` 가 걸린다.
+        // ② camelCase 가지: **마지막 낙타 마디가 비밀 어근인가**로 판정한다. 어근 자체는
+        //    `(?-i:…)` 안에 있어 대문자로 시작하는 철자만 받는다.
+        //
+        // **앞 판본이 ②를 「구별할 수단이 없다」는 이유로 뺐고, 그 근거 셋이 전부 반증됐다.**
+        // (a) 구별 수단은 어근의 **위치**다 — 마지막 마디로 재면 `secretKey`·`privateKey`·
+        //     `apiKey`·`accessToken`·`clientSecret` 은 걸리고 `tokenCount`(`Count`)·
+        //     `refreshTokenExpiresAt`(`At`)·`tokenExpiry`(`Expiry`)·`secretRotatedAt`(`At`) 은
+        //     보존된다. 앞 판본이 「구조가 같다」며 이름 댄 두 진단 키가 정확히 이 술어로 갈린다.
+        // (b) 「camelCase 미지원이 의도」라는 서술이 이 파일의 실제 거동과 달랐다. 키 부분이
+        //     앵커돼 있지 않고 `(?i)` 로 부분 매치되므로 `apiKey`·`accessToken`·`clientSecret`·
+        //     `refreshToken`·`authToken`·`sessionSecret` 은 ② 없이도 이미 가려지고 있었다.
+        //     실제 경계는 의도가 아니라 어휘 목록의 우연이었다 — 어근이 목록에 홀로 실린
+        //     `token`·`secret` 은 낙타 마디로도 걸리고, `key` 는 `api[_-]?key` 로만 실려 있어
+        //     `secretKey`·`privateKey` 만 새는 임의적 커버리지가 나왔다.
+        // (c) 회피 사유로 든 거짓 양성을 스네이크 철자에서는 이미 감수하고 있다 —
+        //     `token_count`·`refresh_token_expires_at`·`secret_rotated_at` 은 ① 가지가 가린다.
+        //     한 철자에서 받아들인 비용을 다른 철자에서 회피 사유로 들 수 없다.
+        //
+        // **대소문자 구분을 ② 안에서만 되살리는 것이 이 가지의 안전장치다.** 패턴 전체가 `(?i)`
+        // 라 어근을 그대로 두면 `monkey: banana` 의 `key` 가 걸린다. `(?-i:…)` 로 어근을 감싸
+        // 「대문자로 시작하는 마지막 마디」만 받게 하면 그 부류가 구조적으로 닿지 않는다.
         //
         // **값은 첫 공백에서 끊기지 않는다.** 옛 값부 `[^"',}\s]+` 는 `passphrase: correct horse
         // battery staple` 에서 첫 단어만 가리고 나머지 세 단어를 남겼다. 따옴표로 감싼 값과 감싸지
@@ -128,7 +149,7 @@ package enum ErrorRedaction {
         // 하나만 소비하게 하고, 감싸지 않은 가지에서 `,`·`}` 를 제외해 같은 줄의 다음 필드까지
         // 삼키지 않게 한다. `\r` 을 함께 제외하는 것은 CRLF 출력에서 값이 줄 끝을 넘지 않게 하기
         // 위해서다.
-        ("(?i)([\"']?(?:[A-Za-z0-9]+[_.-])*(?:password|passwd|passphrase|secret|token|access_token|refresh_token|id_token|client_secret|api[_-]?key|apikey)(?:[_.-][A-Za-z0-9]+)*[\"']?\\s*[:=]\\s*)(?:\"[^\"]*\"|'[^']*'|[^\"',}\\n\\r]+)", "$1<redacted>"),
+        ("(?i)([\"']?(?:(?:[A-Za-z0-9]+[_.-])*(?:password|passwd|passphrase|secret|token|access_token|refresh_token|id_token|client_secret|api[_-]?key|apikey)(?:[_.-][A-Za-z0-9]+)*|(?-i:(?:[A-Za-z0-9]*[a-z0-9]|[A-Z][A-Z0-9]+)(?:Key|Token|Secret|Password|Passphrase|Credential)))[\"']?\\s*[:=]\\s*)(?:\"[^\"]*\"|'[^']*'|[^\"',}\\n\\r]+)", "$1<redacted>"),
         // 5 — base64 패딩 꼬리. **하한 16은 그대로 둔다** — 2b 가 헤더 값을 앵커로 덮으므로 이
         //     전역 하한을 낮출 이유가 사라졌고, 낮추면 `ver=v2 sha=abcd12==` 류가 함께 가려진다.
         ("[A-Za-z0-9+/]{16,}={1,2}", "<redacted>"),

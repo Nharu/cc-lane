@@ -282,6 +282,22 @@ jobs:
           git checkout --force --detach "${{ github.event.pull_request.head.sha }}"
 
       - name: Diff surface and enforce label
+        # **라벨 대조는 셸이 아니라 표현식에서 한다.** `${{ }}` 를 `run:` 본문에 보간하던
+        # 앞 판본은 세 가지가 한꺼번에 걸렸다.
+        #
+        # (a) 표현식의 문자열 리터럴은 **작은따옴표만** 허용한다. 이중따옴표 하나가 표현식
+        #     오류가 되고, 표현식 오류는 실행 시점이 아니라 **적재 시점**에 판정되므로 파일
+        #     전체가 「Invalid workflow file」로 거부된다 — 이 파일의 잡이 하나도 뜨지 않는다.
+        # (b) 인용부호만 고쳐도 남는 결함이 있다. `join(..., '\n')` 의 `\n` 은 표현식이
+        #     개행으로 풀지 않아 **두 글자 그대로** 구분자가 되고, 그러면 라벨이 둘 이상인
+        #     요청에서 `grep -qx` 가 어느 줄과도 일치하지 않는다(라벨이 정확히 하나일 때만
+        #     우연히 동작한다).
+        # (c) 작은따옴표를 담은 라벨이 `LABELS='...'` 의 셸 인용을 깬다.
+        #
+        # `contains(<배열>, '<값>')` 은 배열 원소와 **정확히** 대조하므로 라벨 수와 철자에
+        # 무관하게 옳고, 결과가 `env:` 로 들어오므로 표현식이 셸 본문에 보간되지 않는다.
+        env:
+          HAS_SURFACE_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'surface-change') }}
         run: |
           "$DIGESTER" -diagnose-sdk \
             --input-paths "$RUNNER_TEMP/base.json" \
@@ -300,8 +316,7 @@ jobs:
           printf '%s\n' "$BODY"
           echo "::endgroup::"
 
-          LABELS='${{ join(github.event.pull_request.labels.*.name, "\n") }}'
-          if printf '%s\n' "$LABELS" | grep -qx 'surface-change'; then
+          if [ "$HAS_SURFACE_LABEL" = "true" ]; then
             echo "::notice::표면이 변경됐고 surface-change 라벨이 있습니다 — 통과"
             exit 0
           fi
@@ -549,7 +564,10 @@ jobs:
       - name: Default-width suite with fixture and residual guards
         run: |
           TMP="${TMPDIR:-/tmp}"
-          FIX_BEFORE=$(ls -d "$TMP"/cc-lane-* 2>/dev/null | wc -l | tr -d ' ')
+          # `ls -d <glob>` 이 아니라 `find` 로 센다 — 픽스처 이름에 비알파벳 문자가 들어가면
+          # `ls` 출력이 줄 단위로 갈리지 않아 계수가 조용히 어긋난다(SC2012).
+          fixtures() { find "$TMP" -maxdepth 1 -name 'cc-lane-*' 2>/dev/null; }
+          FIX_BEFORE=$(fixtures | wc -l | tr -d ' ')
           echo "fixture_before=$FIX_BEFORE"
 
           ( set +e
@@ -571,11 +589,11 @@ jobs:
           }
 
           fail=0
-          FIX_AFTER=$(ls -d "$TMP"/cc-lane-* 2>/dev/null | wc -l | tr -d ' ')
+          FIX_AFTER=$(fixtures | wc -l | tr -d ' ')
           echo "fixture_after=$FIX_AFTER"
           if [ "$FIX_AFTER" -ne "$FIX_BEFORE" ]; then
             echo "::error::픽스처 누수 — 실행 전 $FIX_BEFORE 개, 실행 후 $FIX_AFTER 개. 새 스위트가 정리를 빠뜨렸습니다"
-            ls -d "$TMP"/cc-lane-* 2>/dev/null || true
+            fixtures || true
             fail=1
           fi
 
@@ -609,3 +627,43 @@ jobs:
             }
           done
           exit "$fail"
+
+  # ── 워크플로 문법 게이트 ──────────────────────────────────────────────────
+  #
+  # **이 잡이 서는 이유는 관측된 실패다.** 이 파일의 표면 가드 스텝이 표현식 문자열 리터럴에
+  # 이중따옴표를 써서 파일 전체가 적재 시점에 거부됐고, 그 결과 이 파일의 잡이 **한 번도**
+  # 기동하지 않았다. 로컬에서 테스트가 초록인 것과 게이트가 실재하는 것은 다른 사실인데,
+  # 그 구별이 두 번 놓쳐졌다 — 잡을 적어 넣은 것이 판정이 선 것으로 읽혔다.
+  #
+  # 리눅스 러너에 두는 것은 과금 때문이다(macOS 는 10배). 재는 대상이 YAML 과 표현식이라
+  # 플랫폼과 무관하다.
+  #
+  # **이 배치가 닫지 못하는 것을 적어 둔다.** 자기 자신이 무효인 순간에는 GitHub 이 이 파일을
+  # 적재하지 않으므로 이 잡도 뜨지 않는다 — 즉 이 잡은 **이 파일이 이번에 겪은 실패 그 자체를
+  # 그 순간에** 잡지 못하고, 다른 워크플로와 이후의 회귀만 잡는다. 그 구멍을 닫으려면 이
+  # 잡이 `ci.yml` 에 있어야 하는데 그 파일은 이 슬라이스의 선언 파일이 아니다. 소유한
+  # 자리로 옮기는 것이 후속이며, 그때까지의 실효 방어는 아래 로컬 절차다.
+  workflow-lint:
+    name: workflow-lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # 버전 고정 `go install` 로 받는다 — 모듈 프록시의 체크섬 데이터베이스가 검증하므로
+      # 다이제스트를 손으로 적어 넣지 않고도 고정이 된다. `go` 가 없으면 건너뛰지 않고
+      # 실패한다: 문법 게이트가 조용히 통과하는 것이 이 잡이 막으려는 바로 그 형상이다.
+      - name: Install actionlint
+        run: |
+          command -v go >/dev/null 2>&1 || {
+            echo "::error::go 를 찾지 못해 actionlint 를 설치할 수 없습니다 — 문법 게이트를 통과시키지 않습니다"
+            exit 1
+          }
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      # 인자 없이 부르면 `.github/workflows/` 전량을 잰다. 셸 린터를 **끄지 않는다** —
+      # 두 워크플로 다 지금 지적 0건이라 끄지 않아도 기준선이 초록이고, 끄면 이 게이트가
+      # 재는 면이 좁아진다.
+      - name: Lint workflows
+        run: actionlint -color

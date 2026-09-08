@@ -83,6 +83,56 @@ import CCLaneKit
         #expect(redacted.contains("<redacted>"), "\(arm.name): 가려진 자리가 없다 — \(redacted)")
     }
 
+    /// **낙타 표기 비밀 키.** 이 축이 비어 있는 동안 `secretKey`·`privateKey` 가 원문으로 나갔고,
+    /// 그것을 정당화한 주석의 근거 셋이 뒤에 전부 반증됐다 — 구별 수단이 있었고(마지막 마디),
+    /// 「camelCase 미지원」서술이 자기 코드와 달랐으며(아래 넷은 이 가지 없이도 이미 가려졌다),
+    /// 회피 사유로 든 거짓 양성을 스네이크 철자에서는 이미 감수하고 있었다.
+    ///
+    /// 각 arm 은 키 부분의 camelCase 가지를 지우면 홀로 빨개진다.
+    @Test(arguments: [
+        // (이름, 코퍼스, 남아 있으면 안 되는 조각)
+        // 이 가지가 없으면 새던 둘. 어근 `key` 가 어휘 목록에 `api[_-]?key` 로만 실려 있었다.
+        ("secretKey", "secretKey = hunter2", "hunter2"),
+        ("privateKey", "privateKey: hunter2", "hunter2"),
+        ("JSON secretKey", #"{"secretKey":"hunter2"}"#, "hunter2"),
+        // 이 넷은 가지 없이도 가려졌다 — 「camelCase 미지원이 의도」가 거짓이었다는 증인이다.
+        ("apiKey", "apiKey = hunter2", "hunter2"),
+        ("accessToken", "accessToken = hunter2", "hunter2"),
+        ("clientSecret", "clientSecret = hunter2", "hunter2"),
+        ("sessionSecret", "sessionSecret = hunter2", "hunter2"),
+        // 마지막 마디 술어가 어휘 목록의 우연이 아니라 규칙임을 재는 자리.
+        ("vaultCredential", "vaultCredential = hunter2", "hunter2"),
+        ("sessionPassword", "sessionPassword: hunter2", "hunter2"),
+        // 두문자 마디가 앞에 오는 철자. `[A-Z][A-Z0-9]+` 가지가 없으면 이것만 샌다.
+        ("APIKey", "APIKey = hunter2", "hunter2"),
+    ])
+    func camelCaseSecretKeysAreRedacted(_ arm: (name: String, corpus: String, leak: String)) {
+        let redacted = ErrorRedaction.redact(arm.corpus)
+        #expect(!redacted.contains(arm.leak), "\(arm.name): 낙타 표기 비밀 키가 통과했다 — \(redacted)")
+        #expect(redacted.contains("<redacted>"), "\(arm.name): 가려진 자리가 없다 — \(redacted)")
+    }
+
+    /// **낙타 표기를 열면서 무엇을 보존하는지가 이 가지의 계약이다.** 어근을 `(?-i:…)` 로
+    /// 감싸지 않으면 소문자 `key` 로 끝나는 평범한 단어가 함께 가려지고, 마지막 마디가 아니라
+    /// 아무 마디나 보면 진단 키가 함께 가려진다. 두 축을 각각 재는 arm 을 나란히 싣는다.
+    @Test(arguments: [
+        // 마지막 마디가 비밀 어근이 아닌 진단 키 — 어근이 앞 마디에 있다.
+        "tokenCount = 5",
+        "refreshTokenExpiresAt: 2026-09-30",
+        "tokenExpiry = 30",
+        "secretRotatedAt: 2026-09-30",
+        "keyCount = 3",
+        "tokenizer: swift",
+        // 소문자 `key`·`token` 으로 끝나는 평범한 단어 — 대소문자 구분이 이 부류를 막는다.
+        "monkey: banana",
+        "donkey = grey",
+        "turnkey: yes",
+    ])
+    func camelCaseDiagnosticKeysSurvive(_ corpus: String) {
+        let redacted = ErrorRedaction.redact(corpus)
+        #expect(redacted == corpus, "진단 키가 가려졌다 — \(redacted)")
+    }
+
     // MARK: - 진단 어휘는 보존된다
 
     /// camelCase 진단 어휘 6종은 **가려지지 않는다**. 패턴 5를 2클래스로 넓히면 이 여섯이 함께
@@ -105,7 +155,10 @@ import CCLaneKit
     /// 레드액션이 넓기만 하면 감사 로그가 쓸모없어지므로, 커버리지와 이 방향은 같은 무게로 잰다.
     @Test(arguments: [
         // (이름, 코퍼스, 사라지면 안 되는 조각)
-        // 키 복합을 camelCase 까지 넓혔다면 이 둘이 가려진다. 구분자를 요구하는 것이 그 선이다.
+        // camelCase 를 **아무 마디나** 보는 형태로 넓혔다면 이 둘이 가려진다. 선을 긋는 것은
+        // 구분자 요구가 아니라 **마지막 마디** 술어다 — 두 키 다 어근이 앞 마디에 있다.
+        // (앞 판본의 이 주석은 「구분자를 요구하는 것이 그 선」이라고 적었고, 그 서술은
+        //  camelCase 를 아예 열지 않는다는 전제 위에 있었는데 그 전제가 반증됐다.)
         ("camelCase 진단 키", "tokenCount = 5", "tokenCount = 5"),
         ("camelCase 진단 키 2", "refreshTokenExpiresAt: 2026-09-30", "refreshTokenExpiresAt: 2026-09-30"),
         // 짧은 헤더 값을 스킴 열거(`bearer|basic`)로 넓혔다면 이 둘이 가려진다. 헤더 이름에
