@@ -41,15 +41,76 @@ if [ ! -d "$SRC" ]; then
     exit 1
 fi
 
-# 선언 자리의 `public`·`open` 만 본다. 줄 첫머리에서 시작하는 것만 세므로 문자열이나 주석
-# 안쪽에 우연히 들어간 것은 잡히지 않는다. `grep -E` 만 쓴다.
+# 선언 자리의 `public`·`open` 을 본다. `grep -E`·`sed -E` 만 쓴다.
 #
-# 술어가 덮어야 하는 네 형태 — 앞선 판본의 `^ *public ` 은 넷 다 통과시켰다.
-#   · 속성 접두   `@inlinable public func …` · `@MainActor public var …`
-#   · 탭 들여쓰기 (`^ *` 는 스페이스만 센다)
-#   · 선언 수식어 접두 `final public class …` · `static public let …`
-#   · `open` 선언 — `public` 보다 **넓은데** 이름이 달라 통과했다
-DECL_RE='^[[:space:]]*((@[A-Za-z_][A-Za-z0-9_]*(\([^)]*\))?[[:space:]]+)|((final|static|class|nonisolated|override|convenience|dynamic|lazy|weak|unowned|indirect|mutating|borrowing|consuming)[[:space:]]+))*(public|open)[[:space:]]'
+# **술어는 줄 머리 고정이 아니라 토큰 경계 + 선언 키워드다.** 앞선 판본은 줄 첫머리에서
+# 수식어를 열거한 뒤 `public` 을 요구했고, 그 형태는 두 부류를 통째로 통과시켰다.
+#   · 줄 안쪽의 선언 — `enum R { public static let s = R() }` 처럼 한 줄 타입 본문 안의 `public`.
+#     버전 심벌 파일 자신이 이 형태라 이 저장소에서 관용이다.
+#   · 목록에 없거나 괄호가 붙은 수식어·속성 — `nonisolated(unsafe) public let …`·
+#     `required public init()`·`unowned(unsafe) public var …`·그리고 인자 안에 `)` 가 있는
+#     `@available(*, message: "use load()") public func …`. 열거는 늘 한 칸 모자란다.
+# 줄 머리 고정이 주던 것은 「산문 속 public 을 세지 않음」이었고, 그 역할은 이제 뒤따르는
+# **선언 키워드 요구**와 아래 주석·문자열 제거가 맡는다. `public` 과 키워드 사이에는 수식어·
+# 속성이 몇 개든 올 수 있다(`public static func`·`public nonisolated(unsafe) var`).
+DECL_RE='(^|[^A-Za-z0-9_])(public|open)(\([a-z]+\))?[[:space:]]+((@[A-Za-z_][A-Za-z0-9_]*(\([^)]*\))?|[a-z]+(\([a-z]+\))?)[[:space:]]+)*(func|var|let|class|struct|enum|protocol|init|subscript|typealias|actor|extension|case|macro|associatedtype|operator|precedencegroup|import|static|final|override|required|convenience|nonisolated|mutating|indirect|dynamic|lazy|weak|unowned)([^A-Za-z0-9_]|$)'
+
+# 판정 전에 문자열 리터럴의 내용, 줄 끝 `//` 주석, 줄 전체 주석(`//`·`///`·블록 주석 본문의
+# `*`)을 지운다. 토큰 경계 술어는 줄 안쪽을 보므로, 지우지 않으면 주석 속 산문의 `public func`
+# 가 위반으로 세어진다. 문자열을 먼저 지우는 이유는 URL 속 `//` 가 주석 제거를 앞당기지 않게
+# 하기 위해서다. 줄 수는 바꾸지 않으므로 `grep -n` 의 줄 번호는 원본과 같다.
+strip_comments_and_strings() {
+    sed -E \
+        -e 's/"([^"\\]|\\.)*"/""/g' \
+        -e 's#^[[:space:]]*(//|/?\*).*$##' \
+        -e 's#/\*.*\*/##g' \
+        -e 's#//.*$##'
+}
+
+decl_hits() {
+    strip_comments_and_strings | grep -nE "$DECL_RE"
+}
+
+# 술어 자기 점검. 정규식이 바뀌거나 이 셸의 `grep -E` 가 다르게 해석하면, 위반을 하나도 잡지
+# 못하는 술어가 「위반 0건」으로 PASS 를 인쇄한다 — 스캔 바닥과 같은 부류의 조용한 실패다.
+# 표본 하나라도 기대와 어긋나면 배선 실패로 끝낸다.
+SELFTEST_FAIL=0
+must_hit() {
+    if ! printf '%s\n' "$1" | decl_hits >/dev/null; then
+        echo "check-access-levels: 자기 점검 실패 — 잡아야 할 표본을 놓쳤습니다: $1" >&2
+        SELFTEST_FAIL=1
+    fi
+}
+must_miss() {
+    if printf '%s\n' "$1" | decl_hits >/dev/null; then
+        echo "check-access-levels: 자기 점검 실패 — 잡으면 안 될 표본을 잡았습니다: $1" >&2
+        SELFTEST_FAIL=1
+    fi
+}
+must_hit 'public func f() {}'
+must_hit 'enum R { public static let s = R() }'
+must_hit 'nonisolated(unsafe) public let c = C()'
+must_hit 'required public init() {}'
+must_hit 'unowned(unsafe) public var p: N'
+must_hit '@available(*, deprecated, message: "use load()") public func r() {}'
+must_hit '@inlinable public func f() {}'
+must_hit 'final public class K {}'
+must_hit "$(printf '\tpublic var tabbed = 0')"
+must_hit 'open class O {}'
+must_hit 'public(set) var v = 0'
+must_hit 'public nonisolated(unsafe) var w = 0'
+must_miss 'package func f() {}'
+must_miss '// public func f() {}'
+must_miss '/// public func f() {}'
+must_miss ' * public func f() {}'
+must_miss 'let publicKey = 1'
+must_miss 'let s = "public let x = 1"'
+must_miss 'func open(_ url: URL) {}'
+must_miss 'let u = "https://h/x" // public func f() 는 쓰지 않는다'
+if [ "$SELFTEST_FAIL" -ne 0 ]; then
+    echo "check-access-levels: 술어 자기 점검 실패 — 배선 실패" >&2
+    exit 1
+fi
 
 VIOLATIONS=0
 SCANNED=0
@@ -57,7 +118,7 @@ while IFS= read -r f; do
     [ -z "$f" ] && continue
     SCANNED=$((SCANNED + 1))
     [ "$f" = "$VERSION_SYMBOL_FILE" ] && continue
-    hits="$(grep -nE "$DECL_RE" "$f")" || continue
+    hits="$(decl_hits <"$f")" || continue
     while IFS= read -r line; do
         [ -z "$line" ] && continue
         # 저장소 상대 경로로 인쇄한다 — 러너의 절대 경로는 읽는 쪽에 아무 정보도 주지 않는다.
