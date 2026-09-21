@@ -7,7 +7,8 @@ import CCLaneKit
 /// 결과 케이스에서 병합 신호가 사라졌으므로 귀속을 단언할 대상이 없고, 그 대신 "무엇이 몇 번
 /// 실행됐는가"가 술어를 온전히 나른다. 그 대가로 **파킹 전제가 단언된 것에서 구성된 것으로
 /// 격하됐다** — 전제 실패와 술어 실패가 같은 빨강을 공유하므로, 아래 단언들의 실패 메시지는 두
-/// 원인을 함께 명시한다. 완화는 셋이다: 홀더의 apply 진입은 유계 폴링으로 단언하고, 파킹은 하한
+/// 원인을 함께 명시한다. 완화는 셋이다: 홀더의 apply 진입은 유계 폴링으로 단언하고, 파킹은
+/// 축약 술어가 걸린 테스트에서 `gate_parked` 감사 이벤트의 유계 폴링으로 단언하되 나머지에서는 하한
 /// 정착으로 구성하고, 스위트가 짧아 카나리에서 반복 실행할 수 있다.
 ///
 /// **모든 대기는 유계다.** 홀더가 살아 있는 동안의 무계 대기는 술어가 깨진 구현에서 실패가 아니라
@@ -20,7 +21,8 @@ import CCLaneKit
     /// 홀더가 apply에 진입했는지 확인하는 유계 폴링의 상한.
     private let entryBudget = Duration.seconds(3)
 
-    private func makeCoordinator(_ mechanism: FakeMutationMechanism) throws -> MutationCoordinator {
+    private func makeCoordinator(_ mechanism: FakeMutationMechanism,
+                                 audit: InMemoryAuditLog = InMemoryAuditLog()) throws -> MutationCoordinator {
         let vault = FileManager.default.temporaryDirectory
             .appendingPathComponent("cc-lane-arrange-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
@@ -29,7 +31,7 @@ import CCLaneKit
                                    laneLock: try LaneLock(vaultDirectory: vault),
                                    mechanism: mechanism,
                                    childSpawner: NoopChildSpawner(),
-                                   audit: InMemoryAuditLog(),
+                                   audit: audit,
                                    sidecarWriter: InMemoryAtomicWriter(),
                                    // 디바운스 창을 0으로 두어 이 스위트가 재는 것이 **게이트 대기열
                                    // 축약**뿐임을 보장한다. 창이 열려 있으면 디바운스 원장이 먼저
@@ -59,6 +61,13 @@ import CCLaneKit
             try await Task.sleep(for: .milliseconds(10))
         }
         Issue.record("전제 불성립: \(what)이 \(entryBudget) 안에 \(target)회에 도달하지 못했다 (관측 \(observed())회)")
+    }
+
+    /// 게이트에 실제로 파킹된 요청 수. 코디네이터가 파킹 직전에 남기는 `gate_parked` 감사 이벤트를
+    /// 센다 — 축약된 요청은 파킹 전에 반환하므로 이 이벤트를 남기지 않는다. 파킹 전제를 시간 하한으로
+    /// 구성하는 대신 이 값으로 **단언**하면, 전제가 무너진 실행이 술어 실패와 구별된다.
+    private func parkedCount(_ audit: InMemoryAuditLog) -> Int {
+        audit.recorded().filter { $0.event == "gate_parked" }.count
     }
 
     /// 파킹된 롤백은 병합하지 않는다.
@@ -91,16 +100,17 @@ import CCLaneKit
     @Test func coalescingScansWholeQueueNotJustHead() async throws {
         let mech = FakeMutationMechanism()
         mech.configure { $0.applyDelay = .milliseconds(500) }
-        let coord = try makeCoordinator(mech)
+        let audit = InMemoryAuditLog()
+        let coord = try makeCoordinator(mech, audit: audit)
 
         let holder = coord.submit(rebind(.cc, "b"))
         try await requireStepEntry({ mech.read { $0.applyCount } }, atLeast: 1, what: "홀더 rebind의 스텝 진입")
         // 선두 waiter는 일치하지 않는 요청이다.
         let head = coord.submit(rebind(.cci, "c"))
-        try await Task.sleep(for: parkingFloor)
+        try await requireStepEntry({ parkedCount(audit) }, atLeast: 1, what: "선두 waiter의 파킹")
         // 뒤쪽 waiter가 일치 대상이다.
         let tail = coord.submit(rebind(.cc, "b"))
-        try await Task.sleep(for: parkingFloor)
+        try await requireStepEntry({ parkedCount(audit) }, atLeast: 2, what: "뒤쪽 waiter의 파킹")
         // 이 요청은 선두가 아니라 뒤쪽 waiter로 병합돼야 한다.
         let merged = coord.submit(rebind(.cc, "b"))
         try await Task.sleep(for: parkingFloor)
@@ -112,6 +122,33 @@ import CCLaneKit
 
         let count = mech.read { $0.applyCount }
         #expect(count == 3, "apply 실행 횟수가 3이 아니라 \(count)다 — 축약이 대기열 선두만 봤거나(술어 실패) 파킹 순서가 구성되지 않았다(전제 실패)")
+    }
+
+    /// 파킹된 동일 요청 뒤에 온 동일 요청은 **실제로 병합된다.**
+    ///
+    /// 나머지 테스트는 모두 「병합되지 않음」을 기대하므로, 대기열 축약을 통째로 지워도 그들은
+    /// 초록이다 — 과잉 병합 방향만 닫고 과소 병합 방향은 열어 둔다. 이 테스트가 그 반대 방향을
+    /// 잰다: 홀더 1 + 파킹 1 + 병합 1 이면 apply는 두 번이어야 하고, 병합된 요청은 파킹되지 않는다.
+    @Test func identicalParkedRequestIsCoalesced() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure { $0.applyDelay = .milliseconds(500) }
+        let audit = InMemoryAuditLog()
+        let coord = try makeCoordinator(mech, audit: audit)
+
+        let holder = coord.submit(rebind(.cc, "b"))
+        try await requireStepEntry({ mech.read { $0.applyCount } }, atLeast: 1, what: "홀더 rebind의 스텝 진입")
+        let parked = coord.submit(rebind(.cc, "b"))
+        try await requireStepEntry({ parkedCount(audit) }, atLeast: 1, what: "동일 요청의 파킹")
+        let merged = coord.submit(rebind(.cc, "b"))
+        try await Task.sleep(for: parkingFloor)
+
+        _ = await holder.outcome
+        _ = await parked.outcome
+        _ = await merged.outcome
+
+        let count = mech.read { $0.applyCount }
+        #expect(count == 2, "apply 실행 횟수가 2가 아니라 \(count)다 — 파킹된 동일 요청으로 병합되지 않았다")
+        #expect(parkedCount(audit) == 1, "병합돼야 할 요청이 파킹됐다 — 파킹 \(parkedCount(audit))건")
     }
 
     /// CLI 진입점은 축약 대상이 아니다 — 명시적 변형이 무동작이 되면 계약이 뚫린다.

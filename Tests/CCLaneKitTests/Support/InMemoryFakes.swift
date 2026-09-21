@@ -33,6 +33,12 @@ func blockUntilSignalled(_ semaphore: DispatchSemaphore) {
 /// 정리하지 않으면 실행마다 `$TMPDIR`에 디렉터리가 쌓이고, 그 누적은 픽스처 누수를 재는 CI 검사를
 /// 첫 실행부터 결정적으로 실패시킨다. 각 스위트의 `tmpDir()`류 헬퍼는 그대로 두고 정리만 이 타입이
 /// 맡는다 — 생성 헬퍼 통합은 별개 과제다.
+///
+/// 환경변수 `CC_LANE_FIXTURE_PROBE`가 파일 경로를 가리키면 추적한 경로를 그 파일에 한 줄씩
+/// 덧붙인다. CI의 누수 가드는 실행 전후 `cc-lane-*` 개수만 비교하므로, 깨끗한 러너에서는 늘 0과
+/// 0을 비교해 글롭이 무엇이든 잡을 수 있는지를 증언하지 못한다 — 이 기록이 「픽스처가 실제로
+/// 만들어졌고, 글롭이 보는 자리에 있었고, 실행 뒤 사라졌다」를 가드가 따로 단언할 근거가 된다.
+/// 변수가 없으면 아무것도 쓰지 않으므로 로컬 실행의 거동은 바뀌지 않는다.
 final class FixtureTrash: @unchecked Sendable {
     private let lock = NSLock()
     private var urls: [URL] = []
@@ -40,7 +46,23 @@ final class FixtureTrash: @unchecked Sendable {
     @discardableResult
     func track(_ url: URL) -> URL {
         lock.lock(); urls.append(url); lock.unlock()
+        Self.recordProbe(url)
         return url
+    }
+
+    private static let probeLock = NSLock()
+
+    private static func recordProbe(_ url: URL) {
+        guard let path = ProcessInfo.processInfo.environment["CC_LANE_FIXTURE_PROBE"], !path.isEmpty else { return }
+        probeLock.lock(); defer { probeLock.unlock() }
+        guard let line = (url.path + "\n").data(using: .utf8) else { return }
+        if !FileManager.default.fileExists(atPath: path) {
+            FileManager.default.createFile(atPath: path, contents: nil)
+        }
+        guard let handle = FileHandle(forWritingAtPath: path) else { return }
+        defer { try? handle.close() }
+        _ = try? handle.seekToEnd()
+        try? handle.write(contentsOf: line)
     }
 
     deinit {
