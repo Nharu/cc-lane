@@ -152,10 +152,24 @@ env:
   # 최적화 빌드에서 돌리는 것은 그 근거가 사지 않는 비결정성을 산다 — 그래서 넓히지 않는다.
   RELEASE_FILTER: 'CanonJSON(Corpus|Golden)'
 
+# ── 러너 ────────────────────────────────────────────────────────────────────
+# 다섯 잡 모두 **자기호스트 러너**에서 돈다. 호스티드 러너는 이 레포의 Actions 과금이 차단돼
+# 잡마다 스텝을 하나도 실행하지 못한 채 실패했고, 자기호스트 러너는 호스티드 분을 쓰지 않는다.
+# `self-hosted` 를 함께 적는 것은 호스티드 러너와 우연히 매치되지 않게 하려는 것이고,
+# `cc-lane-mac` 은 이 레포 전용으로 등록한 러너를 지목한다.
+#
+# 호스티드에서 공짜로 얻던 성질 셋을 잃는다.
+#   (1) **병렬성** — 러너가 한 대라 다섯 잡이 동시에 돌지 않고 줄을 선다.
+#   (2) **깨끗한 워크스페이스** — 런마다 새 VM 이 아니라 같은 디렉터리를 다시 쓰므로 `.build`
+#       가 남는다. 섞인 빌드 산출물은 코드 결함 없이 테스트를 빨갛게 만들 수 있다.
+#   (3) **버려지는 키체인** — `keychain-fixture` 잡의 스위트는 `security create-keychain` 으로
+#       검색 목록을 건드린다. 호스티드에서는 버려지는 VM 의 목록이었지만 여기서는 러너를 띄운
+#       사용자의 실제 검색 목록이다. 그 잡이 실행 전후의 목록을 찍는 것이 그 누수의 감시다.
+
 jobs:
   build-test:
     name: build-test
-    runs-on: macos-15
+    runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 25
     steps:
       # 가변 태그가 아니라 전체 SHA로 고정한다. **버전 업그레이드가 아니라 동작 변화 0의
@@ -263,7 +277,7 @@ jobs:
 
   keychain-fixture:
     name: keychain-fixture
-    runs-on: macos-15
+    runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 25
     # 이 스위트들은 `security create-keychain` 으로 실 search-list를 건드렸다가 teardown이
     # 복구하는 구조라, 비대화형 셸에서는 잠금 해제가 exit 51로 실패하는 것이 개발 기기에서
@@ -317,7 +331,7 @@ jobs:
 
   strict-pool-gate:
     name: strict-pool-gate
-    runs-on: macos-15
+    runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -531,7 +545,7 @@ jobs:
 
   strict-full-canary:
     name: strict-full-canary
-    runs-on: macos-15
+    runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 40
     # 비차단이다. 3회 연속 red면 이슈를 발행하거나 필수로 승격한다(그 승격은 저장소 설정 작업이라
     # 이 파일이 하지 못한다 — 파일 머리의 「이 파일에서 「필수」가 뜻하는 것」 참조).
@@ -697,7 +711,7 @@ jobs:
 
   release-bytefidelity:
     name: release-bytefidelity
-    runs-on: macos-15
+    runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
