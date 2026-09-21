@@ -1,0 +1,6 @@
+# 자기호스트 러너의 커스텀 라벨을 actionlint 에 알린다. 이 선언이 없으면 `runs-on` 이 지목하는
+# `cc-lane-mac` 을 모르는 라벨로 보고하고, 워크플로 디렉터리 전체를 린트하는 잡이 그 이유만으로
+# 빨개진다. 러너에 라벨을 더하거나 바꾸면 여기도 함께 고친다.
+self-hosted-runner:
+  labels:
+    - cc-lane-mac
