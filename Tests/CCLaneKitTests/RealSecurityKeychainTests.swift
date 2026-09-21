@@ -91,7 +91,11 @@ final class Fixture {
             let detail = made.err.trimmingCharacters(in: .whitespacesAndNewlines)
             Issue.record("픽스처 임시 디렉토리 생성 실패 — exit \(made.code)\(detail.isEmpty ? "" : "; \(detail)")")
         }
-        keychainPath = "\(dir)/Library/Keychains/login.keychain-db"
+        // 파일 이름을 `login` 으로 두지 않는다. 이름이 `login.keychain(-db)` 이면 디렉터리가 어디든
+        // `create-keychain -p` 직후 같은 비밀번호의 `unlock-keychain` 이 "user name or passphrase
+        // ... not correct"(exit 51)로 거부된다 — 다른 이름은 같은 순서가 통과한다(대화형 셸에서도
+        // 동일하게 재현). 어댑터는 경로를 주입으로만 받으므로 이름은 동작에 하중을 지지 않는다.
+        keychainPath = "\(dir)/Library/Keychains/fixture.keychain-db"
         shRequire("/bin/mkdir", ["-p", "\(dir)/Library/Keychains"], "픽스처 디렉토리 생성")
         shRequire("/usr/bin/security", ["create-keychain", "-p", password, keychainPath], "픽스처 keychain 생성")
         shRequire("/usr/bin/security", ["unlock-keychain", "-p", password, keychainPath], "픽스처 keychain 잠금 해제")
@@ -263,7 +267,10 @@ extension RealKeychainFixtureSuite {
         }
     }
 
-    // create-keychain이 실 search-list를 오염하고 delete-keychain이 복구함을 하드 실패로 감시한다.
+    // create-keychain이 실 search-list를 오염했다면 delete-keychain이 복구함을 하드 실패로 감시한다.
+    // 오염 자체는 이름에 따라 갈린다 — macOS 26.6 에서 `login.keychain(-db)` 이름은 search-list 에
+    // 올라가고 다른 이름은 올라가지 않는다. 픽스처는 `login` 이 아닌 이름을 쓰므로(Fixture.init
+    // 참조) 등록을 양성 대조로 단언하지 않고, 등록이 일어났다면 그 델타가 픽스처 항목 하나뿐인지만 본다.
     // 판정을 둘로 나눈다. 자기 경로 멤버십은 무엇이 잘못됐는지 이름을 대주고(진단성), 전후 집합
     // 동등은 누수 항목을 이름 지을 필요가 없어 철자·정규화에 전혀 기대지 않는다(견고성).
     // 후자가 없으면 판정이 경로 철자 하나에 매달리고, 그 철자는 백킹 파일이 사라진 뒤 항상
@@ -275,8 +282,7 @@ extension RealKeychainFixtureSuite {
         let fx = Fixture()
         let own = canonicalPath(fx.keychainPath)
         let during = userSearchListPaths()
-        #expect(during.contains(own))                    // 양성 대조: 등록이 실제로 관측된다
-        #expect(during == before.union([own]))           // 델타는 픽스처 항목 하나뿐
+        #expect(during == before || during == before.union([own]))   // 델타는 픽스처 항목 하나 이하
         fx.tearDown()
         let after = userSearchListPaths()
         #expect(!after.contains(own))
