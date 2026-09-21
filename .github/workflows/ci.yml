@@ -398,11 +398,13 @@ jobs:
       # 매 회 **실행 개수까지** 단언한다. 목록 유도만으로는 필터가 실제로는 더 적게 고르는
       # 경우가 통과해 버리고, 그 형태의 결함이 이 목록에서 실제로 관측됐다.
       #
-      # **회당 상한과 잡 상한은 서로를 구속한다.** 고정 오버헤드를 O, 회당 소요를 T 라 하면
-      # 이 스텝이 완주할 조건은 `O + 3T ≤ timeout-minutes` 다. 900초 × 3 = 45분은 잡 상한
-      # 35분을 넘어 내부 상한이 **발화할 기회 자체가 없었고**, 이 잡이 실제로 35분 13초에
-      # 취소됐다 — 취소는 실패와 달리 `::error::` 주석을 하나도 남기지 않아 인프라 문제로
-      # 오진된다. 600초로 낮춰 `O + 30분 ≤ 35분` 을 닫는다.
+      # **회당 상한과 잡 상한은 서로를 구속한다.** 고정 오버헤드를 O, 번들 하나의 소요를 T 라
+      # 하면 이 스텝이 완주할 조건은 `O + 3·B·T ≤ timeout-minutes` 이고 B 는 번들 수다. 한때
+      # 900초 × 3 = 45분이 잡 상한 35분을 넘어 내부 상한이 **발화할 기회 자체가 없었고**, 이 잡이
+      # 실제로 35분 13초에 취소됐다 — 취소는 실패와 달리 `::error::` 주석을 하나도 남기지 않아
+      # 인프라 문제로 오진된다. 지금은 번들이 셋이라 한 회가 세 번 돌므로 번들당 200초로 낮춰
+      # `O + 3 × 3 × 200초 = O + 30분 ≤ 35분` 을 닫는다. 실측 T 는 1초 미만이라(개발 기기에서
+      # 필터 적용 실행이 0.5초) 이 상한은 행이 걸린 실행을 끊는 용도이지 정상 실행을 죄지 않는다.
       #
       # 관측된 `O` 는 세 런에서 각각 28·31·50초로 **모두 1분 미만**이며, 이 잡의 스텝 시각
       # (잡 시작 → 게이트 스텝 시작, 게이트 스텝 종료 → 잡 종료)에서 잰 값이다. 따라서
@@ -434,20 +436,21 @@ jobs:
             exit 1
           fi
 
-          # 글롭이 정확히 하나로 해소되지 않으면 테스트를 돌리기 전에 끝낸다. 매치가 0개면
-          # 셸이 패턴 자체를 남기므로 개수가 1이어도 -e 가 거짓이 되어 같은 가지에서 잡힌다.
+          # 번들은 테스트 타깃마다 하나씩 나온다. 이 스텝은 한때 「글롭이 정확히 하나로 해소된다」를
+          # 단언했는데, 그 전제는 테스트 타깃을 한 번들로 합쳐 내던 기존 빌드 시스템의 것이다.
+          # 기본 빌드 시스템이 swiftbuild 로 바뀐 뒤로는 셋(CCLaneKitTests·DifferentialTests·
+          # LegacySwapOracle)이 따로 나오고, 그 단언은 테스트를 한 건도 돌리기 전에 깨졌다.
+          # 개수 상한은 합친 수이므로 번들마다 helper 를 돌려 실행 개수를 합산한다 — 실측으로
+          # CCLaneKitTests 36 + DifferentialTests 1 + LegacySwapOracle 1 = 38 이고 그것이
+          # COUNT_STRICT 다. 한 번들만 돌리면 36 이라 이 대조를 통과하지 못한다.
           set -- "$BINDIR"/*.xctest
-          if [ "$#" -ne 1 ] || [ ! -e "$1" ]; then
-            echo "::error::*.xctest 글롭이 정확히 하나로 해소되지 않았습니다 (해소 항목 수 $#)"
-            for c in "$@"; do echo "  후보: $c"; done
+          if [ ! -e "$1" ]; then
+            echo "::error::*.xctest 번들이 하나도 없습니다 — $BINDIR"
             exit 1
           fi
-          BUNDLE="$1"
-          # 인자는 번들 디렉터리가 아니라 번들 안쪽 바이너리다 — `.xctest` 디렉터리를 주면
-          # `dlopen ... (not a file)` 로 거부된다.
-          TESTBIN="$BUNDLE/Contents/MacOS/$(basename "$BUNDLE" .xctest)"
-          echo "BUNDLE=$BUNDLE"
-          echo "TESTBIN=$TESTBIN"
+          NBUNDLE="$#"
+          echo "NBUNDLE=$NBUNDLE"
+          for b in "$@"; do echo "  번들: $b"; done
 
           # `swift test` 는 번들을 적재하기 전에 프레임워크 검색 경로를 세워 주지만 helper 를
           # 직접 부르면 그것이 없다. 러너에서 관측된 실패가 정확히 그것이다 — 세 회차 모두
@@ -483,61 +486,102 @@ jobs:
           fi
           echo "FWDIR=$FWDIR"
 
+          # 번들이 요구하는 것은 Testing.framework 하나가 아니다. 이 패키지의 테스트가 전부
+          # swift-testing 이어도 번들은 XCTest 지원 dylib 에 링크돼 있어, 그것이 없으면 dlopen 이
+          # `@rpath/libXCTestSwiftSupport.dylib` 에서 먼저 막히고 helper 가 exit 133 으로 죽는다.
+          # `swift test` 는 이 경로도 대신 세워 주지만 helper 를 직접 부르면 없다.
+          LIBDIR=""
+          for c in \
+            "$DEVDIR/Platforms/MacOSX.platform/Developer/usr/lib" \
+            "$DEVDIR/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/macosx"; do
+            if [ -f "$c/libXCTestSwiftSupport.dylib" ]; then
+              LIBDIR="$c"
+              break
+            fi
+          done
+          if [ -z "$LIBDIR" ]; then
+            echo "::warning::후보 목록에서 libXCTestSwiftSupport.dylib 를 찾지 못했습니다 — $DEVDIR 아래를 훑습니다"
+            for c in $(${{ steps.to.outputs.bin }} 120 find "$DEVDIR" -maxdepth 8 -name 'libXCTestSwiftSupport.dylib' 2>/dev/null); do
+              LIBDIR="$(dirname "$c")"
+              echo "::warning::후보 목록 밖에서 찾았습니다 — 후보 목록을 이 경로로 갱신할 것: $LIBDIR"
+              break
+            done
+          fi
+          echo "LIBDIR=$LIBDIR"
+
           miss=0
           [ -x "$HELPER" ] || { echo "::error::HELPER 부재 또는 실행 불가: $HELPER"; miss=1; }
-          [ -d "$BUNDLE" ]  || { echo "::error::BUNDLE 부재: $BUNDLE"; miss=1; }
-          [ -f "$TESTBIN" ] || { echo "::error::TESTBIN 부재: $TESTBIN"; miss=1; }
+          for b in "$@"; do
+            [ -d "$b" ] || { echo "::error::BUNDLE 부재: $b"; miss=1; }
+            t="$b/Contents/MacOS/$(basename "$b" .xctest)"
+            [ -f "$t" ] || { echo "::error::TESTBIN 부재: $t"; miss=1; }
+          done
           [ -n "$FWDIR" ] && [ -f "$FWDIR/Testing.framework/Versions/A/Testing" ] \
             || { echo "::error::Testing.framework 미해소 — dlopen 이 요구하는 @rpath/Testing.framework/Versions/A/Testing 를 러너에서 찾지 못했습니다"; miss=1; }
+          [ -n "$LIBDIR" ] && [ -f "$LIBDIR/libXCTestSwiftSupport.dylib" ] \
+            || { echo "::error::libXCTestSwiftSupport.dylib 미해소 — dlopen 이 요구하는 @rpath/libXCTestSwiftSupport.dylib 를 러너에서 찾지 못했습니다"; miss=1; }
           [ "$miss" = 0 ] || exit 1
 
           fail=0
+          stop=0
           for i in 1 2 3; do
             echo "::group::strict run $i"
-            ( set +e
-              # dyld 가 `DYLD_*` 를 무시하는 경우가 하나 있다 — 적재하는 실행 파일이 제약된
-              # (setuid·라이브러리 검증) 바이너리일 때다. 그때는 위에서 인쇄한 `FWDIR` 이 실재하는데도
-              # 같은 `@rpath/Testing.framework` 실패가 그대로 재현된다. **그 조합(FWDIR 해소 성공 +
-              # 동일 dlopen 실패)이 다음 가설의 판별자다** — 그 경우 남는 수단은 검색 경로가 아니라
-              # 번들 자신의 rpath 를 손대는 것(`install_name_tool -add_rpath`)이다.
-              #
-              # helper 는 `--test-bundle-path` 하나만 자기 인자로 알고 나머지 argv 를 dlopen 한
-              # 번들의 진입점으로 그대로 넘긴다(helper 바이너리에 있는 `--` 문자열이 그 하나뿐이고
-              # 심벌은 dlopen·dlsym 이며, 번들 쪽에 `--testing-library` 문자열과 swift-testing 의
-              # `__swiftPMEntryPoint` 심벌이 있다). 그 진입점이 어느 테스트 라이브러리를 돌릴지
-              # 고르는 인자가 `--testing-library` 이고 **주지 않으면 기본값이 XCTest 다.**
-              # 이 패키지의 테스트는 전부 swift-testing 이라 XCTest 쪽에는 한 건도 없다 — 그래서
-              # 이 인자가 빠지면 helper 가 출력 한 줄 없이 exit 0 으로 끝난다. 개발 기기 실측:
-              # 인자 없이 부른 것과 `--testing-library xctest` 로 부른 것이 둘 다 출력 0줄 ·
-              # exit 0 으로 동일했고, `--testing-library swift-testing` 을 준 것만
-              # `Test run with 38 tests in 5 suites passed` 를 인쇄했다. 그 조용한 초록을 잡은
-              # 것이 아래 개수 대조다.
-              LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 DYLD_FRAMEWORK_PATH="$FWDIR" \
-                ${{ steps.to.outputs.bin }} 600 \
-                "$HELPER" --test-bundle-path "$TESTBIN" \
-                --testing-library swift-testing \
-                --no-parallel --skip "$SKIP_SUITE" --filter "$STRICT_FILTER" 2>&1
-              echo "$?" > "$RUNNER_TEMP/strict-rc-$i"
-            ) | tee "$RUNNER_TEMP/strict-run-$i.log"
-            rc=$(cat "$RUNNER_TEMP/strict-rc-$i")
+            : > "$RUNNER_TEMP/strict-run-$i.log"
+            for BUNDLE in "$@"; do
+              # 인자는 번들 디렉터리가 아니라 번들 안쪽 바이너리다 — `.xctest` 디렉터리를 주면
+              # `dlopen ... (not a file)` 로 거부된다.
+              TESTBIN="$BUNDLE/Contents/MacOS/$(basename "$BUNDLE" .xctest)"
+              echo "--- $TESTBIN"
+              ( set +e
+                # dyld 가 `DYLD_*` 를 무시하는 경우가 하나 있다 — 적재하는 실행 파일이 제약된
+                # (setuid·라이브러리 검증) 바이너리일 때다. 그때는 위에서 인쇄한 `FWDIR`·`LIBDIR`
+                # 이 실재하는데도 같은 dlopen 실패가 그대로 재현된다. **그 조합(경로 해소 성공 +
+                # 동일 dlopen 실패)이 다음 가설의 판별자다** — 그 경우 남는 수단은 검색 경로가
+                # 아니라 번들 자신의 rpath 를 손대는 것(`install_name_tool -add_rpath`)이다.
+                #
+                # helper 는 `--test-bundle-path` 하나만 자기 인자로 알고 나머지 argv 를 dlopen 한
+                # 번들의 진입점으로 그대로 넘긴다(helper 바이너리에 있는 `--` 문자열이 그 하나뿐이고
+                # 심벌은 dlopen·dlsym 이며, 번들 쪽에 `--testing-library` 문자열과 swift-testing 의
+                # `__swiftPMEntryPoint` 심벌이 있다). 그 진입점이 어느 테스트 라이브러리를 돌릴지
+                # 고르는 인자가 `--testing-library` 이고 **주지 않으면 기본값이 XCTest 다.**
+                # 이 패키지의 테스트는 전부 swift-testing 이라 XCTest 쪽에는 한 건도 없다 — 그래서
+                # 이 인자가 빠지면 helper 가 출력 한 줄 없이 exit 0 으로 끝난다. 개발 기기 실측:
+                # 인자 없이 부른 것과 `--testing-library xctest` 로 부른 것이 둘 다 출력 0줄 ·
+                # exit 0 으로 동일했고, `--testing-library swift-testing` 을 준 것만 개수 줄을
+                # 인쇄했다(번들별로 36·1·1). 그 조용한 초록을 잡은 것이 아래 개수 대조다.
+                LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 DYLD_FRAMEWORK_PATH="$FWDIR" \
+                  DYLD_LIBRARY_PATH="$LIBDIR" \
+                  ${{ steps.to.outputs.bin }} 200 \
+                  "$HELPER" --test-bundle-path "$TESTBIN" \
+                  --testing-library swift-testing \
+                  --no-parallel --skip "$SKIP_SUITE" --filter "$STRICT_FILTER" 2>&1
+                echo "$?" > "$RUNNER_TEMP/strict-rc-$i"
+              ) | tee -a "$RUNNER_TEMP/strict-run-$i.log"
+              rc=$(cat "$RUNNER_TEMP/strict-rc-$i")
+              if [ "$rc" = "124" ]; then
+                echo "::error::run $i 번들 $(basename "$BUNDLE") 상한 200초 초과 — 행이 걸린 실행을 반복해도 새 정보가 없어 중단합니다"
+                fail=1
+                stop=1
+                break
+              fi
+              [ "$rc" = "0" ] || { echo "::error::run $i 번들 $(basename "$BUNDLE") 실패(exit $rc)"; fail=1; }
+            done
             echo "::endgroup::"
-            if [ "$rc" = "124" ]; then
-              echo "::error::run $i 회당 상한 600초 초과 — 행이 걸린 실행을 반복해도 새 정보가 없어 중단합니다"
-              fail=1
-              break
-            fi
-            [ "$rc" = "0" ] || { echo "::error::run $i 실패(exit $rc)"; fail=1; }
+            [ "$stop" = "0" ] || break
+            # 개수 줄의 **부재**와 개수의 **부족**은 다른 실패다. 줄은 번들마다 하나씩 나오므로
+            # 줄 수가 번들 수에 못 미치면 어느 번들이 테스트를 한 건도 적재하지 못했다는 뜻이고,
+            # 그것은 합이 하한을 넘더라도 실패다 — 이 게이트가 막아야 할 실패 중 가장 조용한
+            # 것이다. 줄이 다 있는데 합이 모자란 것은 필터가 조용히 덜 골랐다는 뜻이다. 합이 더
+            # 많은 것은 명시 목록이 넓어진 정상 경로다.
+            lines=$(grep -Ec 'Test run with [0-9]+ test' "$RUNNER_TEMP/strict-run-$i.log" || true)
             n=$(grep -Eo 'Test run with [0-9]+ test' "$RUNNER_TEMP/strict-run-$i.log" \
-                  | grep -Eo '[0-9]+' | tail -1 || true)
-            # 개수 줄의 **부재**와 개수의 **부족**은 다른 실패다. 줄이 아예 없다는 것은 테스트를
-            # 한 건도 적재하지 못했다는 뜻이라 하한과 무관하게 실패이고, 줄이 있는데 수가 모자란
-            # 것은 필터가 조용히 덜 골랐다는 뜻이다. 수가 더 많은 것은 명시 목록이 넓어진
-            # 정상 경로다.
-            if [ -z "$n" ]; then
-              echo "::error::run $i 실행 개수 줄(Test run with N tests)이 없습니다 — 테스트를 한 건도 적재하지 못한 실행입니다"
+                  | grep -Eo '[0-9]+' | awk '{s+=$1} END {print s+0}')
+            echo "strict_executed_$i=$n (개수 줄 $lines / 번들 $NBUNDLE)"
+            if [ "$lines" -lt "$NBUNDLE" ]; then
+              echo "::error::run $i 실행 개수 줄이 $lines 개로 번들 수 $NBUNDLE 에 못 미칩니다 — 테스트를 한 건도 적재하지 못한 번들이 있습니다"
               fail=1
             elif [ "$n" -lt "$COUNT_STRICT" ]; then
-              echo "::error::run $i 실행 개수 $n < $COUNT_STRICT"
+              echo "::error::run $i 실행 개수 합 $n < $COUNT_STRICT"
               fail=1
             fi
           done
@@ -619,20 +663,17 @@ jobs:
             exit 1
           fi
 
-          # 글롭이 정확히 하나로 해소되지 않으면 테스트를 돌리기 전에 끝낸다. 매치가 0개면 셸이
-          # 패턴 자체를 남기므로 개수가 1이어도 -e 가 거짓이 되어 같은 가지에서 잡힌다.
+          # 번들은 테스트 타깃마다 하나씩 나오므로 번들마다 돌려 합산한다 — 이유는
+          # strict-pool-gate 의 같은 자리에 적었다. 이 잡의 하한 COUNT_TOTAL 64 도 세 번들을
+          # 합친 수이고, 그 내역은 픽스처 스위트 26(COUNT_FIXTURE)과 나머지 38(COUNT_SKIP)이다.
           set -- "$BINDIR"/*.xctest
-          if [ "$#" -ne 1 ] || [ ! -e "$1" ]; then
-            echo "::error::*.xctest 글롭이 정확히 하나로 해소되지 않았습니다 (해소 항목 수 $#)"
-            for c in "$@"; do echo "  후보: $c"; done
+          if [ ! -e "$1" ]; then
+            echo "::error::*.xctest 번들이 하나도 없습니다 — $BINDIR"
             exit 1
           fi
-          BUNDLE="$1"
-          # 인자는 번들 디렉터리가 아니라 번들 안쪽 바이너리다 — `.xctest` 디렉터리를 주면
-          # `dlopen ... (not a file)` 로 거부된다.
-          TESTBIN="$BUNDLE/Contents/MacOS/$(basename "$BUNDLE" .xctest)"
-          echo "BUNDLE=$BUNDLE"
-          echo "TESTBIN=$TESTBIN"
+          NBUNDLE="$#"
+          echo "NBUNDLE=$NBUNDLE"
+          for b in "$@"; do echo "  번들: $b"; done
 
           # `swift test` 는 번들을 적재하기 전에 프레임워크 검색 경로를 세워 주지만 helper 를 직접
           # 부르면 그것이 없어 dlopen 이 `@rpath/Testing.framework/Versions/A/Testing` 를 찾지
@@ -660,42 +701,79 @@ jobs:
           fi
           echo "FWDIR=$FWDIR"
 
+          # XCTest 지원 dylib 도 함께 세운다 — 이유는 strict-pool-gate 의 같은 자리에 적었다.
+          LIBDIR=""
+          for c in \
+            "$DEVDIR/Platforms/MacOSX.platform/Developer/usr/lib" \
+            "$DEVDIR/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/macosx"; do
+            if [ -f "$c/libXCTestSwiftSupport.dylib" ]; then
+              LIBDIR="$c"
+              break
+            fi
+          done
+          if [ -z "$LIBDIR" ]; then
+            echo "::warning::후보 목록에서 libXCTestSwiftSupport.dylib 를 찾지 못했습니다 — $DEVDIR 아래를 훑습니다"
+            for c in $(${{ steps.to.outputs.bin }} 120 find "$DEVDIR" -maxdepth 8 -name 'libXCTestSwiftSupport.dylib' 2>/dev/null); do
+              LIBDIR="$(dirname "$c")"
+              echo "::warning::후보 목록 밖에서 찾았습니다 — 후보 목록을 이 경로로 갱신할 것: $LIBDIR"
+              break
+            done
+          fi
+          echo "LIBDIR=$LIBDIR"
+
           miss=0
           [ -x "$HELPER" ] || { echo "::error::HELPER 부재 또는 실행 불가: $HELPER"; miss=1; }
-          [ -d "$BUNDLE" ]  || { echo "::error::BUNDLE 부재: $BUNDLE"; miss=1; }
-          [ -f "$TESTBIN" ] || { echo "::error::TESTBIN 부재: $TESTBIN"; miss=1; }
+          for b in "$@"; do
+            [ -d "$b" ] || { echo "::error::BUNDLE 부재: $b"; miss=1; }
+            t="$b/Contents/MacOS/$(basename "$b" .xctest)"
+            [ -f "$t" ] || { echo "::error::TESTBIN 부재: $t"; miss=1; }
+          done
           [ -n "$FWDIR" ] && [ -f "$FWDIR/Testing.framework/Versions/A/Testing" ] \
             || { echo "::error::Testing.framework 미해소 — dlopen 이 요구하는 @rpath/Testing.framework/Versions/A/Testing 를 러너에서 찾지 못했습니다"; miss=1; }
+          [ -n "$LIBDIR" ] && [ -f "$LIBDIR/libXCTestSwiftSupport.dylib" ] \
+            || { echo "::error::libXCTestSwiftSupport.dylib 미해소 — dlopen 이 요구하는 @rpath/libXCTestSwiftSupport.dylib 를 러너에서 찾지 못했습니다"; miss=1; }
           [ "$miss" = 0 ] || exit 1
 
           # 종료 코드를 파일로 되받는 이유는 `strict-pool-gate` 와 같다 — 기본 셸이
           # `bash -e`(pipefail 없음)라 `| tee` 파이프라인의 상태가 `tee` 의 0 이 되어 거짓 초록이
           # 되고, 나중에 `shell: bash` 가 붙으면 반대로 pipefail 이 켜져 `-e` 가 그 자리에서
           # 스텝을 죽인다. 아래 형태는 어느 쪽에서도 정확하다.
-          ( set +e
-            LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 DYLD_FRAMEWORK_PATH="$FWDIR" \
-              ${{ steps.to.outputs.bin }} 1800 \
-              "$HELPER" --test-bundle-path "$TESTBIN" \
-              --testing-library swift-testing 2>&1
-            echo "$?" > "$RUNNER_TEMP/canary-rc"
-          ) | tee "$RUNNER_TEMP/canary-run.log"
-          rc=$(cat "$RUNNER_TEMP/canary-rc" 2>/dev/null || echo missing)
+          #
+          # 번들당 상한은 600초이고 번들이 셋이라 합은 30분으로, 잡 상한 40분 안에 든다.
+          : > "$RUNNER_TEMP/canary-run.log"
+          rc=0
+          for BUNDLE in "$@"; do
+            TESTBIN="$BUNDLE/Contents/MacOS/$(basename "$BUNDLE" .xctest)"
+            echo "--- $TESTBIN"
+            ( set +e
+              LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 DYLD_FRAMEWORK_PATH="$FWDIR" \
+                DYLD_LIBRARY_PATH="$LIBDIR" \
+                ${{ steps.to.outputs.bin }} 600 \
+                "$HELPER" --test-bundle-path "$TESTBIN" \
+                --testing-library swift-testing 2>&1
+              echo "$?" > "$RUNNER_TEMP/canary-rc"
+            ) | tee -a "$RUNNER_TEMP/canary-run.log"
+            brc=$(cat "$RUNNER_TEMP/canary-rc" 2>/dev/null || echo missing)
 
-          # rc=124 를 번역한다. 종전 형태는 단일 명령이라 `timeout` 의 124 가 그대로 스텝 종료
-          # 코드로 나가 GitHub 이 `Process completed with exit code 124` 만 표시했고, 이 잡이 상시
-          # 빨강이던 동안 그 빨강은 자기 이유를 남기지 않았다.
-          if [ "$rc" = "124" ]; then
-            echo "::error::상한 1800초 초과 — STRICT 전체 스위트가 시간 안에 끝나지 않았습니다"
-            exit 1
-          fi
+            # rc=124 를 번역한다. 종전 형태는 단일 명령이라 `timeout` 의 124 가 그대로 스텝 종료
+            # 코드로 나가 GitHub 이 `Process completed with exit code 124` 만 표시했고, 이 잡이 상시
+            # 빨강이던 동안 그 빨강은 자기 이유를 남기지 않았다.
+            if [ "$brc" = "124" ]; then
+              echo "::error::번들 $(basename "$BUNDLE") 상한 600초 초과 — STRICT 전체 스위트가 시간 안에 끝나지 않았습니다"
+              exit 1
+            fi
+            [ "$brc" = "0" ] || rc="$brc"
+          done
 
           # 개수 줄의 부재는 「테스트를 한 건도 적재하지 못한 실행」이고 이 잡에서 가장 조용한
-          # 실패다. 개수 자체는 하한으로 본다 — 이 잡은 전체 스위트를 돌리므로 뒤의 작업이
+          # 실패다. 줄은 번들마다 하나씩 나오므로 줄 수가 번들 수에 못 미치면 그 조용한 실패가
+          # 섞인 것이다. 개수 자체는 하한으로 본다 — 이 잡은 전체 스위트를 돌리므로 뒤의 작업이
           # 테스트를 더하면 그 수는 늘어난다.
+          lines=$(grep -Ec 'Test run with [0-9]+ test' "$RUNNER_TEMP/canary-run.log" || true)
           n=$(grep -Eo 'Test run with [0-9]+ test' "$RUNNER_TEMP/canary-run.log" \
-                | grep -Eo '[0-9]+' | tail -1 || true)
-          if [ -z "$n" ]; then
-            echo "::error::실행 개수 줄(Test run with N tests)이 없습니다 — 테스트를 한 건도 적재하지 못했습니다"
+                | grep -Eo '[0-9]+' | awk '{s+=$1} END {print s+0}')
+          if [ "$lines" -lt "$NBUNDLE" ]; then
+            echo "::error::실행 개수 줄이 $lines 개로 번들 수 $NBUNDLE 에 못 미칩니다 — 테스트를 한 건도 적재하지 못한 번들이 있습니다"
             exit 1
           fi
           echo "strict_full_executed=$n"
