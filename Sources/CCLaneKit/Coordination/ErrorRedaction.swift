@@ -55,6 +55,13 @@ package enum ErrorRedaction {
     /// 문자류에 없어 `Authorization: Bearer <UUID>`의 매치가 구조적으로 실패했고, 이어지는 무조건
     /// 복원이 원문을 되돌려 놓아 **보호 패스가 레드액션을 무력화했다** — 가려지던 자리가 새는
     /// 커버리지 순감이다.
+    ///
+    /// **보호는 UUID가 홀로 서 있을 때만 건다.** 양옆이 런 문자류 `[A-Za-z0-9+/_-]`에 닿아 있으면
+    /// UUID는 더 긴 토큰의 일부이고, 그때 자리표시자를 끼우면 `~`가 그 런을 조각내 어느 길이
+    /// 패턴에도 닿지 않게 만든 뒤 복원이 원문을 되돌린다 — `sk_live_<UUID>_abcdef`가 통째로 새던
+    /// 형상이다. 경계를 런 문자류로 재는 것은 조각낼 수 있는 것이 정확히 그 문자류의 런뿐이기
+    /// 때문이다. `.`은 어느 런 패턴의 문자류에도 없어 인접해도 런을 이어 주지 않으므로 경계로
+    /// 취급하며, 그래서 문장 끝에 온 상관 식별자는 보존된다.
     private static func protectingUUIDs(in text: String) -> (String, [(String, String)]) {
         guard let regex = try? NSRegularExpression(pattern: uuidExpression) else { return (text, []) }
         let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
@@ -74,7 +81,7 @@ package enum ErrorRedaction {
     }
 
     private static let uuidExpression =
-        "\\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\b"
+        "(?<![A-Za-z0-9+/_-])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![A-Za-z0-9+/_-])"
 
     /// 적용 순서가 곧 우선순위다. PEM은 본문이 다른 패턴에 조각조각 먹히기 전에 통째로 가려야 한다.
     ///
@@ -135,6 +142,13 @@ package enum ErrorRedaction {
         //     실제 경계는 의도가 아니라 어휘 목록의 우연이었다 — 어근이 목록에 홀로 실린
         //     `token`·`secret` 은 낙타 마디로도 걸리고, `key` 는 `api[_-]?key` 로만 실려 있어
         //     `secretKey`·`privateKey` 만 새는 임의적 커버리지가 나왔다.
+        //
+        // ③ 구분자 가지의 `key`·`credential(s)` 어근: ②가 낙타 철자의 `privateKey`·
+        //    `vaultCredential` 을 덮는 동안 같은 이름의 스네이크 철자 `private_key`·
+        //    `vault_credential` 은 ① 의 어휘에 어근이 없어 원문으로 나갔다. 이 두 어근은 ① 과 달리
+        //    **구분자로 이어진 앞 마디를 하나 이상 요구한다** — `key` 는 평범한 단어의 꼬리로
+        //    흔하므로(`monkey`·`turnkey`) 앞 마디 없이 받으면 그 부류와 맨 `keyCount` 가 함께
+        //    가려진다. 구분자를 요구하면 그 부류는 구조적으로 닿지 않는다.
         // (c) 회피 사유로 든 거짓 양성을 스네이크 철자에서는 이미 감수하고 있다 —
         //     `token_count`·`refresh_token_expires_at`·`secret_rotated_at` 은 ① 가지가 가린다.
         //     한 철자에서 받아들인 비용을 다른 철자에서 회피 사유로 들 수 없다.
@@ -149,7 +163,7 @@ package enum ErrorRedaction {
         // 하나만 소비하게 하고, 감싸지 않은 가지에서 `,`·`}` 를 제외해 같은 줄의 다음 필드까지
         // 삼키지 않게 한다. `\r` 을 함께 제외하는 것은 CRLF 출력에서 값이 줄 끝을 넘지 않게 하기
         // 위해서다.
-        ("(?i)([\"']?(?:(?:[A-Za-z0-9]+[_.-])*(?:password|passwd|passphrase|secret|token|access_token|refresh_token|id_token|client_secret|api[_-]?key|apikey)(?:[_.-][A-Za-z0-9]+)*|(?-i:(?:[A-Za-z0-9]*[a-z0-9]|[A-Z][A-Z0-9]+)(?:Key|Token|Secret|Password|Passphrase|Credential)))[\"']?\\s*[:=]\\s*)(?:\"[^\"]*\"|'[^']*'|[^\"',}\\n\\r]+)", "$1<redacted>"),
+        ("(?i)([\"']?(?:(?:[A-Za-z0-9]+[_.-])*(?:password|passwd|passphrase|secret|token|access_token|refresh_token|id_token|client_secret|api[_-]?key|apikey)(?:[_.-][A-Za-z0-9]+)*|(?:[A-Za-z0-9]+[_.-])+(?:key|credentials?)(?:[_.-][A-Za-z0-9]+)*|(?-i:(?:[A-Za-z0-9]*[a-z0-9]|[A-Z][A-Z0-9]+)(?:Key|Token|Secret|Password|Passphrase|Credential)))[\"']?\\s*[:=]\\s*)(?:\"[^\"]*\"|'[^']*'|[^\"',}\\n\\r]+)", "$1<redacted>"),
         // 5 — base64 패딩 꼬리. **하한 16은 그대로 둔다** — 2b 가 헤더 값을 앵커로 덮으므로 이
         //     전역 하한을 낮출 이유가 사라졌고, 낮추면 `ver=v2 sha=abcd12==` 류가 함께 가려진다.
         ("[A-Za-z0-9+/]{16,}={1,2}", "<redacted>"),
@@ -157,8 +171,10 @@ package enum ErrorRedaction {
         ("(?=[A-Za-z0-9+/_-]*[0-9])(?=[A-Za-z0-9+/_-]*[a-z])[A-Za-z0-9+/_-]{20,}", "<redacted>"),
         // 7 — 16진 다이제스트.
         ("\\b[0-9a-fA-F]{32,}\\b", "<redacted>"),
-        // 8 — 문자류 무관 길이 하한. 구 catch-all과 같은 32자 하한이라 커버리지 순감이 정의상 0이고,
-        //     바뀐 것은 삭제가 아니라 문자류를 base64 계열까지 넓힌 것이다.
+        // 8 — 문자류 무관 길이 하한. 구 catch-all과 같은 32자 하한이고 문자류를 base64 계열까지
+        //     넓혔다. **이 패턴만 놓고 보면 커버리지 순감이 없지만, 그 진술은 UUID 보호 패스와
+        //     함께 읽어야 성립한다** — 보호 패스는 이 패턴보다 먼저 돌며 자리표시자로 런을 끊을 수
+        //     있으므로, 보호를 홀로 선 UUID로 한정하는 경계 조건이 이 순감 0을 지탱한다.
         ("[A-Za-z0-9+/_-]{32,}", "<redacted>"),
     ]
 }

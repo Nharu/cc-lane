@@ -112,6 +112,34 @@ import CCLaneKit
         #expect(redacted.contains("<redacted>"), "\(arm.name): 가려진 자리가 없다 — \(redacted)")
     }
 
+    /// **스네이크 표기 짝.** 위 낙타 표기 표의 각 행을 구분자 철자로 옮긴 것과, 어근 `key`·
+    /// `credential` 이 구분자 가지 어휘에 없어 새던 자격 증명 이름을 함께 싣는다. 두 표기의 커버리지가
+    /// 다시 어긋나면 이 표가 먼저 빨개진다.
+    @Test(arguments: [
+        // (이름, 코퍼스, 남아 있으면 안 되는 조각)
+        ("secret_key", "secret_key = hunter2", "hunter2"),
+        ("private_key", "private_key: hunter2", "hunter2"),
+        ("JSON secret_key", #"{"secret_key":"hunter2"}"#, "hunter2"),
+        ("api_key", "api_key = hunter2", "hunter2"),
+        ("access_token", "access_token = hunter2", "hunter2"),
+        ("client_secret", "client_secret = hunter2", "hunter2"),
+        ("session_secret", "session_secret = hunter2", "hunter2"),
+        ("vault_credential", "vault_credential = hunter2", "hunter2"),
+        ("session_password", "session_password: hunter2", "hunter2"),
+        ("API_KEY", "API_KEY = hunter2", "hunter2"),
+        // 어근이 구분자 가지 어휘에 없어 원문으로 나가던 자격 증명 이름들.
+        ("ssh_key", "ssh_key=hunter2", "hunter2"),
+        ("signing_key", "signing_key: hunter2", "hunter2"),
+        ("vault_credentials", "vault_credentials = hunter2", "hunter2"),
+        // 값이 대문자+숫자 20자라 고엔트로피 런 패턴(소문자 요구)에도 걸리지 않는다 — 키 이름만이 잡는다.
+        ("aws_access_key_id", "aws_access_key_id=AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"),
+    ])
+    func snakeCaseSecretKeysAreRedacted(_ arm: (name: String, corpus: String, leak: String)) {
+        let redacted = ErrorRedaction.redact(arm.corpus)
+        #expect(!redacted.contains(arm.leak), "\(arm.name): 스네이크 표기 비밀 키가 통과했다 — \(redacted)")
+        #expect(redacted.contains("<redacted>"), "\(arm.name): 가려진 자리가 없다 — \(redacted)")
+    }
+
     /// **낙타 표기를 열면서 무엇을 보존하는지가 이 가지의 계약이다.** 어근을 `(?-i:…)` 로
     /// 감싸지 않으면 소문자 `key` 로 끝나는 평범한 단어가 함께 가려지고, 마지막 마디가 아니라
     /// 아무 마디나 보면 진단 키가 함께 가려진다. 두 축을 각각 재는 arm 을 나란히 싣는다.
@@ -123,6 +151,8 @@ import CCLaneKit
         "secretRotatedAt: 2026-09-30",
         "keyCount = 3",
         "tokenizer: swift",
+        // 스네이크 가지의 `key` 어근은 구분자로 이어진 앞 마디를 요구한다 — 맨 `key` 로 시작하는 키는 남는다.
+        "key_count = 3",
         // 소문자 `key`·`token` 으로 끝나는 평범한 단어 — 대소문자 구분이 이 부류를 막는다.
         "monkey: banana",
         "donkey = grey",
@@ -185,6 +215,14 @@ import CCLaneKit
         #expect(redacted.contains(uuid))
     }
 
+    /// 문장 끝의 상관 식별자도 보존된다. `.`은 어느 런 패턴의 문자류에도 없어 UUID를 더 긴 토큰의
+    /// 일부로 만들지 않으므로, 보호 패스의 경계 조건이 이 자리를 막아서는 안 된다.
+    @Test func uuidAtSentenceEndSurvives() {
+        let uuid = "550e8400-e29b-41d4-a716-446655440000"
+        let redacted = ErrorRedaction.redact("request failed for \(uuid).")
+        #expect(redacted.contains(uuid))
+    }
+
     /// 비밀과 UUID가 한 문자열에 있어도 각자의 처리를 받는다.
     @Test func uuidSurvivesAlongsideRedactedSecret() {
         let uuid = "550E8400-E29B-41D4-A716-446655440000"
@@ -212,6 +250,14 @@ import CCLaneKit
         ("key=value 자리의 UUID", "token=550e8400-e29b-41d4-a716-446655440000",
          "550e8400-e29b-41d4-a716-446655440000"),
         ("JSON 값 자리의 UUID", #"{"access_token":"550e8400-e29b-41d4-a716-446655440000"}"#,
+         "550e8400-e29b-41d4-a716-446655440000"),
+        // UUID를 **포함한** 고엔트로피 토큰. 보호 패스가 이 UUID에 자리표시자를 끼우면 런이 짧은
+        // 조각으로 갈라져 어느 길이 패턴에도 닿지 않고, 복원이 토큰 전체를 원문으로 되돌린다.
+        ("접두·접미 붙은 UUID 토큰", "credential sk_live_550e8400-e29b-41d4-a716-446655440000_abcdef",
+         "550e8400-e29b-41d4-a716-446655440000"),
+        ("접두만 붙은 UUID 토큰", "credential sk_live_550e8400-e29b-41d4-a716-446655440000",
+         "550e8400-e29b-41d4-a716-446655440000"),
+        ("접미만 붙은 UUID 토큰", "credential 550e8400-e29b-41d4-a716-446655440000_abcdef",
          "550e8400-e29b-41d4-a716-446655440000"),
     ])
     func uuidShapedSecretsAreRedacted(_ arm: (name: String, corpus: String, leak: String)) {
