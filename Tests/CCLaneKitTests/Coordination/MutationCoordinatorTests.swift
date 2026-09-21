@@ -307,6 +307,53 @@ private struct BoomError: Error {}
         }
     }
 
+    /// 전진 스텝이 예산 일부를 쓰고 실패해도 자동 롤백은 `rollbackBudget`만큼의 잔여를 받는다.
+    ///
+    /// apply(300ms)와 롤백(1500ms)의 합이 `stuckDeadline`(1500ms)을 넘는다. 롤백이 전진 데드라인을
+    /// 그대로 물려받는 구현에서는 롤백이 약 1200ms 만에 유기되어 exit 4로 끝나고, 잔여를 보장하는
+    /// 구현에서는 깨끗한 롤백(exit 2)으로 끝난다.
+    ///
+    /// apply 와 데드라인 사이의 여유(1200ms)를 넉넉히 두는 이유는 전체 스위트가 협력 풀을 포화시키는
+    /// 테스트와 병렬로 돌기 때문이다 — 스텝 태스크의 기동이 수백 ms 밀리면 apply 자체가 유기되어
+    /// 이 테스트가 재려는 것과 무관한 사유로 stuck 종단이 난다(실측: 500ms/800ms 구성에서 재현).
+    @Test func autoRollbackGetsBudgetAfterLateForwardFailure() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure {
+            $0.applyDelay = .milliseconds(300)
+            $0.applyError = BoomError()
+            $0.rollbackDelay = .milliseconds(1500)
+            $0.rollback = RollbackEffect(restoredGeneration: 1)
+        }
+        let coord = try makeCoordinator(mech, config: CoordinatorConfig(stuckDeadline: .milliseconds(1500),
+                                                                        rollbackBudget: .seconds(3)))
+
+        let outcome = await coord.runBlocking(rebind("b"))
+        guard case .autoRolledBack(let report) = outcome else {
+            Issue.record("롤백이 소진된 전진 데드라인을 물려받았다 — 종단이 \(outcome)"); return
+        }
+        #expect(report.reason == .applyThrew)
+        #expect(ProcessExitCode.code(for: outcome) == 2)
+        #expect(mech.read { $0.rollbackCount } == 1)
+    }
+
+    /// 롤백 잔여 보장에도 절대 상한이 있다 — 롤백이 `rollbackBudget`을 넘기면 여전히 stuck 종단이다.
+    @Test func autoRollbackStillStuckBeyondBudget() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure {
+            $0.applyDelay = .milliseconds(100)
+            $0.applyError = BoomError()
+            $0.rollbackDelay = .milliseconds(1500)
+        }
+        let coord = try makeCoordinator(mech, config: CoordinatorConfig(stuckDeadline: .milliseconds(300),
+                                                                        rollbackBudget: .milliseconds(200)))
+
+        let outcome = await coord.runBlocking(rebind("b"))
+        guard case .fault(.unreapableChildLockRetained) = outcome else {
+            Issue.record("롤백 예산에 상한이 없다 — 종단이 \(outcome)"); return
+        }
+        #expect(ProcessExitCode.code(for: outcome) == 4)
+    }
+
     /// 유기된 스텝은 취소되지 않고 뒤늦게 완주한다 — 데드라인 반환 시점에는 미완료였다가
     /// 지연을 다 소모한 뒤 완료 카운트가 오른다. 이것이 "보유가 곧 안전장치"의 전제다.
     @Test func abandonedStepCompletesLate() async throws {

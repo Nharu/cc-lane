@@ -392,9 +392,17 @@ package actor MutationCoordinator {
     }
 
     /// S5 auto-rollback(forward 실패 복구). 드리프트 단언 실패는 mechanism.rollback이 .rollbackRefusedLaneDrifted를 던진다.
+    ///
+    /// `deadline`은 전진 경로의 변형 단위 데드라인이다. 전진 스텝이 그것을 거의 다 쓰고 실패하면
+    /// 그대로 물려받은 롤백은 대기 0으로 유기되어, 깨끗하게 되돌릴 수 있었던 실패가 락 유지 종단이
+    /// 된다. 그래서 롤백에는 `rollbackBudget`만큼의 잔여를 보장하되, 전진 데드라인 + 그 예산을
+    /// 절대 상한으로 둔다 — 상한이 없으면 스텝마다 전액을 새로 주는 형태로 되돌아간다.
     private func autoRollback(lane: LaneID, request: MutationRequest, startedAt: Date,
                               deadline: Date, trigger: RollbackTrigger, cause: StepFailure) async -> Step {
-        let step = await withDeadline(until: deadline) { [mechanism, boundSpawner] in
+        let budget = config.rollbackBudget.asTimeInterval
+        let rollbackDeadline = min(max(deadline, now().addingTimeInterval(budget)),
+                                   deadline.addingTimeInterval(budget))
+        let step = await withDeadline(until: rollbackDeadline) { [mechanism, boundSpawner] in
             do { return .value(try await mechanism.rollback(lane, spawn: boundSpawner)) }
             catch let fault as MutationFault { return .fault(fault) }
             catch { return .failed(Self.stepFailure(from: error)) }

@@ -113,6 +113,10 @@ package struct CoordinatorConfig: Sendable {
     /// 변형 **전체**의 절대 데드라인. 스텝 단위가 아니다 — 스텝 단위로 두면 apply→verify→
     /// auto-rollback 이 각각 이 값을 새로 받아 소비자 관점의 상한이 이 값의 3배가 된다.
     package var stuckDeadline: Duration
+    /// 전진 실패 뒤 자동 롤백에 보장하는 최소 잔여. 전진 스텝이 `stuckDeadline`을 거의 다 쓰고
+    /// 실패하면 남은 예산이 0에 가까워, 이 하한이 없을 때 복구 가능한 실패가 롤백 없이 stuck
+    /// 종단으로 승격된다. 롤백 데드라인의 절대 상한은 개시 시각 + `stuckDeadline` + 이 값이다.
+    package var rollbackBudget: Duration
     package var securitySpawnTimeout: Duration   // 자격증명 서브프로세스 하드 타임아웃
     /// 레인 락 취득에 쓸 예산. `flock`에는 대기 큐가 없어 공정성이 없으므로 무한으로 두지 않는다.
     /// 소진은 에러가 아니라 결과값이며 호출자가 홀더 사이드카를 읽어 실질 fault를 만든다.
@@ -121,11 +125,13 @@ package struct CoordinatorConfig: Sendable {
     package var debounceWindow: Duration         // 더블클릭 병합(메뉴바 한정)
 
     package init(stuckDeadline: Duration = .seconds(60),
+                 rollbackBudget: Duration = .seconds(10),
                  securitySpawnTimeout: Duration = .seconds(2),
                  lockAcquireBudget: Duration = .seconds(5),
                  shutdownGrace: Duration = .milliseconds(250),
                  debounceWindow: Duration = .milliseconds(400)) {
         self.stuckDeadline = stuckDeadline
+        self.rollbackBudget = rollbackBudget
         self.securitySpawnTimeout = securitySpawnTimeout
         self.lockAcquireBudget = lockAcquireBudget
         self.shutdownGrace = shutdownGrace
