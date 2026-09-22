@@ -17,7 +17,8 @@ private struct BoomError: Error {}
     private func makeCoordinator(_ mechanism: FakeMutationMechanism,
                                  config: CoordinatorConfig = .init(),
                                  spawner: any ChildProcessSpawning = NoopChildSpawner(),
-                                 audit: InMemoryAuditLog = InMemoryAuditLog()) throws -> MutationCoordinator {
+                                 audit: InMemoryAuditLog = InMemoryAuditLog(),
+                                 now: @escaping @Sendable () -> Date = Date.init) throws -> MutationCoordinator {
         let vault = try makeVault()
         let lock = try LaneLock(vaultDirectory: vault)
         return MutationCoordinator(vaultDirectory: vault,
@@ -26,7 +27,8 @@ private struct BoomError: Error {}
                                    childSpawner: spawner,
                                    audit: audit,
                                    sidecarWriter: InMemoryAtomicWriter(),
-                                   config: config)
+                                   config: config,
+                                   now: now)
     }
 
     private func rebind(_ slug: String) -> MutationRequest {
@@ -352,6 +354,46 @@ private struct BoomError: Error {}
             Issue.record("롤백 예산에 상한이 없다 — 종단이 \(outcome)"); return
         }
         #expect(ProcessExitCode.code(for: outcome) == 4)
+    }
+
+    /// 주입 시계가 벽시계보다 **뒤처져** 있어도 데드라인이 즉시 발화하지 않는다.
+    ///
+    /// 데드라인은 주입 시계로 만들어지므로 벽시계 기준으로는 한 시간 전이다. 타이머가 벽시계로
+    /// 남은 시간을 재면 0으로 잘려 첫 스텝에서 stuck 종단이 된다.
+    @Test func laggingInjectedClockKeepsDeadlineBudget() async throws {
+        let mech = FakeMutationMechanism()
+        let binding = LaneBinding(lane: .cc, slug: "b", boundAccountUuid: "u", generationAfter: 2)
+        mech.configure {
+            $0.applyDelay = .milliseconds(100)
+            $0.applyResult = .rebound(binding)
+        }
+        let coord = try makeCoordinator(mech,
+                                        config: CoordinatorConfig(stuckDeadline: .seconds(2)),
+                                        now: { Date().addingTimeInterval(-3600) })
+
+        let outcome = await coord.runBlocking(rebind("b"))
+        #expect(outcome == .applied(binding),
+                "뒤처진 주입 시계에서 데드라인이 예산을 쓰기 전에 발화했다 — 종단이 \(outcome)")
+    }
+
+    /// 주입 시계가 벽시계보다 **앞서** 있어도 데드라인이 변형을 끊는다.
+    ///
+    /// 데드라인은 벽시계 기준으로 한 시간 뒤다. 타이머가 벽시계로 남은 시간을 재면 발화하지 않아
+    /// 변형의 유일한 상한이 사라지고, apply가 지연을 다 쓴 뒤 성공으로 끝난다.
+    @Test func leadingInjectedClockStillBoundsMutation() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure { $0.applyDelay = .seconds(1) }
+        let coord = try makeCoordinator(mech,
+                                        config: CoordinatorConfig(stuckDeadline: .milliseconds(200)),
+                                        now: { Date().addingTimeInterval(3600) })
+
+        let start = Date()
+        let outcome = await coord.runBlocking(rebind("b"))
+        let elapsed = Date().timeIntervalSince(start)
+        guard case .fault(.unreapableChildLockRetained) = outcome else {
+            Issue.record("앞선 주입 시계에서 데드라인이 발화하지 않았다 — 종단이 \(outcome)"); return
+        }
+        #expect(elapsed < 1.0, "데드라인이 apply 지연보다 늦게 끊었다 — 경과 \(elapsed)s")
     }
 
     /// 유기된 스텝은 취소되지 않고 뒤늦게 완주한다 — 데드라인 반환 시점에는 미완료였다가

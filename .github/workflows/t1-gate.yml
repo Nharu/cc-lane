@@ -682,8 +682,8 @@ jobs:
       # 초록이었다.
       - name: Default-width suite
         env:
-          # 로컬 실측 `swift test --skip RealKeychainFixtureSuite` = 173 (2026-09-22).
-          SUITE_FLOOR: 173
+          # 로컬 실측 `swift test --skip RealKeychainFixtureSuite` = 178 (2026-09-22).
+          SUITE_FLOOR: 178
           CC_LANE_FIXTURE_PROBE: ${{ runner.temp }}/fixture-probe.txt
         run: |
           TMP="${TMPDIR:-/tmp}"

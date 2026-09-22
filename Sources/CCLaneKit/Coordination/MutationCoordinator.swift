@@ -178,6 +178,11 @@ package actor MutationCoordinator {
     }
 
     /// vaultDirectory는 holder 사이드카(cc-lane.lock.holder) 경로를 도출하는 데 쓴다.
+    ///
+    /// `now`는 데드라인 산술의 시계다. 원점은 실시계와 달라도 되지만 **실시간과 같은 속도로
+    /// 흘러야 한다** — 데드라인 타이머는 이 시계로 잰 남은 시간을 실시간으로 기다리므로, 멈춘
+    /// 시계를 넣으면 스텝마다 남은 시간이 다시 전액이 되어 변형 단위 데드라인이 스텝 단위로
+    /// 퇴화한다.
     package init(vaultDirectory: URL,
                  laneLock: LaneLock,
                  mechanism: any MutationMechanism,
@@ -771,6 +776,9 @@ package actor MutationCoordinator {
     /// 남는다. 유기된 태스크는 뒤늦게 자기 I/O를 마치며, 그때 락은 여전히 보유·게이트는 봉인
     /// 상태라 그것이 프로세스·시스템 통틀어 유일한 writer다.
     ///
+    /// `absolute`는 주입 시계 `now`의 눈금이다. 타이머는 그 시계로 잰 남은 시간을 실시간으로
+    /// 기다린다 — 원점은 주입 시계, 경과는 실시간이다.
+    ///
     /// **타이머는 협력 스레드풀 밖에 있다.** 풀이 포화되면 협력 태스크로 만든 타이머는 자기 시각에
     /// 스케줄되지 못해 발화하지 않고, 감시 대상(취소 불응 blocking 스텝)이 바로 그 포화의 원인이라
     /// 이 조합은 정상 동작에서 도달 가능하다. `DispatchSource` 타이머는 자기 큐를 가지므로 그 결합이
@@ -799,7 +807,10 @@ package actor MutationCoordinator {
         let timer = DispatchSource.makeTimerSource(queue: Self.deadlineQueue)
         // 승자가 확정되면 타이머를 회수한다. 없으면 유기된 타이머가 계속 살아 큐를 점유한다.
         defer { timer.cancel() }
-        timer.schedule(deadline: .now() + max(0, absolute.timeIntervalSinceNow))
+        // 남은 시간은 절대 데드라인을 만든 **같은 주입 시계**로 잰다. 벽시계로 재면 원점이 다른
+        // 시계를 주입했을 때 즉시 발화하거나 발화하지 않는다. 기다리는 것은 그 남은 시간뿐이며
+        // 단조 `DispatchTime`으로 기다린다.
+        timer.schedule(deadline: .now() + max(0, absolute.timeIntervalSince(now())))
         timer.setEventHandler {
             // 이 핸들러는 blocking하지 않는다 — 락 갱신 두 번이 전부다.
             let pids = tracker.inFlightPids()
