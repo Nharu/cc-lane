@@ -4,6 +4,12 @@ import os
 
 /// 프로덕션 ChildProcessSpawning conformer. 자식을 자기 프로세스 그룹 리더로 spawn(pgid==자식 pid)한다.
 ///
+/// 자식은 file actions가 명시한 fd 0·1·2 밖의 기술자를 **하나도 상속하지 않는다**
+/// (`POSIX_SPAWN_CLOEXEC_DEFAULT`). 이 모듈 밖에서 `FD_CLOEXEC` 없이 연 기술자 — Foundation
+/// `Pipe`의 fd를 포함해, 같은 프로세스에서 자격 증명 출력을 나르는 파이프 — 도 자식에 닿지 않는다.
+/// fd 0은 `/dev/null`을 읽기 전용으로 연다. 비워 두면 자식이 처음 여는 파일이 fd 0에 착지해
+/// 표준 입력으로 오독된다.
+///
 /// `run`은 *취소 가능*이 아니라 **자기 바운드**다 — 벽시계 상한은 `timeout + 0.90s`이고, 그 상한은
 /// 아래 상수들의 합에서 나온다. 자식이 정상 종료해도 손자가 파이프 write-end를 상속하면 EOF가 오지
 /// 않으므로, 수확 후 drain을 무바운드로 두면 영구 hang이 된다.
@@ -90,11 +96,11 @@ package struct ProcessGroupSpawner: ChildProcessSpawning {
                 throw ChildSpawnError.pipeFailed(errno: captured)
             }
         }
-        // 파이프 fd에 close-on-exec을 건다. 이 프로세스에서 **동시에 일어나는 다른 spawn**은 자기
-        // file_actions에서 자기 파이프만 닫으므로, close-on-exec이 없으면 그 자식이 이쪽 파이프의
-        // write end를 상속해 붙들고 있게 된다. 그러면 이쪽 자식이 정상 종료해도 EOF가 오지 않아
-        // 건강한 실행이 절단으로 보고된다. 아래 adddup2가 만드는 자식의 fd 0/1/2는 dup2가
-        // close-on-exec을 지우므로 영향받지 않는다.
+        // 파이프 fd에 close-on-exec을 건다. 이 스포너의 자식은 CLOEXEC_DEFAULT로 보호되지만, 같은
+        // 프로세스에서 **동시에 일어나는 다른 spawn**(그 플래그를 세우지 않는 경로)의 자식은 그렇지
+        // 않다. close-on-exec이 없으면 그 자식이 이쪽 파이프의 write end를 상속해 붙들고 있게 되고,
+        // 이쪽 자식이 정상 종료해도 EOF가 오지 않아 건강한 실행이 절단으로 보고된다. 아래 adddup2가
+        // 만드는 자식의 fd 1/2는 dup2가 close-on-exec을 지우므로 영향받지 않는다.
         for fd in [outPipe[0], outPipe[1], errPipe[0], errPipe[1]] {
             _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         }
@@ -116,6 +122,10 @@ package struct ProcessGroupSpawner: ChildProcessSpawning {
 
         var rc = posix_spawn_file_actions_init(&fileActions)
         if rc != 0 { throw abortPreparation(rc) }
+        // CLOEXEC_DEFAULT는 file actions가 다루지 않는 fd 0도 닫는다. 비워 두면 자식의 첫 open이
+        // fd 0에 착지하므로 `/dev/null`로 채운다.
+        rc = posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+        if rc != 0 { throw abortPreparation(rc) }
         for (source, target) in [(outPipe[1], STDOUT_FILENO), (errPipe[1], STDERR_FILENO)] {
             rc = posix_spawn_file_actions_adddup2(&fileActions, source, target)
             if rc != 0 { throw abortPreparation(rc) }
@@ -126,7 +136,10 @@ package struct ProcessGroupSpawner: ChildProcessSpawning {
         }
         rc = posix_spawnattr_init(&attr)
         if rc != 0 { throw abortPreparation(rc) }
-        rc = posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP))
+        // CLOEXEC_DEFAULT: file actions가 명시한 0·1·2 밖의 fd는 전부 exec에서 닫힌다. 위의
+        // addclose와 파이프의 FD_CLOEXEC은 자기 파이프 넷만 덮으므로, 이 플래그 없이는 모듈 밖에서
+        // 연 non-CLOEXEC fd가 그대로 자식에게 넘어간다.
+        rc = posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT))
         if rc != 0 { throw abortPreparation(rc) }
         rc = posix_spawnattr_setpgroup(&attr, 0)   // 자식이 새 그룹 리더 → pgid == 자식 pid
         if rc != 0 { throw abortPreparation(rc) }

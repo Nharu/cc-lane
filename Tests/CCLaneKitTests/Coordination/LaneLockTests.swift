@@ -76,12 +76,12 @@ import CCLaneKit
 
     /// `O_CLOEXEC` — 락 fd는 자식에게 상속되지 않는다.
     ///
-    /// **자식을 프로덕션 스포너로 띄우는 것이 이 테스트의 전제다.** 앞선 판본은 Foundation
-    /// `Process`로 띄웠는데, Darwin의 `Process`는 `posix_spawn`에
-    /// `POSIX_SPAWN_CLOEXEC_DEFAULT`를 걸어 표준 스트림 밖의 모든 fd를 자식에서 닫는다. 그래서
-    /// 상속 자체가 일어나지 않아 그 형태는 **원리적으로 실패할 수 없었고**, `LaneLock`의
-    /// `O_CLOEXEC` 네 곳을 전량 지워도 초록이었다. `ProcessGroupSpawner`는 그 플래그를 세우지
-    /// 않고 `addclose`도 자기 파이프 넷만 덮으므로 프로덕션과 같은 상속 조건을 준다.
+    /// **자식을 상속을 막지 않는 경로로 띄우는 것이 이 테스트의 전제다.** Darwin의 Foundation
+    /// `Process`는 `posix_spawn`에 `POSIX_SPAWN_CLOEXEC_DEFAULT`를 걸어 표준 스트림 밖의 모든 fd를
+    /// 자식에서 닫고, `ProcessGroupSpawner`도 같은 플래그를 세운다. 그 경로로 띄우면 상속 자체가
+    /// 일어나지 않아 이 테스트는 **원리적으로 실패할 수 없고**, `LaneLock`의 `O_CLOEXEC` 네 곳을
+    /// 전량 지워도 초록이다. 그래서 그 플래그를 세우지 않는 테스트 전용 `InheritingSpawn`으로
+    /// 띄운다 — 그 경로에서 락 fd를 자식에서 지우는 것은 `O_CLOEXEC` 하나뿐이다.
     ///
     /// 판정은 자식이 한다 — `fcntl(fd, F_GETFD)` 실패가 주 단언이고, 성공했을 때 무관한 파일이
     /// 같은 번호를 차지한 경우를 가르는 오탐 방어가 `fstat`의 `st_dev`/`st_ino` 쌍이다.
@@ -96,17 +96,15 @@ import CCLaneKit
         let identity = try #require(CloexecProbe.identity(ofPath: lockPath), "락 파일을 stat하지 못했다")
         let script = try CloexecProbe.materialize(trash: trash)
 
-        let result = try ProcessGroupSpawner().run(
+        let result = try InheritingSpawn.run(
             "/usr/bin/env",
             arguments: ["python3", script.path, String(lock.descriptor), identity.dev, identity.ino],
-            timeout: .seconds(20))
+            timeout: 20)
 
-        let verdict = String(decoding: result.stdout, as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        #expect(result.exitCode == 0,
-                "탐침이 비정상 종료했다 — \(String(decoding: result.stderr, as: UTF8.self))")
-        #expect(verdict == CloexecProbe.notInherited,
-                "락 fd가 자식에게 상속됐다 — 판정 '\(verdict)'")
+        #expect(!result.timedOut, "탐침이 상한 안에 끝나지 않았다")
+        #expect(result.exitCode == 0, "탐침이 비정상 종료했다 — exit \(result.exitCode)")
+        #expect(result.stdout == CloexecProbe.notInherited,
+                "락 fd가 자식에게 상속됐다 — 판정 '\(result.stdout)'")
     }
 
     /// DaemonLock: 아무도 안 쥐면 .down, 앱이 보유 중이면 .alive.

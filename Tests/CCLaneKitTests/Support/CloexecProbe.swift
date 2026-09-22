@@ -9,8 +9,9 @@ import Foundation
 /// **자식을 Foundation `Process`로 띄우면 이 판정은 원리적으로 실패할 수 없다.** Darwin의
 /// `Process`는 `posix_spawn`에 `POSIX_SPAWN_CLOEXEC_DEFAULT`를 걸어 표준 스트림 밖의 모든 fd를
 /// 자식에서 닫으므로 상속 자체가 일어나지 않고, 그러면 `O_CLOEXEC`을 전량 지워도 초록인 테스트가
-/// 된다. 프로덕션 스포너는 그 플래그를 세우지 않고 `addclose`도 자기 파이프 넷만 덮으므로,
-/// 이 헬퍼는 **`ProcessGroupSpawner`로 띄워야** 프로덕션과 같은 상속 조건을 잰다.
+/// 된다. `ProcessGroupSpawner`도 같은 플래그를 세우므로 그 스포너로 띄워도 마찬가지다. 기술자
+/// 자신의 `FD_CLOEXEC`을 재려면 상속을 막지 않는 테스트 전용 경로 `InheritingSpawn`으로 띄우고,
+/// 프로덕션 스포너가 상속을 막는다는 성질은 그 스포너로 띄워 따로 잰다 — 앞의 것이 대조군이다.
 ///
 /// 판정은 두 단계다. `F_GETFD`가 실패하면 그 번호는 자식에 없다(주 단언). 성공하면 번호가 살아
 /// 있다는 뜻일 뿐 — 무관한 파일이 같은 번호를 차지했을 수 있다 — 이므로 `fstat`의
@@ -52,6 +53,13 @@ enum CloexecProbe {
     static func identity(ofPath path: String) -> (dev: String, ino: String)? {
         var info = stat()
         guard stat(path, &info) == 0 else { return nil }
+        return (String(info.st_dev), String(info.st_ino))
+    }
+
+    /// 열린 기술자의 `st_dev`/`st_ino`. 경로가 없는 파이프를 대조할 때 쓴다.
+    static func identity(ofDescriptor fd: Int32) -> (dev: String, ino: String)? {
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { return nil }
         return (String(info.st_dev), String(info.st_ino))
     }
 }
