@@ -58,13 +58,20 @@ import CCLaneKit
         #expect(mech.read { $0.peakApply } == 1)
     }
 
-    /// 변형이 진행 중인 동안 **별도 프로세스**가 레인 락을 취득하지 못한다.
+    /// 큐잉된 두 번째 변형이 **임계 구역 안에 있는 동안** 별도 프로세스가 레인 락을 취득하지 못한다.
     /// 결함 형상에서는 먼저 끝난 변형의 단일 LOCK_UN이 description 전체를 해제해, 두 번째 변형이
     /// 아직 실행 중인데도 외부 프로세스가 락을 가져간다.
-    @Test func laneLockStaysHeldAcrossQueuedMutations() async throws {
+    ///
+    /// 큐잉된 두 변형 **사이**에는 락이 비는 창이 있다 — 앞 변형이 락을 푼 뒤 게이트를 넘기고,
+    /// 다음 변형이 다시 취득하기 때문이다. 이 테스트는 그 창을 재지 않는다.
+    ///
+    /// 전제는 시간이 아니라 관측으로 세운다. `applyCount`는 락 취득 뒤 apply 진입에서 오르므로,
+    /// 2가 관측되면 두 번째 변형이 락을 쥔 채 apply 안에 있다. 지연은 그 뒤 프로브 기동이 넉넉히
+    /// 들어갈 만큼 둔다.
+    @Test func laneLockHeldWhileQueuedMutationIsInCriticalSection() async throws {
         let vault = try makeVault()
         let mech = FakeMutationMechanism()
-        mech.configure { $0.applyDelay = .milliseconds(600) }
+        mech.configure { $0.applyDelay = .milliseconds(1500) }
         let coord = try makeCoordinator(mech, vault: vault)
         let script = try FlockHelper.materialize(trash: trash)
         let lockPath = vault.appendingPathComponent("cc-lane.lock").path
@@ -72,12 +79,28 @@ import CCLaneKit
         let first = coord.submit(rebind(.cc, "b"))
         let second = coord.submit(rebind(.cci, "c"))
 
-        // 첫 변형이 끝나고 두 번째가 실행 중인 시점. 큐잉되므로 락은 계속 보유돼야 한다.
-        try await Task.sleep(for: .milliseconds(900))
+        let entryDeadline = Date().addingTimeInterval(10)
+        while mech.read({ $0.applyCount }) < 2 && Date() < entryDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard mech.read({ $0.applyCount }) >= 2 else {
+            _ = await first.outcome
+            _ = await second.outcome
+            Issue.record("전제 불성립: 두 번째 변형이 상한 안에 임계 구역에 들어가지 않았다")
+            return
+        }
         let probe = try FlockHelper.probe(scriptURL: script, lockPath: lockPath)
+        let completedAtProbe = mech.read { $0.applyCompletedCount }
 
         _ = await first.outcome
         _ = await second.outcome
+        if probe != "BUSY" {
+            if completedAtProbe >= 2 {
+                Issue.record("전제 불성립: 프로브가 두 변형이 끝난 뒤 도착했다 — 판정 '\(probe)'")
+            } else {
+                Issue.record("락이 두 번째 변형의 임계 구역 도중에 풀렸다 — 판정 '\(probe)'")
+            }
+        }
         #expect(probe == "BUSY")
     }
 
