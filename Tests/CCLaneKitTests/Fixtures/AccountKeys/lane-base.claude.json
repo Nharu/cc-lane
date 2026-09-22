@@ -1,0 +1,29 @@
+{
+  "numStartups": 47,
+  "installMethod": "native",
+  "oauthAccount": {
+    "accountUuid": "00000000-0000-4000-8000-000000000001",
+    "emailAddress": "fixture@example.invalid",
+    "organizationUuid": "00000000-0000-4000-8000-000000000002"
+  },
+  "userID": "fixture-user-0001",
+  "claudeCodeFirstTokenDate": "2026-01-02T03:04:05.000Z",
+  "clientDataCache": null,
+  "additionalModelCostsCache": {},
+  "ccSwapGeneration": 9,
+  "cachedExperimentFeatures": null,
+  "opusProMigrationComplete": true,
+  "penguinModeOrgEnabled": false,
+  "passesEligibilityCache": {
+    "eligible": true,
+    "checkedAt": 1767225845
+  },
+  "groveConfigCache": null,
+  "cachedExtraUsageDisabledReason": null,
+  "passesUpsellSeenCount": 3,
+  "passesLastSeenRemaining": 12,
+  "tipsHistory": {
+    "new-user-warmup": 1
+  },
+  "hasCompletedOnboarding": true
+}

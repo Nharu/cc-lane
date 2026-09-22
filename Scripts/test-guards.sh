@@ -79,7 +79,7 @@ check_err() {
     _record "$label" "$ok" "$rc" "$err"
 }
 
-# ── 엔진 모드 (플래그 없음; 5패턴 전부 + carve-out) ──────────────────────────
+# ── 엔진 모드 (플래그 없음; 6패턴 전부 + carve-out) ──────────────────────────
 CLEAN=$(mkfile "Clean.swift" 'let answer = 42')
 check "engine/clean"                    0 no  -- "$CLEAN"
 
@@ -161,10 +161,105 @@ MA=$(mkfile "MultiA.swift" "$(printf 'let a = 1\nlet b = 2')")
 MB=$(mkfile "MultiB.swift" "$(printf 'let ok = 1\nlet h = NSHomeDirectory()')")
 check_err "engine/multi-file FNR reset" 1 "$MB:2:9: error:" -- "$MA" "$MB"
 
+# 패턴 6 (엔진이 프로세스 환경으로 자기 루트를 해석하는 것 — 엔진 전용)
+P6=$(mkfile "P6.swift" 'let e = ProcessInfo.processInfo.environment["HOME"]')
+check "engine/pattern6 ProcessInfo.environment" 1 yes -- "$P6"
+
+# 축약 형태(중간 processInfo 없음)도 잡힌다
+P6B=$(mkfile "P6b.swift" 'let e = ProcessInfo.environment')
+check "engine/pattern6 bare ProcessInfo.environment" 1 yes -- "$P6B"
+
+# 칸 완전일치: `let e = ProcessInfo...`의 ProcessInfo는 1행 9칸 (RSTART 정확성)
+P6COL=$(mkfile "P6col.swift" 'let e = ProcessInfo.processInfo.environment["HOME"]')
+check_err "engine/pattern6 exact col :1:9:" 1 "$P6COL:1:9: error:" -- "$P6COL"
+
+# ProcessInfo 없는 environment 접근자는 오탐하지 않음 — environ 뒤가 식별자 문자라 걸러진다.
+# 이 케이스는 엔진의 keychain 어댑터가 주입받는 프로퍼티 이름(environment)이 실제로 이 모양이라
+# 하중이 있다. 여기가 뒤집히면 엔진 전체가 빌드되지 않는다.
+P6ENV=$(mkfile "P6env.swift" 'let e = shell.environment')
+check "engine/pattern6 unrelated environment (no false positive)" 0 no -- "$P6ENV"
+
+P6ENVDECL=$(mkfile "P6envdecl.swift" 'private let environment: KeychainEnvironment')
+check "engine/pattern6 injected environment property (no false positive)" 0 no -- "$P6ENVDECL"
+
+# ── 패턴 6 우회 형태 (전부 발화해야 한다) ────────────────────────────────────
+# 2단 별칭: 인접을 요구하던 옛 패턴이 놓치던 형태
+P6ALIAS=$(mkfile "P6alias.swift" "$(printf 'let pi = ProcessInfo.processInfo\nlet h = pi.environment["HOME"]')")
+check "engine/pattern6 two-step alias"  1 yes -- "$P6ALIAS"
+
+# C 경로: 패턴 1-3이 이미 C API를 열거하므로 여섯째만 빠뜨리면 같은 파일의 컨벤션과 어긋난다
+P6GETENV=$(mkfile "P6getenv.swift" 'let h = String(cString: getenv("HOME")!)')
+check "engine/pattern6 getenv"          1 yes -- "$P6GETENV"
+
+P6STRDUP=$(mkfile "P6strdup.swift" 'let d = strdup(getenv("HOME"))')
+check "engine/pattern6 getenv via strdup" 1 yes -- "$P6STRDUP"
+
+P6SETENV=$(mkfile "P6setenv.swift" 'setenv("HOME", "/tmp", 1)')
+check "engine/pattern6 setenv"          1 yes -- "$P6SETENV"
+
+# posix_spawn에 자식 환경으로 넘기는 environ은 정당하다 — 자기 루트를 읽는 것이 아니다.
+# 이 케이스는 하중이 있다: 협조 슬라이스의 프로세스 그룹 스포너가 실제로 이 모양이며,
+# environ을 금지 목록에 넣으면 그 브랜치가 머지되는 순간 빌드가 깨진다.
+P6SPAWN=$(mkfile "P6spawn.swift" 'let rc = posix_spawn(&pid, path, &acts, &attr, argv, environ)')
+check "engine/pattern6 environ passed to posix_spawn (no false positive)" 0 no -- "$P6SPAWN"
+
+# 직접 초기화: .processInfo가 없어 옛 패턴의 선택적 중간 절로도 잡히지 않던 형태
+P6INIT=$(mkfile "P6init.swift" 'let h = ProcessInfo().environment["HOME"]')
+check "engine/pattern6 ProcessInfo() direct init" 1 yes -- "$P6INIT"
+
+# 줄바꿈 분할: 이름 자체를 금지하므로 첫 줄에서 잡힌다. 줄 단위 스캐너가 인접을 요구하는 한
+# 구조적으로 볼 수 없던 축이며, 소스 레벨 게이트가 아니라 여기서 닫히는 것이 이 변경의 요점이다.
+P6SPLIT=$(mkfile "P6split.swift" "$(printf 'let h = ProcessInfo\n    .processInfo\n    .environment["HOME"]')")
+check "engine/pattern6 newline-split chaining" 1 yes -- "$P6SPLIT"
+
+# 안전 멤버로 그 자리에서 소비하는 형태는 면제된다 — 인스턴스가 살아남지 않으므로 .environment로
+# 이어질 수 없다. 아래 둘은 다른 브랜치의 엔진 소스에 실재하는 용례이고, 면제하지 않으면
+# 이 가드가 그 브랜치의 빌드를 막는다.
+P6OTHER=$(mkfile "P6other.swift" 'let n = ProcessInfo.processInfo.processorCount')
+check "engine/pattern6 safe member processorCount (no false positive)" 0 no -- "$P6OTHER"
+
+P6PID=$(mkfile "P6pid.swift" 'let pid: Int32 = ProcessInfo.processInfo.processIdentifier')
+check "engine/pattern6 safe member processIdentifier (no false positive)" 0 no -- "$P6PID"
+
+# 별칭은 안전 멤버로 끝나지 않으므로 별칭이 만들어지는 그 줄에서 걸린다 — 다음 줄을 볼 필요가 없다.
+P6ALIASBARE=$(mkfile "P6aliasbare.swift" 'let pi = ProcessInfo.processInfo')
+check "engine/pattern6 bare instance alias" 1 yes -- "$P6ALIASBARE"
+
+# ── 면제는 줄이 아니라 출현 단위다 ───────────────────────────────────────────
+# 면제가 줄 전체에 걸려 있던 판본에서는 안전 멤버 이름을 같은 줄에 적기만 하면 위반이 통째로
+# 면제됐고, 그렇게 통과하는 형태에 우회 의도가 필요하지 않았다. 아래 셋이 그 축을 든다 —
+# 앞의 케이스들은 전부 「같은 줄에 안전 멤버가 없는」 쪽이라 이 축을 한 건도 덮지 않는다.
+P6COMMA=$(mkfile "P6comma.swift" 'let n = ProcessInfo.processInfo.processorCount, h = ProcessInfo.processInfo.environment["HOME"]')
+check "engine/pattern6 safe member and violation on one line" 1 yes -- "$P6COMMA"
+
+# 칸 완전일치: 진단이 면제된 첫 출현이 아니라 **면제되지 않은** 출현을 가리켜야 한다.
+# 안전 형태를 길이 보존으로 덮는 구현이라야 이 팔이 산다(지워 버리면 칸이 밀린다).
+check_err "engine/pattern6 column points at the unexempted occurrence" 1 "$P6COMMA:1:53: error:" -- "$P6COMMA"
+
+P6TRAIL=$(mkfile "P6trail.swift" 'let h = ProcessInfo.processInfo.environment["HOME"] // mirrors ProcessInfo.processInfo.processName')
+check "engine/pattern6 trailing comment naming a safe member" 1 yes -- "$P6TRAIL"
+
+P6LOG=$(mkfile "P6log.swift" 'log("host=\(ProcessInfo.processInfo.hostName) home=\(ProcessInfo.processInfo.environment["HOME"] ?? ""))")')
+check "engine/pattern6 interpolated log mixing safe and unsafe" 1 yes -- "$P6LOG"
+
+# 반대 방향 — 한 줄에 안전 소비가 여럿이어도 전부 면제된다. 출현 단위 판정이 오탐하지 않는
+# 축이며, 여기가 뒤집히면 여러 값을 한 줄에서 읽는 정당한 코드가 빌드되지 않는다.
+P6TWOSAFE=$(mkfile "P6twosafe.swift" 'let n = ProcessInfo.processInfo.processorCount, m = ProcessInfo.processInfo.physicalMemory')
+check "engine/pattern6 two safe members on one line (no false positive)" 0 no -- "$P6TWOSAFE"
+
+# 모듈 한정자가 앞에 붙어도 그 뒤가 안전 소비면 면제다.
+P6QUAL=$(mkfile "P6qual.swift" 'let n = Foundation.ProcessInfo.processInfo.activeProcessorCount')
+check "engine/pattern6 module-qualified safe member (no false positive)" 0 no -- "$P6QUAL"
+
+# 안전 이름의 접미 확장은 안전 이름이 아니다. 면제가 이름 경계를 잃고 접두 일치로 내려앉으면
+# 여기서 새고, 그 형태는 안전 멤버 이름을 그대로 담고 있어 눈으로는 정당해 보인다.
+P6SUFFIX=$(mkfile "P6suffix.swift" 'let n = ProcessInfo.processInfo.processorCountX')
+check "engine/pattern6 safe-name suffix extension is not exempt" 1 yes -- "$P6SUFFIX"
+
 # 빈 argv → 배선 실패, exit 2
 check "engine/empty argv"               2 no  --
 
-# ── 테스트 모드 (--tests; 패턴 1-3만, 4·5 제외) ──────────────────────────────
+# ── 테스트 모드 (--tests; 패턴 1-3만, 4·5·6 제외) ────────────────────────────
 T1=$(mkfile "T1.swift" 'func b() -> String { NSHomeDirectory() }')
 check "tests/pattern1 home-dir API"     1 yes -- --tests "$T1"
 
@@ -179,6 +274,18 @@ check "tests/ccSwapGeneration excluded" 0 no  -- --tests "$TGEN"
 
 TUI=$(mkfile "TUI.swift" 'import AppKit')
 check "tests/UI import excluded"        0 no  -- --tests "$TUI"
+
+# 테스트 타깃은 환경변수를 정당하게 읽는다(협력풀 포화 테스트가 그 예다) — 패턴 6은 엔진 전용.
+# 넓어진 이름 목록 전체가 테스트 모드에서 제외되는지 함께 잰다 — 한 이름만 제외에서 새면
+# 아직 쓰이지도 않은 테스트가 빌드 실패로 깨진다.
+TENV=$(mkfile "TEnv.swift" 'let e = ProcessInfo.processInfo.environment["HOME"]')
+check "tests/ProcessInfo.environment excluded" 0 no -- --tests "$TENV"
+
+TGETENV=$(mkfile "TGetenv.swift" 'let h = String(cString: getenv("HOME")!)')
+check "tests/getenv excluded"           0 no  -- --tests "$TGETENV"
+
+TBARE=$(mkfile "TBare.swift" "$(printf 'let pi = ProcessInfo.processInfo\nlet e = pi.environment["HOME"]')")
+check "tests/bare ProcessInfo alias excluded" 0 no -- --tests "$TBARE"
 
 # 테스트 모드에서도 빈 argv는 배선 실패 → exit 2
 check "tests/empty argv"                2 no  -- --tests
