@@ -86,7 +86,7 @@ import CCLaneKit
     /// 판정은 자식이 한다 — `fcntl(fd, F_GETFD)` 실패가 주 단언이고, 성공했을 때 무관한 파일이
     /// 같은 번호를 차지한 경우를 가르는 오탐 방어가 `fstat`의 `st_dev`/`st_ino` 쌍이다.
     /// `F_GETPATH` 문자열 비교는 쓰지 않는다.
-    @Test func lockFdIsCloseOnExec() throws {
+    @Test func lockFdIsCloseOnExec() async throws {
         let vault = try tmpVault()
         let lock = try LaneLock(vaultDirectory: vault)
         #expect(try lock.acquireExclusive(within: .seconds(2)) == .acquired)
@@ -96,7 +96,7 @@ import CCLaneKit
         let identity = try #require(CloexecProbe.identity(ofPath: lockPath), "락 파일을 stat하지 못했다")
         let script = try CloexecProbe.materialize(trash: trash)
 
-        let result = try InheritingSpawn.run(
+        let result = try await InheritingSpawn.run(
             "/usr/bin/env",
             arguments: ["python3", script.path, String(lock.descriptor), identity.dev, identity.ino],
             timeout: 20)

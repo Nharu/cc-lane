@@ -15,13 +15,16 @@ enum InheritingSpawn {
         let description: String
     }
 
-    struct Result {
+    struct Result: Sendable {
         var exitCode: Int32
         var stdout: String
         var timedOut: Bool
     }
 
-    static func run(_ launchPath: String, arguments: [String], timeout: TimeInterval) throws -> Result {
+    /// 상한까지 동기 blocking하므로 **협력 스레드풀의 워커에서 부르지 않는다.** 이 표면을 직접 쓰는
+    /// 호출자는 자기 스레드가 그동안 멈춰도 되는 것을 스스로 보장해야 한다. 테스트 본문은
+    /// `run(_:arguments:timeout:)`을 쓴다 — 그쪽이 blocking을 전용 `Thread`로 옮긴다.
+    static func runBlockingCore(_ launchPath: String, arguments: [String], timeout: TimeInterval) throws -> Result {
         var pipeFds: [Int32] = [-1, -1]
         guard pipe(&pipeFds) == 0 else { throw Failure(description: "pipe 실패 errno=\(errno)") }
         let readEnd = pipeFds[0]
@@ -93,5 +96,25 @@ enum InheritingSpawn {
                       stdout: String(decoding: data, as: UTF8.self)
                           .trimmingCharacters(in: .whitespacesAndNewlines),
                       timedOut: timedOut)
+    }
+
+    /// blocking 코어를 전용 `Thread`로 오프로드한다. `BoundChildSpawner.run`이 프로덕션 경로에서
+    /// 지키는 계약과 같은 것을 테스트 전용 경로에도 적용한다 — 상한까지 멈추는 본문이 협력 워커
+    /// 위에서 돌면 풀이 그만큼 좁아지고, 같은 실행의 무관한 벽시계 테스트가 굶어 빨개진다.
+    static func run(_ launchPath: String, arguments: [String], timeout: TimeInterval) async throws -> Result {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Result, any Error>) in
+            let thread = Thread {
+                let outcome: Swift.Result<Result, any Error>
+                do {
+                    outcome = .success(try runBlockingCore(launchPath, arguments: arguments, timeout: timeout))
+                } catch {
+                    outcome = .failure(error)
+                }
+                continuation.resume(with: outcome)
+            }
+            thread.name = "cc-lane.test.inheriting-spawn"
+            thread.stackSize = 512 * 1024
+            thread.start()
+        }
     }
 }

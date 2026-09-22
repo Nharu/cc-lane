@@ -28,34 +28,35 @@ import CCLaneKit
         return (fd, identity.dev, identity.ino)
     }
 
-    private func probeViaProductionSpawner(script: URL, fd: Int32, dev: String, ino: String) throws -> String {
-        let result = try ProcessGroupSpawner().run(
-            "/usr/bin/env",
-            arguments: ["python3", script.path, String(fd), dev, ino],
-            timeout: .seconds(20))
+    /// 스포너의 동기 코어를 직접 부르지 않고 `BoundChildSpawner`를 지난다. 그 코어는 상한까지
+    /// blocking하므로 협력 워커에서 부르면 풀이 그만큼 좁아지고, 같은 실행의 무관한 벽시계 테스트가
+    /// 굶어 빨개진다(`Seam.swift`의 `run` doc이 이 금지의 근거다).
+    private func probeViaProductionSpawner(script: URL, fd: Int32, dev: String, ino: String) async throws -> String {
+        let result = try await BoundChildSpawner(spawner: ProcessGroupSpawner(), timeout: .seconds(20))
+            .run("/usr/bin/env", arguments: ["python3", script.path, String(fd), dev, ino])
         #expect(result.exitCode == 0,
                 "탐침이 비정상 종료했다 — \(String(decoding: result.stderr, as: UTF8.self))")
         return String(decoding: result.stdout, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    @Test func productionSpawnerDoesNotPassNonCloexecFd() throws {
+    @Test func productionSpawnerDoesNotPassNonCloexecFd() async throws {
         let file = try openInheritableFile()
         defer { close(file.fd) }
         let script = try CloexecProbe.materialize(trash: trash)
 
-        let verdict = try probeViaProductionSpawner(script: script, fd: file.fd, dev: file.dev, ino: file.ino)
+        let verdict = try await probeViaProductionSpawner(script: script, fd: file.fd, dev: file.dev, ino: file.ino)
         #expect(verdict == CloexecProbe.notInherited,
                 "FD_CLOEXEC 없는 fd가 프로덕션 스포너의 자식에게 상속됐다 — 판정 '\(verdict)'")
     }
 
     /// 대조군. 같은 조건의 fd를 상속을 막지 않는 경로로 띄우면 탐침이 그것을 본다.
-    @Test func inheritingSpawnPassesNonCloexecFd() throws {
+    @Test func inheritingSpawnPassesNonCloexecFd() async throws {
         let file = try openInheritableFile()
         defer { close(file.fd) }
         let script = try CloexecProbe.materialize(trash: trash)
 
-        let result = try InheritingSpawn.run(
+        let result = try await InheritingSpawn.run(
             "/usr/bin/env",
             arguments: ["python3", script.path, String(file.fd), file.dev, file.ino],
             timeout: 20)
@@ -65,7 +66,7 @@ import CCLaneKit
                 "대조군이 상속을 관측하지 못했다 — 탐침의 판별력이 없으므로 프로덕션 쪽 판정은 공허하다. 판정 '\(result.stdout)'")
     }
 
-    @Test func productionSpawnerDoesNotPassFoundationPipeFds() throws {
+    @Test func productionSpawnerDoesNotPassFoundationPipeFds() async throws {
         let pipe = Pipe()
         let readFd = pipe.fileHandleForReading.fileDescriptor
         let writeFd = pipe.fileHandleForWriting.fileDescriptor
@@ -77,7 +78,7 @@ import CCLaneKit
 
         for (name, fd) in [("read", readFd), ("write", writeFd)] {
             let identity = try #require(CloexecProbe.identity(ofDescriptor: fd), "\(name) fd를 fstat하지 못했다")
-            let verdict = try probeViaProductionSpawner(script: script, fd: fd, dev: identity.dev, ino: identity.ino)
+            let verdict = try await probeViaProductionSpawner(script: script, fd: fd, dev: identity.dev, ino: identity.ino)
             #expect(verdict == CloexecProbe.notInherited,
                     "Foundation Pipe의 \(name) fd가 프로덕션 스포너의 자식에게 상속됐다 — 판정 '\(verdict)'")
         }
