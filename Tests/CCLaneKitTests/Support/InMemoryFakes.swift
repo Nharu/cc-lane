@@ -260,16 +260,55 @@ func blockOffPool(for duration: Duration) async {
 /// 값을 단언하면 부하가 걸린 러너에서 결함이 없는데도 빨개진다. 코디네이터의 감사 이벤트가 나르는
 /// `step_started`로는 이것을 가를 수 없다 — 그 플래그는 `apply` 본문이 돌기 **전에** 켜지므로
 /// "태스크가 시작했다"만 말하고 "자식이 등록됐다"는 말하지 않는다.
+///
+/// **블록은 고정 시간이 아니라 테스트가 `record.release()`로 풀 때까지이고, `block`은 그 상한이다.**
+/// 고정 시간이면 데드라인을 넉넉히 잡을수록 블록도 그만큼 길어야 해 테스트 시간이 두 배로 늘고,
+/// 블록이 데드라인 근처에서 끝나면 유기 시점에 자식이 이미 물러나 있을 수 있다. 풀 때까지 붙잡으면
+/// 데드라인을 부하에 견딜 만큼 늘려도 자식은 단언이 끝날 때까지 in-flight로 남는다. 상한은 테스트가
+/// 풀기 전에 끝나는 경로에서 오프풀 스레드가 영영 남지 않게 한다. `block: .zero`는 즉시 반환이다.
 struct BlockingChildSpawner: ChildProcessSpawning {
     /// 참조 상자여야 한다 — 이 타입은 struct이고 seam을 통과하며 복사되므로, 값 저장 프로퍼티에
     /// 적으면 테스트가 들고 있는 복사본에는 기록이 남지 않는다.
     final class SpawnRecord: @unchecked Sendable {
         private let lock = NSLock()
         private var at: Date?
+        private var released = false
+        private var exited = false
+        private let gate = DispatchSemaphore(value: 0)
 
         /// 첫 등록만 기록한다. 재시도로 여러 번 불려도 전제가 성립한 시점은 처음 한 번이다.
         func mark() { lock.lock(); if at == nil { at = Date() }; lock.unlock() }
         var spawnedAt: Date? { lock.lock(); defer { lock.unlock() }; return at }
+
+        /// 블록 중인 자식을 물러나게 한다. 한 번만 신호한다 — 명시 호출과 `defer`의 호출이 겹쳐도
+        /// 세마포어에 여분의 신호가 쌓여 뒤이은 `run`이 블록 없이 지나가는 일이 없다.
+        func release() {
+            lock.lock(); defer { lock.unlock() }
+            guard !released else { return }
+            released = true
+            gate.signal()
+        }
+
+        /// 자식이 `run`에서 물러났는지. 물러남을 시간 추정이 아니라 관측으로 세우는 데 쓴다.
+        var hasExited: Bool { lock.lock(); defer { lock.unlock() }; return exited }
+
+        /// 상한 안에 자식이 물러나면 true, 아니면 false를 돌려준다.
+        func waitForExit(upTo seconds: TimeInterval) async -> Bool {
+            let deadline = Date().addingTimeInterval(seconds)
+            while Date() < deadline {
+                if hasExited { return true }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            return hasExited
+        }
+
+        fileprivate func hold(upTo limit: Duration) {
+            let nanoseconds = limit.components.seconds * 1_000_000_000
+                + limit.components.attoseconds / 1_000_000_000
+            _ = gate.wait(timeout: .now() + .nanoseconds(Int(nanoseconds)))
+        }
+
+        fileprivate func markExited() { lock.lock(); exited = true; lock.unlock() }
     }
 
     var pid: pid_t = 4242
@@ -280,7 +319,8 @@ struct BlockingChildSpawner: ChildProcessSpawning {
              onSpawn: @Sendable (pid_t) -> Void) throws -> ChildProcessResult {
         record.mark()
         onSpawn(pid)
-        blockUncancellably(for: block)
+        record.hold(upTo: block)
+        record.markExited()
         return ChildProcessResult(exitCode: 0, stdout: Data(), stderr: Data(), pid: pid)
     }
 }

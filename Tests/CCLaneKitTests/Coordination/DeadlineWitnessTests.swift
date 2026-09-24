@@ -33,18 +33,22 @@ import CCLaneKit
     /// 테스트가 아니라 구조(증인을 발화 시점에 찍는다)와 코드 검토가 맡는다.
     /// 전제는 스포너의 등록 시각이 나른다 — 감사 이벤트의 `step_started`는 `apply` 본문이 돌기
     /// 전에 켜지므로 "자식이 등록됐다"를 보증하지 않는다.
+    ///
+    /// 데드라인이 넉넉한 이유는 오퍼레이션이 협력 풀에서 시작하기 때문이다 — 같은 프로세스의 풀
+    /// 점유 테스트와 스위트 전체의 부하가 겹치면 시작이 400 ms를 넘겨 밀리는 것이 CI에서 관측됐다.
     @Test func stuckReportSnapshotsChildAtDeadline() async throws {
         let mech = FakeMutationMechanism()
         mech.configure { $0.spawnsDuringApply = true }
         let audit = InMemoryAuditLog()
-        let spawner = BlockingChildSpawner(pid: 31337, block: .milliseconds(900))
+        let spawner = BlockingChildSpawner(pid: 31337, block: .seconds(30))
+        defer { spawner.record.release() }
         let coord = try makeCoordinator(mech,
-                                        config: CoordinatorConfig(stuckDeadline: .milliseconds(400)),
+                                        config: CoordinatorConfig(stuckDeadline: .seconds(3)),
                                         spawner: spawner,
                                         audit: audit)
 
         // 코디네이터의 개시 시각은 이 시각 이후이므로 실제 데드라인은 이 하한보다 늦다.
-        let earliestDeadline = Date().addingTimeInterval(0.4)
+        let earliestDeadline = Date().addingTimeInterval(3)
         let outcome = await coord.runBlocking(
             MutationRequest(intent: .rebind(lane: .cc, targetSlug: "b"), precondition: .none,
                             actor: .menubar, coalescingKey: .rebind(.cc)))
@@ -63,8 +67,11 @@ import CCLaneKit
         #expect(event.fields["child_pid"] == .int(31337))
 
         // 자식이 물러난 뒤에도 보고값은 그대로다 — 발화 시점의 사실을 담고 있기 때문이다.
-        // 대기는 스포너의 블록(900 ms)보다 길어야 자식이 실제로 물러난 뒤를 재게 된다.
-        try await Task.sleep(for: .milliseconds(1000))
+        // 물러남은 수면 길이로 추정하지 않고 스포너의 기록으로 확인한 뒤에 잰다.
+        spawner.record.release()
+        guard await spawner.record.waitForExit(upTo: 5) else {
+            Issue.record("전제 불성립: 풀어 준 자식이 상한 안에 물러나지 않았다"); return
+        }
         #expect(report.childPid == 31337)
     }
 

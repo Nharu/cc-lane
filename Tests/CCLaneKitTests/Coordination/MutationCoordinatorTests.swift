@@ -215,21 +215,25 @@ private struct BoomError: Error {}
     /// 등록되기 전에 데드라인이 발화한 경우를 참으로 통과시킨다 — 병렬 스위트에서 실제로 관측된
     /// 형상이 그것이다.
     ///
-    /// 데드라인을 스레드 기동 시간보다 넉넉히 잡는 이유는 전제가 자주 깨지면 검사가 결함이 아니라
-    /// 러너 부하를 재게 되기 때문이다. 전제가 깨진 실행은 조용히 통과하지 않고 위 메시지로 실패한다.
+    /// 데드라인을 넉넉히 잡는 이유는 전제가 자주 깨지면 검사가 결함이 아니라 러너 부하를 재게 되기
+    /// 때문이다. 오퍼레이션은 협력 풀에서 시작하므로, 같은 프로세스에서 병렬로 도는 풀 점유 테스트와
+    /// 스위트 전체의 부하가 겹치면 그 시작이 수백 ms 밀린다 — 400 ms 데드라인이 그렇게 모자랐던
+    /// 것이 CI에서 관측됐다. 스포너는 테스트가 풀 때까지 자식을 붙잡으므로 데드라인을 늘려도
+    /// 테스트 시간은 데드라인만큼만 는다. 전제가 깨진 실행은 조용히 통과하지 않고 위 메시지로 실패한다.
     @Test func stuckReportCarriesLiveChildPid() async throws {
         let mech = FakeMutationMechanism()
         mech.configure { $0.spawnsDuringApply = true }
         let audit = InMemoryAuditLog()
-        let spawner = BlockingChildSpawner(pid: 4242, block: .milliseconds(900))
+        let spawner = BlockingChildSpawner(pid: 4242, block: .seconds(30))
+        defer { spawner.record.release() }
         let coord = try makeCoordinator(mech,
-                                        config: CoordinatorConfig(stuckDeadline: .milliseconds(400)),
+                                        config: CoordinatorConfig(stuckDeadline: .seconds(3)),
                                         spawner: spawner,
                                         audit: audit)
 
         // 코디네이터의 개시 시각은 이 시각 **이후**이므로 실제 데드라인은 이 하한보다 늦다.
         // 등록이 이 하한보다 이르면 실제 데드라인보다 이른 것이 확실하다.
-        let earliestDeadline = Date().addingTimeInterval(0.4)
+        let earliestDeadline = Date().addingTimeInterval(3)
         let outcome = await coord.runBlocking(rebind("b"))
         guard case .fault(.unreapableChildLockRetained(let report)) = outcome else {
             Issue.record("expected unreapable, got \(outcome)"); return
