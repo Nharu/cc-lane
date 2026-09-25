@@ -1,0 +1,133 @@
+import Testing
+import Foundation
+@testable import CCLaneKit
+
+// 계정별 상단바 토글과 monitor-only 표시의 상태 전이, 그리고 config 의 read-modify-write.
+@Suite struct PolicyConfigDocumentTests {
+    private static let base = """
+    {
+      "interactiveReserve": 1,
+      "thresholds": {"soft": 0.9, "hard": 0.97},
+      "lanes": {
+        "cc":  {"pool": [{"slug": "b", "priority": 2}, {"slug": "a", "priority": 1}], "crossBorrow": true},
+        "cci": {"pool": [{"slug": "c", "priority": 1}]}
+      },
+      "accounts": {"a": {"note": "메인"}}
+    }
+    """
+
+    private func document() throws -> (PolicyConfigDocument, URL) {
+        let dir = try presentationTemporaryDirectory()
+        let url = dir.appendingPathComponent(AppLayout.configFileName)
+        try Data(Self.base.utf8).write(to: url)
+        return (PolicyConfigDocument(url: url), dir)
+    }
+
+    private func object(at url: URL) throws -> [String: Any] {
+        try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+    }
+
+    @Test func priorityListsAreReadInPriorityOrder() throws {
+        let (doc, dir) = try document()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let config = try doc.load()
+        #expect(config.priorityByLane["cc"] == ["a", "b"])
+        #expect(config.priorityByLane["cci"] == ["c"])
+        #expect(config.showsInMenuBar("a"))
+    }
+
+    /// 토글을 끄고 켜는 전이가 디스크와 파생 행에 그대로 드러난다.
+    @Test func menuBarToggleTransitions() throws {
+        let (doc, dir) = try document()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let usage = UsageSnapshot(fileFailure: nil, accounts: [:])
+
+        let off = try doc.setShowInMenuBar(false, slug: "a")
+        #expect(!off.showsInMenuBar("a"))
+        #expect(try doc.load() == off)
+        let rowsOff = AccountPresentation.rows(usage: usage, config: off)
+        #expect(rowsOff.first { $0.id == "a" }?.showsInMenuBar == false)
+        #expect(!AccountPresentation.menuBarTitle(rows: rowsOff).contains("a "))
+
+        let on = try doc.setShowInMenuBar(true, slug: "a")
+        #expect(on.showsInMenuBar("a"))
+        #expect(AccountPresentation.menuBarTitle(rows: AccountPresentation.rows(usage: usage, config: on))
+            .hasPrefix("a "))
+    }
+
+    /// 앱이 메모리에 든 사본이 아니라 디스크에서 새로 읽은 문서에 키 하나만 바꾼다 — 그 사이
+    /// 사용자가 손으로 고친 priority 와 새로 더한 키가 토글 뒤에도 남는다.
+    @Test func toggleReadModifyWritePreservesInterveningHandEdits() throws {
+        let (doc, dir) = try document()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        _ = try doc.load()
+
+        var edited = try object(at: doc.url)
+        edited["interactiveReserve"] = 0
+        edited["daemon"] = ["enabled": false]
+        var lanes = edited["lanes"] as! [String: Any]
+        var cc = lanes["cc"] as! [String: Any]
+        cc["pool"] = [["slug": "b", "priority": 1], ["slug": "a", "priority": 2]]
+        lanes["cc"] = cc
+        edited["lanes"] = lanes
+        try JSONSerialization.data(withJSONObject: edited).write(to: doc.url)
+
+        let after = try doc.setShowInMenuBar(false, slug: "b")
+        let written = try object(at: doc.url)
+        #expect(written["interactiveReserve"] as? Int == 0)
+        #expect((written["daemon"] as? [String: Any])?["enabled"] as? Bool == false)
+        #expect((written["thresholds"] as? [String: Any])?["hard"] as? Double == 0.97)
+        #expect(((written["lanes"] as? [String: Any])?["cc"] as? [String: Any])?["crossBorrow"] as? Bool == true)
+        let accounts = try #require(written["accounts"] as? [String: Any])
+        #expect((accounts["a"] as? [String: Any])?["note"] as? String == "메인")
+        #expect((accounts["b"] as? [String: Any])?["showInMenuBar"] as? Bool == false)
+        #expect(after.priorityByLane["cc"] == ["b", "a"])
+    }
+
+    /// 깨진 문서는 되쓰지 않는다 — 반쯤 고친 사용자 문서를 한 키짜리 문서로 덮으면 안 된다.
+    @Test func brokenDocumentIsNotOverwritten() throws {
+        let (doc, dir) = try document()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let broken = Data("{ \"lanes\": ".utf8)
+        try broken.write(to: doc.url)
+        #expect(throws: PolicyConfigError.notAJSONObject) {
+            try doc.setShowInMenuBar(false, slug: "a")
+        }
+        #expect(try Data(contentsOf: doc.url) == broken)
+    }
+
+    @Test func missingDocumentReadsEmptyAndToggleCreatesIt() throws {
+        let dir = try presentationTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let doc = PolicyConfigDocument(url: dir.appendingPathComponent(AppLayout.configFileName))
+        #expect(try doc.load() == .empty)
+        try doc.setShowInMenuBar(false, slug: "a")
+        #expect(try doc.load().menuBarToggles == ["a": false])
+    }
+
+    /// 계정 집합은 사용량 파일 ∪ 우선순위이고, monitor-only 는 어느 레인 우선순위에도 없는 계정이다.
+    /// 우선순위에 오르거나 내려가는 전이가 곧바로 표시에 반영된다.
+    @Test func monitorOnlyIsDerivedFromLanePriorities() throws {
+        let (doc, dir) = try document()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let usage = UsageSnapshot(fileFailure: nil, accounts: [
+            "a": .unknown(id: "a", reason: .windowStale),
+            "m": .unknown(id: "m", reason: .windowStale),
+        ])
+        let config = try doc.load()
+        let rows = AccountPresentation.rows(usage: usage, config: config)
+        #expect(rows.map(\.id) == ["a", "b", "c", "m"])
+        #expect(rows.first { $0.id == "m" }?.isMonitorOnly == true)
+        #expect(rows.first { $0.id == "a" }?.isMonitorOnly == false)
+        #expect(rows.first { $0.id == "a" }?.lanes == ["cc"])
+        // 사용량이 아직 없는 우선순위 계정도 행으로 나타나며 unknown 이다.
+        #expect(rows.first { $0.id == "b" }?.usage.fiveHour == .unknown(.accountAbsent))
+
+        var edited = try object(at: doc.url)
+        edited["lanes"] = ["cci": ["pool": [["slug": "m", "priority": 1]]]]
+        try JSONSerialization.data(withJSONObject: edited).write(to: doc.url)
+        let moved = AccountPresentation.rows(usage: usage, config: try doc.load())
+        #expect(moved.first { $0.id == "m" }?.isMonitorOnly == false)
+        #expect(moved.first { $0.id == "a" }?.isMonitorOnly == true)
+    }
+}

@@ -1,0 +1,57 @@
+import Foundation
+import CCLaneKit
+
+/// 틱이 보는 keychain 잠금 상태.
+enum KeychainLockDisplay: String, Equatable, Sendable {
+    case unlocked
+    case locked
+    /// 탐침할 계정 슬롯이 하나도 없다(아직 파킹된 계정이 없다).
+    case noSlot = "no_slot"
+    /// 탐침이 실패했다. 잠겨 있지 않다고 가정하지 않는다.
+    case unknown
+}
+
+/// 틱 한 번의 결과.
+struct TickResult: Equatable, Sendable {
+    let usage: UsageSnapshot
+    let keychain: KeychainLockDisplay
+}
+
+/// 틱 한 번의 일. **API 호출 0, 자식 프로세스 0** — 사용량 파일을 읽고, keychain 잠금 상태를
+/// 프롬프트 없이 in-process 로 묻는 것이 전부다.
+///
+/// 자격증명 바이트는 만지지 않는다. `KeychainStore` 에서 부르는 것은 잠금 탐침 하나이고,
+/// 그 탐침은 속성만 조회하며 시크릿을 복호화하지 않는다.
+struct TickWork: Sendable {
+    let reader: UsageSnapshotReader
+    let keychain: any KeychainStore
+    /// 계정 슬롯의 account 속성.
+    let keychainAccount: String
+
+    /// `knownSlugs` 는 직전까지 알려진 계정(config 우선순위 등)이다. 이번 판독의 계정과 합쳐 탐침한다.
+    func run(knownSlugs: Set<String>, now: Date) async -> TickResult {
+        let usage = reader.read(now: now)
+        let slugs = usage.accountIDs.union(knownSlugs).sorted()
+        return TickResult(usage: usage, keychain: await probe(slugs: slugs))
+    }
+
+    /// 계정 슬롯은 모두 같은 keychain 파일에 있으므로 확정 답 하나로 충분하다. 슬롯이 없는 계정은
+    /// 건너뛰고, 탐침이 실패한 계정은 기억해 두었다가 확정 답이 끝내 없으면 unknown 으로 보고한다.
+    func probe(slugs: [String]) async -> KeychainLockDisplay {
+        var sawFailure = false
+        for slug in slugs {
+            guard let slot = KeychainStores.accountSlot(slug: slug, account: keychainAccount) else { continue }
+            do {
+                switch try await keychain.probeLockStatus(slot) {
+                case .locked: return .locked
+                case .unlocked: return .unlocked
+                }
+            } catch KeychainError.entryMissing {
+                continue
+            } catch {
+                sawFailure = true
+            }
+        }
+        return sawFailure ? .unknown : .noSlot
+    }
+}
