@@ -120,6 +120,28 @@ import Foundation
         }
     }
 
+    /// 델리게이트를 직접 만드는 형태. 델리게이트 파일 안이라도 어댑터 밖의 생성이면 실패한다 —
+    /// 기동 단언의 「유일한 등록자」 판정이 그 전제에 기대기 때문이다.
+    @Test func delegateConstructedOutsideTheAdaptorFails() throws {
+        for (file, replacement) in [
+            ("MenuContentView.swift", "let d = AppDelegate()"),
+            ("AppDelegate.swift", "static let spare: AppDelegate = .init()"),
+        ] {
+            var files = goodTree
+            if file == "AppDelegate.swift" {
+                files[file] = Self.delegate.replacingOccurrences(
+                    of: "private var tickTimer: DispatchSourceTimer?",
+                    with: "private var tickTimer: DispatchSourceTimer?\n    \(replacement)")
+            } else {
+                files[file] = Self.menu.replacingOccurrences(
+                    of: "@State private var expanded = false", with: replacement)
+            }
+            let outcome = try run(files: files)
+            #expect(outcome.status == 1, "\(file) 의 \(replacement) 을 놓쳤다")
+            #expect(outcome.stderr.contains(file))
+        }
+    }
+
     /// 아무것도 만들지 않는 델리게이트는 단언 1 을 공허하게 통과하지 못한다.
     @Test func delegateThatConstructsNothingFails() throws {
         var files = goodTree

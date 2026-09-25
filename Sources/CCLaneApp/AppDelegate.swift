@@ -59,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
         self.engineState = EngineState(
             notifications: NotificationGate(authorizer: UserNotificationAuthorizer()))
         super.init()
+        ApplicationDelegateRegistry.shared.register(self)
     }
 
     // MARK: - 수명
@@ -128,16 +129,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
         if configWatcher?.isWatching == true { held.insert(.configWatcher) }
         let report = OwnershipReport(
             ownerType: String(describing: Self.self),
-            ownerIsApplicationDelegate: NSApp.delegate === self,
+            ownerIsApplicationDelegate: ApplicationDelegateRegistry.shared.isSoleRegistrant(self),
             held: held)
         do {
             let event = try OwnershipAssertion.check(report)
             auditLog?.append(event)
         } catch {
-            Self.log.fault("ownership assertion failed: \(String(describing: error), privacy: .public)")
+            // 빠진 것이 없어도 정체성 판정만으로 위반이 될 수 있으므로, 둘 다 남겨야 원인이 보인다.
+            let appDelegateType = NSApp.delegate.map { String(describing: type(of: $0)) } ?? "nil"
+            Self.log.fault("ownership assertion failed: \(String(describing: error), privacy: .public) NSApp.delegate=\(appDelegateType, privacy: .public)")
             auditLog?.append(event: "app_ownership_violated", actor: .menubar,
-                             fields: ["missing": .array(error.missing.map { .string($0.rawValue) })])
-            refuseToRun("엔진·타이머의 소유가 앱 델리게이트에 있지 않습니다: \(error.missing.map(\.rawValue))")
+                             fields: ["owner": .string(error.ownerType),
+                                      "owner_is_application_delegate": .bool(error.ownerIsApplicationDelegate),
+                                      "nsapp_delegate_type": .string(appDelegateType),
+                                      "missing": .array(error.missing.map { .string($0.rawValue) })])
+            refuseToRun("""
+                엔진·타이머의 소유가 앱 델리게이트에 있지 않습니다.
+                보고자: \(error.ownerType) · 등록된 유일한 델리게이트인가: \(error.ownerIsApplicationDelegate)
+                빠진 것: \(error.missing.map(\.rawValue))
+                """)
         }
     }
 
@@ -155,9 +165,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
     private func startTickTimer() {
         let timer = DispatchSource.makeTimerSource(queue: tickQueue)
         timer.schedule(deadline: .now() + Self.tickPeriod, repeating: Self.tickPeriod, leeway: Self.tickLeeway)
-        timer.setEventHandler { [weak self] in
-            Task { @MainActor in await self?.tick() }
-        }
+        // 핸들러는 `tickQueue` 에서 불린다. 여기서 클로저를 바로 넘기면 메인 액터 격리를
+        // 물려받아 첫 발화에서 트랩이 나므로, 비격리 헬퍼가 만든 핸들러를 넘긴다.
+        timer.setEventHandler(handler: TickEventHandler.hoppingToMainActor { [weak self] in
+            await self?.tick()
+        })
         timer.resume()
         tickTimer = timer
     }

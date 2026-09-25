@@ -14,6 +14,9 @@
 #      델리게이트 파일은 그 생성을 실제로 담아야 한다(아무것도 만들지 않는 통과를 막는다).
 #   2. SwiftUI 상태 선언(`@State`·`@StateObject`·`@ObservedObject`)이 그 타입을 붙들지 않는다.
 #      메뉴 콘텐츠만이 아니라 앱 소스 전체에 건다 — 콘텐츠가 어느 파일의 뷰를 부르든 빠지지 않는다.
+#   3. 델리게이트 자신은 `@NSApplicationDelegateAdaptor` 만 만든다. 델리게이트 파일을 포함한 앱
+#      소스 어디에도 직접 생성이 없다. 기동 단언은 「init 에서 등록한 유일한 인스턴스」를 애플리케이션
+#      델리게이트로 판정하므로, 직접 생성이 생기면 그 판정의 전제가 무너진다.
 #
 # 사용법: check-app-ownership.sh [저장소 루트]   (생략하면 이 스크립트의 상위 디렉터리)
 # 종료 코드: 0=위반 없음 / 1=위반 발견 또는 배선 실패.
@@ -43,6 +46,10 @@ CONSTRUCT_RE="${CONSTRUCT_RE}|${B}makeTimerSource${E}"
 CONSTRUCT_RE="${CONSTRUCT_RE}|${B}(NS)?Timer[[:space:]]*\\.[[:space:]]*(scheduledTimer|publish)${E}"
 CONSTRUCT_RE="${CONSTRUCT_RE}|${B}KeychainStores[[:space:]]*\\.[[:space:]]*production${E}"
 
+# 델리게이트의 직접 생성. 어댑터는 타입(`AppDelegate.self`)만 받으므로 여기 걸리지 않는다.
+DELEGATE_CONSTRUCT_RE="${B}AppDelegate[[:space:]]*(\\(|\\.[[:space:]]*init[[:space:]]*\\()"
+DELEGATE_CONSTRUCT_RE="${DELEGATE_CONSTRUCT_RE}|:[[:space:]]*AppDelegate${E}[^=]*=[[:space:]]*\\.init[[:space:]]*\\("
+
 # 상태 선언이 붙드는 것. 타입 이름과 타이머 생성자 둘 다 센다.
 STATE_ATTR_RE='@(State|StateObject|ObservedObject)([^A-Za-z0-9_]|$)'
 HOLD_RE="${B}(${OWNED_TYPES}|makeTimerSource|DispatchSource)${E}"
@@ -70,6 +77,10 @@ construct_hits() {
     strip_comments_and_strings | grep -nE "$CONSTRUCT_RE"
 }
 
+delegate_construct_hits() {
+    strip_comments_and_strings | grep -nE "$DELEGATE_CONSTRUCT_RE"
+}
+
 # 속성만 있는 줄(`@State` 다음 줄에 선언)을 다음 줄에 붙인다. 붙인 자리는 빈 줄로 남겨 줄 수를
 # 보존하므로 보고되는 줄 번호는 선언 본문의 줄이다.
 join_attribute_lines() {
@@ -90,7 +101,7 @@ state_hits() {
 # 「위반 0건」으로 PASS 가 인쇄된다. 표본 하나라도 기대와 어긋나면 배선 실패로 끝낸다.
 SELFTEST_FAIL=0
 expect() {
-    # expect <hit|miss> <construct|state> <표본>
+    # expect <hit|miss> <construct|delegate_construct|state> <표본>
     local want="$1" kind="$2" sample="$3" got=miss
     if printf '%s\n' "$sample" | "${kind}_hits" >/dev/null; then got=hit; fi
     if [ "$got" != "$want" ]; then
@@ -114,6 +125,13 @@ expect miss construct 'protocol AuditLogWriting: Sendable {'
 expect miss construct '// let s = EngineState(notifications: g)'
 expect miss construct 'let s = "EngineState(x)"'
 expect miss construct 'Text(NotificationGate.deniedBannerText)'
+expect hit delegate_construct 'let d = AppDelegate()'
+expect hit delegate_construct 'let d = AppDelegate.init()'
+expect hit delegate_construct 'let d: AppDelegate = .init()'
+expect miss delegate_construct '@NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate'
+expect miss delegate_construct 'final class AppDelegate: NSObject, NSApplicationDelegate {'
+expect miss delegate_construct 'ApplicationDelegateRegistry.shared.register(self)'
+expect miss delegate_construct '// let d = AppDelegate()'
 expect hit state '@State private var state = EngineState(notifications: g)'
 expect hit state '@StateObject var holder: TickWork'
 expect hit state '@ObservedObject private var s: EngineState'
@@ -148,6 +166,13 @@ while IFS= read -r f; do
 $hits
 EOF
     fi
+    hits="$(delegate_construct_hits <"$f")"
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        report "$f" "$line  [어댑터 밖의 델리게이트 생성]"
+    done <<EOF
+$hits
+EOF
     hits="$(state_hits <"$f")"
     while IFS= read -r line; do
         [ -z "$line" ] && continue
@@ -183,8 +208,8 @@ if ! grep -rqE "${B}MenuBarExtra${E}" "$APP" --include='*.swift'; then
 fi
 
 if [ "$VIOLATIONS" -ne 0 ]; then
-    echo "check-app-ownership: 위반 $VIOLATIONS 건 — 엔진·스케줄러·타이머는 AppDelegate.swift 에서만 만들고, 뷰의 상태 선언으로 붙들지 않습니다" >&2
+    echo "check-app-ownership: 위반 $VIOLATIONS 건 — 엔진·스케줄러·타이머는 AppDelegate.swift 에서만 만들고, 뷰의 상태 선언으로 붙들지 않으며, 델리게이트는 어댑터만 만듭니다" >&2
     exit 1
 fi
 
-echo "check-app-ownership: PASS ($SCANNED 개 파일 스캔 · 델리게이트 밖 생성 0건 · 상태 선언 보유 0건)"
+echo "check-app-ownership: PASS ($SCANNED 개 파일 스캔 · 델리게이트 밖 생성 0건 · 델리게이트 직접 생성 0건 · 상태 선언 보유 0건)"

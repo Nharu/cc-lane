@@ -43,6 +43,30 @@ import Foundation
         #expect(throws: OwnershipViolation.self) { try OwnershipAssertion.check(report) }
     }
 
+    /// 정체성 판정은 `NSApp.delegate` 가 아니라 init 등록에 기댄다. 유일한 등록자만 델리게이트다.
+    @MainActor
+    @Test func soleRegistrantIsTheApplicationDelegate() {
+        let registry = ApplicationDelegateRegistry()
+        let delegate = NSObject()
+        let stranger = NSObject()
+        #expect(!registry.isSoleRegistrant(delegate), "등록 전에는 누구도 델리게이트가 아니다")
+        registry.register(delegate)
+        #expect(registry.isSoleRegistrant(delegate))
+        #expect(!registry.isSoleRegistrant(stranger))
+    }
+
+    /// 두 번째 등록은 소유자가 둘이라는 뜻이다 — 먼저 등록한 쪽도 더는 유일한 소유자가 아니다.
+    @MainActor
+    @Test func secondRegistrationRevokesSoleOwnership() {
+        let registry = ApplicationDelegateRegistry()
+        let first = NSObject()
+        let second = NSObject()
+        registry.register(first)
+        registry.register(second)
+        #expect(!registry.isSoleRegistrant(first))
+        #expect(!registry.isSoleRegistrant(second))
+    }
+
     /// 감사 로그 경로를 앱이 조립하는 값은 엔진의 vault 경로 대수가 아는 값과 같다.
     @Test func appAuditLogPathMatchesTheEngineLayout() {
         let env = EngineEnv(vaultRoot: URL(fileURLWithPath: "/fixture/vault"),
