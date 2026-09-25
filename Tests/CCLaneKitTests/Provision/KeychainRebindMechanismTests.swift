@@ -1,0 +1,162 @@
+import Testing
+import Foundation
+@testable import CCLaneKit
+
+/// 재바인딩 기전을 실제 조정자 아래에서 돌린다. 키체인은 `InMemoryKeychain`, 파일은 임시 디렉터리다.
+@Suite struct KeychainRebindMechanismTests {
+    private let trash = FixtureTrash()
+
+    private func rebind(_ slug: String) -> MutationRequest {
+        MutationRequest(intent: .rebind(lane: .cc, targetSlug: slug), precondition: .none,
+                        actor: .cli, coalescingKey: .rebind(.cc))
+    }
+
+    private var spawn: BoundChildSpawner { BoundChildSpawner(spawner: NoopChildSpawner(), timeout: .seconds(2)) }
+
+    @Test func rebindMovesCredentialKeysGenerationAndBinding() async throws {
+        let fx = try RebindFixture(trash: trash)
+        let coordinator = try fx.coordinator(fx.mechanism())
+
+        let outcome = await coordinator.runBlocking(rebind("b"))
+
+        #expect(outcome == .applied(LaneBinding(lane: .cc, slug: "b", boundAccountUuid: "uuid-b", generationAfter: 4)))
+        // 라이브 슬롯: 대상 계정의 claudeAiOauth, 레인의 mcpOAuth 는 그대로.
+        let live = try await fx.credential(fx.liveSlot)
+        #expect(RebindFixture.string(live, "claudeAiOauth", "accessToken") == "tok-b")
+        #expect(RebindFixture.string(live, "mcpOAuth", "srv", "token") == "lane-mcp")
+        #expect(RebindFixture.string(live, "mcpOAuth", "other") == nil)
+        // capture-out: 이전 계정의 파킹 슬롯이 라이브의 최신 토큰을 받았다.
+        let parkedA = try await fx.credential(fx.parking("a"))
+        #expect(RebindFixture.string(parkedA, "claudeAiOauth", "accessToken") == "live-a")
+        #expect(RebindFixture.string(try fx.store.load(slug: RebindFixture.slug("a")).present, "userID") == "user-a")
+        // 문서: 계정 키는 대상의 것, 레인 키·그 밖의 키는 보존, generation 은 하나 올랐다.
+        let document = try fx.document()
+        #expect(RebindFixture.string(document, "userID") == "user-b")
+        #expect(RebindFixture.string(document, "oauthAccount", "accountUuid") == "uuid-b")
+        #expect(document.get("passesUpsellSeenCount") == .present(.null))
+        #expect(LaneGenerationWriter.laneGeneration(of: document) == 4)
+        #expect(document.contains("projects"))
+        if case .present(.number(let startups)) = document.get("numStartups") {
+            #expect(startups.int64Value == 5)
+        } else {
+            Issue.record("레인 키 numStartups 가 사라졌다")
+        }
+        #expect(try fx.binding() == PoolFile.Binding(lane: "cc", slug: "b", generation: 4))
+        // 문서 모드는 CLI 가 정한 값 그대로다.
+        let mode = try FileManager.default.attributesOfItem(atPath: fx.documentURL.path)[.posixPermissions] as? NSNumber
+        #expect(mode?.intValue == 0o600)
+    }
+
+    @Test func failureAfterInjectRestoresBackupSnapshot() async throws {
+        let fx = try RebindFixture(trash: trash)
+        let coordinator = try fx.coordinator(VerifyFailingMechanism(fx.mechanism()))
+
+        let outcome = await coordinator.runBlocking(rebind("b"))
+
+        guard case .autoRolledBack(let report) = outcome else {
+            Issue.record("자동 롤백이어야 한다: \(outcome)")
+            return
+        }
+        #expect(report.restoredGeneration == 5)
+        #expect(report.reason == .verifyFailed)
+        let document = try fx.document()
+        #expect(RebindFixture.string(document, "userID") == "user-a")
+        #expect(RebindFixture.string(document, "oauthAccount", "accountUuid") == "uuid-a")
+        #expect(!document.contains("passesUpsellSeenCount"))
+        #expect(LaneGenerationWriter.laneGeneration(of: document) == 5)
+        // 라이브 슬롯은 capture-out 된 이전 계정 토큰으로 돌아왔고 mcpOAuth 는 끝까지 레인의 것이다.
+        let live = try await fx.credential(fx.liveSlot)
+        #expect(RebindFixture.string(live, "claudeAiOauth", "accessToken") == "live-a")
+        #expect(RebindFixture.string(live, "mcpOAuth", "srv", "token") == "lane-mcp")
+        #expect(try fx.binding() == PoolFile.Binding(lane: "cc", slug: "a", generation: 5))
+    }
+
+    @Test func failureBeforeAnyWriteDoesNotUndoThePreviousRebind() async throws {
+        let fx = try RebindFixture(trash: trash)
+        let coordinator = try fx.coordinator(fx.mechanism())
+        #expect(await coordinator.runBlocking(rebind("b"))
+                == .applied(LaneBinding(lane: .cc, slug: "b", boundAccountUuid: "uuid-b", generationAfter: 4)))
+
+        // 풀에 없는 계정 — 아무것도 쓰기 전에 실패한다.
+        let outcome = await coordinator.runBlocking(rebind("zzz"))
+
+        guard case .autoRolledBack(let report) = outcome else {
+            Issue.record("자동 롤백이어야 한다: \(outcome)")
+            return
+        }
+        #expect(report.restoredGeneration == 4)
+        #expect(RebindFixture.string(try fx.document(), "userID") == "user-b")
+        #expect(try fx.binding() == PoolFile.Binding(lane: "cc", slug: "b", generation: 4))
+        let live = try await fx.credential(fx.liveSlot)
+        #expect(RebindFixture.string(live, "claudeAiOauth", "accessToken") == "tok-b")
+    }
+
+    @Test func userRollbackUndoesLastRebindAndIsRepeatable() async throws {
+        let fx = try RebindFixture(trash: trash)
+        let coordinator = try fx.coordinator(fx.mechanism())
+        _ = await coordinator.runBlocking(rebind("b"))
+
+        let undo = MutationRequest(intent: .rollback(lane: .cc), precondition: .none,
+                                   actor: .cli, coalescingKey: .rollback(.cc))
+        let first = await coordinator.runBlocking(undo)
+        guard case .rolledBack(let report) = first else {
+            Issue.record("사용자 롤백이어야 한다: \(first)")
+            return
+        }
+        #expect(report.restoredGeneration == 5)
+        #expect(RebindFixture.string(try fx.document(), "userID") == "user-a")
+
+        // 같은 롤백을 한 번 더 — 드리프트로 읽지 않고 같은 결과를 돌려준다.
+        let again = try await fx.mechanism().rollback(.cc, spawn: spawn)
+        #expect(again == RollbackEffect(restoredGeneration: 5))
+        #expect(LaneGenerationWriter.laneGeneration(of: try fx.document()) == 5)
+    }
+
+    @Test func rollbackRefusesALaneThatDriftedAfterTheRebind() async throws {
+        let fx = try RebindFixture(trash: trash)
+        let mechanism = fx.mechanism()
+        _ = try await mechanism.apply(.rebind(lane: .cc, targetSlug: "b"), spawn: spawn)
+        // 다른 도구가 레인을 또 바꿨다.
+        try LaneDocumentIO.write(LaneGenerationWriter.write(9, into: try fx.document()), to: fx.documentURL)
+
+        await #expect(throws: MutationFault.rollbackRefusedLaneDrifted(LaneDriftReport(
+            lane: .cc, expectedPostAccountUuid: "uuid-b", liveAccountUuid: "uuid-b",
+            expectedGenerationAfter: 4, liveLaneGeneration: 9))) {
+            _ = try await mechanism.rollback(.cc, spawn: spawn)
+        }
+        #expect(RebindFixture.string(try fx.document(), "userID") == "user-b")
+    }
+
+    @Test func nullCredentialMovesAsNull() async throws {
+        let fx = try RebindFixture(trash: trash, parkingB: #"{"claudeAiOauth":null}"#)
+        _ = try await fx.mechanism().apply(.rebind(lane: .cc, targetSlug: "b"), spawn: spawn)
+        let live = try await fx.credential(fx.liveSlot)
+        #expect(live.get("claudeAiOauth") == .present(.null))
+        #expect(RebindFixture.string(live, "mcpOAuth", "srv", "token") == "lane-mcp")
+    }
+
+    @Test func injectingRemovesAbsentOAuthAndKeepsOtherKeys() throws {
+        let live = try RebindFixture.object(#"{"claudeAiOauth":{"t":1},"mcpOAuth":{"m":2}}"#)
+        let out = KeychainRebindMechanism.injectingOAuth(from: try RebindFixture.object("{}"), into: live)
+        #expect(out.keys == ["mcpOAuth"])
+    }
+
+    @Test func rebindRemovesInjectedLaneCacheFilesOnly() async throws {
+        let fx = try RebindFixture(trash: trash)
+        let laneRoot = try #require(fx.env.laneConfigRoots["cc"])
+        try Data("cache".utf8).write(to: laneRoot.appendingPathComponent("stats-cache.json"))
+        try Data("keep".utf8).write(to: laneRoot.appendingPathComponent("history.jsonl"))
+
+        _ = try await fx.mechanism(cacheFiles: ["stats-cache.json", "not-there.json"])
+            .apply(.rebind(lane: .cc, targetSlug: "b"), spawn: spawn)
+
+        #expect(FileNode.at(laneRoot.appendingPathComponent("stats-cache.json")) == .absent)
+        #expect(FileNode.at(laneRoot.appendingPathComponent("history.jsonl")) == .regularFile)
+    }
+
+    @Test func observeReadsBindingAndLaneGeneration() throws {
+        let fx = try RebindFixture(trash: trash)
+        #expect(try fx.mechanism().observe(.cc)
+                == LaneObservation(lane: .cc, boundSlug: "a", boundAccountUuid: "uuid-a", laneGeneration: 3))
+    }
+}
