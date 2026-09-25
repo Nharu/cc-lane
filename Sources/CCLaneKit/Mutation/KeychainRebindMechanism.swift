@@ -9,6 +9,8 @@ enum RebindMechanismError: Error, Equatable, Sendable {
     case noLiveSlot(lane: String)
     case laneNotBound(lane: String)
     case accountNotInPool(slug: String)
+    /// 레인 문서가 가리키는 계정이 풀 바인딩 계정이 아니다 — 다른 도구가 레인을 바꿔 두었다.
+    case laneAccountMismatch(lane: String, boundSlug: String)
     case documentUnreadable(path: String)
     case documentUnparsable(path: String)
     case documentWriteFailed(path: String)
@@ -24,6 +26,9 @@ enum RebindMechanismError: Error, Equatable, Sendable {
 /// 대화형 재바인딩의 기전. 조정자가 레인 락 안에서 부른다.
 ///
 /// 순서가 계약이다:
+/// 0. 레인 문서의 계정이 풀 바인딩 계정인지 확인한다 — 아무것도 쓰기 전이다. 레거시 도구가 레인을
+///    다른 계정으로 바꿔 둔 채면, 2 의 capture-out 이 그 계정의 자격 증명과 계정 키를 바인딩
+///    계정 이름으로 파킹해 두 계정이 뒤바뀐다.
 /// 1. 되돌릴 기록(이전 계정·계정 키 스냅샷·generation 쌍)을 vault 에 남긴다.
 /// 2. capture-out — 라이브 자격 증명을 **현재** 계정의 파킹 슬롯으로, 문서의 계정 키를 그 계정의
 ///    스냅샷으로 옮긴다. 토큰은 쓰는 동안 갱신되므로, 옮기지 않고 넘어가면 이 계정의 최신 토큰이
@@ -94,6 +99,8 @@ final class KeychainRebindMechanism: MutationMechanism {
         }
         let targetSnapshot = try vault { () throws(VaultError) in try store.load(slug: target) }
         let document = try LaneDocumentIO.read(documentURL)
+        // 0. 문서의 계정이 바인딩 계정인지 — 여기까지는 아무것도 쓰지 않았다.
+        try requireBoundAccount(document, lane: lane, bound: current, pool: pool)
         let before = LaneGenerationWriter.laneGeneration(of: document)
         let after = before + 1
         let liveBlob = try await read(liveSlot)
@@ -157,8 +164,7 @@ final class KeychainRebindMechanism: MutationMechanism {
         case backup.generationAfter:  documentWasRewritten = true
         case backup.generationBefore: documentWasRewritten = false
         default:
-            let expectedUuid = (try? store.load(slug: backup.targetSlug))
-                .map { LaneDocumentIO.accountUuid(of: $0.restore(into: JSONObject())) } ?? ""
+            let expectedUuid = (try? store.load(slug: backup.targetSlug)).map(Self.accountUuid(of:)) ?? ""
             throw MutationFault.rollbackRefusedLaneDrifted(LaneDriftReport(
                 lane: lane, expectedPostAccountUuid: expectedUuid,
                 liveAccountUuid: LaneDocumentIO.accountUuid(of: document),
@@ -281,6 +287,33 @@ final class KeychainRebindMechanism: MutationMechanism {
         }
         guard let slug = AccountSlug(raw) else { throw .invalidSlug(raw) }
         return slug
+    }
+
+    /// 레인 문서의 계정이 풀 바인딩 계정인지 확인한다.
+    ///
+    /// 바인딩 계정의 스냅샷이 있으면 문서의 uuid 가 그 스냅샷의 것과 같아야 한다(둘 다 비었으면
+    /// 같다 — 로그인하지 않은 레인이다). 스냅샷은 capture-out 만 쓰므로, 처음 바인딩된 계정에는 없는
+    /// 것이 정상이다. 그때는 판정할 기준이 없으니, 문서의 uuid 가 풀의 **다른** 계정 스냅샷의 것일
+    /// 때만 거절한다. 스냅샷을 읽을 수 없으면 판정할 수 없으므로 vault 에러로 거절한다.
+    private func requireBoundAccount(_ document: JSONObject, lane: LaneID, bound: AccountSlug,
+                                     pool: PoolFile) throws(RebindMechanismError) {
+        let uuid = LaneDocumentIO.accountUuid(of: document)
+        let mismatch = RebindMechanismError.laneAccountMismatch(lane: lane.rawValue, boundSlug: bound.rawValue)
+        if store.snapshotExists(slug: bound) {
+            let snapshot = try vault { () throws(VaultError) in try store.load(slug: bound) }
+            guard Self.accountUuid(of: snapshot) == uuid else { throw mismatch }
+            return
+        }
+        guard !uuid.isEmpty else { return }
+        for account in pool.accounts where account.slug != bound.rawValue {
+            guard let other = AccountSlug(account.slug), store.snapshotExists(slug: other) else { continue }
+            let snapshot = try vault { () throws(VaultError) in try store.load(slug: other) }
+            if Self.accountUuid(of: snapshot) == uuid { throw mismatch }
+        }
+    }
+
+    private static func accountUuid(of snapshot: AccountSnapshot) -> String {
+        LaneDocumentIO.accountUuid(of: snapshot.restore(into: JSONObject()))
     }
 
     private static func bind(_ pool: inout PoolFile, lane: LaneID, slug: AccountSlug, generation: Int64) {

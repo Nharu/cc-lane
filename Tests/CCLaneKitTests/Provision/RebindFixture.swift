@@ -18,8 +18,13 @@ struct RebindFixture {
     /// - Parameters:
     ///   - extraDocumentFields: 문서 꼬리에 덧붙일 최상위 필드(원문 JSON 조각). 레거시 필드 시험이 쓴다.
     ///   - parkingB: 대상 계정 파킹 슬롯의 내용.
+    ///   - documentAccountUuid: 레인 문서의 `oauthAccount.accountUuid`. 풀 바인딩(`a`)과 다른 값이면
+    ///     다른 도구가 레인을 바꿔 둔 상태다.
+    ///   - snapshotA: 계정 `a` 의 계정 키 스냅샷(uuid-a)을 미리 둘지. 기본은 없음 — 한 번도
+    ///     capture-out 되지 않은 계정이다.
     init(trash: FixtureTrash, extraDocumentFields: String = "",
-         parkingB: String = RebindFixture.parkingB) throws {
+         parkingB: String = RebindFixture.parkingB,
+         documentAccountUuid: String = "uuid-a", snapshotA: Bool = false) throws {
         let fm = FileManager.default
         root = fm.temporaryDirectory.appendingPathComponent("cc-lane-rebind-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
@@ -40,12 +45,17 @@ struct RebindFixture {
             {"oauthAccount":{"accountUuid":"uuid-b","emailAddress":"b@example.test"},
              "userID":"user-b","passesUpsellSeenCount":null}
             """#), slug: Self.slug("b"))
+        if snapshotA {
+            try store.captureAndSave(from: Self.object(#"""
+                {"oauthAccount":{"accountUuid":"uuid-a","emailAddress":"a@example.test"},"userID":"user-a"}
+                """#), slug: Self.slug("a"))
+        }
 
         let extra = extraDocumentFields.isEmpty ? "" : ",\n  " + extraDocumentFields
         let document = """
             {
               "numStartups": 5,
-              "oauthAccount": {"accountUuid": "uuid-a", "emailAddress": "a@example.test"},
+              "oauthAccount": {"accountUuid": "\(documentAccountUuid)", "emailAddress": "a@example.test"},
               "userID": "user-a",
               "projects": {"/work": {"allowedTools": []}},
               "ccSwapLaneGeneration": 3\(extra)
@@ -84,6 +94,18 @@ struct RebindFixture {
 
     func document() throws -> JSONObject {
         try Self.object(String(decoding: try Data(contentsOf: documentURL), as: UTF8.self))
+    }
+
+    /// 문서의 계정 uuid 만 바꾼다. generation 과 그 밖의 키는 그대로다 — 다른 도구가 레인의 계정만
+    /// 바꾼 모양이다.
+    func replaceDocumentAccountUuid(_ old: String, with new: String) throws {
+        let text = String(decoding: try Data(contentsOf: documentURL), as: UTF8.self)
+        let replaced = text.replacingOccurrences(of: "\"\(old)\"", with: "\"\(new)\"")
+        try LaneDocumentIO.write(try Self.object(replaced), to: documentURL)
+    }
+
+    var backupExists: Bool {
+        FileManager.default.fileExists(atPath: RebindBackup.file(in: env.vault, lane: .cc).path)
     }
 
     func credential(_ slot: KeychainSlot) async throws -> JSONObject {

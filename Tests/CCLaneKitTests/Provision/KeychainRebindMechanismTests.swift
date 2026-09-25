@@ -154,6 +154,78 @@ import Foundation
         #expect(FileNode.at(laneRoot.appendingPathComponent("history.jsonl")) == .regularFile)
     }
 
+    // MARK: - 레인 문서의 계정과 풀 바인딩의 대조
+
+    @Test func rebindRefusesALaneWhoseAccountIsNotTheBoundSnapshot() async throws {
+        let fx = try RebindFixture(trash: trash, documentAccountUuid: "uuid-x", snapshotA: true)
+        let coordinator = try fx.coordinator(fx.mechanism())
+
+        let outcome = await coordinator.runBlocking(rebind("b"))
+
+        guard case .autoRolledBack(let report) = outcome else {
+            Issue.record("자동 롤백이어야 한다: \(outcome)")
+            return
+        }
+        #expect(report.reason == .applyThrew)
+        // 아무것도 쓰지 않았다 — 파킹·스냅샷·문서·바인딩·라이브가 그대로이고 백업도 없다.
+        let parkedA = try await fx.credential(fx.parking("a"))
+        #expect(RebindFixture.string(parkedA, "claudeAiOauth", "accessToken") == "old-a")
+        let snapshotA = try fx.store.load(slug: RebindFixture.slug("a")).present
+        #expect(RebindFixture.string(snapshotA, "oauthAccount", "accountUuid") == "uuid-a")
+        let document = try fx.document()
+        #expect(RebindFixture.string(document, "oauthAccount", "accountUuid") == "uuid-x")
+        #expect(LaneGenerationWriter.laneGeneration(of: document) == 3)
+        #expect(try fx.binding() == PoolFile.Binding(lane: "cc", slug: "a", generation: 3))
+        let live = try await fx.credential(fx.liveSlot)
+        #expect(RebindFixture.string(live, "claudeAiOauth", "accessToken") == "live-a")
+        #expect(!fx.backupExists)
+    }
+
+    @Test func rebindRefusesALaneHoldingAnotherPoolAccountWhenTheBoundAccountHasNoSnapshot() async throws {
+        // 레거시 도구가 레인을 `b` 로 바꿔 둔 모양 — 풀은 아직 `a` 를 묶고 있다.
+        let fx = try RebindFixture(trash: trash, documentAccountUuid: "uuid-b")
+
+        await #expect(throws: RebindMechanismError.laneAccountMismatch(lane: "cc", boundSlug: "a")) {
+            _ = try await fx.mechanism().apply(.rebind(lane: .cc, targetSlug: "b"), spawn: spawn)
+        }
+        let parkedA = try await fx.credential(fx.parking("a"))
+        #expect(RebindFixture.string(parkedA, "claudeAiOauth", "accessToken") == "old-a")
+        #expect(!fx.store.snapshotExists(slug: RebindFixture.slug("a")))
+        #expect(!fx.backupExists)
+    }
+
+    @Test func rebindProceedsWhenTheLaneAccountMatchesTheBoundSnapshot() async throws {
+        let fx = try RebindFixture(trash: trash, snapshotA: true)
+        let coordinator = try fx.coordinator(fx.mechanism())
+
+        #expect(await coordinator.runBlocking(rebind("b"))
+                == .applied(LaneBinding(lane: .cc, slug: "b", boundAccountUuid: "uuid-b", generationAfter: 4)))
+    }
+
+    @Test func refusedRebindLeavesNoMarkerThatBlocksTheNextUserRollback() async throws {
+        let fx = try RebindFixture(trash: trash)
+        let coordinator = try fx.coordinator(fx.mechanism())
+        #expect(await coordinator.runBlocking(rebind("b"))
+                == .applied(LaneBinding(lane: .cc, slug: "b", boundAccountUuid: "uuid-b", generationAfter: 4)))
+
+        try fx.replaceDocumentAccountUuid("uuid-b", with: "uuid-x")
+        guard case .autoRolledBack = await coordinator.runBlocking(rebind("a")) else {
+            Issue.record("대조 실패는 자동 롤백으로 끝나야 한다")
+            return
+        }
+        try fx.replaceDocumentAccountUuid("uuid-x", with: "uuid-b")
+
+        let undo = MutationRequest(intent: .rollback(lane: .cc), precondition: .none,
+                                   actor: .cli, coalescingKey: .rollback(.cc))
+        guard case .rolledBack(let report) = await coordinator.runBlocking(undo) else {
+            Issue.record("앞선 재바인딩을 되돌려야 한다")
+            return
+        }
+        #expect(report.restoredGeneration == 5)
+        #expect(try fx.binding() == PoolFile.Binding(lane: "cc", slug: "a", generation: 5))
+        #expect(RebindFixture.string(try fx.document(), "oauthAccount", "accountUuid") == "uuid-a")
+    }
+
     @Test func observeReadsBindingAndLaneGeneration() throws {
         let fx = try RebindFixture(trash: trash)
         #expect(try fx.mechanism().observe(.cc)
