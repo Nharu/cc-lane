@@ -1,0 +1,190 @@
+import Testing
+import Foundation
+import Darwin
+import CCLaneKit
+
+/// 유계 락 취득의 회귀 게이트.
+///
+/// 무바운드 취득에서는 이 네 술어가 전부 관측 불가능했다 — 대기가 미러에도 감사에도 나타나지 않고,
+/// 취득 실패 경로 자체가 도달 불가능한 죽은 분기였다. 유계 취득이 그 분기를 살려낸 뒤에야 종단
+/// 의무(미러 정리·hand-off)를 고정하는 것이 의미를 갖는다.
+///
+/// 홀더는 **별도 프로세스**다. 같은 프로세스에서 재취득하면 같은 open file description이라 rc=0
+/// no-op이 되어 경합이 아예 만들어지지 않는다.
+@Suite struct LockContentionTests {
+    private let trash = FixtureTrash()
+
+    private struct Fixture {
+        let vault: URL
+        let lockPath: String
+        let scriptURL: URL
+    }
+
+    private func makeFixture() throws -> Fixture {
+        let vault = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cc-lane-contend-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
+        trash.track(vault)
+        return Fixture(vault: vault,
+                       lockPath: vault.appendingPathComponent("cc-lane.lock").path,
+                       scriptURL: try FlockHelper.materialize(trash: trash))
+    }
+
+    private func makeCoordinator(_ fixture: Fixture,
+                                 mechanism: FakeMutationMechanism,
+                                 budget: Duration,
+                                 audit: InMemoryAuditLog = InMemoryAuditLog()) throws -> MutationCoordinator {
+        MutationCoordinator(vaultDirectory: fixture.vault,
+                            laneLock: try LaneLock(vaultDirectory: fixture.vault),
+                            mechanism: mechanism,
+                            childSpawner: NoopChildSpawner(),
+                            audit: audit,
+                            // 사이드카 쓰기를 메모리에 둔다 — 이 스위트는 **홀더가 남긴** 사이드카를
+                            // 읽는 쪽을 재므로, 우리 쪽 쓰기가 그 파일을 덮어써서는 안 된다.
+                            sidecarWriter: InMemoryAtomicWriter(),
+                            config: CoordinatorConfig(lockAcquireBudget: budget,
+                                                      debounceWindow: .zero))
+    }
+
+    private func rebind(_ target: String) -> MutationRequest {
+        MutationRequest(intent: .rebind(lane: .cc, targetSlug: target),
+                        precondition: .none, actor: .menubar, coalescingKey: .rebind(.cc))
+    }
+
+    /// 홀더가 남겼을 사이드카를 흉내낸다. 값은 전부 사이드카에서 온 것이며 우리가 추정한 것이 없다.
+    private func writeHolderSidecar(_ fixture: Fixture, pid: Int, startedAt: String) throws {
+        let json = """
+        {"actor":"cli","lane":"cc","pid":\(pid),"slug":"held","startedAt":"\(startedAt)"}
+        """
+        try Data(json.utf8).write(to: fixture.vault.appendingPathComponent("cc-lane.lock.holder"))
+    }
+
+    /// 락 대기가 watchdog 미러에 보인다.
+    ///
+    /// 미러를 취득 **이후에** 찍는 구현에서는 이 대기 구간 전체가 "변형 없음"으로 보고된다 —
+    /// 관측하려던 정체가 정확히 그 구간에 있는데 사각지대가 된다.
+    @Test func lockWaitIsVisibleToWatchdog() async throws {
+        let fixture = try makeFixture()
+        let mech = FakeMutationMechanism()
+        let coord = try makeCoordinator(fixture, mechanism: mech, budget: .seconds(5))
+        let holder = try FlockHelper.startHolder(scriptURL: fixture.scriptURL,
+                                                 lockPath: fixture.lockPath, seconds: 1.2)
+        defer { kill(holder.processIdentifier, SIGKILL); holder.waitUntilExit() }
+
+        let handle = coord.submit(rebind("b"))
+
+        // 홀더가 살아 있는 동안 미러가 켜져 있어야 한다. 대기는 유계다.
+        var seenInFlight = false
+        let deadline = Date().addingTimeInterval(1.0)
+        while Date() < deadline {
+            if coord.clock.inFlightSince() != nil { seenInFlight = true; break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(seenInFlight, "락 대기 구간이 clock 미러에 나타나지 않았다 — 미러를 취득 이후에 찍고 있다")
+        #expect(mech.read { $0.applyCount } == 0, "전제 불성립: 락을 이미 취득해 대기 구간이 없었다")
+
+        let sink = OutcomeSink()
+        Task.detached { sink.set(await handle.outcome) }
+        let outcome = await sink.wait(upTo: 8)
+        #expect(outcome != nil, "홀더가 물러난 뒤에도 변형이 종단하지 않았다")
+    }
+
+    /// 락을 취득하지 못하고 종단한 변형은 미러를 반드시 내린다.
+    ///
+    /// 미러를 취득 이전으로 옮긴 변경이 새로 만든 창이 정확히 이것이다 — 그 경로가 미러를 켠 채
+    /// 도달하므로, 정리를 빠뜨리면 watchdog이 끝난 변형을 영원히 in-flight로 읽는다.
+    @Test func abortedBeforeLockClearsClockMirror() async throws {
+        let fixture = try makeFixture()
+        let mech = FakeMutationMechanism()
+        let coord = try makeCoordinator(fixture, mechanism: mech, budget: .milliseconds(150))
+        let holder = try FlockHelper.startHolder(scriptURL: fixture.scriptURL,
+                                                 lockPath: fixture.lockPath, seconds: 2.0)
+        defer { kill(holder.processIdentifier, SIGKILL); holder.waitUntilExit() }
+
+        let outcome = await coord.runBlocking(rebind("b"))
+        guard case .fault(.lockHeldByOtherProcess) = outcome else {
+            Issue.record("전제 불성립: 경합이 만들어지지 않아 종단이 \(outcome)"); return
+        }
+        #expect(coord.clock.inFlightSince() == nil, "락 취득 실패 경로가 미러를 켜 둔 채 종단했다")
+        #expect(mech.read { $0.applyCount } == 0)
+    }
+
+    /// 예산이 소진되면 홀더 관측값을 실은 fault가 나온다. 값은 **사이드카에서 읽은 것뿐**이다.
+    @Test func lockContentionSurfacesHolderFault() async throws {
+        let fixture = try makeFixture()
+        try writeHolderSidecar(fixture, pid: 424242, startedAt: "2026-01-01T00:00:00.000Z")
+        let mech = FakeMutationMechanism()
+        let audit = InMemoryAuditLog()
+        let coord = try makeCoordinator(fixture, mechanism: mech, budget: .milliseconds(150), audit: audit)
+        let holder = try FlockHelper.startHolder(scriptURL: fixture.scriptURL,
+                                                 lockPath: fixture.lockPath, seconds: 2.0)
+        defer { kill(holder.processIdentifier, SIGKILL); holder.waitUntilExit() }
+
+        let outcome = await coord.runBlocking(rebind("b"))
+        guard case .fault(.lockHeldByOtherProcess(let contention)) = outcome else {
+            Issue.record("전제 불성립: 경합이 만들어지지 않아 종단이 \(outcome)"); return
+        }
+        #expect(ProcessExitCode.code(for: outcome) == 1)
+        #expect(contention?.holderPid == 424242)
+        #expect(contention?.waitedFor == .milliseconds(150))
+        // 경합은 프리미티브 고장과 다른 사건이며 감사에서도 갈린다.
+        #expect(audit.last(event: "lane_lock_contended") != nil)
+        #expect(audit.last(event: "lane_lock_primitive_failed") == nil)
+    }
+
+    /// 사이드카가 없으면 값을 **지어내지 않고** 예산 소진 자체만 보고한다.
+    @Test func lockContentionWithoutSidecarInventsNothing() async throws {
+        let fixture = try makeFixture()
+        let mech = FakeMutationMechanism()
+        let coord = try makeCoordinator(fixture, mechanism: mech, budget: .milliseconds(150))
+        let holder = try FlockHelper.startHolder(scriptURL: fixture.scriptURL,
+                                                 lockPath: fixture.lockPath, seconds: 2.0)
+        defer { kill(holder.processIdentifier, SIGKILL); holder.waitUntilExit() }
+
+        let outcome = await coord.runBlocking(rebind("b"))
+        guard case .fault(.lockHeldByOtherProcess(let contention)) = outcome else {
+            Issue.record("전제 불성립: 경합이 만들어지지 않아 종단이 \(outcome)"); return
+        }
+        #expect(contention == nil)
+    }
+
+    /// 락 취득 실패 경로도 게이트를 반드시 넘긴다.
+    ///
+    /// 이 경로는 게이트를 **정상 취득한 상태**로 도달하므로 hand-off를 빠뜨리면 뒤따르는 변형이
+    /// 영구 파킹된다. 그 실패는 값이 아니라 **미해소**로 나타나므로, 아래 대기는 유계여야 한다 —
+    /// 무계로 두면 결함이 실패가 아니라 hang이 된다.
+    @Test func lockContentionAbortsBeforeLockAndHandsOffGate() async throws {
+        let fixture = try makeFixture()
+        let mech = FakeMutationMechanism()
+        let coord = try makeCoordinator(fixture, mechanism: mech, budget: .milliseconds(150))
+        let holder = try FlockHelper.startHolder(scriptURL: fixture.scriptURL,
+                                                 lockPath: fixture.lockPath, seconds: 0.5)
+
+        let first = coord.submit(rebind("b"))
+        try await Task.sleep(for: .milliseconds(40))   // 두 번째가 게이트에 파킹하도록 구성
+        let second = coord.submit(rebind("c"))
+
+        let firstSink = OutcomeSink()
+        let secondSink = OutcomeSink()
+        Task.detached { firstSink.set(await first.outcome) }
+        Task.detached { secondSink.set(await second.outcome) }
+
+        guard let firstOutcome = await firstSink.wait(upTo: 5) else {
+            Issue.record("첫 변형이 종단하지 않았다"); return
+        }
+        guard case .fault(.lockHeldByOtherProcess) = firstOutcome else {
+            Issue.record("전제 불성립: 경합이 만들어지지 않아 첫 종단이 \(firstOutcome)"); return
+        }
+        let secondOutcome = await secondSink.wait(upTo: 5)
+        #expect(secondOutcome != nil, "락 취득 실패 경로가 게이트를 넘기지 않아 후속 변형이 영구 파킹됐다")
+
+        kill(holder.processIdentifier, SIGKILL)
+        holder.waitUntilExit()
+
+        // 홀더가 물러난 뒤에는 정상 변형이 통과한다 — 게이트도 락도 남아 있지 않다.
+        let recovered = await coord.runBlocking(rebind("d"))
+        guard case .applied = recovered else {
+            Issue.record("경합 이후 정상 변형이 통과하지 못했다: \(recovered)"); return
+        }
+    }
+}

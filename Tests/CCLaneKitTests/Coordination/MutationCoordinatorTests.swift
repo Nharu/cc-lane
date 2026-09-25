@@ -1,0 +1,498 @@
+import Testing
+import Foundation
+import CCLaneKit
+
+private struct BoomError: Error {}
+
+@Suite struct MutationCoordinatorTests {
+    private let trash = FixtureTrash()
+
+    private func makeVault() throws -> URL {
+        let vault = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cc-lane-coord-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
+        return trash.track(vault)
+    }
+
+    private func makeCoordinator(_ mechanism: FakeMutationMechanism,
+                                 config: CoordinatorConfig = .init(),
+                                 spawner: any ChildProcessSpawning = NoopChildSpawner(),
+                                 audit: InMemoryAuditLog = InMemoryAuditLog(),
+                                 now: @escaping @Sendable () -> Date = Date.init) throws -> MutationCoordinator {
+        let vault = try makeVault()
+        let lock = try LaneLock(vaultDirectory: vault)
+        return MutationCoordinator(vaultDirectory: vault,
+                                   laneLock: lock,
+                                   mechanism: mechanism,
+                                   childSpawner: spawner,
+                                   audit: audit,
+                                   sidecarWriter: InMemoryAtomicWriter(),
+                                   config: config,
+                                   now: now)
+    }
+
+    private func rebind(_ slug: String) -> MutationRequest {
+        MutationRequest(intent: .rebind(lane: .cc, targetSlug: slug), precondition: .none, actor: .menubar, coalescingKey: .rebind(.cc))
+    }
+
+    @Test func submitAppliesRebindAndReturnsImmediately() async throws {
+        let mech = FakeMutationMechanism()
+        let binding = LaneBinding(lane: .cc, slug: "b", boundAccountUuid: "u", generationAfter: 2)
+        mech.configure { $0.applyResult = .rebound(binding) }
+        let coord = try makeCoordinator(mech)
+
+        let start = Date()
+        let handle = coord.submit(rebind("b"))
+        #expect(Date().timeIntervalSince(start) < 0.5)   // submit은 즉시 반환
+        #expect(await handle.outcome == .applied(binding))
+    }
+
+    @Test func runBlockingAppliesRebind() async throws {
+        let mech = FakeMutationMechanism()
+        let binding = LaneBinding(lane: .cc, slug: "b", boundAccountUuid: "u", generationAfter: 2)
+        mech.configure { $0.applyResult = .rebound(binding) }
+        let coord = try makeCoordinator(mech)
+        #expect(await coord.runBlocking(rebind("b")) == .applied(binding))
+    }
+
+    /// CAS drop-on-stale: precondition 불일치 시 apply를 결코 호출하지 않는다(진짜 CAS).
+    @Test func casDropOnStaleSkipsApply() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure { $0.observation = LaneObservation(lane: .cc, boundSlug: "a", boundAccountUuid: "u", laneGeneration: 5) }
+        let coord = try makeCoordinator(mech)
+        let request = MutationRequest(intent: .rebind(lane: .cc, targetSlug: "b"),
+                                      precondition: .expect(slug: "a", generation: 1),
+                                      actor: .scheduler, coalescingKey: .rebind(.cc))
+        let outcome = await coord.runBlocking(request)
+        guard case .droppedPreconditionMismatch = outcome else { Issue.record("expected dropped, got \(outcome)"); return }
+        #expect(mech.read { $0.applyCount } == 0)
+        #expect(mech.read { $0.observeCount } == 1)
+    }
+
+    @Test func refreshSucceedsWithoutObserve() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure { $0.applyResult = .refreshed(slug: "acct") }
+        let coord = try makeCoordinator(mech)
+        let request = MutationRequest(intent: .refresh(slug: "acct"), precondition: .none, actor: .keepWarm, coalescingKey: .refresh(slug: "acct"))
+        #expect(await coord.runBlocking(request) == .refreshed(slug: "acct"))
+        #expect(mech.read { $0.observeCount } == 0)   // refresh는 laneless라 observe 미호출
+    }
+
+    /// 마이그레이션 의도는 lane-bearing forward 경로를 타고, 대상 slug가 없으므로 CAS 비교를 하지 않는다.
+    @Test func migrateTakesForwardPathWithoutObserve() async throws {
+        let mech = FakeMutationMechanism()
+        let binding = LaneBinding(lane: .cci, slug: "existing", boundAccountUuid: "u", generationAfter: 4)
+        mech.configure { $0.applyResult = .migrated(binding) }
+        let coord = try makeCoordinator(mech)
+        let request = MutationRequest(intent: .migrate(lane: .cci), precondition: .none,
+                                      actor: .unattended, coalescingKey: .migrate(.cci))
+        #expect(await coord.runBlocking(request) == .applied(binding))
+        #expect(mech.read { $0.observeCount } == 0)
+        #expect(mech.read { $0.verifyCount } == 1)
+    }
+
+    /// 마이그레이션 실패는 rebind와 같은 자동 롤백 경로를 타고, 그 원인이 payload에 실린다.
+    @Test func migrateFailureAutoRollsBackCarryingCause() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure {
+            $0.applyError = BoomError()
+            $0.rollback = RollbackEffect(restoredGeneration: 3)
+        }
+        let coord = try makeCoordinator(mech)
+        let request = MutationRequest(intent: .migrate(lane: .cc), precondition: .none,
+                                      actor: .unattended, coalescingKey: .migrate(.cc))
+        let outcome = await coord.runBlocking(request)
+        guard case .autoRolledBack(let report) = outcome else {
+            Issue.record("expected autoRolledBack, got \(outcome)"); return
+        }
+        #expect(report.lane == .cc)
+        #expect(report.reason == .applyThrew)
+        #expect(report.cause != nil)   // exit 2 경로에서 원인이 사라지지 않는다
+    }
+
+    @Test func userRollbackBypassesApplyAndReportsUserRequested() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure { $0.rollback = RollbackEffect(restoredGeneration: 7) }
+        let coord = try makeCoordinator(mech)
+        let request = MutationRequest(intent: .rollback(lane: .cc), precondition: .none, actor: .cli, coalescingKey: .rollback(.cc))
+        let outcome = await coord.runBlocking(request)
+        #expect(outcome == .rolledBack(RollbackReport(lane: .cc, restoredGeneration: 7, reason: .userRequested, cause: nil)))
+        #expect(mech.read { $0.applyCount } == 0)
+    }
+
+    /// 롤백 레인은 코디네이터의 권위값이다 — mechanism이 에코를 돌려주지 않아도 payload가 옳다.
+    @Test func rollbackReportLaneComesFromCoordinatorNotMechanism() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure { $0.rollback = RollbackEffect(restoredGeneration: 2) }
+        let coord = try makeCoordinator(mech)
+        let request = MutationRequest(intent: .rollback(lane: .cci), precondition: .none, actor: .cli, coalescingKey: .rollback(.cci))
+        guard case .rolledBack(let report) = await coord.runBlocking(request) else {
+            Issue.record("expected rolledBack"); return
+        }
+        #expect(report.lane == .cci)
+    }
+
+    @Test func verifyFailureTriggersAutoRollback() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure {
+            $0.applyResult = .rebound(LaneBinding(lane: .cc, slug: "b", boundAccountUuid: "u", generationAfter: 2))
+            $0.verifyError = BoomError()
+            $0.rollback = RollbackEffect(restoredGeneration: 1)
+        }
+        let coord = try makeCoordinator(mech)
+        guard case .autoRolledBack(let report) = await coord.runBlocking(rebind("b")) else {
+            Issue.record("expected autoRolledBack"); return
+        }
+        #expect(report.lane == .cc)
+        #expect(report.restoredGeneration == 1)
+        #expect(report.reason == .verifyFailed)
+        #expect(mech.read { $0.rollbackCount } == 1)
+    }
+
+    /// 자식 계층 실패는 문자열이 아니라 타입으로 실린다 — 하류가 "출력만 못 읽었다"와
+    /// "mechanism 로직이 틀렸다"를 문자열 매칭 없이 가른다.
+    @Test func childSpawnFailureIsCarriedAsTypedCause() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure {
+            $0.applyError = ChildSpawnError.killedByTimeout(pid: 4242)
+            $0.rollback = RollbackEffect(restoredGeneration: 1)
+        }
+        let coord = try makeCoordinator(mech)
+        guard case .autoRolledBack(let report) = await coord.runBlocking(rebind("b")) else {
+            Issue.record("expected autoRolledBack"); return
+        }
+        #expect(report.cause == .childSpawn(.killedByTimeout(pid: 4242)))
+    }
+
+    /// laneless refresh 실패도 원인을 타입으로 나른다.
+    @Test func refreshFailureCarriesTypedCause() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure { $0.applyError = ChildSpawnError.waitFailed(errno: 10) }
+        let coord = try makeCoordinator(mech)
+        let request = MutationRequest(intent: .refresh(slug: "acct"), precondition: .none,
+                                      actor: .keepWarm, coalescingKey: .refresh(slug: "acct"))
+        let outcome = await coord.runBlocking(request)
+        #expect(outcome == .fault(.refreshFailed(slug: "acct", cause: .childSpawn(.waitFailed(errno: 10)))))
+        #expect(ProcessExitCode.code(for: outcome) == 1)
+    }
+
+    @Test func rollbackLaneDriftedSurfacesExitThree() async throws {
+        let mech = FakeMutationMechanism()
+        let drift = LaneDriftReport(lane: .cc, expectedPostAccountUuid: "e", liveAccountUuid: "l", expectedGenerationAfter: 2, liveLaneGeneration: 3)
+        mech.configure {
+            $0.applyResult = .rebound(LaneBinding(lane: .cc, slug: "b", boundAccountUuid: "u", generationAfter: 2))
+            $0.verifyError = BoomError()
+            $0.rollbackError = MutationFault.rollbackRefusedLaneDrifted(drift)
+        }
+        let coord = try makeCoordinator(mech)
+        let outcome = await coord.runBlocking(rebind("b"))
+        #expect(outcome == .fault(.rollbackRefusedLaneDrifted(drift)))
+        #expect(ProcessExitCode.code(for: outcome) == 3)
+    }
+
+    /// stuck-holder: apply가 stuckDeadline을 넘으면 락 보유 + .unreapableChildLockRetained,
+    /// 이후 변형은 즉시 .lockHeldByStuckHolder로 거부.
+    /// 페이크가 취소에 응답하지 않으므로 이 도달은 "취소가 스텝을 끊어서"가 아니라
+    /// 진짜 데드라인 유기로 일어난다.
+    @Test func stuckHolderRetainsLockThenRejectsSubsequent() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure { $0.applyDelay = .milliseconds(800) }
+        let coord = try makeCoordinator(mech, config: CoordinatorConfig(stuckDeadline: .milliseconds(50)))
+
+        let outcome = await coord.runBlocking(rebind("b"))
+        guard case .fault(.unreapableChildLockRetained) = outcome else { Issue.record("expected unreapable, got \(outcome)"); return }
+        #expect(await coord.runBlocking(rebind("c")) == .fault(.lockHeldByStuckHolder))
+    }
+
+    /// 유기 시점에 in-flight였던 자식의 실 pid가 보고된다(구조적 0 탈출).
+    ///
+    /// **전제를 값이 아니라 메시지로 단언한다** — 데드라인이 자식 등록보다 먼저 발화했다면
+    /// `childPid`가 `nil`인 것은 옳은 동작이고, 그때 값을 단언하면 부하가 걸린 러너에서 결함이
+    /// 없는데도 빨개진다.
+    ///
+    /// **전제는 감사 이벤트의 `step_started`가 아니라 스포너의 등록 시각이 나른다.** 그 플래그는
+    /// `apply` 본문이 돌기 전에 켜지므로 "태스크가 시작했다"만 말하고, 태스크가 시작한 뒤 자식이
+    /// 등록되기 전에 데드라인이 발화한 경우를 참으로 통과시킨다 — 병렬 스위트에서 실제로 관측된
+    /// 형상이 그것이다.
+    ///
+    /// 데드라인을 넉넉히 잡는 이유는 전제가 자주 깨지면 검사가 결함이 아니라 러너 부하를 재게 되기
+    /// 때문이다. 오퍼레이션은 협력 풀에서 시작하므로, 같은 프로세스에서 병렬로 도는 풀 점유 테스트와
+    /// 스위트 전체의 부하가 겹치면 그 시작이 수백 ms 밀린다 — 400 ms 데드라인이 그렇게 모자랐던
+    /// 것이 CI에서 관측됐다. 스포너는 테스트가 풀 때까지 자식을 붙잡으므로 데드라인을 늘려도
+    /// 테스트 시간은 데드라인만큼만 는다. 전제가 깨진 실행은 조용히 통과하지 않고 위 메시지로 실패한다.
+    @Test func stuckReportCarriesLiveChildPid() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure { $0.spawnsDuringApply = true }
+        let audit = InMemoryAuditLog()
+        let spawner = BlockingChildSpawner(pid: 4242, block: .seconds(30))
+        defer { spawner.record.release() }
+        let coord = try makeCoordinator(mech,
+                                        config: CoordinatorConfig(stuckDeadline: .seconds(3)),
+                                        spawner: spawner,
+                                        audit: audit)
+
+        // 코디네이터의 개시 시각은 이 시각 **이후**이므로 실제 데드라인은 이 하한보다 늦다.
+        // 등록이 이 하한보다 이르면 실제 데드라인보다 이른 것이 확실하다.
+        let earliestDeadline = Date().addingTimeInterval(3)
+        let outcome = await coord.runBlocking(rebind("b"))
+        guard case .fault(.unreapableChildLockRetained(let report)) = outcome else {
+            Issue.record("expected unreapable, got \(outcome)"); return
+        }
+        guard let event = audit.last(event: "stuck_holder_lock_retained") else {
+            Issue.record("전제 불성립: stuck_holder_lock_retained 이벤트가 없다"); return
+        }
+        guard let spawnedAt = spawner.record.spawnedAt else {
+            Issue.record("전제 불성립: 자식이 한 번도 등록되지 않아 in-flight 보고를 관측할 수 없었다")
+            return
+        }
+        guard spawnedAt < earliestDeadline else {
+            Issue.record("전제 불성립: 자식 등록이 데드라인 발화 이후였다 — 유기 시점에 in-flight 자식이 없었으므로 nil 이 옳은 동작이다")
+            return
+        }
+        #expect(report.childPid == 4242)
+        #expect(event.fields["child_pid"] == .int(4242))
+    }
+
+    /// 자식이 없는 상태로 유기되면 `nil`을 싣는다. **sentinel `0`을 쓰지 않는다** —
+    /// `kill(0, …)`는 no-op이 아니라 호출자의 프로세스 그룹 전체를 죽인다.
+    @Test func stuckReportCarriesNilWhenNoChildInFlight() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure { $0.applyDelay = .milliseconds(800) }   // spawn seam을 통과하지 않는다
+        let audit = InMemoryAuditLog()
+        let coord = try makeCoordinator(mech,
+                                        config: CoordinatorConfig(stuckDeadline: .milliseconds(50)),
+                                        audit: audit)
+
+        let outcome = await coord.runBlocking(rebind("b"))
+        guard case .fault(.unreapableChildLockRetained(let report)) = outcome else {
+            Issue.record("expected unreapable, got \(outcome)"); return
+        }
+        #expect(report.childPid == nil)
+        // 키를 생략하지 않는 것과 값을 담지 않는 것은 다르다 — child_pid는 non-nil일 때만 실린다.
+        #expect(audit.last(event: "stuck_holder_lock_retained")?.fields["child_pid"] == nil)
+    }
+
+    /// laneless intent는 건드린 적 없는 레인을 포렌식에 지어내지 않는다. "어디"는 slug가 담는다.
+    @Test func lanelessStuckReportOmitsLaneAndCarriesSlug() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure { $0.applyDelay = .milliseconds(800) }
+        let audit = InMemoryAuditLog()
+        let coord = try makeCoordinator(mech,
+                                        config: CoordinatorConfig(stuckDeadline: .milliseconds(50)),
+                                        audit: audit)
+        let request = MutationRequest(intent: .refresh(slug: "some-slug"), precondition: .none,
+                                      actor: .keepWarm, coalescingKey: .refresh(slug: "some-slug"))
+
+        let outcome = await coord.runBlocking(request)
+        guard case .fault(.unreapableChildLockRetained(let report)) = outcome else {
+            Issue.record("expected unreapable, got \(outcome)"); return
+        }
+        #expect(report.lane == nil)
+        #expect(report.slug == "some-slug")
+        // 부재는 키 누락이 아니라 `.null`로 나간다 — 누락은 "이 버전이 그 필드를 쓰지 않는다"와
+        // 구분되지 않는다.
+        #expect(audit.last(event: "stuck_holder_lock_retained")?.fields["lane"] == .null)
+    }
+
+    /// 데드라인은 스텝 단위가 아니라 **변형 단위 절대값**이다.
+    ///
+    /// 두 스텝이 각각 예산 안(200ms < 300ms)이지만 합이 예산을 넘는다(400ms > 300ms). 스텝 단위
+    /// 구현에서는 이 변형이 성공하고, 변형 단위 구현에서는 두 번째 스텝에서 유기된다.
+    @Test func mutationDeadlineIsWholeMutationNotPerStep() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure {
+            $0.applyDelay = .milliseconds(200)
+            $0.verifyDelay = .milliseconds(200)
+        }
+        let coord = try makeCoordinator(mech, config: CoordinatorConfig(stuckDeadline: .milliseconds(300)))
+
+        let outcome = await coord.runBlocking(rebind("b"))
+        guard case .fault(.unreapableChildLockRetained) = outcome else {
+            Issue.record("변형 단위 데드라인이 아니다 — 두 스텝의 합이 예산을 넘었는데 종단이 \(outcome)")
+            return
+        }
+    }
+
+    /// 전진 스텝이 예산 일부를 쓰고 실패해도 자동 롤백은 `rollbackBudget`만큼의 잔여를 받는다.
+    ///
+    /// apply(300ms)와 롤백(1500ms)의 합이 `stuckDeadline`(1500ms)을 넘는다. 롤백이 전진 데드라인을
+    /// 그대로 물려받는 구현에서는 롤백이 약 1200ms 만에 유기되어 exit 4로 끝나고, 잔여를 보장하는
+    /// 구현에서는 깨끗한 롤백(exit 2)으로 끝난다.
+    ///
+    /// apply 와 데드라인 사이의 여유(1200ms)를 넉넉히 두는 이유는 전체 스위트가 협력 풀을 포화시키는
+    /// 테스트와 병렬로 돌기 때문이다 — 스텝 태스크의 기동이 수백 ms 밀리면 apply 자체가 유기되어
+    /// 이 테스트가 재려는 것과 무관한 사유로 stuck 종단이 난다(실측: 500ms/800ms 구성에서 재현).
+    @Test func autoRollbackGetsBudgetAfterLateForwardFailure() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure {
+            $0.applyDelay = .milliseconds(300)
+            $0.applyError = BoomError()
+            $0.rollbackDelay = .milliseconds(1500)
+            $0.rollback = RollbackEffect(restoredGeneration: 1)
+        }
+        let coord = try makeCoordinator(mech, config: CoordinatorConfig(stuckDeadline: .milliseconds(1500),
+                                                                        rollbackBudget: .seconds(3)))
+
+        let outcome = await coord.runBlocking(rebind("b"))
+        guard case .autoRolledBack(let report) = outcome else {
+            Issue.record("롤백이 소진된 전진 데드라인을 물려받았다 — 종단이 \(outcome)"); return
+        }
+        #expect(report.reason == .applyThrew)
+        #expect(ProcessExitCode.code(for: outcome) == 2)
+        #expect(mech.read { $0.rollbackCount } == 1)
+    }
+
+    /// 롤백 잔여 보장에도 절대 상한이 있다 — 롤백이 `rollbackBudget`을 넘기면 여전히 stuck 종단이다.
+    @Test func autoRollbackStillStuckBeyondBudget() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure {
+            $0.applyDelay = .milliseconds(100)
+            $0.applyError = BoomError()
+            $0.rollbackDelay = .milliseconds(1500)
+        }
+        let coord = try makeCoordinator(mech, config: CoordinatorConfig(stuckDeadline: .milliseconds(300),
+                                                                        rollbackBudget: .milliseconds(200)))
+
+        let outcome = await coord.runBlocking(rebind("b"))
+        guard case .fault(.unreapableChildLockRetained) = outcome else {
+            Issue.record("롤백 예산에 상한이 없다 — 종단이 \(outcome)"); return
+        }
+        #expect(ProcessExitCode.code(for: outcome) == 4)
+    }
+
+    /// 주입 시계가 벽시계보다 **뒤처져** 있어도 데드라인이 즉시 발화하지 않는다.
+    ///
+    /// 데드라인은 주입 시계로 만들어지므로 벽시계 기준으로는 한 시간 전이다. 타이머가 벽시계로
+    /// 남은 시간을 재면 0으로 잘려 첫 스텝에서 stuck 종단이 된다.
+    @Test func laggingInjectedClockKeepsDeadlineBudget() async throws {
+        let mech = FakeMutationMechanism()
+        let binding = LaneBinding(lane: .cc, slug: "b", boundAccountUuid: "u", generationAfter: 2)
+        mech.configure {
+            $0.applyDelay = .milliseconds(100)
+            $0.applyResult = .rebound(binding)
+        }
+        let coord = try makeCoordinator(mech,
+                                        config: CoordinatorConfig(stuckDeadline: .seconds(2)),
+                                        now: { Date().addingTimeInterval(-3600) })
+
+        let outcome = await coord.runBlocking(rebind("b"))
+        #expect(outcome == .applied(binding),
+                "뒤처진 주입 시계에서 데드라인이 예산을 쓰기 전에 발화했다 — 종단이 \(outcome)")
+    }
+
+    /// 주입 시계가 벽시계보다 **앞서** 있어도 데드라인이 변형을 끊는다.
+    ///
+    /// 데드라인은 벽시계 기준으로 한 시간 뒤다. 타이머가 벽시계로 남은 시간을 재면 발화하지 않아
+    /// 변형의 유일한 상한이 사라지고, apply가 지연을 다 쓴 뒤 성공으로 끝난다.
+    @Test func leadingInjectedClockStillBoundsMutation() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure { $0.applyDelay = .seconds(1) }
+        let coord = try makeCoordinator(mech,
+                                        config: CoordinatorConfig(stuckDeadline: .milliseconds(200)),
+                                        now: { Date().addingTimeInterval(3600) })
+
+        let start = Date()
+        let outcome = await coord.runBlocking(rebind("b"))
+        let elapsed = Date().timeIntervalSince(start)
+        guard case .fault(.unreapableChildLockRetained) = outcome else {
+            Issue.record("앞선 주입 시계에서 데드라인이 발화하지 않았다 — 종단이 \(outcome)"); return
+        }
+        #expect(elapsed < 1.0, "데드라인이 apply 지연보다 늦게 끊었다 — 경과 \(elapsed)s")
+    }
+
+    /// 유기된 스텝은 취소되지 않고 뒤늦게 완주한다 — 데드라인 반환 시점에는 미완료였다가
+    /// 지연을 다 소모한 뒤 완료 카운트가 오른다. 이것이 "보유가 곧 안전장치"의 전제다.
+    @Test func abandonedStepCompletesLate() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure { $0.applyDelay = .milliseconds(600) }
+        let coord = try makeCoordinator(mech, config: CoordinatorConfig(stuckDeadline: .milliseconds(50)))
+
+        let outcome = await coord.runBlocking(rebind("b"))
+        guard case .fault(.unreapableChildLockRetained) = outcome else { Issue.record("expected unreapable, got \(outcome)"); return }
+        // 데드라인 반환 시점에는 아직 완주 전
+        #expect(mech.read { $0.applyCompletedCount } == 0)
+
+        // 지연을 다 소모할 시간을 준 뒤에는 완주해 있어야 한다(취소되지 않았다는 증거)
+        var completed = 0
+        for _ in 0..<200 {
+            completed = mech.read { $0.applyCompletedCount }
+            if completed > 0 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(completed == 1)
+    }
+
+    /// 종료/watchdog 계약: 변형 in-flight 동안 out-of-actor clock 미러가 non-blocking으로 non-nil.
+    @Test func clockReportsInFlightDuringMutation() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure { $0.applyDelay = .milliseconds(300) }
+        let coord = try makeCoordinator(mech)
+        let handle = coord.submit(rebind("b"))
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(coord.clock.inFlightSince() != nil)
+        _ = await handle.outcome
+        #expect(coord.clock.inFlightSince() == nil)
+    }
+
+    /// 코디네이터의 액터 격리 코드는 **전용 직렬 큐 하나** 위에서만 돈다.
+    ///
+    /// `observe`는 데드라인 밖에서 액터 격리 상태로 호출되는 유일한 mechanism 훅이므로, 그 안에서
+    /// 관측한 큐 레이블이 곧 코디네이터 실행자의 정체다. 전역 협력 실행자로 되돌리는 변경이나
+    /// 인스턴스마다 큐를 새로 만드는 변경이 여기서 잡힌다.
+    @Test func coordinatorRunsOnDedicatedSerialExecutor() async throws {
+        let mech = FakeMutationMechanism()
+        let coord = try makeCoordinator(mech)
+        let request = MutationRequest(intent: .rebind(lane: .cc, targetSlug: "b"),
+                                      precondition: .expect(slug: "slug-a", generation: 1),
+                                      actor: .scheduler, coalescingKey: .rebind(.cc))
+        _ = await coord.runBlocking(request)
+        _ = await coord.runBlocking(request)
+
+        let labels = mech.read { $0.observeQueueLabels }
+        #expect(labels.count == 2)
+        #expect(Set(labels).count == 1, "액터 격리 실행이 큐 여럿에 흩어졌다: \(labels)")
+        #expect(labels.first == "cc-lane.coordinator", "전용 직렬 실행자가 아니다: \(labels)")
+    }
+
+    /// 디바운스 창 안 중복 submit은 첫 요청의 **종단 결과를 그대로 받는다**.
+    ///
+    /// 별도의 "병합됨" 결과를 돌려주면 소비자는 무엇이 일어났는지 알 수 없고 재제출 판단 근거도
+    /// 갖지 못한다. 체이닝은 그 판단 근거를 결과 자체에 넣는다.
+    @Test func rapidDuplicateSubmitInheritsTargetOutcome() async throws {
+        let mech = FakeMutationMechanism()
+        let binding = LaneBinding(lane: .cc, slug: "b", boundAccountUuid: "u", generationAfter: 2)
+        mech.configure {
+            $0.applyResult = .rebound(binding)
+            $0.applyDelay = .milliseconds(300)
+        }
+        let coord = try makeCoordinator(mech, config: CoordinatorConfig(debounceWindow: .seconds(5)))
+        let first = coord.submit(rebind("b"))
+        try await Task.sleep(for: .milliseconds(60))   // 첫 요청이 디바운스 원장에 기록될 시간
+        let second = coord.submit(rebind("b"))
+
+        #expect(await second.outcome == .applied(binding))
+        #expect(await first.outcome == .applied(binding))
+        #expect(mech.read { $0.applyCount } == 1)      // 실제 실행은 한 번뿐
+    }
+
+    /// 대상이 실패하면 병합된 요청도 **같은 fault·같은 exit code로** 종단한다.
+    /// 병합이 성공을 지어내지 않는다는 것이 체이닝 계약의 핵심이다.
+    @Test func coalescedRequestInheritsTargetFailure() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure {
+            $0.applyDelay = .milliseconds(400)
+            $0.applyError = ChildSpawnError.waitFailed(errno: 3)
+            $0.rollbackError = MutationFault.rollbackFailedStateUnknown(
+                RollbackFailure(lane: .cc, stage: "auto_rollback", cause: .other("boom")))
+        }
+        let coord = try makeCoordinator(mech, config: CoordinatorConfig(debounceWindow: .seconds(5)))
+        let first = coord.submit(rebind("b"))
+        try await Task.sleep(for: .milliseconds(60))
+        let second = coord.submit(rebind("b"))
+
+        let firstOutcome = await first.outcome
+        let secondOutcome = await second.outcome
+        #expect(firstOutcome == secondOutcome)
+        #expect(ProcessExitCode.code(for: secondOutcome) == 4)
+    }
+}

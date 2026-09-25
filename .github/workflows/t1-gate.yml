@@ -1,0 +1,873 @@
+name: T1 Gate
+
+# 이 워크플로는 `ci.yml` 을 **보완**하지 반복하지 않는다.
+#
+# 조율 프리미티브의 수용 게이트로 제안된 잡은 여섯이다. 그중 `build-test` 와
+# `strict-full-canary` 는 `ci.yml` 에 **같은 잡 이름으로 이미 서 있고** 그쪽 형태가 더
+# 엄격하므로(개수 상수 4종, helper 직접 실행, 회당 상한, 종료 코드 파일 되받기) 여기서 뺐다.
+# 같은 잡을 두 워크플로에 두면 같은 커밋에 대해 10배 과금 macOS 러너가 **두 번** 돈다 —
+# `ci.yml` 이 트리거를 좁혀 없앤 바로 그 중복이다.
+#
+# **`strict-pool-gate` 를 뺐던 근거는 거짓이었고 그래서 되돌린다.** 그 근거는 「`ci.yml` 에 같은
+# 이름으로 더 엄격한 잡이 이미 서 있다」였는데, `ci.yml` 의 `STRICT_FILTER` 는 키체인 스위트와
+# 자유 함수만 고르고 **조율 테스트를 하나도 포함하지 않는다**(`Mutation`·`Lock`·`Gate`·
+# `Deadline`·`Coordination` 어휘가 0건). 회피하려던 중복이 실재하지 않았으므로 남은 것은 중복
+# 제거가 아니라 게이트 부재였다. 이 파일이 그 잡을 **조율 게이트 목록으로** 세운다.
+#
+# **다만 이름은 `t1-strict-pool-gate` 다 — `strict-pool-gate` 가 아니다.** 두 잡은 필터도 개수
+# 바닥도 다른 서로 다른 게이트이고(`ci.yml` 은 키체인 스위트와 자유 함수, 이 파일은 조율 목록),
+# 같은 체크 이름을 게시하면 브랜치 보호의 필수 컨텍스트가 어느 실행에 응답하는지 두 파일 어느
+# 쪽도 통제하지 못한다. `ci.yml` 의 `strict-pool-gate` 는 설계가 고정한 이름이므로 이쪽이
+# 비킨다. **필수 체크로 지정할 이름은 `ci.yml` 의 `strict-pool-gate` 와 이 파일의
+# `t1-strict-pool-gate` 둘이며, 둘은 서로를 대신하지 않는다.**
+#
+# 함께 빠져 있던 세 판정 — 픽스처 카운트 · 잔여 프로세스 · 축약 배치 3회 반복 — 은 설계가 잡 1
+# `build-test` 안에 두었으나 그 잡은 `ci.yml` 소유라 이 슬라이스가 편집할 수 없다. 이름 충돌과
+# 이중 과금을 피해 `coordination-suite-guard` 라는 별도 이름으로 세운다. `ci.yml` 을 편집할 수
+# 있게 되면 이 잡은 그쪽 `build-test` 안으로 합치는 것이 설계 의도다.
+#
+# **여기서 닫히지 않는 것 하나를 명시해 둔다.** 설계가 명명한 스킵 허용목록 2파일
+# (`.github/skip-allowlist-default.txt` · `skip-allowlist-strict.txt`)은 이 슬라이스의 선언 파일이
+# 아니라 만들지 않았다. 그래서 두 스킵 감사(기본 폭 · STRICT)는 이 파일에 없다 — 없는 것을
+# 있는 것처럼 보이게 하느니 부재를 적어 둔다.
+#
+# `ci.yml` 머리말의 「필수」 규약이 여기에도 그대로 적용된다 — 「필수」는 오늘의 강제
+# 상태가 아니라 어느 잡을 필수 체크로 지정하려는 **의도**이며, 저장소 설정의 성질이라
+# 어떤 워크플로 파일로도 만들 수 없다. 이 파일도 그것을 만들지 않는다.
+
+on:
+  # `ci.yml` 과 같은 이유로 `push` 를 main 으로 좁힌다 — 넓히면 같은 커밋에 macOS 잡이
+  # 두 번 돈다.
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # ── 협력 풀 폭 회귀 게이트 ────────────────────────────────────────────────
+  #
+  # 이 잡의 판정 대상은 **러너의 성질**이지 이 저장소의 코드가 아니다. 그래서 코드 착륙
+  # 순서와 무관하게 처음부터 의미가 있다.
+  #
+  # 재는 것은 실제 동시 진입 최대치이고 `activeProcessorCount` 가 **아니다** — 그 값은
+  # 협력 풀이 폭 1로 좁혀진 실행에서도 러너의 물리 코어 수를 그대로 보고하므로 폭의
+  # 대리값이 될 수 없다. `cores` 는 로그에만 남기고 판정에 쓰지 않는다.
+  pool-width-canary:
+    name: pool-width-canary
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Resolve timeout binary
+        id: to
+        run: |
+          if command -v timeout >/dev/null 2>&1; then
+            echo "bin=timeout" >> "$GITHUB_OUTPUT"
+          elif command -v gtimeout >/dev/null 2>&1; then
+            echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
+          else
+            brew install coreutils
+            if command -v gtimeout >/dev/null 2>&1; then
+              echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::timeout 바이너리를 해소하지 못했습니다"
+              exit 1
+            fi
+          fi
+
+      # 이 스텝에는 `LIBDISPATCH_COOPERATIVE_POOL_STRICT` 를 **걸지 않는다.** 그 변수를 빌드
+      # 단계에 걸면 `swift test` 가 테스트 바이너리를 기동하기도 전에 llbuild 에서 정지한다.
+      # 아래 두 레그는 `swift test` 를 전혀 거치지 않고 이미 만들어진 번들을 helper 에 직접
+      # 먹이므로, 빌드 산출물을 만드는 것은 이 스텝뿐이고 이 스텝을 지우면 두 레그가 먹일
+      # 번들을 찾지 못한다.
+      - name: Build
+        run: swift build --build-tests
+
+      # 두 레그가 같은 번들을 같은 진입점으로 돌고 **환경변수 하나만** 다르게 한다.
+      # 그것이 이 카나리가 단언하려는 성질이다 — 폭의 차등이 그 변수에서 오지 다른
+      # 무엇에서 오지 않는다는 것. 경로 해소를 한 번만 하고 두 레그가 공유하면 그 대칭이
+      # 구조로 보장된다.
+      - name: Resolve test bundle
+        run: |
+          HELPER="$(dirname "$(xcrun --find swift-build)")/../libexec/swift/pm/swiftpm-testing-helper"
+          BINDIR="$(swift build --show-bin-path)"
+          echo "HELPER=$HELPER"
+          echo "BINDIR=$BINDIR"
+          if [ ! -d "$BINDIR" ]; then
+            echo "::error::bin path 미해소 — swift build --show-bin-path 출력: $BINDIR"
+            exit 1
+          fi
+
+          # 글롭이 정확히 하나로 해소되지 않으면 테스트를 돌리기 전에 끝낸다. 매치가 0개면
+          # 셸이 패턴 자체를 남기므로 개수가 1이어도 -e 가 거짓이 되어 같은 가지에서 잡힌다.
+          set -- "$BINDIR"/*.xctest
+          if [ "$#" -ne 1 ] || [ ! -e "$1" ]; then
+            echo "::error::*.xctest 글롭이 정확히 하나로 해소되지 않았습니다 (해소 항목 수 $#)"
+            for c in "$@"; do echo "  후보: $c"; done
+            exit 1
+          fi
+          BUNDLE="$1"
+          # 인자는 번들 디렉터리가 아니라 번들 안쪽 바이너리다 — `.xctest` 디렉터리를 주면
+          # `dlopen ... (not a file)` 로 거부된다.
+          TESTBIN="$BUNDLE/Contents/MacOS/$(basename "$BUNDLE" .xctest)"
+          echo "TESTBIN=$TESTBIN"
+
+          # `swift test` 는 번들을 적재하기 전에 프레임워크 검색 경로를 세워 주지만 helper 를
+          # 직접 부르면 그것이 없다. 그러면 번들이 요구하는
+          # `@rpath/Testing.framework/Versions/A/Testing` 이 해소되지 않아 dlopen 이 실패한다.
+          DEVDIR="$(xcode-select -p)"
+          FWDIR=""
+          for c in \
+            "$DEVDIR/Platforms/MacOSX.platform/Developer/Library/Frameworks" \
+            "$DEVDIR/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/macosx" \
+            "$(dirname "$(xcrun --find swift-build)")/../lib/swift/macosx"; do
+            if [ -f "$c/Testing.framework/Versions/A/Testing" ]; then
+              FWDIR="$c"
+              break
+            fi
+          done
+          if [ -z "$FWDIR" ]; then
+            echo "::warning::후보 목록에서 Testing.framework 를 찾지 못했습니다 — $DEVDIR 아래를 훑습니다"
+            for c in $(${{ steps.to.outputs.bin }} 120 find "$DEVDIR" -maxdepth 8 -type d -name 'Testing.framework' 2>/dev/null); do
+              if [ -f "$c/Versions/A/Testing" ]; then
+                FWDIR="$(dirname "$c")"
+                echo "::warning::후보 목록 밖에서 찾았습니다 — 후보 목록을 이 경로로 갱신할 것: $FWDIR"
+                break
+              fi
+            done
+          fi
+          echo "FWDIR=$FWDIR"
+
+          miss=0
+          [ -x "$HELPER" ] || { echo "::error::HELPER 부재 또는 실행 불가: $HELPER"; miss=1; }
+          [ -f "$TESTBIN" ] || { echo "::error::TESTBIN 부재: $TESTBIN"; miss=1; }
+          [ -n "$FWDIR" ] && [ -f "$FWDIR/Testing.framework/Versions/A/Testing" ] \
+            || { echo "::error::Testing.framework 미해소 — dlopen 이 요구하는 @rpath/Testing.framework/Versions/A/Testing 를 러너에서 찾지 못했습니다"; miss=1; }
+          [ "$miss" = 0 ] || exit 1
+
+          {
+            echo "HELPER=$HELPER"
+            echo "TESTBIN=$TESTBIN"
+            echo "FWDIR=$FWDIR"
+          } >> "$GITHUB_ENV"
+
+      # 종료 코드를 파일로 되받는 이유: 이 워크플로는 `shell:` 를 지정하지 않아 기본 셸이
+      # `bash -e`(pipefail 없음)이므로 `| tee` 파이프라인의 상태는 `tee` 의 0 이 되어
+      # **거짓 초록**이 된다. 반대로 나중에 `shell: bash` 가 붙으면 pipefail 이 켜져 `-e` 가
+      # 스텝을 그 자리에서 죽인다. 아래 형태는 어느 쪽에서도 정확하다.
+      #
+      # `--testing-library swift-testing` 은 **생략 불가**다. helper 가 나머지 argv 를 번들
+      # 진입점에 그대로 넘기는데 그 진입점의 기본값이 XCTest 이고 이 패키지에는 XCTest
+      # 테스트가 0건이다 — 빠뜨리면 helper 가 출력 한 줄 없이 exit 0 으로 끝난다.
+      - name: Canary legs (default width, strict width)
+        run: |
+          run_leg() {
+            leg="$1"; shift
+            ( set +e
+              env "$@" DYLD_FRAMEWORK_PATH="$FWDIR" \
+                ${{ steps.to.outputs.bin }} 600 \
+                "$HELPER" --test-bundle-path "$TESTBIN" \
+                --testing-library swift-testing \
+                --no-parallel --filter PoolWidthCanaryTests 2>&1
+              echo "$?" > "$RUNNER_TEMP/canary-rc-$leg"
+            ) | tee "$RUNNER_TEMP/canary-$leg.log"
+            rc=$(cat "$RUNNER_TEMP/canary-rc-$leg")
+            if [ "$rc" = "124" ]; then
+              echo "::error::$leg 레그 상한 600초 초과"
+              return 1
+            fi
+            [ "$rc" = "0" ] || { echo "::error::$leg 레그 실패(exit $rc)"; return 1; }
+            # 개수 줄의 **부재**와 개수의 **부족**은 다른 실패다. 줄이 아예 없다는 것은
+            # 테스트를 한 건도 적재하지 못했다는 뜻이고, 그 실행은 실패 0건으로 읽혀
+            # 게이트가 조용히 초록을 보고한다 — 이 잡이 막아야 할 가장 조용한 실패다.
+            n=$(grep -Eo 'Test run with [0-9]+ test' "$RUNNER_TEMP/canary-$leg.log" \
+                  | grep -Eo '[0-9]+' | tail -1 || true)
+            if [ -z "$n" ]; then
+              echo "::error::$leg 레그에 개수 줄이 없습니다 — 테스트를 한 건도 적재하지 못했습니다"
+              return 1
+            fi
+            echo "$leg 레그 적재 $n 건"
+          }
+
+          echo "::group::default width leg"
+          run_leg default || exit 1
+          echo "::endgroup::"
+
+          echo "::group::strict width leg"
+          run_leg strict LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 || exit 1
+          echo "::endgroup::"
+
+      - name: Assert width differential
+        run: |
+          w() {
+            grep -o 'CC_LANE_POOL_WIDTH width=[0-9]*' "$1" | head -1 | cut -d= -f2
+          }
+          D=$(w "$RUNNER_TEMP/canary-default.log")
+          S=$(w "$RUNNER_TEMP/canary-strict.log")
+          echo "default_width=$D strict_width=$S"
+          # 마커 줄 자체가 없으면 빈 문자열이 산술 비교에 들어가 진단이 뭉개진다.
+          # 세 단언보다 먼저 마커의 존재를 본다.
+          if [ -z "$D" ] || [ -z "$S" ]; then
+            echo "::error::CC_LANE_POOL_WIDTH 마커를 찾지 못했습니다 (default='$D' strict='$S')"
+            exit 1
+          fi
+          fail=0
+          # 러너가 이미 폭 1이면 두 레그가 같은 것을 재게 되어 게이트가 무의미해진다.
+          # 이 단언의 실패는 코드 결함이 아니라 러너 교체 요구다.
+          [ "$D" -ge 2 ] || { echo "::error::기본 폭 $D < 2 — 러너가 이미 폭 1이라 이 게이트가 무의미합니다. 러너 교체가 필요합니다"; fail=1; }
+          # 환경변수가 무력화되면 이것이 잡는다.
+          [ "$S" -eq 1 ] || { echo "::error::STRICT 폭 $S != 1 — LIBDISPATCH_COOPERATIVE_POOL_STRICT 가 듣지 않습니다"; fail=1; }
+          # 차등이 실재하는지.
+          [ "$S" -lt "$D" ] || { echo "::error::차등 부재 — strict $S >= default $D"; fail=1; }
+          exit "$fail"
+
+  # ── 공개 표면 가드 ────────────────────────────────────────────────────────
+  #
+  # 판정 대상이 표면 diff 라 코드 착륙 순서와 무관하게 처음부터 의미가 있다.
+  #
+  # **기준선을 커밋하지 않는다.** 커밋된 기준선 파일은 표면을 넓히는 커밋이 같은 커밋에서
+  # 기준선을 갱신하면 조용히 통과한다 — 가드가 자기 기준을 피심사자에게 맡기는 형태다.
+  # 대신 base 를 그 자리에서 체크아웃해 재어 비교한다. 그러면 기준선이 「이 PR 이 갈라져
+  # 나온 지점」으로 고정되고 PR 안에서는 손댈 수 없다.
+  #
+  # 라벨 탈출구를 두는 이유: 표면 변경 자체가 금지는 아니다. 금지되는 것은 **표면이
+  # 조용히 변하는 것**이라, 사람이 `surface-change` 라벨로 그 변경을 인정하면 통과시킨다.
+  api-surface-guard:
+    name: api-surface-guard
+    runs-on: macos-15
+    timeout-minutes: 20
+    # 라벨은 PR 의 성질이다. `push` 이벤트에는 라벨이 없어 탈출구가 원리적으로 존재하지
+    # 않고, main 에 이미 들어온 커밋에 대해 「인정하라」고 요구할 상대도 없다.
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # base 와 head 를 둘 다 재려면 두 커밋이 로컬에 있어야 한다.
+          fetch-depth: 0
+
+      - name: Resolve digester
+        run: |
+          D="$(xcrun --find swift-api-digester 2>/dev/null || true)"
+          if [ -z "$D" ] || [ ! -x "$D" ]; then
+            echo "::error::swift-api-digester 를 해소하지 못했습니다 — 표면을 잴 수 없으므로 통과시키지 않습니다"
+            exit 1
+          fi
+          echo "DIGESTER=$D" >> "$GITHUB_ENV"
+
+      # 표면 덤프는 빌드 산출물이 아니라 소스에서 직접 나온다. 모듈 하나를 재고,
+      # `-I` 로 그 모듈의 의존 헤더를 찾을 수 있게 빌드 디렉터리를 함께 준다.
+      #
+      # **덤프가 났다는 것과 표면을 쟀다는 것은 다르다.** 도구가 0 으로 끝나면서 빈 JSON 을
+      # 남기면 뒤의 diff 는 「변경 없음」을 인쇄한다 — 아무것도 재지 않은 통과다. 그래서 두 덤프
+      # 모두에 대해 (1) 비어 있지 않음과 (2) 이 모듈에서 **반드시 공개인 심벌** — 버전 심벌
+      # `version` — 이 실제로 들어 있음을 단언한다. 이 심벌은 `Scripts/check-access-levels.sh`
+      # 가 유일한 예외로 고정한 것이라 사라질 수 없고, 사라진다면 그것이야말로 표면 사건이다.
+      #
+      # 함께 `package` 표면도 텍스트로 뜬다. digester 는 `public` 만 재므로, 이 모듈처럼 표면이
+      # `package` 로 내려간 뒤에는 digester diff 가 **영구히 빈 채로 초록**이 된다. 텍스트 비교가
+      # 그 구멍을 메운다 — 판정 단위는 줄 번호가 아니라 「파일 경로 + 정규화된 선언 줄」이라,
+      # 무관한 편집으로 밀리지 않는다.
+      - name: Dump surface (head, base)
+        env:
+          # 토큰 경계 + 선언 키워드. `Scripts/check-access-levels.sh` 의 `DECL_RE` 와 같은 규칙을
+          # 키워드만 `package` 로 바꿔 쓴다. **두 곳을 함께 고친다** — 한쪽만 고치면 한쪽 게이트가
+          # 조용히 좁아진다.
+          PKG_RE: '(^|[^A-Za-z0-9_])package(\([a-z]+\))?[[:space:]]+((@[A-Za-z_][A-Za-z0-9_]*(\([^)]*\))?|[a-z]+(\([a-z]+\))?)[[:space:]]+)*(func|var|let|class|struct|enum|protocol|init|subscript|typealias|actor|extension|case|macro|associatedtype|operator|precedencegroup|import|static|final|override|required|convenience|nonisolated|mutating|indirect|dynamic|lazy|weak|unowned)([^A-Za-z0-9_]|$)'
+        run: |
+          # 문자열 내용·주석을 지운 뒤 판정한다(같은 스크립트의 `strip_comments_and_strings`).
+          # `package` 선언이 없는 파일은 정상이므로 그 파일의 `grep` 불일치(rc=1)는 실패가 아니다
+          # — 러너 셸이 `-e -o pipefail` 이라 `|| true` 가 없으면 첫 무관 파일에서 스텝이 죽는다.
+          pkg_surface() {
+            out="$RUNNER_TEMP/$1"
+            : > "$out"
+            while IFS= read -r f; do
+              hits="$(sed -E \
+                -e 's/"([^"\\]|\\.)*"/""/g' \
+                -e 's#^[[:space:]]*(//|/?\*).*$##' \
+                -e 's#/\*.*\*/##g' \
+                -e 's#//.*$##' "$f" \
+                | grep -E "$PKG_RE" \
+                | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' || true)"
+              [ -n "$hits" ] || continue
+              printf '%s\n' "$hits" | sed "s#^#${f}: #" >> "$out"
+            done < <(find Sources/CCLaneKit -name '*.swift' -type f | sort)
+            sort -o "$out" "$out"
+            echo "$1: $(wc -l < "$out") 줄"
+          }
+
+          dump() {
+            out="$1"
+            swift build --build-tests >/dev/null 2>&1 || {
+              echo "::error::$out 지점에서 빌드가 실패해 표면을 잴 수 없습니다"
+              return 1
+            }
+            BINDIR="$(swift build --show-bin-path)"
+            "$DIGESTER" -dump-sdk -module CCLaneKit \
+              -I "$BINDIR/Modules" -I "$BINDIR" \
+              -o "$RUNNER_TEMP/$out" 2>&1 || {
+              echo "::error::$out 표면 덤프가 실패했습니다"
+              return 1
+            }
+            [ -s "$RUNNER_TEMP/$out" ] || {
+              echo "::error::$out 이 비어 있습니다 — 표면을 재지 못했으므로 통과시키지 않습니다"
+              return 1
+            }
+            grep -q '"version"' "$RUNNER_TEMP/$out" || {
+              echo "::error::$out 에 버전 심벌 version 이 없습니다 — 덤프가 이 모듈을 재지 못했습니다"
+              return 1
+            }
+          }
+
+          dump head.json || exit 1
+          pkg_surface head-package.txt
+
+          BASE="${{ github.event.pull_request.base.sha }}"
+          echo "base sha=$BASE"
+          git checkout --force --detach "$BASE"
+          dump base.json || exit 1
+          pkg_surface base-package.txt
+          git checkout --force --detach "${{ github.event.pull_request.head.sha }}"
+
+          # **배선 단언은 head 에만 건다.** base 가 0 줄인 것은 정상일 수 있다 — 표면을
+          # `package` 로 내리는 그 PR 의 base 에는 `package` 선언이 아직 하나도 없다. 그 경우는
+          # 「추출 실패」가 아니라 **최대폭의 표면 변경**이고, 아래 비교가 그대로 잡는다. 반대로
+          # head 가 0 줄이면 추출 자체가 대상에 닿지 못한 것이므로 배선 실패다.
+          if [ ! -s "$RUNNER_TEMP/head-package.txt" ]; then
+            echo "::error::head 의 package 선언 추출이 0 줄입니다 — 경로나 술어가 대상에 닿지 못했습니다"
+            exit 1
+          fi
+
+      - name: Diff surface and enforce label
+        # **라벨 대조는 셸이 아니라 표현식에서 한다.** `${{ }}` 를 `run:` 본문에 보간하던
+        # 앞 판본은 세 가지가 한꺼번에 걸렸다.
+        #
+        # (a) 표현식의 문자열 리터럴은 **작은따옴표만** 허용한다. 이중따옴표 하나가 표현식
+        #     오류가 되고, 표현식 오류는 실행 시점이 아니라 **적재 시점**에 판정되므로 파일
+        #     전체가 「Invalid workflow file」로 거부된다 — 이 파일의 잡이 하나도 뜨지 않는다.
+        # (b) 인용부호만 고쳐도 남는 결함이 있다. `join(..., '\n')` 의 `\n` 은 표현식이
+        #     개행으로 풀지 않아 **두 글자 그대로** 구분자가 되고, 그러면 라벨이 둘 이상인
+        #     요청에서 `grep -qx` 가 어느 줄과도 일치하지 않는다(라벨이 정확히 하나일 때만
+        #     우연히 동작한다).
+        # (c) 작은따옴표를 담은 라벨이 `LABELS='...'` 의 셸 인용을 깬다.
+        #
+        # `contains(<배열>, '<값>')` 은 배열 원소와 **정확히** 대조하므로 라벨 수와 철자에
+        # 무관하게 옳고, 결과가 `env:` 로 들어오므로 표현식이 셸 본문에 보간되지 않는다.
+        env:
+          HAS_SURFACE_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'surface-change') }}
+        run: |
+          # **도구의 종료 상태를 삼키지 않는다.** 앞 판본은 `|| true` 로 받았고, 그러면 digester
+          # 가 입력을 읽지 못해 죽은 실행이 빈 diff → 「표면 변경 없음」으로 초록이 됐다. 이제
+          # 0 이 아닌 종료는 「재지 못함」이고, 재지 못한 표면은 통과시키지 않는다.
+          rc=0
+          "$DIGESTER" -diagnose-sdk \
+            --input-paths "$RUNNER_TEMP/base.json" \
+            --input-paths "$RUNNER_TEMP/head.json" \
+            -o "$RUNNER_TEMP/surface.txt" 2>&1 || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::swift-api-digester -diagnose-sdk 가 rc=$rc 로 끝났습니다 — 표면을 재지 못했으므로 통과시키지 않습니다"
+            exit 1
+          fi
+          # 도구는 변경이 없어도 헤더 블록은 남긴다. 0 바이트는 도구가 쓰지 않은 것이다.
+          if [ ! -s "$RUNNER_TEMP/surface.txt" ]; then
+            echo "::error::surface.txt 가 비어 있습니다 — digester 가 결과를 쓰지 않았습니다"
+            exit 1
+          fi
+
+          # 도구가 헤더만 남기고 실질 항목을 내지 않는 경우가 있어 「비어 있음」을 바이트 수가
+          # 아니라 내용으로 판정한다.
+          BODY="$(grep -vE '^\s*$|^/\*|^\*/|^\s*\*' "$RUNNER_TEMP/surface.txt" || true)"
+
+          # `package` 표면 텍스트 비교. 두 목록이 한 줄이라도 다르면 표면 변경이다.
+          PKG_DIFF="$(diff -u "$RUNNER_TEMP/base-package.txt" "$RUNNER_TEMP/head-package.txt" || true)"
+
+          if [ -z "$BODY" ] && [ -z "$PKG_DIFF" ]; then
+            echo "api-surface-guard: 표면 변경 없음 (public diff 없음 · package 목록 동일)"
+            exit 0
+          fi
+
+          if [ -n "$BODY" ]; then
+            echo "::group::public 표면 diff (swift-api-digester)"
+            printf '%s\n' "$BODY"
+            echo "::endgroup::"
+          fi
+          if [ -n "$PKG_DIFF" ]; then
+            echo "::group::package 표면 diff (텍스트)"
+            printf '%s\n' "$PKG_DIFF"
+            echo "::endgroup::"
+          fi
+
+          if [ "$HAS_SURFACE_LABEL" = "true" ]; then
+            echo "::notice::표면이 변경됐고 surface-change 라벨이 있습니다 — 통과"
+            exit 0
+          fi
+          echo "::error::표면(public 또는 package)이 변경됐는데 surface-change 라벨이 없습니다. 변경이 의도된 것이면 라벨을 붙이십시오"
+          exit 1
+
+  # ── 풀 포화 데드라인 회귀 ─────────────────────────────────────────────────
+  #
+  # 판정 대상이 이 저장소의 회귀 테스트라, 그 테스트가 착륙한 뒤에야 의미가 있다.
+  #
+  # **`--no-parallel` 을 붙이지 않는다.** 직렬 실행에서는 이 테스트의 자기 전제(풀이
+  # 실제로 포화된다)가 붕괴하고, `--filter` 가 이미 프로세스 독점을 준다.
+  #
+  # STRICT 를 걸지 않으므로 `swift test` 를 그대로 쓴다 — llbuild 교착은 그 환경변수를
+  # 건 실행에서만 나타난다.
+  pool-saturation-deadline:
+    name: pool-saturation-deadline
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Resolve timeout binary
+        id: to
+        run: |
+          if command -v timeout >/dev/null 2>&1; then
+            echo "bin=timeout" >> "$GITHUB_OUTPUT"
+          elif command -v gtimeout >/dev/null 2>&1; then
+            echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
+          else
+            brew install coreutils
+            if command -v gtimeout >/dev/null 2>&1; then
+              echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::timeout 바이너리를 해소하지 못했습니다"
+              exit 1
+            fi
+          fi
+
+      # 이 테스트의 소요는 코어 수에 따라 달라지므로 로그에 남긴다. **판정에는 쓰지 않는다.**
+      - name: Report core count
+        run: sysctl -n hw.activecpu
+
+      - name: Build
+        run: swift build --build-tests
+
+      - name: Saturation deadline regression
+        run: |
+          ( set +e
+            CC_LANE_POOL_SATURATION=1 ${{ steps.to.outputs.bin }} 600 \
+              swift test --filter PoolSaturationDeadlineTests 2>&1
+            echo "$?" > "$RUNNER_TEMP/sat-rc"
+          ) | tee "$RUNNER_TEMP/saturation.log"
+          rc=$(cat "$RUNNER_TEMP/sat-rc")
+          if [ "$rc" = "124" ]; then
+            echo "::error::상한 600초 초과"
+            exit 1
+          fi
+          [ "$rc" = "0" ] || { echo "::error::포화 데드라인 회귀 실패(exit $rc)"; exit 1; }
+
+          # 개수까지 단언하는 이유가 둘이다. 환경변수 이름에 오타가 나면 테스트가
+          # `.enabled(if:)` 에서 스킵되는데 스킵은 rc 0 이라 위 검사를 통과한다. 그리고
+          # 스위트가 조용히 사라져도 마찬가지로 통과한다. 둘 다 이 줄이 잡는다.
+          grep -qE 'Test run with 1 test.*passed' "$RUNNER_TEMP/saturation.log" || {
+            echo "::error::'Test run with 1 test ... passed' 줄이 없습니다 — 테스트가 스킵됐거나 적재되지 않았습니다"
+            exit 1
+          }
+
+  # ── STRICT 폭 차단 게이트 ─────────────────────────────────────────────────
+  #
+  # 협력 풀 폭 1에서 조율 게이트 목록을 `--no-parallel` 로 3회 돌린다. 세 요소가 전부 필수다.
+  #
+  # **명시 목록이 전체 스위트를 이긴다** — STRICT 전체 스위트의 실패 집합이 비결정적이라
+  # (pristine 3회에서 5/5/6) 필수 게이트가 될 수 없다. 목록이 곧 정본이다.
+  #
+  # **`--no-parallel` 이 필수다** — 병렬 `--filter` 실행은 클린 빌드에서 3/3 빨간불이고
+  # 직렬은 3/3 초록이다. 폭 1에서 다른 테스트의 취소 불응 blocking 스텝이 유일 워커를 점유해
+  # 오퍼레이션 태스크가 데드라인 발화 **이후에** 시작되기 때문이며, 이것이 없으면 코드가 옳게
+  # 고쳐져 있어도 필수 잡이 모든 머지를 영구 차단한다.
+  #
+  # **3회 반복이 필수다** — 한 번의 초록은 이 폭에서 우연일 수 있다.
+  #
+  # 개수 상수를 함께 단언하는 이유는 목록이 조용히 좁아지거나 테스트가 개명되는 것을 잡기
+  # 위해서다. **목록을 바꾸는 커밋 — 추가·삭제뿐 아니라 개명도 — 이 상수와 아래 정규식을 같은
+  # 커밋에서 갱신한다.**
+  #
+  # 잡 이름이 `ci.yml` 의 `strict-pool-gate` 와 다른 이유는 머리말에 적었다.
+  #
+  # **잡 상한은 `O + 3T ≤ timeout-minutes` 를 만족해야 한다.** T 는 회당 상한 600초(10분),
+  # O 는 체크아웃·coreutils 대체 설치·빌드·번들 해소의 고정 비용이다. 상한이 내부 예산 3T 와
+  # 같으면 O 만큼 모자라 최악의 경우 완주할 수 없고, 잡 취소는 `::error::` 를 남기지 않아
+  # 인프라 문제로 오진된다. 30 + O ≤ 35 로 잡는다 — T 나 회차 수를 바꾸는 커밋은 이 값을 같은
+  # 커밋에서 다시 계산한다.
+  t1-strict-pool-gate:
+    name: t1-strict-pool-gate
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Resolve timeout binary
+        id: to
+        run: |
+          if command -v timeout >/dev/null 2>&1; then
+            echo "bin=timeout" >> "$GITHUB_OUTPUT"
+          elif command -v gtimeout >/dev/null 2>&1; then
+            echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
+          else
+            brew install coreutils
+            if command -v gtimeout >/dev/null 2>&1; then
+              echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::timeout 바이너리를 해소하지 못했습니다"
+              exit 1
+            fi
+          fi
+
+      # `LIBDISPATCH_COOPERATIVE_POOL_STRICT` 를 빌드 단계에 걸지 않는다 — 걸면 `swift test` 가
+      # 테스트 바이너리를 기동하기도 전에 llbuild 에서 정지한다. 아래 레그는 `swift test` 를
+      # 거치지 않고 이미 만들어진 번들을 helper 에 직접 먹인다.
+      - name: Build
+        run: swift build --build-tests
+
+      - name: Resolve test bundle
+        run: |
+          HELPER="$(dirname "$(xcrun --find swift-build)")/../libexec/swift/pm/swiftpm-testing-helper"
+          BINDIR="$(swift build --show-bin-path)"
+          if [ ! -d "$BINDIR" ]; then
+            echo "::error::bin path 미해소 — swift build --show-bin-path 출력: $BINDIR"
+            exit 1
+          fi
+
+          set -- "$BINDIR"/*.xctest
+          if [ "$#" -ne 1 ] || [ ! -e "$1" ]; then
+            echo "::error::*.xctest 글롭이 정확히 하나로 해소되지 않았습니다 (해소 항목 수 $#)"
+            for c in "$@"; do echo "  후보: $c"; done
+            exit 1
+          fi
+          BUNDLE="$1"
+          TESTBIN="$BUNDLE/Contents/MacOS/$(basename "$BUNDLE" .xctest)"
+
+          DEVDIR="$(xcode-select -p)"
+          FWDIR=""
+          for c in \
+            "$DEVDIR/Platforms/MacOSX.platform/Developer/Library/Frameworks" \
+            "$DEVDIR/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/macosx" \
+            "$(dirname "$(xcrun --find swift-build)")/../lib/swift/macosx"; do
+            if [ -f "$c/Testing.framework/Versions/A/Testing" ]; then
+              FWDIR="$c"
+              break
+            fi
+          done
+          if [ -z "$FWDIR" ]; then
+            echo "::warning::후보 목록에서 Testing.framework 를 찾지 못했습니다 — $DEVDIR 아래를 훑습니다"
+            for c in $(${{ steps.to.outputs.bin }} 120 find "$DEVDIR" -maxdepth 8 -type d -name 'Testing.framework' 2>/dev/null); do
+              if [ -f "$c/Versions/A/Testing" ]; then
+                FWDIR="$(dirname "$c")"
+                break
+              fi
+            done
+          fi
+
+          miss=0
+          [ -x "$HELPER" ] || { echo "::error::HELPER 부재 또는 실행 불가: $HELPER"; miss=1; }
+          [ -f "$TESTBIN" ] || { echo "::error::TESTBIN 부재: $TESTBIN"; miss=1; }
+          [ -n "$FWDIR" ] && [ -f "$FWDIR/Testing.framework/Versions/A/Testing" ] \
+            || { echo "::error::Testing.framework 미해소"; miss=1; }
+          [ "$miss" = 0 ] || exit 1
+
+          {
+            echo "HELPER=$HELPER"
+            echo "TESTBIN=$TESTBIN"
+            echo "FWDIR=$FWDIR"
+          } >> "$GITHUB_ENV"
+
+      - name: Gate legs (strict width, --no-parallel, 3x)
+        run: |
+          # 목록·상수의 단일 소유 지점. 위 머리말의 갱신 규율이 이 두 줄을 가리킨다.
+          GATE='stuckHolderRetainsLockThenRejectsSubsequent|stuckReportCarriesLiveChildPid|stuckReportCarriesNilWhenNoChildInFlight|sealedGateResolvesParkedWaiters|abandonedStepCompletesLate|stuckReportSnapshotsChildAtDeadline|lockWaitIsVisibleToWatchdog|abortedBeforeLockClearsClockMirror|lockContentionSurfacesHolderFault|lockContentionAbortsBeforeLockAndHandsOffGate|mutationDeadlineIsWholeMutationNotPerStep'
+          GATE_COUNT=11
+
+          fail=0
+          for i in 1 2 3; do
+            echo "::group::strict gate leg $i"
+            ( set +e
+              env LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 DYLD_FRAMEWORK_PATH="$FWDIR" \
+                ${{ steps.to.outputs.bin }} 600 \
+                "$HELPER" --test-bundle-path "$TESTBIN" \
+                --testing-library swift-testing \
+                --no-parallel --filter "$GATE" 2>&1
+              echo "$?" > "$RUNNER_TEMP/gate-rc-$i"
+            ) | tee "$RUNNER_TEMP/gate-$i.log"
+            echo "::endgroup::"
+
+            rc=$(cat "$RUNNER_TEMP/gate-rc-$i")
+            if [ "$rc" = "124" ]; then
+              echo "::error::$i 회차 상한 600초 초과"
+              fail=1
+              continue
+            fi
+            if [ "$rc" != "0" ]; then
+              echo "::error::$i 회차 실패(exit $rc)"
+              fail=1
+              continue
+            fi
+            # 개수는 반드시 `passed` 와 함께 앵커한다. 프레임워크가 통과·실패 양쪽에 같은 형태의
+            # 종단 줄을 찍으므로, 개수만 보면 전부 빨간 실행도 통과로 읽힌다.
+            if ! grep -qE "Test run with $GATE_COUNT tests.*passed" "$RUNNER_TEMP/gate-$i.log"; then
+              echo "::error::$i 회차에 'Test run with $GATE_COUNT tests ... passed' 줄이 없습니다 — 목록이 좁아졌거나 테스트가 개명됐는데 상수를 갱신하지 않았습니다"
+              fail=1
+            fi
+          done
+          exit "$fail"
+
+  # ── 기본 폭 스위트의 누수·잔여·축약 배치 가드 ─────────────────────────────
+  #
+  # 설계는 이 셋을 잡 `build-test` 안에 두었으나 그 잡은 `ci.yml` 소유다. 이름을 달리해 세우는
+  # 이유는 머리말에 적었다.
+  #
+  # 픽스처 카운트 검사가 재는 것은 **정리 회귀**다. 스위트가 임시 픽스처를 정리하지 않으면
+  # `$TMPDIR` 에 실행마다 쌓이고, 그 누적은 이 검사를 첫 실행부터 결정적으로 실패시킨다 —
+  # 반대로 말해 정리가 착륙한 지금 이 검사가 없으면 새 스위트가 정리를 빠뜨려도 아무 잡도
+  # 빨개지지 않는다.
+  #
+  # **잡 상한은 `O + 22 ≤ 35` 로 잡는다.** 내부 예산은 전체 스위트 600초 + 축약 배치 3 × 240초
+  # = 1320초 = 22분이고, O 는 체크아웃·coreutils 대체 설치·빌드의 고정 비용이다. 앞 판본은
+  # 600 + 3 × 600 = 40분 예산을 30분 잡 캡 아래 두어, 최악의 경우 잡이 예산에 도달하기 전에
+  # 취소됐다 — 그리고 취소는 뒤의 가드 스텝을 실행하지 않으므로 누수·잔여 검사가 **없는
+  # 채로** 끝났다. 축약 배치는 다섯 테스트가 몇 초 안에 끝나는 스위트라 240초도 넉넉하다.
+  # 레그 상한이나 회차 수를 바꾸는 커밋은 이 값을 같은 커밋에서 다시 계산한다.
+  coordination-suite-guard:
+    name: coordination-suite-guard
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Resolve timeout binary
+        id: to
+        run: |
+          if command -v timeout >/dev/null 2>&1; then
+            echo "bin=timeout" >> "$GITHUB_OUTPUT"
+          elif command -v gtimeout >/dev/null 2>&1; then
+            echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
+          else
+            brew install coreutils
+            if command -v gtimeout >/dev/null 2>&1; then
+              echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::timeout 바이너리를 해소하지 못했습니다"
+              exit 1
+            fi
+          fi
+
+      - name: Build
+        run: swift build --build-tests
+
+      # `RealKeychainFixtureSuite` 는 제외한다 — 이 잡이 재는 것은 조율 스위트의 위생이고,
+      # 그 스위트는 별도 잡의 소관이다.
+      #
+      # **이 스텝은 스위트를 돌리고 개수만 판정한다.** 누수·잔여 가드는 아래 `if: always()`
+      # 스텝으로 떼어 두었다 — 같은 스텝에 있으면 스위트가 실패하거나 상한을 넘긴 실행에서 가드가
+      # 실행되지 않고, 그 실행이야말로 픽스처를 남기기 가장 쉬운 실행이다. 실행 전 픽스처 수는
+      # `$RUNNER_TEMP` 파일로 넘긴다.
+      #
+      # **개수 바닥 `SUITE_FLOOR`.** 종단 줄의 존재만 보던 앞 판본은 스위트가 조용히 좁아지는
+      # 것 — 테스트 파일이 타깃에서 빠지거나 `@Test` 가 지워지는 것 — 을 잡지 못했다. 바닥은
+      # `swift test --skip RealKeychainFixtureSuite` 의 로컬 실측 개수로 정하고 `-ge` 로 비교한다.
+      # **갱신 규율: 테스트를 정당하게 지우는 커밋이 같은 커밋에서 바닥을 내리고, 더하는 커밋은
+      # 올릴 의무가 없다**(바닥이 재는 것은 「좁아지지 않았는가」다). 바닥을 내리는 diff 는 리뷰에서
+      # 그 자체로 눈에 띈다 — 그것이 상수를 파일에 박는 이유다.
+      #
+      # `CC_LANE_FIXTURE_PROBE` 는 테스트 쪽 `FixtureTrash` 가 추적한 픽스처 경로를 한 줄씩
+      # 덧붙이는 파일이다. 아래 가드가 이 파일로 「전후 개수가 같다」를 「실제로 픽스처가 만들어졌고
+      # 전부 치워졌다」로 올린다 — 앞 판본의 `0 == 0` 은 스위트가 픽스처를 하나도 만들지 않아도
+      # 초록이었다.
+      - name: Default-width suite
+        env:
+          # 로컬 실측 `swift test --skip RealKeychainFixtureSuite` = 178 (2026-09-22).
+          SUITE_FLOOR: 178
+          CC_LANE_FIXTURE_PROBE: ${{ runner.temp }}/fixture-probe.txt
+        run: |
+          TMP="${TMPDIR:-/tmp}"
+          # `ls -d <glob>` 이 아니라 `find` 로 센다 — 픽스처 이름에 비알파벳 문자가 들어가면
+          # `ls` 출력이 줄 단위로 갈리지 않아 계수가 조용히 어긋난다(SC2012).
+          find "$TMP" -maxdepth 1 -name 'cc-lane-*' 2>/dev/null | wc -l | tr -d ' ' > "$RUNNER_TEMP/fixture-before"
+          echo "fixture_before=$(cat "$RUNNER_TEMP/fixture-before")"
+          : > "$CC_LANE_FIXTURE_PROBE"
+
+          ( set +e
+            ${{ steps.to.outputs.bin }} 600 swift test --skip RealKeychainFixtureSuite 2>&1
+            echo "$?" > "$RUNNER_TEMP/suite-rc"
+          ) | tee "$RUNNER_TEMP/default.log"
+          rc=$(cat "$RUNNER_TEMP/suite-rc")
+          if [ "$rc" = "124" ]; then
+            echo "::error::기본 폭 스위트 상한 600초 초과"
+            exit 1
+          fi
+          [ "$rc" = "0" ] || { echo "::error::기본 폭 스위트 실패(exit $rc)"; exit 1; }
+
+          # 개수 줄의 **부재**는 개수의 부족과 다른 실패다 — 한 건도 적재하지 못한 실행은
+          # 실패 0건으로 읽혀 조용히 초록이 된다.
+          #
+          # 종단 줄은 테스트 타깃마다 하나씩 나온다(한 건짜리 보조 타깃이 둘 있다). 조율 스위트가
+          # 실린 타깃은 그중 가장 큰 것이므로 마지막 줄이 아니라 **최댓값**을 취한다 — 타깃 실행
+          # 순서는 이 파일이 통제하지 않는다.
+          COUNT="$(grep -E 'Test run with [0-9]+ tests?.*passed' "$RUNNER_TEMP/default.log" \
+            | sed -E 's/.*Test run with ([0-9]+) tests?.*/\1/' | sort -n | tail -n 1 || true)"
+          if [ -z "$COUNT" ]; then
+            echo "::error::종단 줄이 없습니다 — 테스트를 한 건도 적재하지 못했습니다"
+            exit 1
+          fi
+          echo "suite_count=$COUNT floor=$SUITE_FLOOR"
+          if [ "$COUNT" -lt "$SUITE_FLOOR" ]; then
+            echo "::error::기본 폭 스위트가 $COUNT 건으로 바닥 $SUITE_FLOOR 아래입니다 — 테스트가 조용히 빠졌습니다. 정당한 삭제면 같은 커밋에서 바닥을 내리십시오"
+            exit 1
+          fi
+
+      # 스위트가 어떻게 끝났든 실행된다. 세 가드가 각각 다른 실패를 잡는다:
+      #   (1) 전후 개수 — 누수의 존재.
+      #   (2) 프로브 파일 — 픽스처가 **실제로 만들어졌는지**(비어 있지 않음), 만들어진 자리가 전부
+      #       위 글롭이 세는 자리인지(부모 실경로 = `$TMP` 실경로, 이름 접두 `cc-lane-`) —
+      #       이 둘이 성립하지 않으면 (1) 은 픽스처를 아예 보지 못한 채 초록이다 —, 그리고
+      #       실행 뒤 그 경로가 하나도 남지 않았는지.
+      #   (3) 잔여 프로세스 — 탈출한 손자는 그룹 종료로 회수되지 않으므로 여기서만 보인다.
+      - name: Fixture and residual guards
+        if: always()
+        env:
+          CC_LANE_FIXTURE_PROBE: ${{ runner.temp }}/fixture-probe.txt
+        run: |
+          TMP="${TMPDIR:-/tmp}"
+          fixtures() { find "$TMP" -maxdepth 1 -name 'cc-lane-*' 2>/dev/null; }
+          fail=0
+
+          if [ ! -f "$RUNNER_TEMP/fixture-before" ]; then
+            echo "::error::실행 전 픽스처 수 파일이 없습니다 — 스위트 스텝이 시작되지 않았습니다"
+            exit 1
+          fi
+          FIX_BEFORE=$(cat "$RUNNER_TEMP/fixture-before")
+          FIX_AFTER=$(fixtures | wc -l | tr -d ' ')
+          echo "fixture_after=$FIX_AFTER (before=$FIX_BEFORE)"
+          if [ "$FIX_AFTER" -ne "$FIX_BEFORE" ]; then
+            echo "::error::픽스처 누수 — 실행 전 $FIX_BEFORE 개, 실행 후 $FIX_AFTER 개. 새 스위트가 정리를 빠뜨렸습니다"
+            fixtures || true
+            fail=1
+          fi
+
+          if [ ! -s "$CC_LANE_FIXTURE_PROBE" ]; then
+            echo "::error::픽스처 프로브가 비어 있습니다 — 스위트가 픽스처를 하나도 만들지 않았거나 FixtureTrash 가 프로브를 쓰지 않습니다. 이 상태에서 전후 개수 비교는 아무것도 재지 않습니다"
+            fail=1
+          else
+            TMP_REAL="$(cd "$TMP" && pwd -P)"
+            PROBED=0
+            while IFS= read -r p; do
+              [ -n "$p" ] || continue
+              PROBED=$((PROBED + 1))
+              parent="$(cd "$(dirname "$p")" 2>/dev/null && pwd -P || true)"
+              base="$(basename "$p")"
+              if [ "$parent" != "$TMP_REAL" ] || [ "${base#cc-lane-}" = "$base" ]; then
+                echo "::error::추적된 픽스처가 글롭 밖에 있습니다: $p (부모 실경로=$parent, 기대=$TMP_REAL, 접두 cc-lane- 필요)"
+                fail=1
+              fi
+              if [ -e "$p" ]; then
+                echo "::error::추적된 픽스처가 실행 뒤에도 남아 있습니다: $p"
+                fail=1
+              fi
+            done < "$CC_LANE_FIXTURE_PROBE"
+            echo "fixture_probed=$PROBED"
+          fi
+
+          if pgrep -f 'grandchild.pid|sleep 30' >/dev/null; then
+            echo "::error::잔여 프로세스가 남았습니다"
+            pgrep -fl 'grandchild.pid|sleep 30' || true
+            fail=1
+          fi
+          exit "$fail"
+
+      # 축약 배치는 게이트 상태에 따라 결말이 갈리므로 한 번의 초록이 우연일 수 있다.
+      #
+      # **개수는 등식이다.** 이 스위트는 `GateArrangementTests` 하나이고 테스트 수가 작아 정확히
+      # 알 수 있다 — 스위트에 테스트를 더하거나 빼는 커밋은 `BATCH_COUNT` 를 같은 커밋에서 맞춘다.
+      # 앞 판본의 `[0-9]+` 는 다섯 중 하나가 필터에서 빠져도 초록이었다.
+      - name: Abbreviated batch suite (3x)
+        env:
+          BATCH_COUNT: 5
+        run: |
+          fail=0
+          for i in 1 2 3; do
+            echo "::group::batch leg $i"
+            ( set +e
+              ${{ steps.to.outputs.bin }} 240 swift test --filter GateArrangementTests 2>&1
+              echo "$?" > "$RUNNER_TEMP/batch-rc-$i"
+            ) | tee "$RUNNER_TEMP/batch-$i.log"
+            echo "::endgroup::"
+            rc=$(cat "$RUNNER_TEMP/batch-rc-$i")
+            if [ "$rc" = "124" ]; then
+              echo "::error::$i 회차 상한 240초 초과"; fail=1; continue
+            fi
+            [ "$rc" = "0" ] || { echo "::error::$i 회차 실패(exit $rc)"; fail=1; continue; }
+            grep -qE "Test run with $BATCH_COUNT tests?.*passed" "$RUNNER_TEMP/batch-$i.log" || {
+              echo "::error::$i 회차에 「$BATCH_COUNT 건 통과」 종단 줄이 없습니다 — 스위트가 적재되지 않았거나 개수가 어긋났습니다"
+              grep -E 'Test run with' "$RUNNER_TEMP/batch-$i.log" || true
+              fail=1
+            }
+          done
+          exit "$fail"
+
+  # ── 접근 수준 동결 ────────────────────────────────────────────────────────
+  #
+  # `Scripts/check-access-levels.sh` 를 **부재 분기 없이** 실행한다. 스크립트가 없으면 이 스텝이
+  # 실패한다 — 그것이 이 잡의 존재 이유다. 앞 판본까지 이 검사의 강제 지점은 `ci.yml` 의
+  # 「있으면 실행, 없으면 건너뜀」 분기 뒤에 있어, 스크립트를 지우거나 개명하면 검사가
+  # 「실행되지 않음」으로 초록이 됐다. 이 잡은 그 삭제·개명이 빨개지는 지점을 하나 세운다.
+  #
+  # `ci.yml` 의 `build-test` 에서 같은 검사를 필수로 승격하는 것은 그 파일의 소관이라 여기서
+  # 하지 않는다. 리눅스 러너에 두는 이유는 검사가 `grep`·`sed`·`find` 만 쓰는 텍스트 검사라
+  # 플랫폼과 무관하고 macOS 는 10배 과금이기 때문이다. 스크립트 자신이 술어 자기 점검과
+  # 스캔 바닥을 갖고 있어, 이 러너의 `grep -E` 가 다르게 해석하면 그 자리에서 배선 실패로 끝난다.
+  access-level-freeze:
+    name: access-level-freeze
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Freeze public surface of CCLaneKit
+        run: ./Scripts/check-access-levels.sh
+
+  # ── 워크플로 문법 게이트 ──────────────────────────────────────────────────
+  #
+  # **이 잡이 서는 이유는 관측된 실패다.** 이 파일의 표면 가드 스텝이 표현식 문자열 리터럴에
+  # 이중따옴표를 써서 파일 전체가 적재 시점에 거부됐고, 그 결과 이 파일의 잡이 **한 번도**
+  # 기동하지 않았다. 로컬에서 테스트가 초록인 것과 게이트가 실재하는 것은 다른 사실인데,
+  # 그 구별이 두 번 놓쳐졌다 — 잡을 적어 넣은 것이 판정이 선 것으로 읽혔다.
+  #
+  # 리눅스 러너에 두는 것은 과금 때문이다(macOS 는 10배). 재는 대상이 YAML 과 표현식이라
+  # 플랫폼과 무관하다.
+  #
+  # **이 배치가 닫지 못하는 것을 적어 둔다.** 자기 자신이 무효인 순간에는 GitHub 이 이 파일을
+  # 적재하지 않으므로 이 잡도 뜨지 않는다 — 즉 이 잡은 **이 파일이 이번에 겪은 실패 그 자체를
+  # 그 순간에** 잡지 못하고, 다른 워크플로와 이후의 회귀만 잡는다. 그 구멍을 닫으려면 이
+  # 잡이 `ci.yml` 에 있어야 하는데 그 파일은 이 슬라이스의 선언 파일이 아니다. 소유한
+  # 자리로 옮기는 것이 후속이며, 그때까지의 실효 방어는 아래 로컬 절차다.
+  workflow-lint:
+    name: workflow-lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # 버전 고정 `go install` 로 받는다 — 모듈 프록시의 체크섬 데이터베이스가 검증하므로
+      # 다이제스트를 손으로 적어 넣지 않고도 고정이 된다. `go` 가 없으면 건너뛰지 않고
+      # 실패한다: 문법 게이트가 조용히 통과하는 것이 이 잡이 막으려는 바로 그 형상이다.
+      - name: Install actionlint
+        run: |
+          command -v go >/dev/null 2>&1 || {
+            echo "::error::go 를 찾지 못해 actionlint 를 설치할 수 없습니다 — 문법 게이트를 통과시키지 않습니다"
+            exit 1
+          }
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      # 인자 없이 부르면 `.github/workflows/` 전량을 잰다. 셸 린터를 **끄지 않는다** —
+      # 두 워크플로 다 지금 지적 0건이라 끄지 않아도 기준선이 초록이고, 끄면 이 게이트가
+      # 재는 면이 좁아진다.
+      - name: Lint workflows
+        run: actionlint -color
