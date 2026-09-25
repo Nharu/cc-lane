@@ -38,6 +38,9 @@ enum RebindMechanismError: Error, Equatable, Sendable {
 /// 4. 문서의 계정 키를 대상 스냅샷으로 다시 쓰고 레인 generation 을 올린다 — 한 번의 원자적 쓰기다.
 /// 5. 풀 파일의 바인딩을 갱신하고, 주입된 레인 캐시 파일을 지운다.
 ///
+/// 롤백은 이전 계정의 토큰을 라이브로 되돌리기 **전에**, 레인이 쓰는 동안 갱신된 라이브의
+/// `claudeAiOauth` 를 대상 계정의 파킹 슬롯으로 옮긴다 — capture-out 과 같은 이유다.
+///
 /// 대상 파킹 슬롯은 capture-out **뒤에** 읽는다. 같은 계정으로 재바인딩하면 capture-out 이 바로
 /// 그 슬롯을 갱신하므로, 먼저 읽은 값을 inject 하면 방금 옮긴 최신 토큰을 낡은 토큰으로 덮는다.
 ///
@@ -171,6 +174,21 @@ final class KeychainRebindMechanism: MutationMechanism {
                 expectedGenerationAfter: Int(backup.generationAfter), liveLaneGeneration: Int(live)))
         }
 
+        // 문서가 다시 쓰였다면 레인은 지금 대상 계정의 것이어야 한다. generation 이 그대로여도 계정이
+        // 다르면 누군가 레인을 다른 계정으로 바꿨다 — 그 라이브 토큰을 대상 계정 이름으로 파킹하면
+        // 두 계정이 뒤바뀌므로, 아무것도 쓰지 않고 거절한다.
+        if documentWasRewritten {
+            let expectedUuid = Self.accountUuid(of: try vault { () throws(VaultError) in
+                try store.load(slug: backup.targetSlug)
+            })
+            let liveUuid = LaneDocumentIO.accountUuid(of: document)
+            guard liveUuid == expectedUuid else {
+                throw MutationFault.rollbackRefusedLaneDrifted(LaneDriftReport(
+                    lane: lane, expectedPostAccountUuid: expectedUuid, liveAccountUuid: liveUuid,
+                    expectedGenerationAfter: Int(backup.generationAfter), liveLaneGeneration: Int(live)))
+            }
+        }
+
         // 자격 증명 — inject 가 일어났을 때만 되돌린다. 문서가 다시 쓰였다면 inject 는 그 앞에서
         // 이미 끝났고, 아니라면 라이브 슬롯이 대상 계정의 토큰을 들고 있는지로 가른다.
         let liveObject = try credentialObject(try await read(liveSlot), slot: liveSlot)
@@ -179,6 +197,17 @@ final class KeychainRebindMechanism: MutationMechanism {
         if documentWasRewritten || liveObject.get(Self.oauthKey) == targetObject.get(Self.oauthKey) {
             let previousParking = parkingSlot(backup.previousSlug, liveSlot)
             let previousObject = try credentialObject(try await read(previousParking), slot: previousParking)
+            // 레인이 대상 계정으로 쓰이는 동안 갱신된 토큰은 라이브에만 있다. 덮기 전에 그 `claudeAiOauth`
+            // 하나만 대상 파킹 슬롯으로 옮긴다 — 블롭째 옮기면 레인의 `mcpOAuth` 가 계정 슬롯으로 번진다.
+            // 파킹 쓰기가 라이브 덮기보다 먼저라, 그 사이에 끊겨도 최신 토큰은 라이브에 남고 재시도가
+            // 같은 값을 다시 옮긴다. 라이브가 이미 이전 계정 토큰이면 앞선 시도가 덮기까지 마친 것이므로
+            // 옮기지 않는다 — 옮기면 이전 계정 토큰이 대상 계정 이름으로 파킹된다.
+            let liveOAuth = liveObject.get(Self.oauthKey)
+            if documentWasRewritten, liveOAuth != targetObject.get(Self.oauthKey),
+               liveOAuth != previousObject.get(Self.oauthKey) {
+                let parked = Self.injectingOAuth(from: liveObject, into: targetObject)
+                try await write(CanonJSON.encodeToData(.object(parked), .compact), to: targetParking)
+            }
             let restoredLive = Self.injectingOAuth(from: previousObject, into: liveObject)
             try await write(CanonJSON.encodeToData(.object(restoredLive), .compact), to: liveSlot)
         }

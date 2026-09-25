@@ -226,6 +226,68 @@ import Foundation
         #expect(RebindFixture.string(try fx.document(), "oauthAccount", "accountUuid") == "uuid-a")
     }
 
+    // MARK: - 롤백과 레인이 쓰는 동안 갱신된 토큰
+
+    @Test func userRollbackParksTheTokenRefreshedWhileTheLaneWasInUse() async throws {
+        let fx = try RebindFixture(trash: trash)
+        let coordinator = try fx.coordinator(fx.mechanism())
+        _ = await coordinator.runBlocking(rebind("b"))
+        // 레인이 쓰이는 동안 CLI 가 토큰을 갱신했다. mcpOAuth 는 레인의 것 그대로다.
+        let refreshed = #"{"claudeAiOauth":{"accessToken":"tok-b-refreshed"},"mcpOAuth":{"srv":{"token":"lane-mcp"}}}"#
+        try await fx.keychain.write(Data(refreshed.utf8), to: fx.liveSlot)
+
+        let undo = MutationRequest(intent: .rollback(lane: .cc), precondition: .none,
+                                   actor: .cli, coalescingKey: .rollback(.cc))
+        guard case .rolledBack = await coordinator.runBlocking(undo) else {
+            Issue.record("사용자 롤백이어야 한다")
+            return
+        }
+        // 갱신된 claudeAiOauth 만 대상 계정 파킹으로 갔다 — 파킹의 mcpOAuth 는 그대로, 레인의 것은 번지지 않았다.
+        let parkedB = try await fx.credential(fx.parking("b"))
+        #expect(RebindFixture.string(parkedB, "claudeAiOauth", "accessToken") == "tok-b-refreshed")
+        #expect(RebindFixture.string(parkedB, "mcpOAuth", "other") == "never-moves")
+        #expect(RebindFixture.string(parkedB, "mcpOAuth", "srv", "token") == nil)
+        let live = try await fx.credential(fx.liveSlot)
+        #expect(RebindFixture.string(live, "claudeAiOauth", "accessToken") == "live-a")
+        #expect(RebindFixture.string(live, "mcpOAuth", "srv", "token") == "lane-mcp")
+    }
+
+    @Test func rollbackRefusesALaneWhoseAccountChangedWithoutAGenerationBump() async throws {
+        let fx = try RebindFixture(trash: trash)
+        let mechanism = fx.mechanism()
+        _ = try await mechanism.apply(.rebind(lane: .cc, targetSlug: "b"), spawn: spawn)
+        let refreshed = #"{"claudeAiOauth":{"accessToken":"tok-x"},"mcpOAuth":{"srv":{"token":"lane-mcp"}}}"#
+        try await fx.keychain.write(Data(refreshed.utf8), to: fx.liveSlot)
+        // 롤백 전에 레인이 다른 계정으로 로그인됐다. generation 은 그대로다.
+        try fx.replaceDocumentAccountUuid("uuid-b", with: "uuid-x")
+
+        await #expect(throws: MutationFault.rollbackRefusedLaneDrifted(LaneDriftReport(
+            lane: .cc, expectedPostAccountUuid: "uuid-b", liveAccountUuid: "uuid-x",
+            expectedGenerationAfter: 4, liveLaneGeneration: 4))) {
+            _ = try await mechanism.rollback(.cc, spawn: spawn)
+        }
+        let parkedB = try await fx.credential(fx.parking("b"))
+        #expect(RebindFixture.string(parkedB, "claudeAiOauth", "accessToken") == "tok-b")
+        let live = try await fx.credential(fx.liveSlot)
+        #expect(RebindFixture.string(live, "claudeAiOauth", "accessToken") == "tok-x")
+        let document = try fx.document()
+        #expect(RebindFixture.string(document, "userID") == "user-b")
+        #expect(LaneGenerationWriter.laneGeneration(of: document) == 4)
+    }
+
+    @Test func retriedRollbackDoesNotParkThePreviousAccountTokenUnderTheTarget() async throws {
+        let fx = try RebindFixture(trash: trash)
+        _ = try await fx.mechanism().apply(.rebind(lane: .cc, targetSlug: "b"), spawn: spawn)
+        // 앞선 롤백이 라이브를 이전 계정 토큰으로 덮은 뒤 문서를 쓰기 전에 끊긴 모양.
+        try await fx.keychain.write(Data(RebindFixture.liveBlob.utf8), to: fx.liveSlot)
+
+        #expect(try await fx.mechanism().rollback(.cc, spawn: spawn) == RollbackEffect(restoredGeneration: 5))
+        let parkedB = try await fx.credential(fx.parking("b"))
+        #expect(RebindFixture.string(parkedB, "claudeAiOauth", "accessToken") == "tok-b")
+        let live = try await fx.credential(fx.liveSlot)
+        #expect(RebindFixture.string(live, "claudeAiOauth", "accessToken") == "live-a")
+    }
+
     @Test func observeReadsBindingAndLaneGeneration() throws {
         let fx = try RebindFixture(trash: trash)
         #expect(try fx.mechanism().observe(.cc)
