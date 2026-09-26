@@ -1,0 +1,167 @@
+import Testing
+import Foundation
+@testable import CCLaneKit
+
+/// cc-cmds 라우터 임대 표의 읽기 전용 판독. 표는 임시 홈 아래의 픽스처이고 기록은 라우터가 쓰는 모양이다.
+@Suite struct RouterLeaseTableTests {
+    private let trash = FixtureTrash()
+
+    /// 라우터가 부여 하나에 쓰는 기록 한 줄. cc-cmds `plugins/cc-cmds/orchestrator/route.sh` 의 `rt_rec_new`
+    /// 가 만드는 필드 순서 그대로이고, 파일 이름은 같은 파일의 `rt_key`(`rt_enc(run_id) + "+" + rt_enc(lineage)`)다.
+    /// 라우터 쪽 모양이 바뀌면 이 문자열과 ``InventoryFixture/leaseRecord(run:lineage:configDir:holders:kind:account:)``
+    /// 를 함께 고친다.
+    private static let goldenName = "20260926-0e084ae8+%531%23implement.lease"
+    private static func golden(configDir: String) -> String {
+        "{\"schema\":\"cc-cmds-lease v1\",\"kind\":\"grant\",\"run_id\":\"20260926-0e084ae8\",\"lineage\":\"S1#implement\","
+            + "\"nonce\":\"3f9a0c1d2e4b5a6978c0d1e2f3a4b5c6\",\"seq\":3,\"account\":\"work\",\"config_dir\":\"\(configDir)\","
+            + "\"reservation_bp\":{\"five_hour\":1500,\"seven_day\":400},\"admitted_as\":\"known\",\"basis\":\"sticky\","
+            + "\"observed\":\"none\",\"granted_at_epoch\":1790416800,\"holders\":[{\"pid\":4242,\"fp\":\"\(InventoryFixture.fingerprint)\"}]}\n"
+    }
+
+    private func table(_ f: InventoryFixture, _ probe: FakeProcessProbe = FakeProcessProbe(),
+                       boot: Int64? = InventoryFixture.bootEpoch) -> RouterLeaseTable {
+        RouterLeaseTable(leasesDirectory: f.environment.leasesDirectory, probe: probe, bootEpoch: { boot })
+    }
+
+    @discardableResult
+    private func put(_ f: InventoryFixture, _ name: String, _ text: String, modified: Int64? = nil) throws -> URL {
+        try FileManager.default.createDirectory(at: f.environment.leasesDirectory, withIntermediateDirectories: true)
+        let url = f.environment.leasesDirectory.appendingPathComponent(name)
+        try Data(text.utf8).write(to: url)
+        if let modified {
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: TimeInterval(modified))],
+                                                  ofItemAtPath: url.path)
+        }
+        return url
+    }
+
+    /// 지문이 가리키는 시작 시각. 이 시각에 시작한 pid 가 기록의 보유자 본인이다.
+    private func recordedStart() throws -> Int64 {
+        try #require(ProcessFingerprint.wallClockSeconds(InventoryFixture.fingerprint))
+    }
+
+    private func work(_ f: InventoryFixture) -> URL { URL(fileURLWithPath: f.accountDirectory("work")) }
+
+    // MARK: - 라우터 기록 모양
+
+    @Test func goldenGrantRecordIsReadAsTheRouterWroteIt() throws {
+        let f = try fixture()
+        try put(f, Self.goldenName, Self.golden(configDir: f.accountDirectory("work")))
+        let holder = RouterLease.Holder(pid: 4242, fingerprint: InventoryFixture.fingerprint)
+        #expect(table(f).read() == .table([RouterLease(runID: "20260926-0e084ae8", lineage: "S1#implement", kind: "grant",
+                                                       configDir: f.accountDirectory("work"), holders: [holder])]))
+        #expect(RouterLeaseTable.key(run: "20260926-0e084ae8", lineage: "S1#implement") + ".lease" == Self.goldenName)
+    }
+
+    @Test func fixtureRecordsPassTheRouterChecks() throws {
+        let f = try fixture()
+        try f.writeLease(run: "run-1", lineage: "S2#review", configDir: f.accountDirectory("work"), holders: [(501, "x")])
+        try f.writeLease(run: "run-1", lineage: "S3#implement", configDir: f.accountDirectory("work"),
+                         holders: [(502, "y")], kind: "wait")
+        guard case .table(let leases) = table(f).read() else { Issue.record("표가 읽혀야 한다"); return }
+        #expect(leases.map(\.kind) == ["grant", "wait"])
+    }
+
+    // MARK: - 거부와 허용
+
+    /// 거부 문면의 런과 계보는 파일 이름(인코딩된 키)이 아니라 기록의 필드에서 온다.
+    @Test func singleLiveHolderRefusesWithRunAndLineageFromTheRecord() throws {
+        let f = try fixture()
+        try put(f, Self.goldenName, Self.golden(configDir: f.accountDirectory("work")))
+        let probe = FakeProcessProbe(alive: [4242], starts: [4242: try recordedStart()])
+        #expect(table(f, probe).admit(directory: work(f))
+                == .refusedLiveLease(run: "20260926-0e084ae8", lineage: "S1#implement", kind: "grant"))
+    }
+
+    @Test func leaseIsLiveWhileAnyHolderIsLive() throws {
+        let f = try fixture()
+        let start = try recordedStart()
+        try f.writeLease(run: "run-1", lineage: "S2", configDir: f.accountDirectory("work"),
+                         holders: [(501, InventoryFixture.fingerprint), (502, InventoryFixture.fingerprint)])
+        let oneAlive = FakeProcessProbe(alive: [502], starts: [502: start])
+        #expect(table(f, oneAlive).admit(directory: work(f)) == .refusedLiveLease(run: "run-1", lineage: "S2", kind: "grant"))
+        #expect(table(f, FakeProcessProbe(alive: [])).admit(directory: work(f)) == .allow)
+        // 두 pid 모두 살아 있지만 지문과 시작 시각이 시간대 차이로 설명되지 않게 다르다 — 재사용된 pid 다.
+        let reused = FakeProcessProbe(alive: [501, 502], starts: [501: start + 3607, 502: start - 42])
+        #expect(table(f, reused).admit(directory: work(f)) == .allow)
+    }
+
+    @Test func liveWaitRecordRefusesAndOtherDirectoriesAllow() throws {
+        let f = try fixture()
+        try f.writeLease(run: "run-1", lineage: "S2", configDir: f.accountDirectory("work"),
+                         holders: [(501, InventoryFixture.fingerprint)], kind: "wait")
+        try f.writeLease(run: "run-1", lineage: "S3", configDir: f.accountDirectory("other"),
+                         holders: [(502, InventoryFixture.fingerprint)], account: "other")
+        let probe = FakeProcessProbe(alive: [501, 502], starts: [501: try recordedStart(), 502: try recordedStart()])
+        #expect(table(f, probe).admit(directory: work(f)) == .refusedLiveLease(run: "run-1", lineage: "S2", kind: "wait"))
+        #expect(table(f, probe).admit(directory: URL(fileURLWithPath: f.accountDirectory("spare"))) == .allow)
+    }
+
+    @Test func missingDirectoryAllowsAndFileInItsPlaceIsUndecidable() throws {
+        let f = try fixture()
+        #expect(table(f).admit(directory: work(f)) == .allow)
+        let leases = f.environment.leasesDirectory
+        try FileManager.default.createDirectory(at: leases.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: leases)
+        #expect(table(f).admit(directory: work(f)) == .refusedUndecidable(.notADirectory(path: leases.path)))
+    }
+
+    // MARK: - 나열 집합
+
+    /// 라우터의 글롭 `*.lease` 에 오르지 않는 이름은 깨져 있어도 보지 않는다.
+    @Test func namesOutsideTheRouterListingAreIgnoredEvenWhenBroken() throws {
+        let f = try fixture()
+        try put(f, "run-1+s2.lease.quarantine", "{not json")
+        try put(f, ".run-1+s2.lease.tmp.4242", "{not json")
+        try put(f, ".run-1+s3.lease", "{not json")
+        try put(f, "run-1-S2.json", "{not json")
+        try FileManager.default.createDirectory(at: f.environment.leasesDirectory.appendingPathComponent(".lock"),
+                                                withIntermediateDirectories: true)
+        #expect(table(f).read() == .table([]))
+    }
+
+    /// 읽지 못한 파일은 부팅 전에 쓰였으면 건너뛰고, 부팅 뒤이거나 부팅 시각을 모르면 표 전체를 판정 불가로 닫는다.
+    @Test func unparsedLeaseDependsOnBootTime() throws {
+        let f = try fixture()
+        let boot = InventoryFixture.bootEpoch
+        let stale = try put(f, "run-1+s2.lease", "{not json", modified: boot - 60)
+        #expect(table(f).read() == .table([]))
+        #expect(table(f, boot: nil).read() == .undecidable(.entryUnreadable(path: stale.path)))
+
+        try put(f, "run-1+s2.lease", "{not json", modified: boot + 60)
+        #expect(table(f).read() == .undecidable(.entryUnreadable(path: stale.path)))
+        try put(f, "run-1+s2.lease", " \n", modified: boot + 60)
+        #expect(table(f).read() == .undecidable(.entryUnreadable(path: stale.path)))
+    }
+
+    // MARK: - 기록 검증
+
+    @Test func invalidRecordsCarryTheRouterToken() throws {
+        let f = try fixture()
+        let dir = f.accountDirectory("work")
+        let name = RouterLeaseTable.key(run: "run-1", lineage: "S2") + ".lease"
+        let valid = InventoryFixture.leaseRecord(run: "run-1", lineage: "S2", configDir: dir, holders: [(501, "x")])
+        let cases: [(String, String, String)] = [
+            (name, valid.replacingOccurrences(of: "cc-cmds-lease v1", with: "cc-cmds-lease v2"), "schema"),
+            (name, InventoryFixture.leaseRecord(run: "run-1", lineage: "S2", configDir: dir, holders: []), "holders"),
+            ("run-1+s9.lease", valid, "key-mismatch"),
+            (name, valid.replacingOccurrences(of: "\"admitted_as\":\"known\"", with: "\"admitted_as\":\"maybe\""),
+             "grant-fields"),
+        ]
+        for (file, text, why) in cases {
+            try? FileManager.default.removeItem(at: f.environment.leasesDirectory)
+            let url = try put(f, file, text)
+            #expect(table(f).read() == .undecidable(.invalidRecord(path: url.path, why: why)), "\(why)")
+        }
+    }
+
+    @Test func keyEncodingMatchesTheRouter() {
+        #expect(RouterLeaseTable.encode("S1#implement") == "%531%23implement")
+        #expect(RouterLeaseTable.encode("a+b") == "a%2Bb")
+        #expect(RouterLeaseTable.encode("run-1_x.y~z") == "run-1_x.y~z")
+        #expect(RouterLeaseTable.encode("계") == "%EA%B3%84")
+        #expect(RouterLeaseTable.key(run: "R", lineage: "a/b") == "%52+a%2Fb")
+    }
+
+    private func fixture() throws -> InventoryFixture { try InventoryFixture(trash: trash) }
+}

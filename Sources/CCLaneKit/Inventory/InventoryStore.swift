@@ -28,8 +28,8 @@ package enum InventoryError: Error, Equatable, Sendable {
     case retireReserved(String)
     /// 은퇴는 새 임대를 먼저 끊은(`draining`) 계정에만 허용한다.
     case retireNotDraining(id: String, state: String)
-    /// 살아 있는 임대가 그 디렉터리를 쥐고 있다.
-    case retireLiveLease(id: String, configDir: String, lineage: String)
+    /// 살아 있는 임대나 대기 예약이 그 디렉터리를 겨냥한다. 런과 계보는 임대 기록의 필드다.
+    case retireLiveLease(id: String, configDir: String, run: String, lineage: String)
     /// 임대 표를 판정할 수 없어 은퇴를 거부한다.
     case retireUndecidable(id: String, configDir: String, reason: String)
 }

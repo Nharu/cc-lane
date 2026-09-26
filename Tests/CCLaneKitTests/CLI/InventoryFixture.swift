@@ -10,7 +10,10 @@ struct InventoryFixture {
     let environment: InventoryEnvironment
     /// 고정 시계. `added_at` 을 바이트로 단언하기 위해서다.
     static let clock = Date(timeIntervalSince1970: 1_790_416_800) // 2026-09-26T10:00:00Z
+    /// 라우터 지문 꼴(`TZ=UTC0` 의 `ps -o lstart=`).
     static let fingerprint = "Fri Sep  4 00:35:25 2026"
+    /// 고정 부팅 시각. 임대 파일의 mtime 을 이 앞뒤로 놓아 부팅 이전 파일 처분을 시험한다.
+    static let bootEpoch: Int64 = 1_790_000_000
 
     init(trash: FixtureTrash) throws {
         let root = FileManager.default.temporaryDirectory
@@ -32,7 +35,7 @@ struct InventoryFixture {
     }
 
     func lifecycle(_ probe: FakeProcessProbe = FakeProcessProbe()) -> AccountLifecycle {
-        AccountLifecycle(environment: environment, probe: probe, now: { Self.clock })
+        AccountLifecycle(environment: environment, probe: probe, now: { Self.clock }, bootEpoch: { Self.bootEpoch })
     }
 
     var prefix: String { environment.configDirPrefix }
@@ -58,14 +61,30 @@ struct InventoryFixture {
         return try #require(attributes[.posixPermissions] as? NSNumber).intValue
     }
 
-    func writeLease(lineage: String, configDir: String, pid: Int? = nil, fingerprint: String? = nil) throws {
+    /// 라우터가 실제로 쓰는 모양의 임대 파일 하나. 파일 이름은 라우터 키(`<enc(run)>+<enc(lineage)>.lease`)다.
+    @discardableResult
+    func writeLease(run: String, lineage: String, configDir: String, holders: [(pid: Int, fp: String)],
+                    kind: String = "grant", account: String = "work") throws -> URL {
         let leases = environment.leasesDirectory
         try FileManager.default.createDirectory(at: leases, withIntermediateDirectories: true)
-        var fields = ["\"config_dir\": \"\(configDir)\""]
-        if let pid { fields.append("\"owner_pid\": \(pid)") }
-        if let fingerprint { fields.append("\"owner_fingerprint\": \"\(fingerprint)\"") }
-        try Data("{\(fields.joined(separator: ", "))}\n".utf8)
-            .write(to: leases.appendingPathComponent("\(lineage).json"))
+        let file = leases.appendingPathComponent(RouterLeaseTable.key(run: run, lineage: lineage) + ".lease")
+        try Data((Self.leaseRecord(run: run, lineage: lineage, configDir: configDir, holders: holders,
+                                   kind: kind, account: account) + "\n").utf8).write(to: file)
+        return file
+    }
+
+    /// 라우터 기록 생성기가 내는 필드 집합과 순서. `grant` 는 `route.sh` 의 `rt_rec_new`, `wait` 는
+    /// `rt_wait_record` 의 모양이다(`jq -c` 한 줄).
+    static func leaseRecord(run: String, lineage: String, configDir: String, holders: [(pid: Int, fp: String)],
+                            kind: String = "grant", account: String = "work") -> String {
+        let holderJSON = holders.map { "{\"pid\":\($0.pid),\"fp\":\"\($0.fp)\"}" }.joined(separator: ",")
+        let head = "{\"schema\":\"cc-cmds-lease v1\",\"kind\":\"\(kind)\",\"run_id\":\"\(run)\",\"lineage\":\"\(lineage)\","
+            + "\"nonce\":\"7f3c9a1e5b2d4c6f8091a2b3c4d5e6f7\",\"seq\":1,\"account\":\"\(account)\",\"config_dir\":\"\(configDir)\","
+        guard kind == "grant" else {
+            return head + "\"granted_at_epoch\":1790416800,\"holders\":[\(holderJSON)]}"
+        }
+        return head + "\"reservation_bp\":{\"five_hour\":1200,\"seven_day\":300},\"admitted_as\":\"known\","
+            + "\"basis\":\"sticky\",\"observed\":\"none\",\"granted_at_epoch\":1790416800,\"holders\":[\(holderJSON)]}"
     }
 
     /// 계정 하나를 JSON 조각으로. 불변식 픽스처를 손으로 쓰기 위한 것이다.

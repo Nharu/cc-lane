@@ -89,6 +89,38 @@ import Foundation
         }
     }
 
+    // MARK: - 기록자 쪽 디렉터리 이름·예약
+
+    /// 라우터는 예약을 플래그로만 보므로 이 두 토큰이 있어도 라우터 판정은 `ok` 다.
+    @Test func humanDirectoryNeedsTheReservedFlag() throws {
+        for name in ["cc", "CC", "Cc"] {
+            let text = doc(account("human", Self.prefix + name))
+            #expect(try violations(text) == [.init(reason: .configDirReserved, account: "human")], "\(name)")
+            #expect(try verdict(text) == "ok")
+            #expect(try violations(doc(account("human", Self.prefix + name, reserved: true))).isEmpty, "\(name)")
+        }
+    }
+
+    @Test func sharedSourceIsNeverAnAccount() throws {
+        for reserved in [false, true] {
+            let text = doc(account("s", Self.prefix + "shared", reserved: reserved))
+            #expect(try violations(text) == [.init(reason: .configDirReserved, account: "s")], "\(reserved)")
+            #expect(try verdict(text) == "ok")
+        }
+        #expect(try violations(doc(account("s", Self.prefix + "SHARED", reserved: true)))
+                == [.init(reason: .configDirReserved, account: "s")])
+    }
+
+    @Test func directoryNameMustBeOneComponent() throws {
+        for tail in ["", "x/../.claude-cc", "x/y", ".", ".."] {
+            let text = doc(account("x", Self.prefix + tail, reserved: true))
+            #expect(try violations(text) == [.init(reason: .configDirName, account: "x")], "\(tail)")
+            #expect(try verdict(text) == "ok")
+        }
+        // 끝 슬래시는 라우터 토큰 하나로만 보고한다.
+        #expect(try violations(doc(account("x", Self.prefix + "x/"))) == [.init(reason: .configDirTrailingSlash, account: "x")])
+    }
+
     // MARK: - 타입·구조
 
     @Test func structuralFaultsStopBeforeAccountRules() throws {
@@ -136,6 +168,9 @@ import Foundation
         // 기록자 쪽 검사는 라우터 토큰을 전부 지난 뒤에만 첫 위반이 된다.
         let leading = all.prefix(router.count).allSatisfy { $0.isRouterChecked }
         #expect(leading)
+        let writerOnly = all.dropFirst(router.count)
+        #expect(writerOnly.contains(.configDirName) && writerOnly.contains(.configDirReserved))
+        #expect(!writerOnly.contains { $0.isRouterChecked || $0.isStructural })
     }
 
     // MARK: - 경로 주입

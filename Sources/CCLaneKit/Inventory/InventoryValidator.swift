@@ -4,7 +4,7 @@ import Foundation
 ///
 /// 앞의 열넷은 cc-cmds 라우터의 인벤토리 검증이 내는 토큰과 **철자와 순서가 같다.** 라우터는 규칙을
 /// 이 순서로 훑어 첫 위반 하나만 내므로, 이 열거의 선언 순서가 곧 두 판정이 같은 답을 내는 조건이다.
-/// 뒤의 셋은 라우터가 보지 않는 기록자 쪽 검사이고, 라우터 토큰을 전부 통과한 뒤에만 첫 위반이
+/// 뒤의 다섯은 라우터가 보지 않는 기록자 쪽 검사이고, 라우터 토큰을 전부 통과한 뒤에만 첫 위반이
 /// 된다 — 그래서 이 기록자가 통과시킨 파일은 라우터도 통과시킨다.
 package enum InventoryReason: String, CaseIterable, Sendable {
     case notObject = "not-object"
@@ -25,11 +25,18 @@ package enum InventoryReason: String, CaseIterable, Sendable {
     case idCharset = "id-charset"
     case label
     case addedAt = "added_at"
+    /// `$HOME/.claude-` 뒤의 이름이 비었거나 `/` 를 담았거나 `.`·`..` 이다. 계정 디렉터리는 홈 바로 아래
+    /// 디렉터리 하나여야 하고, 이 검사가 없으면 `.claude-x/../.claude-cc` 같은 철자가 예약 검사를 비켜 간다.
+    case configDirName = "config_dir-name"
+    /// 예약 이름(대소문자 무시)의 디렉터리다. 공유 원본(`shared`)은 계정이 될 수 없고, 사람의 대화형
+    /// 디렉터리(`cc`)는 `interactive_reserved` 로만 오른다. 라우터는 예약을 플래그로만 판정하므로 이
+    /// 불변식을 지킬 수 있는 곳은 기록자뿐이다.
+    case configDirReserved = "config_dir-reserved"
 
     /// 라우터도 같은 토큰으로 판정하는 검사인지.
     package var isRouterChecked: Bool {
         switch self {
-        case .idCharset, .label, .addedAt:
+        case .idCharset, .label, .addedAt, .configDirName, .configDirReserved:
             return false
         case .notObject, .schema, .accounts, .accountNotObject, .id, .idDuplicate, .configDir,
              .configDirControl, .configDirPrefix, .configDirTrailingSlash, .configDirDuplicate,
@@ -46,7 +53,7 @@ package enum InventoryReason: String, CaseIterable, Sendable {
             return true
         case .id, .idDuplicate, .configDir, .configDirControl, .configDirPrefix, .configDirTrailingSlash,
              .configDirDuplicate, .unattended, .interactiveReserved, .reservedNotDisabled,
-             .idCharset, .label, .addedAt:
+             .idCharset, .label, .addedAt, .configDirName, .configDirReserved:
             return false
         }
     }
@@ -68,7 +75,8 @@ package struct InventoryViolation: Equatable, Sendable {
 ///
 /// 불변식 셋 — (1) `config_dir` 가 `$HOME/.claude-` 로 시작하고 끝 슬래시·제어 문자가 없다, (2) `id` 와
 /// `config_dir` 가 각각 유일하다, (3) `interactive_reserved` 는 `unattended: disabled` 를 함의한다 — 과
-/// 그 앞의 타입 검사를 라우터와 같은 규칙 순서로 적용한다.
+/// 그 앞의 타입 검사를 라우터와 같은 규칙 순서로 적용한다. 기록자 쪽 검사(id 문자 집합·`label`·
+/// `added_at`·디렉터리 이름·예약 이름)는 그 뒤에 붙는다.
 ///
 /// **첫 위반에서 멈추지 않고 규칙별로 전부 모은다.** `account check` 가 한 번에 보고해야 사람이 한 번에
 /// 고친다. 모으는 순서가 규칙 우선이라 목록의 첫 라우터 토큰이 라우터의 답과 같다.
@@ -138,6 +146,27 @@ enum InventoryValidator {
         }
         each(.label) { string($0, "label") == nil }
         each(.addedAt) { string($0, "added_at") == nil }
+
+        // 이름 검사는 라우터 쪽 `config_dir` 위반이 없는 계정에만 낸다 — 끝 슬래시 하나가 두 토큰을 내지 않게.
+        let pathFaults: Set<InventoryReason> = [.configDir, .configDirControl, .configDirPrefix,
+                                                .configDirTrailingSlash, .configDirDuplicate]
+        let faulted = Set(out.filter { pathFaults.contains($0.reason) }.compactMap(\.account))
+        func tail(_ object: JSONObject) -> String? {
+            guard let configDir = string(object, "config_dir"), configDir.utf8.starts(with: prefixBytes) else { return nil }
+            return String(decoding: configDir.utf8.dropFirst(prefixBytes.count), as: UTF8.self)
+        }
+        for entry in objects where !faulted.contains(entry.label) {
+            guard let name = tail(entry.object) else { continue }
+            if name.isEmpty || name.contains("/") || name == "." || name == ".." {
+                out.append(.init(reason: .configDirName, account: entry.label))
+            }
+        }
+        for entry in objects {
+            guard let name = tail(entry.object)?.lowercased(), AccountDirID.reserved.contains(name) else { continue }
+            if name == "shared" || bool(entry.object, "interactive_reserved") != true {
+                out.append(.init(reason: .configDirReserved, account: entry.label))
+            }
+        }
         return out
     }
 

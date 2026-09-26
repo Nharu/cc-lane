@@ -127,9 +127,10 @@ import Darwin
         let f = try fixture()
         let engine = f.lifecycle()
         let reserved = try refusal(f) { () throws(InventoryError) in _ = try engine.add(AccountAddRequest(id: "shared")) }
-        #expect(reserved == .invalidAccountID("shared"))
+        #expect(reserved == .wouldViolate([.init(reason: .configDirReserved, account: "shared")]))
         let traversal = try refusal(f) { () throws(InventoryError) in _ = try engine.add(AccountAddRequest(id: "../x")) }
-        #expect(traversal == .wouldViolate([.init(reason: .idCharset, account: "../x")]))
+        #expect(traversal == .wouldViolate([.init(reason: .idCharset, account: "../x"),
+                                            .init(reason: .configDirName, account: "../x")]))
         #expect(try f.bytes() == nil)
     }
 
@@ -137,16 +138,93 @@ import Darwin
         let f = try fixture()
         let engine = f.lifecycle()
         let missing = try refusal(f) { () throws(InventoryError) in
-            _ = try engine.add(AccountAddRequest(id: "cc", configDir: f.accountDirectory("cc")))
+            _ = try engine.add(AccountAddRequest(id: "cc", configDir: f.accountDirectory("cc"), interactiveReserved: true))
         }
         #expect(missing == .configDirNotADirectory(f.accountDirectory("cc")))
         try FileManager.default.createDirectory(atPath: f.accountDirectory("real"), withIntermediateDirectories: true)
         try FileManager.default.createSymbolicLink(atPath: f.accountDirectory("cc"),
                                                    withDestinationPath: f.accountDirectory("real"))
         let link = try refusal(f) { () throws(InventoryError) in
-            _ = try engine.add(AccountAddRequest(id: "cc", configDir: f.accountDirectory("cc")))
+            _ = try engine.add(AccountAddRequest(id: "cc", configDir: f.accountDirectory("cc"), interactiveReserved: true))
         }
         #expect(link == .configDirNotADirectory(f.accountDirectory("cc")))
+    }
+
+    // 사람의 대화형 디렉터리와 공유 원본은 이름으로 예약된다 — 예약 플래그 없이는 인벤토리에 오르지 않는다.
+
+    @Test func humanDirectoryRequiresTheReservedFlag() throws {
+        let f = try fixture()
+        let engine = f.lifecycle()
+        try FileManager.default.createDirectory(atPath: f.accountDirectory("cc"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: f.accountDirectory("CC"), withIntermediateDirectories: true)
+        for configDir in [f.accountDirectory("cc"), f.accountDirectory("CC")] {
+            let plain = try refusal(f) { () throws(InventoryError) in
+                _ = try engine.add(AccountAddRequest(id: "human", configDir: configDir))
+            }
+            #expect(plain == .wouldViolate([.init(reason: .configDirReserved, account: "human")]), "\(configDir)")
+        }
+        #expect(try f.bytes() == nil)
+
+        let human = try engine.add(AccountAddRequest(id: "human", configDir: f.accountDirectory("cc"),
+                                                     interactiveReserved: true))
+        #expect(human.account.unattended == .disabled && human.account.interactiveReserved)
+        #expect(human.provisioning == nil && !human.driftInspected)
+
+        let unreserve = try refusal(f) { () throws(InventoryError) in
+            _ = try engine.set(id: "human", interactiveReserved: false)
+        }
+        #expect(unreserve == .wouldViolate([.init(reason: .configDirReserved, account: "human")]))
+    }
+
+    @Test func sharedSourceAndEscapingNamesAreNeverAccounts() throws {
+        let f = try fixture()
+        let engine = f.lifecycle()
+        for reserved in [false, true] {
+            let shared = try refusal(f) { () throws(InventoryError) in
+                _ = try engine.add(AccountAddRequest(id: "s", configDir: f.accountDirectory("shared"),
+                                                     interactiveReserved: reserved))
+            }
+            #expect(shared == .wouldViolate([.init(reason: .configDirReserved, account: "s")]), "\(reserved)")
+        }
+        let escaping = try refusal(f) { () throws(InventoryError) in
+            _ = try engine.add(AccountAddRequest(id: "x", configDir: f.accountDirectory("x/../.claude-cc"),
+                                                 interactiveReserved: true))
+        }
+        #expect(escaping == .wouldViolate([.init(reason: .configDirName, account: "x")]))
+        #expect(try f.bytes() == nil)
+    }
+
+    /// 준비 경로(`--config-dir` 없음)의 `cc`: 예약 플래그가 없으면 불변식이, 있으면 디렉터리 이름 검사가 거부한다.
+    @Test func provisionPathRefusesReservedNames() throws {
+        let f = try fixture()
+        let engine = f.lifecycle()
+        let plain = try refusal(f) { () throws(InventoryError) in _ = try engine.add(AccountAddRequest(id: "cc")) }
+        #expect(plain == .wouldViolate([.init(reason: .configDirReserved, account: "cc")]))
+        let flagged = try refusal(f) { () throws(InventoryError) in
+            _ = try engine.add(AccountAddRequest(id: "cc", interactiveReserved: true))
+        }
+        #expect(flagged == .invalidAccountID("cc"))
+        #expect(!FileManager.default.fileExists(atPath: f.accountDirectory("cc")))
+    }
+
+    /// 채택한 디렉터리에는 무인 사용 안내를 내지 않는다. 준비한 디렉터리에만 낸다.
+    @Test func addGuidanceSeparatesAdoptedFromProvisioned() throws {
+        let f = try fixture()
+        let engine = f.lifecycle()
+        let provisioned = AccountGuidance.added(try engine.add(AccountAddRequest(id: "work")))
+        #expect(provisioned.count == 1 && provisioned[0].contains("--unattended enabled"))
+
+        try FileManager.default.createDirectory(atPath: f.accountDirectory("cc"), withIntermediateDirectories: true)
+        let adopted = AccountGuidance.added(try engine.add(AccountAddRequest(id: "human", configDir: f.accountDirectory("cc"),
+                                                                             interactiveReserved: true)))
+        #expect(adopted.count == 1)
+        #expect(adopted[0].hasPrefix("채택함:") && adopted[0].contains("드리프트 검사 대상이 아니다"))
+        #expect(!adopted.joined().contains("--unattended enabled"))
+
+        try FileManager.default.createDirectory(atPath: f.accountDirectory("team"), withIntermediateDirectories: true)
+        let standard = AccountGuidance.added(try engine.add(AccountAddRequest(id: "team", configDir: f.accountDirectory("team"))))
+        #expect(standard.count == 1 && standard[0].contains("드리프트를 본다"))
+        #expect(!standard.joined().contains("--unattended enabled"))
     }
 
     // MARK: - set
@@ -240,11 +318,13 @@ import Darwin
 
     @Test func retireRefusesDirectoryHeldByLiveLease() throws {
         let f = try fixture()
-        let engine = try drainingAccount(f, probe: FakeProcessProbe(alive: [501]))
-        try f.writeLease(lineage: "run-1-S2", configDir: f.accountDirectory("work"),
-                         pid: 501, fingerprint: InventoryFixture.fingerprint)
+        let start = try #require(ProcessFingerprint.wallClockSeconds(InventoryFixture.fingerprint))
+        let engine = try drainingAccount(f, probe: FakeProcessProbe(alive: [501], starts: [501: start]))
+        try f.writeLease(run: "20260926-0e084ae8", lineage: "S2#implement", configDir: f.accountDirectory("work"),
+                         holders: [(501, InventoryFixture.fingerprint)])
         let error = try refusal(f) { () throws(InventoryError) in _ = try engine.retire(id: "work") }
-        #expect(error == .retireLiveLease(id: "work", configDir: f.accountDirectory("work"), lineage: "run-1-S2"))
+        #expect(error == .retireLiveLease(id: "work", configDir: f.accountDirectory("work"),
+                                          run: "20260926-0e084ae8", lineage: "S2#implement"))
         #expect(try engine.list().accounts.map(\.id) == ["work", "other"])
     }
 
@@ -252,12 +332,14 @@ import Darwin
         let f = try fixture()
         let engine = try drainingAccount(f)
         try FileManager.default.createDirectory(at: f.environment.leasesDirectory, withIntermediateDirectories: true)
-        try Data("{not json".utf8).write(to: f.environment.leasesDirectory.appendingPathComponent("broken.json"))
+        let broken = f.environment.leasesDirectory.appendingPathComponent("run-1+s2.lease")
+        try Data("{not json".utf8).write(to: broken)
         let error = try refusal(f) { () throws(InventoryError) in _ = try engine.retire(id: "work") }
-        guard case .retireUndecidable(let id, let configDir, _)? = error else {
+        guard case .retireUndecidable(let id, let configDir, let reason)? = error else {
             Issue.record("판정 불가로 거부돼야 한다: \(String(describing: error))"); return
         }
         #expect(id == "work" && configDir == f.accountDirectory("work"))
+        #expect(reason.contains(broken.path + ".quarantine"))
     }
 
     @Test func retireRefusesReservedNonDrainingAndUnknown() throws {
@@ -273,16 +355,29 @@ import Darwin
         #expect(unknown == .unknownAccount("nobody"))
     }
 
-    /// 소유자가 죽은 임대만 남았으면 은퇴한다. 인벤토리 항목만 빠지고 디렉터리는 남는다.
-    @Test func retireRemovesEntryButKeepsDirectoryWhenOwnerIsDead() throws {
+    /// 보유자가 모두 죽은 임대만 남았으면 은퇴한다. 인벤토리 항목만 빠지고 디렉터리는 남는다.
+    @Test func retireRemovesEntryButKeepsDirectoryWhenHoldersAreDead() throws {
         let f = try fixture()
         let engine = try drainingAccount(f, probe: FakeProcessProbe(alive: []))
-        try f.writeLease(lineage: "run-0-S1", configDir: f.accountDirectory("work"), pid: 501)
+        try f.writeLease(run: "run-0", lineage: "S1", configDir: f.accountDirectory("work"),
+                         holders: [(501, InventoryFixture.fingerprint), (502, InventoryFixture.fingerprint)])
         let result = try engine.retire(id: "work")
         #expect(result.account.id == "work")
         #expect(try engine.list().accounts.map(\.id) == ["other"])
         #expect(FileManager.default.fileExists(atPath: f.accountDirectory("work")))
         #expect(try f.permissions(f.inventory.path) == 0o600)
+    }
+
+    /// 은퇴 뒤 안내는 되돌릴 수 없는 정리를 「draining 전에 시작한 런이 모두 끝난 뒤」로 조건 짓는다.
+    @Test func retireGuidanceConditionsCleanupOnEarlierRunsFinishing() throws {
+        let f = try fixture()
+        let engine = try drainingAccount(f)
+        let lines = AccountGuidance.retired(try engine.retire(id: "work"))
+        let text = lines.joined(separator: "\n")
+        #expect(text.contains("draining 으로 바뀌기 전에 시작한"))
+        #expect(text.contains("그런 런이 모두 끝난 뒤에"))
+        #expect(text.contains(f.accountDirectory("work")))
+        #expect(!text.contains("바로") && !text.contains("지금 "))
     }
 
     // MARK: - list · check

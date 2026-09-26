@@ -41,6 +41,9 @@ package struct AccountAddResult: Equatable, Sendable {
     package let account: InventoryAccount
     /// 디렉터리를 준비했으면 준비 뒤의 판정. `--config-dir` 로 올린 계정은 `nil`.
     package let provisioning: AccountDriftSummary?
+    /// `account check` 가 이 디렉터리의 드리프트를 보는지. 이 도구가 준비하는 모양(`$HOME/.claude-<id>`)일
+    /// 때만 본다.
+    package let driftInspected: Bool
 }
 
 package struct InventoryListing: Equatable, Sendable {
@@ -87,21 +90,26 @@ package struct AccountRetireResult: Equatable, Sendable {
 ///
 /// **디렉터리를 지우지 않고 키체인을 만지지 않는다.** 은퇴는 인벤토리 항목만 뺀다 — 디렉터리를
 /// 휴지통으로 옮기고 그 디렉터리의 키체인 슬롯을 지우는 일은 되돌릴 수 없으므로 사람의 몫이다.
-/// 상태 설정도 인벤토리만 바꾼다. 라우터는 런 시작 시점의 인벤토리를 보므로 진행 중인 런의 임대는
-/// 끊기지 않는다.
+/// 상태 설정도 인벤토리만 바꾼다. 라우터는 런 시작 시점에 뜬 인벤토리를 그 런이 끝날 때까지 쓰므로,
+/// 여기서 바꾼 상태는 다음 런부터 적용된다 — 진행 중인 런은 `draining` 으로 바꾼 계정에도 새 임대를
+/// 줄 수 있다.
 package struct AccountLifecycle: Sendable {
     package let environment: InventoryEnvironment
     let probe: any ProcessProbing
     let now: @Sendable () -> Date
+    let bootEpoch: @Sendable () -> Int64?
 
     package init(environment: InventoryEnvironment) {
-        self.init(environment: environment, probe: SystemProcessProbe(), now: { Date() })
+        self.init(environment: environment, probe: SystemProcessProbe(), now: { Date() },
+                  bootEpoch: { BootClock.epochSecond() })
     }
 
-    init(environment: InventoryEnvironment, probe: any ProcessProbing, now: @escaping @Sendable () -> Date) {
+    init(environment: InventoryEnvironment, probe: any ProcessProbing, now: @escaping @Sendable () -> Date,
+         bootEpoch: @escaping @Sendable () -> Int64?) {
         self.environment = environment
         self.probe = probe
         self.now = now
+        self.bootEpoch = bootEpoch
     }
 
     var store: InventoryStore {
@@ -145,7 +153,8 @@ package struct AccountLifecycle: Sendable {
             return AccountDriftSummary(id: request.id, configDir: configDir, status: Self.status(of: report))
         }
         guard let account = InventoryAccount(object) else { throw .wouldViolate([]) }
-        return AccountAddResult(account: account, provisioning: provisioning)
+        return AccountAddResult(account: account, provisioning: provisioning,
+                                driftInspected: provisionedDirectory(id: account.id, configDir: account.configDir) != nil)
     }
 
     // MARK: list · check
@@ -195,14 +204,20 @@ package struct AccountLifecycle: Sendable {
     }
 
     func inspect(id: String, configDir: String) -> AccountDriftSummary {
-        guard let dirID = AccountDirID(id),
-              InventoryValidator.scalars(layout.accountDirectory(dirID).path) == InventoryValidator.scalars(configDir)
-        else {
+        guard let dirID = provisionedDirectory(id: id, configDir: configDir) else {
             return AccountDriftSummary(id: id, configDir: configDir,
                                        status: .notInspected(reason: "이 도구가 준비한 디렉터리가 아니다"))
         }
         let report = AccountDriftInspector(layout: layout).inspect(dirID)
         return AccountDriftSummary(id: id, configDir: configDir, status: Self.status(of: report))
+    }
+
+    /// `config_dir` 가 이 도구가 준비하는 모양(`$HOME/.claude-<id>`)이면 그 디렉터리 이름.
+    func provisionedDirectory(id: String, configDir: String) -> AccountDirID? {
+        guard let dirID = AccountDirID(id),
+              InventoryValidator.scalars(layout.accountDirectory(dirID).path) == InventoryValidator.scalars(configDir)
+        else { return nil }
+        return dirID
     }
 
     // MARK: set
@@ -226,16 +241,19 @@ package struct AccountLifecycle: Sendable {
     // MARK: retire
 
     /// 인벤토리에서 한 계정을 뺀다. 거부 판정 순서: 없는 id → 대화형 예약 → `draining` 아님 →
-    /// 살아 있는 임대 또는 판정할 수 없는 임대 표.
+    /// 살아 있는 임대(대기 예약 포함) 또는 판정할 수 없는 임대 표.
     ///
-    /// 임대 판정은 락 안에서 쓰기 직전에 한다. 판정과 쓰기 사이의 창은 남는다 — 임대 기록자는 이
-    /// 락을 잡지 않는다. 다만 `draining` 계정에는 라우터가 새 임대를 주지 않으므로, 그 창에서 새로
-    /// 생길 수 있는 임대는 없다.
+    /// **이 검사가 보는 것은 지금 살아 있는 임대뿐이다.** 라우터는 런 시작 시점의 인벤토리를 그 런이 끝날
+    /// 때까지 쓰므로, 이 계정이 `draining` 으로 바뀌기 전에 시작한 런은 은퇴 뒤에도 이 디렉터리에 새
+    /// 임대를 줄 수 있다. 그래서 은퇴는 인벤토리 항목만 빼고, 디렉터리 폐기와 키체인 슬롯 삭제는 그
+    /// 런들이 끝난 뒤의 사람 단계로 남긴다(``AccountGuidance/retired(_:)``).
+    ///
+    /// 임대 판정은 인벤토리 락 안에서 쓰기 직전에 표를 새로 읽어 한다. 판정과 쓰기 사이의 창은 남는다 —
+    /// 라우터는 이 락을 잡지 않는다.
     package func retire(id: String) throws(InventoryError) -> AccountRetireResult {
         let path = environment.inventoryFile.path
         let prefix = environment.configDirPrefix
-        let guardian = DirectoryMutationGuard(reader: LeaseTableReader(leasesDirectory: environment.leasesDirectory),
-                                              probe: probe)
+        let leases = RouterLeaseTable(leasesDirectory: environment.leasesDirectory, probe: probe, bootEpoch: bootEpoch)
         let account = try store.mutate { (draft: inout InventoryDraft) throws(InventoryError) -> InventoryAccount in
             guard let index = draft.index(of: id) else { throw .unknownAccount(id) }
             guard let account = InventoryAccount(draft.accounts[index]) else {
@@ -246,11 +264,11 @@ package struct AccountLifecycle: Sendable {
             guard account.unattended == .draining else {
                 throw .retireNotDraining(id: id, state: account.unattended.rawValue)
             }
-            switch guardian.admit(.retire, directory: URL(fileURLWithPath: account.configDir)) {
+            switch leases.admit(directory: URL(fileURLWithPath: account.configDir)) {
             case .allow:
                 break
-            case .refusedLiveLease(let lineage):
-                throw .retireLiveLease(id: id, configDir: account.configDir, lineage: lineage)
+            case .refusedLiveLease(let run, let lineage, _):
+                throw .retireLiveLease(id: id, configDir: account.configDir, run: run, lineage: lineage)
             case .refusedUndecidable(let fault):
                 throw .retireUndecidable(id: id, configDir: account.configDir, reason: Self.describe(fault))
             }
@@ -297,13 +315,21 @@ package struct AccountLifecycle: Sendable {
         return .drifted(findings: findings)
     }
 
-    static func describe(_ fault: LeaseTableFault) -> String {
+    /// 파일 하나가 표를 막는 경우에는 라우터가 안내하는 격리 방법을 같이 싣는다 — 격리한 파일은 두 판독
+    /// 모두에서 빠진다.
+    static func describe(_ fault: RouterLeaseFault) -> String {
         switch fault {
         case .notADirectory(let path): return "임대 표 자리에 디렉터리가 아닌 것이 있다: \(path)"
         case .directoryUnreadable(let path, let code): return "임대 표를 나열하지 못했다(errno \(code)): \(path)"
-        case .entryUnreadable(let path): return "임대 파일을 읽지 못했다: \(path)"
-        case .unparsableEntry(let path, let reason): return "임대 파일을 해석하지 못했다(\(reason)): \(path)"
+        case .entryUnreadable(let path):
+            return "부팅 뒤에 쓰인 임대 파일을 읽지 못했거나 JSON 이 아니다: \(path). " + quarantine(path)
+        case .invalidRecord(let path, let why):
+            return "라우터가 거부하는 임대 기록이다(\(why)): \(path). " + quarantine(path)
         }
+    }
+
+    private static func quarantine(_ path: String) -> String {
+        "확인 뒤 `mv '\(path)' '\(path).quarantine'` 로 옮기면 판독에서 빠진다"
     }
 
     static func describe(_ error: ProvisionError) -> String {

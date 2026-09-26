@@ -38,7 +38,9 @@ enum AccountCommands {
 
         add 는 --config-dir 가 없으면 $HOME/.claude-<id> 를 만들고 공유 링크를 준비한다. 새 계정의
         unattended 기본값은 disabled 다 — 사람이 그 디렉터리 안에서 로그인한 뒤 set 으로 enabled 로 올린다.
-        retire 는 draining 계정만 받고, 인벤토리 항목만 뺀다(디렉터리와 키체인 슬롯은 사람이 치운다).
+        사람의 대화형 디렉터리 $HOME/.claude-cc 는 --config-dir 와 --interactive-reserved 로만 올린다.
+        retire 는 draining 계정만 받고, 인벤토리 항목만 뺀다. 디렉터리와 키체인 슬롯은 draining 전에
+        시작한 자동 운행 런이 모두 끝난 뒤에 사람이 치운다.
 
         종료 코드: 0 성공 · 1 거부/인벤토리 깨짐/불변식 위반 · 2 사용법 오류 · 3 check 에서 드리프트
         """
@@ -145,10 +147,7 @@ enum AccountCommands {
                     Console.out("디렉터리: \(render(provisioning.status))")
                 }
                 Console.out("인벤토리: \(engine.environment.inventoryFile.path)")
-                if result.account.unattended == .disabled && !result.account.interactiveReserved {
-                    Console.out("다음: 사람이 \(result.account.configDir) 안에서 로그인한 뒤 "
-                                + "`cc-lane account set \(result.account.id) --unattended enabled`")
-                }
+                for line in AccountGuidance.added(result) { Console.out(line) }
                 return .success
             case .list:
                 return list(try engine.list())
@@ -161,9 +160,7 @@ enum AccountCommands {
                 return .success
             case .retire(let id):
                 let result = try engine.retire(id: id)
-                Console.out("은퇴함: \(result.account.id) (인벤토리에서 뺐다)")
-                Console.out("남은 사람 단계: 디렉터리 \(result.account.configDir) 는 그대로 있다 — "
-                            + "휴지통으로 옮기고, 그 디렉터리의 키체인 슬롯은 사람이 지운다.")
+                for line in AccountGuidance.retired(result) { Console.out(line) }
                 return .success
             }
         } catch {
@@ -220,7 +217,16 @@ enum AccountCommands {
     }
 
     static func render(_ violation: InventoryViolation) -> String {
-        "\(violation.account ?? "-") \(violation.reason.rawValue)"
+        let line = "\(violation.account ?? "-") \(violation.reason.rawValue)"
+        switch violation.reason {
+        case .configDirName:
+            return line + " — config_dir 는 $HOME/.claude-<이름> 꼴의 홈 바로 아래 디렉터리여야 한다(이름에 / · . · .. 불가)"
+        case .configDirReserved:
+            return line + " — 공유 원본 .claude-shared 는 계정이 될 수 없고, 사람의 디렉터리 .claude-cc 는 "
+                + "--interactive-reserved 로만 올린다"
+        default:
+            return line
+        }
     }
 
     static func render(_ status: AccountDriftStatus) -> String {
@@ -275,9 +281,9 @@ enum AccountCommands {
         case .retireNotDraining(let id, let state):
             return [prefix + "retire-not-draining \(id) (unattended=\(state)) — "
                     + "먼저 `cc-lane account set \(id) --unattended draining` 으로 새 임대를 끊는다"]
-        case .retireLiveLease(let id, let configDir, let lineage):
-            return [prefix + "retire-live-lease \(id) — 계보 \(lineage) 의 살아 있는 임대가 \(configDir) 를 쥐고 있다. "
-                    + "그 런이 끝난 뒤 다시 한다"]
+        case .retireLiveLease(let id, let configDir, let run, let lineage):
+            return [prefix + "retire-live-lease \(id) — 런 \(run) 의 계보 \(lineage) 가 쥔 살아 있는 임대(또는 대기 예약)가 "
+                    + "\(configDir) 를 쥐고 있다 — 그 보유 프로세스가 끝난 뒤 다시 한다"]
         case .retireUndecidable(let id, let configDir, let reason):
             return [prefix + "retire-undecidable \(id) \(configDir) — 임대 표를 판정할 수 없다: \(reason)"]
         }
