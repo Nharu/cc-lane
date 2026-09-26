@@ -67,7 +67,9 @@ import Foundation
 
     private enum OracleFixtureError: Error { case notAnObject }
 
-    private func makeFixture(legacy: String? = "7") throws -> Fixture {
+    /// - Parameter snapshotA: 바인딩 계정 `a` 의 계정 키 스냅샷(uuid-a)을 둘지. 재바인딩은 레인의
+    ///   계정을 이 스냅샷과 대조하므로, 없으면 로그인한 레인의 재바인딩이 거절된다.
+    private func makeFixture(legacy: String? = "7", snapshotA: Bool = true) throws -> Fixture {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("cc-lane-oracle-\(UUID().uuidString)", isDirectory: true)
         let laneRoot = root.appendingPathComponent("lane-cc", isDirectory: true)
@@ -86,6 +88,12 @@ import Foundation
             #"{"oauthAccount":{"accountUuid":"uuid-b","emailAddress":"b@example.test"},"userID":"user-b"}"#.utf8))
         else { throw OracleFixtureError.notAnObject }
         try store.captureAndSave(from: snapshotB, slug: AccountSlug("b")!)
+        if snapshotA {
+            guard case .object(let snapshot) = try CanonJSON.parse(Data(
+                #"{"oauthAccount":{"accountUuid":"uuid-a","emailAddress":"a@example.test"},"userID":"user-a"}"#.utf8))
+            else { throw OracleFixtureError.notAnObject }
+            try store.captureAndSave(from: snapshot, slug: AccountSlug("a")!)
+        }
 
         let keychain = InMemoryKeychain(seed: [
             Self.liveSlot: Data(#"{"claudeAiOauth":{"accessToken":"live-a"}}"#.utf8),

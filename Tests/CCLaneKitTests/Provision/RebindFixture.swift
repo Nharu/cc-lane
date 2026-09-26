@@ -20,11 +20,11 @@ struct RebindFixture {
     ///   - parkingB: 대상 계정 파킹 슬롯의 내용.
     ///   - documentAccountUuid: 레인 문서의 `oauthAccount.accountUuid`. 풀 바인딩(`a`)과 다른 값이면
     ///     다른 도구가 레인을 바꿔 둔 상태다.
-    ///   - snapshotA: 계정 `a` 의 계정 키 스냅샷(uuid-a)을 미리 둘지. 기본은 없음 — 한 번도
-    ///     capture-out 되지 않은 계정이다.
+    ///   - snapshotA: 계정 `a` 의 계정 키 스냅샷(uuid-a)을 미리 둘지. 기본은 둠 — 레인의 계정을
+    ///     대조할 기준이 있는 계정이다. `false` 면 그 기준이 없는 계정이다.
     init(trash: FixtureTrash, extraDocumentFields: String = "",
          parkingB: String = RebindFixture.parkingB,
-         documentAccountUuid: String = "uuid-a", snapshotA: Bool = false) throws {
+         documentAccountUuid: String = "uuid-a", snapshotA: Bool = true) throws {
         let fm = FileManager.default
         root = fm.temporaryDirectory.appendingPathComponent("cc-lane-rebind-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)

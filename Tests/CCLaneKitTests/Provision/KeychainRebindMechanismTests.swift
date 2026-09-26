@@ -183,7 +183,20 @@ import Foundation
 
     @Test func rebindRefusesALaneHoldingAnotherPoolAccountWhenTheBoundAccountHasNoSnapshot() async throws {
         // 레거시 도구가 레인을 `b` 로 바꿔 둔 모양 — 풀은 아직 `a` 를 묶고 있다.
-        let fx = try RebindFixture(trash: trash, documentAccountUuid: "uuid-b")
+        let fx = try RebindFixture(trash: trash, documentAccountUuid: "uuid-b", snapshotA: false)
+
+        await #expect(throws: RebindMechanismError.laneAccountMismatch(lane: "cc", boundSlug: "a")) {
+            _ = try await fx.mechanism().apply(.rebind(lane: .cc, targetSlug: "b"), spawn: spawn)
+        }
+        let parkedA = try await fx.credential(fx.parking("a"))
+        #expect(RebindFixture.string(parkedA, "claudeAiOauth", "accessToken") == "old-a")
+        #expect(!fx.store.snapshotExists(slug: RebindFixture.slug("a")))
+        #expect(!fx.backupExists)
+    }
+
+    @Test func rebindRefusesALoggedInLaneWhenTheBoundAccountHasNoSnapshot() async throws {
+        // 풀 밖 계정으로 바뀐 레인 — 바인딩 계정 `a` 에는 대조할 스냅샷이 없다.
+        let fx = try RebindFixture(trash: trash, documentAccountUuid: "uuid-x", snapshotA: false)
 
         await #expect(throws: RebindMechanismError.laneAccountMismatch(lane: "cc", boundSlug: "a")) {
             _ = try await fx.mechanism().apply(.rebind(lane: .cc, targetSlug: "b"), spawn: spawn)
