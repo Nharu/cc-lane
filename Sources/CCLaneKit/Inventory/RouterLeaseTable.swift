@@ -1,0 +1,274 @@
+import Darwin
+import Foundation
+
+/// cc-cmds 라우터 임대 기록 하나에서 은퇴 판정이 쓰는 필드.
+struct RouterLease: Equatable, Sendable {
+    /// 기록의 `run_id`·`lineage` 필드. 파일 이름은 이 둘의 인코딩이라 사람이 읽을 이름은 필드 쪽이다.
+    let runID: String
+    let lineage: String
+    /// 라우터가 쓰는 값은 `grant`(부여)와 `wait`(대기 예약)다. 판독은 비어 있지 않은 문자열이면 받는다.
+    let kind: String
+    /// **축자 문자열이다.** 빈 문자열일 수 있고, 그런 기록은 어느 디렉터리도 겨냥하지 않는다.
+    let configDir: String
+    let holders: [Holder]
+
+    struct Holder: Equatable, Sendable {
+        /// `pid_t` 로 옮길 수 없는 정수면 `nil` — 죽음을 증명할 근거가 없으므로 살아 있는 쪽으로 읽힌다.
+        let pid: pid_t?
+        /// 라우터가 `TZ=UTC0` 의 `ps -o lstart=` 로 찍은 지문.
+        let fingerprint: String
+    }
+}
+
+/// 라우터 임대 표를 판정할 수 없는 이유.
+enum RouterLeaseFault: Equatable, Sendable {
+    case notADirectory(path: String)
+    case directoryUnreadable(path: String, errno: Int32)
+    /// 읽지 못했거나 비었거나 JSON 이 아닌 임대 파일이 부팅 뒤에 있다(부팅 시각을 모르면 언제든).
+    case entryUnreadable(path: String)
+    /// JSON 이지만 라우터가 거부하는 기록이다. `why` 는 라우터의 사유 토큰 그대로다.
+    case invalidRecord(path: String, why: String)
+}
+
+enum RouterLeaseTableRead: Equatable, Sendable {
+    case table([RouterLease])
+    /// 표 전체를 믿을 수 없다. **닫힌 실패다** — 라우터도 이런 표를 깨짐으로 보고 새 부여를 멈춘다.
+    case undecidable(RouterLeaseFault)
+}
+
+enum RouterLeaseVerdict: Equatable, Sendable {
+    case allow
+    /// 살아 있는 임대나 대기 예약이 그 디렉터리를 겨냥한다.
+    case refusedLiveLease(run: String, lineage: String, kind: String)
+    case refusedUndecidable(RouterLeaseFault)
+}
+
+/// cc-cmds 라우터가 쓰는 기기 전역 임대 표를 **읽기 전용으로** 읽는다.
+///
+/// 라우터(`plugins/cc-cmds/orchestrator/route.sh`)는 계보 하나를 `<enc(run_id)>+<enc(lineage)>.lease` 파일
+/// 하나에 싣고 보유 프로세스를 `holders[{pid, fp}]` 로 적는다. 이 판독은 라우터 자신의 판독
+/// (`route__table_read`·`rt_lease_why`·`route__lease_is_live`)과 같은 규칙을 따른다 — 나열 집합, 기록
+/// 검증 순서와 사유 토큰, 사라진 파일과 부팅 이전 파일의 처분, 「보유자 하나라도 살아 있으면 산다」.
+/// 두 판독이 갈리면 한쪽이 살아 있는 임대를 못 보거나 죽은 임대에 영구히 막힌다.
+///
+/// 쓰지도 지우지도 않고, 라우터의 락 디렉터리(`.lock`)도 잡지 않는다.
+struct RouterLeaseTable: Sendable {
+    static let schema = "cc-cmds-lease v1"
+    static let fileSuffix = ".lease"
+
+    let leasesDirectory: URL
+    let probe: any ProcessProbing
+    /// 부팅 시각(epoch 초). 모르면 `nil` 이고, 그러면 부팅 이전 파일 건너뛰기가 없다.
+    let bootEpoch: @Sendable () -> Int64?
+
+    init(leasesDirectory: URL, probe: any ProcessProbing, bootEpoch: @escaping @Sendable () -> Int64?) {
+        self.leasesDirectory = leasesDirectory
+        self.probe = probe
+        self.bootEpoch = bootEpoch
+    }
+
+    /// 그 디렉터리를 겨냥한 살아 있는 기록이 있으면 거부한다. 판정할 때마다 표를 새로 읽는다.
+    func admit(directory: URL) -> RouterLeaseVerdict {
+        switch read() {
+        case .undecidable(let fault):
+            return .refusedUndecidable(fault)
+        case .table(let leases):
+            for lease in leases where !lease.configDir.isEmpty
+                && LeaseDirectoryMatch.isSameDirectory(lease.configDir, directory)
+                && Self.isLive(lease, probe: probe) {
+                return .refusedLiveLease(run: lease.runID, lineage: lease.lineage, kind: lease.kind)
+            }
+            return .allow
+        }
+    }
+
+    /// 보유자 하나라도 살아 있으면 산다. 보유자 하나의 판정은 ``LeaseLiveness`` 다.
+    static func isLive(_ lease: RouterLease, probe: any ProcessProbing) -> Bool {
+        lease.holders.contains { holder in
+            LeaseLiveness.isLive(LeaseRecord(lineage: lease.lineage, configDir: lease.configDir,
+                                             ownerPid: holder.pid, ownerFingerprint: holder.fingerprint),
+                                 probe: probe)
+        }
+    }
+
+    func read() -> RouterLeaseTableRead {
+        let path = leasesDirectory.path
+        switch FileNode.at(leasesDirectory) {
+        case .absent:
+            return .table([])
+        case .directory, .symlink:
+            break
+        case .unreadable(let code):
+            return .undecidable(.directoryUnreadable(path: path, errno: code))
+        case .regularFile, .other:
+            return .undecidable(.notADirectory(path: path))
+        }
+        let names: [String]
+        do {
+            names = try FileManager.default.contentsOfDirectory(atPath: path).sorted()
+        } catch {
+            let code = ((error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError)?.code ?? Int(EIO)
+            return .undecidable(.directoryUnreadable(path: path, errno: Int32(code)))
+        }
+        var leases: [RouterLease] = []
+        // 라우터의 셸 글롭 `"$t"/*.lease` 와 같은 집합이다. 점 파일(쓰기 중인 임시 파일 `.<key>.lease.tmp.<pid>`,
+        // 락 디렉터리 `.lock`)과 격리된 `.quarantine` 은 오르지 않는다.
+        for name in names where !name.hasPrefix(".") && name.hasSuffix(Self.fileSuffix) {
+            let entry = leasesDirectory.appendingPathComponent(name)
+            let key = String(name.dropLast(Self.fileSuffix.count))
+            guard let value = Self.parse(entry) else {
+                // 나열과 판독 사이에 사라진 파일은 반납된 임대다.
+                if case .absent = FileNode.at(entry) { continue }
+                // 부팅 전에 마지막으로 쓰인 파일의 보유자는 부팅과 함께 모두 죽었다.
+                if let boot = bootEpoch(), let modified = Self.modificationEpoch(entry), modified < boot { continue }
+                return .undecidable(.entryUnreadable(path: entry.path))
+            }
+            switch Self.validate(value, key: key) {
+            case .valid(let lease):
+                leases.append(lease)
+            case .invalid(let why):
+                return .undecidable(.invalidRecord(path: entry.path, why: why))
+            }
+        }
+        return .table(leases)
+    }
+
+    /// 읽을 수 있고 공백이 아닌 JSON 이면 그 값. 라우터가 `unparsed` 로 모으는 경우가 `nil` 이다.
+    static func parse(_ entry: URL) -> JSONValue? {
+        guard let data = try? Data(contentsOf: entry),
+              data.contains(where: { !Self.isJSONWhitespace($0) })
+        else { return nil }
+        return try? CanonJSON.parse(data)
+    }
+
+    private static func isJSONWhitespace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
+    }
+
+    /// 일반 파일의 mtime(epoch 초). 라우터의 mtime 판독이 파일 전용이라 다른 종류는 모른다고 본다.
+    static func modificationEpoch(_ url: URL) -> Int64? {
+        var info = stat()
+        let rc: Int32 = url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return -1 }
+            return lstat(path, &info)
+        }
+        guard rc == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        return Int64(info.st_mtimespec.tv_sec)
+    }
+
+    // MARK: 기록 검증
+
+    enum RecordCheck: Equatable {
+        case valid(RouterLease)
+        /// 라우터 `rt_lease_why` 의 사유 토큰.
+        case invalid(String)
+    }
+
+    /// 라우터 `rt_lease_why` 와 같은 순서로 같은 사유 토큰을 낸다. `key` 는 파일 이름에서 `.lease` 를 뗀 것이다.
+    static func validate(_ value: JSONValue, key: String) -> RecordCheck {
+        guard case .object(let object) = value else { return .invalid("not-object") }
+        guard let schema = InventoryValidator.string(object, "schema"),
+              InventoryValidator.scalars(schema) == InventoryValidator.scalars(Self.schema)
+        else { return .invalid("schema") }
+        guard let kind = nonEmpty(object, "kind") else { return .invalid("kind") }
+        guard let run = nonEmpty(object, "run_id"), let lineage = nonEmpty(object, "lineage") else {
+            return .invalid("key-fields")
+        }
+        guard InventoryValidator.scalars(Self.key(run: run, lineage: lineage)) == InventoryValidator.scalars(key) else {
+            return .invalid("key-mismatch")
+        }
+        guard nonEmpty(object, "nonce") != nil else { return .invalid("nonce") }
+        guard isInteger(object.get("seq")) else { return .invalid("seq") }
+        guard nonEmpty(object, "account") != nil, let configDir = InventoryValidator.string(object, "config_dir") else {
+            return .invalid("account")
+        }
+        guard case .present(.array(let items)) = object.get("holders"), !items.isEmpty else { return .invalid("holders") }
+        var holders: [RouterLease.Holder] = []
+        for item in items {
+            guard case .object(let holder) = item,
+                  case .present(.number(let pid)) = holder.get("pid"), isInteger(pid),
+                  let fingerprint = nonEmpty(holder, "fp")
+            else { return .invalid("holders") }
+            holders.append(RouterLease.Holder(pid: pid.doubleValue.flatMap { pid_t(exactly: $0) },
+                                              fingerprint: fingerprint))
+        }
+        // jq 에서 없는 키와 JSON null 은 둘 다 null 이다.
+        let reservation = object.get("reservation_bp")
+        let hasReservation: Bool
+        switch reservation {
+        case .absent, .present(.null): hasReservation = false
+        case .present: hasReservation = true
+        }
+        if hasReservation {
+            guard case .present(.object(let bp)) = reservation,
+                  isInteger(bp.get("five_hour")), isInteger(bp.get("seven_day"))
+            else { return .invalid("reservation") }
+        }
+        if InventoryValidator.scalars(kind) == InventoryValidator.scalars("grant") {
+            let admitted = InventoryValidator.string(object, "admitted_as").map(InventoryValidator.scalars)
+            guard hasReservation,
+                  InventoryValidator.string(object, "basis") != nil,
+                  admitted == InventoryValidator.scalars("known") || admitted == InventoryValidator.scalars("unknown"),
+                  InventoryValidator.string(object, "observed") != nil
+            else { return .invalid("grant-fields") }
+        }
+        return .valid(RouterLease(runID: run, lineage: lineage, kind: kind, configDir: configDir, holders: holders))
+    }
+
+    private static func nonEmpty(_ object: JSONObject, _ key: String) -> String? {
+        guard let value = InventoryValidator.string(object, key), !value.isEmpty else { return nil }
+        return value
+    }
+
+    /// jq 의 `type == "number" and . == floor`. 유한하지 않은 값은 정수로 보지 않는다(거부 쪽).
+    private static func isInteger(_ slot: Slot) -> Bool {
+        guard case .present(.number(let number)) = slot else { return false }
+        return isInteger(number)
+    }
+
+    private static func isInteger(_ number: JSONNumber) -> Bool {
+        guard let value = number.doubleValue, value.isFinite else { return false }
+        return value == value.rounded(.down)
+    }
+
+    // MARK: 키 인코딩
+
+    /// 라우터 `rt_key` — `enc(run_id) + "+" + enc(lineage)`.
+    static func key(run: String, lineage: String) -> String {
+        encode(run) + "+" + encode(lineage)
+    }
+
+    /// 라우터 `rt_enc`. 대문자 `A`–`Z` 는 `%XX` 로 바꾸고(대소문자를 구분하지 않는 파일 시스템에서 두 키가
+    /// 한 파일에 착지하지 않게), 나머지는 jq `@uri` 와 같이 비예약 문자 `A-Za-z0-9-_.~` 만 두고 UTF-8 바이트마다
+    /// 대문자 `%XX` 로 바꾼다. 이 인코딩이 라우터와 갈리는 문자가 있으면 그 기록은 `key-mismatch` 로 닫힌다.
+    static func encode(_ value: String) -> String {
+        var out = ""
+        for scalar in value.unicodeScalars {
+            switch scalar.value {
+            case 0x41...0x5A:
+                out += percent(UInt8(scalar.value))
+            case 0x30...0x39, 0x61...0x7A, 0x2D, 0x2E, 0x5F, 0x7E:
+                out.unicodeScalars.append(scalar)
+            default:
+                for byte in String(scalar).utf8 { out += percent(byte) }
+            }
+        }
+        return out
+    }
+
+    private static func percent(_ byte: UInt8) -> String {
+        let digits = Array("0123456789ABCDEF")
+        return "%" + String(digits[Int(byte >> 4)]) + String(digits[Int(byte & 0x0F)])
+    }
+}
+
+/// 이 기기의 부팅 시각. 환경이 아니라 커널에 묻는다.
+enum BootClock {
+    /// `kern.boottime` 의 초. 묻지 못하면 `nil`.
+    static func epochSecond() -> Int64? {
+        var value = timeval()
+        var size = MemoryLayout<timeval>.size
+        guard sysctlbyname("kern.boottime", &value, &size, nil, 0) == 0, size > 0, value.tv_sec > 0 else { return nil }
+        return Int64(value.tv_sec)
+    }
+}

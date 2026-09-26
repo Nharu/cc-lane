@@ -1,0 +1,108 @@
+import Foundation
+
+/// 계정이 무인 임대를 받는지. 닫힌 열거다 — 라우터가 이 셋 밖의 값을 인벤토리 깨짐으로 읽는다.
+package enum UnattendedState: String, CaseIterable, Sendable {
+    /// 새 임대를 받는다.
+    case enabled
+    /// 은퇴용이다. 새 임대를 받지 않고, 살아 있는 임대는 끝까지 간다.
+    case draining
+    /// 임대를 받지 않는다. 사람이 그 디렉터리 안에서 로그인하기 전의 계정과 예약 계정이 여기 있다.
+    case disabled
+}
+
+/// 인벤토리의 계정 한 항목을 타입으로 읽은 것. 불변식을 통과한 문서에서만 만든다.
+package struct InventoryAccount: Equatable, Sendable {
+    package let id: String
+    /// **축자 문자열이다.** 어디에서도 정규화하지 않는다 — 끝 슬래시 하나가 키체인 슬롯을 통째로
+    /// 바꾸고, 틀린 슬롯은 「로그아웃된 계정」으로 나타난다.
+    package let configDir: String
+    package let label: String
+    package let interactiveReserved: Bool
+    package let unattended: UnattendedState
+    package let addedAt: String
+
+    init?(_ object: JSONObject) {
+        guard let id = InventoryValidator.string(object, AccountField.id),
+              let configDir = InventoryValidator.string(object, AccountField.configDir),
+              let label = InventoryValidator.string(object, AccountField.label),
+              let reserved = InventoryValidator.bool(object, AccountField.interactiveReserved),
+              let unattended = InventoryValidator.string(object, AccountField.unattended)
+                  .flatMap(UnattendedState.init(rawValue:)),
+              let addedAt = InventoryValidator.string(object, AccountField.addedAt)
+        else { return nil }
+        self.id = id
+        self.configDir = configDir
+        self.label = label
+        self.interactiveReserved = reserved
+        self.unattended = unattended
+        self.addedAt = addedAt
+    }
+}
+
+/// 계정 객체의 키 이름. 새 항목은 이 선언 순서로 키를 싣는다.
+enum AccountField {
+    static let id = "id"
+    static let configDir = "config_dir"
+    static let label = "label"
+    static let interactiveReserved = "interactive_reserved"
+    static let unattended = "unattended"
+    static let addedAt = "added_at"
+}
+
+/// 인벤토리 파일 판독의 결과.
+enum InventoryRead: Equatable, Sendable {
+    /// 파일이 없다. 라우팅이 꺼진 상태다.
+    case absent
+    /// JSON 으로 읽혔다. 불변식은 아직 보지 않았다.
+    case present(JSONValue)
+    /// 읽지 못했거나 JSON 이 아니다. 라우터는 이것을 깨짐으로 읽고 런 시작을 거부한다.
+    case unreadable(reason: String)
+}
+
+/// 변형 중인 인벤토리.
+///
+/// 봉투와 계정 객체를 **파싱한 트리 그대로** 들고 필요한 키만 `set` 한다. 다른 판본의 기록자가 더한
+/// 모르는 키를 이 기록자가 조용히 지우지 않게 하려는 것이다 — 타입으로 읽었다가 다시 직렬화하면
+/// 모르는 키는 그 왕복에서 사라진다.
+struct InventoryDraft: Equatable, Sendable {
+    var envelope: JSONObject
+    var accounts: [JSONObject]
+
+    /// 구조가 멀쩡한 문서에서만 만든다. 구조 위반이 있으면 `nil`.
+    init?(_ root: JSONValue) {
+        guard case .object(let envelope) = root,
+              case .present(.array(let items)) = envelope.get("accounts")
+        else { return nil }
+        var accounts: [JSONObject] = []
+        for item in items {
+            guard case .object(let object) = item else { return nil }
+            accounts.append(object)
+        }
+        self.envelope = envelope
+        self.accounts = accounts
+    }
+
+    /// 계정이 하나도 없는 새 문서.
+    static func empty() -> InventoryDraft {
+        var envelope = JSONObject()
+        envelope.set("schema", .mint(InventoryValidator.schema))
+        envelope.set("accounts", .array([]))
+        // 위에서 만든 봉투는 구조 조건을 만족하므로 실패하지 않는다.
+        return InventoryDraft(.object(envelope))!
+    }
+
+    /// 직렬화할 트리. 계정 배열을 봉투 안 원래 자리에 되쓴다.
+    var root: JSONValue {
+        var out = envelope
+        out.set("accounts", .array(accounts.map(JSONValue.object)))
+        return .object(out)
+    }
+
+    /// id 가 스칼라 단위로 같은 첫 계정의 위치.
+    func index(of id: String) -> Int? {
+        let wanted = InventoryValidator.scalars(id)
+        return accounts.firstIndex { object in
+            InventoryValidator.string(object, AccountField.id).map(InventoryValidator.scalars) == wanted
+        }
+    }
+}

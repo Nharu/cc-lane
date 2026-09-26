@@ -1,0 +1,305 @@
+import CCLaneKit
+import Foundation
+
+/// 종료 코드.
+enum ExitCode: Int32 {
+    /// 성공, 또는 `check` 가 깨끗함.
+    case success = 0
+    /// 거부·인벤토리 깨짐·불변식 위반.
+    case refused = 1
+    case usage = 2
+    /// `check` 에서 인벤토리는 유효하나 드리프트한 계정이 있다. 라우터가 그 계정만 빼고 가므로 밤을
+    /// 멈추지 않는 부류라 1 과 가른다.
+    case drifted = 3
+}
+
+enum Console {
+    static func out(_ line: String) {
+        FileHandle.standardOutput.write(Data((line + "\n").utf8))
+    }
+
+    static func err(_ line: String) {
+        FileHandle.standardError.write(Data((line + "\n").utf8))
+    }
+}
+
+/// `cc-lane account …` 의 분해와 실행.
+enum AccountCommands {
+    static let usage = """
+        사용법:
+          cc-lane account add <id> [--config-dir <경로>] [--label <이름>] [--interactive-reserved]
+                                   [--unattended enabled|draining|disabled]
+          cc-lane account list
+          cc-lane account check
+          cc-lane account set <id> [--unattended enabled|draining|disabled]
+                                   [--interactive-reserved true|false] [--label <이름>]
+          cc-lane account retire <id>
+          cc-lane --version
+
+        add 는 --config-dir 가 없으면 $HOME/.claude-<id> 를 만들고 공유 링크를 준비한다. 새 계정의
+        unattended 기본값은 disabled 다 — 사람이 그 디렉터리 안에서 로그인한 뒤 set 으로 enabled 로 올린다.
+        사람의 대화형 디렉터리 $HOME/.claude-cc 는 --config-dir 와 --interactive-reserved 로만 올린다.
+        retire 는 draining 계정만 받고, 인벤토리 항목만 뺀다. 디렉터리와 키체인 슬롯은 draining 전에
+        시작한 자동 운행 런이 모두 끝난 뒤에 사람이 치운다.
+
+        종료 코드: 0 성공 · 1 거부/인벤토리 깨짐/불변식 위반 · 2 사용법 오류 · 3 check 에서 드리프트
+        """
+
+    static func run(_ arguments: [String], lifecycle: () throws(InventoryEnvironmentError) -> AccountLifecycle) -> ExitCode {
+        guard let subcommand = arguments.first else {
+            Console.err(usage)
+            return .usage
+        }
+        let rest = Array(arguments.dropFirst())
+        do throws(UsageError) {
+            let command = try Command.parse(subcommand, rest)
+            if case .help = command {
+                Console.out(usage)
+                return .success
+            }
+            let engine: AccountLifecycle
+            do throws(InventoryEnvironmentError) {
+                engine = try lifecycle()
+            } catch {
+                Console.err("cc-lane: 환경 오류: \(render(error))")
+                return .refused
+            }
+            return execute(command, engine)
+        } catch {
+            Console.err("cc-lane: \(error.message)")
+            Console.err(usage)
+            return .usage
+        }
+    }
+
+    enum Command {
+        case help
+        case add(AccountAddRequest)
+        case list
+        case check
+        case set(id: String, unattended: UnattendedState?, interactiveReserved: Bool?, label: String?)
+        case retire(id: String)
+
+        static func parse(_ subcommand: String, _ rest: [String]) throws(UsageError) -> Command {
+            switch subcommand {
+            case "help", "-h", "--help":
+                return .help
+            case "add":
+                let parsed = try CommandLineParsing.parse(rest, valued: ["--config-dir", "--label", "--unattended"],
+                                                          flags: ["--interactive-reserved"])
+                return .add(AccountAddRequest(
+                    id: try parsed.single("<id>"),
+                    configDir: parsed.values["--config-dir"],
+                    label: parsed.values["--label"],
+                    interactiveReserved: parsed.flags.contains("--interactive-reserved"),
+                    unattended: try parsed.values["--unattended"].map(state)))
+            case "list":
+                try CommandLineParsing.parse(rest, valued: [], flags: []).none()
+                return .list
+            case "check":
+                try CommandLineParsing.parse(rest, valued: [], flags: []).none()
+                return .check
+            case "set":
+                let parsed = try CommandLineParsing.parse(
+                    rest, valued: ["--unattended", "--interactive-reserved", "--label"], flags: [])
+                let id = try parsed.single("<id>")
+                let unattended = try parsed.values["--unattended"].map(state)
+                let reserved = try parsed.values["--interactive-reserved"].map(boolean)
+                let label = parsed.values["--label"]
+                guard unattended != nil || reserved != nil || label != nil else {
+                    throw UsageError(message: "set 에는 --unattended·--interactive-reserved·--label 중 하나 이상이 필요하다")
+                }
+                return .set(id: id, unattended: unattended, interactiveReserved: reserved, label: label)
+            case "retire":
+                let parsed = try CommandLineParsing.parse(rest, valued: [], flags: [])
+                return .retire(id: try parsed.single("<id>"))
+            default:
+                throw UsageError(message: "모르는 하위 명령: account \(subcommand)")
+            }
+        }
+
+        static func state(_ raw: String) throws(UsageError) -> UnattendedState {
+            guard let value = UnattendedState(rawValue: raw) else {
+                throw UsageError(message: "--unattended 는 enabled·draining·disabled 중 하나다: \(raw)")
+            }
+            return value
+        }
+
+        static func boolean(_ raw: String) throws(UsageError) -> Bool {
+            switch raw {
+            case "true": return true
+            case "false": return false
+            default: throw UsageError(message: "--interactive-reserved 는 true·false 중 하나다: \(raw)")
+            }
+        }
+    }
+
+    static func execute(_ command: Command, _ engine: AccountLifecycle) -> ExitCode {
+        do throws(InventoryError) {
+            switch command {
+            case .help:
+                Console.out(usage)
+                return .success
+            case .add(let request):
+                let result = try engine.add(request)
+                Console.out("추가함: \(row(result.account))")
+                if let provisioning = result.provisioning {
+                    Console.out("디렉터리: \(render(provisioning.status))")
+                }
+                Console.out("인벤토리: \(engine.environment.inventoryFile.path)")
+                for line in AccountGuidance.added(result) { Console.out(line) }
+                return .success
+            case .list:
+                return list(try engine.list())
+            case .check:
+                return check(engine.check())
+            case .set(let id, let unattended, let reserved, let label):
+                let account = try engine.set(id: id, unattended: unattended, interactiveReserved: reserved, label: label)
+                Console.out("바꿈: \(row(account))")
+                Console.out("진행 중인 런은 시작 시점의 인벤토리를 그대로 쓴다 — 이 변경은 다음 런부터 적용된다.")
+                return .success
+            case .retire(let id):
+                let result = try engine.retire(id: id)
+                for line in AccountGuidance.retired(result) { Console.out(line) }
+                return .success
+            }
+        } catch {
+            for line in render(error) { Console.err(line) }
+            if case .nothingToSet = error { return .usage }
+            return .refused
+        }
+    }
+
+    static func list(_ listing: InventoryListing) -> ExitCode {
+        guard listing.present else {
+            Console.out("인벤토리 없음: \(listing.path) (계정 라우팅 꺼짐)")
+            return .success
+        }
+        let header = ["ID", "UNATTENDED", "RESERVED", "CONFIG_DIR", "LABEL"]
+        let rows = listing.accounts.map { account in
+            [account.id, account.unattended.rawValue, account.interactiveReserved ? "yes" : "no",
+             account.configDir, account.label]
+        }
+        for line in table([header] + rows) { Console.out(line) }
+        guard listing.violations.isEmpty else {
+            Console.err("cc-lane: 인벤토리가 불변식을 어긴다 — 라우터가 이 문서를 거부한다: \(listing.path)")
+            for violation in listing.violations { Console.err("  " + render(violation)) }
+            return .refused
+        }
+        return .success
+    }
+
+    static func check(_ report: InventoryCheckReport) -> ExitCode {
+        Console.out("인벤토리: \(report.path)")
+        switch report.state {
+        case .absent:
+            Console.out("상태: absent (계정 라우팅 꺼짐)")
+            return .success
+        case .unreadable(let reason):
+            Console.out("상태: unreadable — \(reason)")
+            return .refused
+        case .checked(let violations, let verdict):
+            Console.out(violations.isEmpty ? "상태: ok" : "상태: invalid (라우터 판정: \(verdict))")
+            for violation in violations { Console.out("위반: " + render(violation)) }
+            for summary in report.drift {
+                Console.out("계정: \(summary.id) \(render(summary.status))")
+            }
+            if !violations.isEmpty { return .refused }
+            return report.hasDrift ? .drifted : .success
+        }
+    }
+
+    // MARK: 표현
+
+    static func row(_ account: InventoryAccount) -> String {
+        "\(account.id) unattended=\(account.unattended.rawValue) interactive_reserved=\(account.interactiveReserved) "
+            + "config_dir=\(account.configDir) label=\(account.label)"
+    }
+
+    static func render(_ violation: InventoryViolation) -> String {
+        let line = "\(violation.account ?? "-") \(violation.reason.rawValue)"
+        switch violation.reason {
+        case .configDirName:
+            return line + " — config_dir 는 $HOME/.claude-<이름> 꼴의 홈 바로 아래 디렉터리여야 한다(이름에 / · . · .. 불가)"
+        case .configDirReserved:
+            return line + " — 공유 원본 .claude-shared 는 계정이 될 수 없고, 사람의 디렉터리 .claude-cc 는 "
+                + "--interactive-reserved 로만 올린다"
+        default:
+            return line
+        }
+    }
+
+    static func render(_ status: AccountDriftStatus) -> String {
+        switch status {
+        case .clean: return "clean"
+        case .drifted(let findings): return "drifted " + findings.joined(separator: " ")
+        case .notInspected(let reason): return "not-inspected (\(reason))"
+        }
+    }
+
+    static func render(_ error: InventoryEnvironmentError) -> String {
+        switch error {
+        case .homeMissing: return "HOME 이 비었다"
+        case .homeNotAbsolute(let home): return "HOME 이 절대 경로가 아니다: \(home)"
+        case .homeTrailingSlash(let home): return "HOME 이 / 로 끝난다: \(home)"
+        case .xdgNotAbsolute(let name, let value): return "\(name) 가 절대 경로가 아니다: \(value)"
+        }
+    }
+
+    static func render(_ error: InventoryError) -> [String] {
+        let prefix = "cc-lane: 거부: "
+        switch error {
+        case .unreadable(let path, let reason):
+            return [prefix + "inventory-unreadable \(path) — \(reason)"]
+        case .invalid(let path, let violations):
+            return [prefix + "inventory-invalid \(path) — `cc-lane account check` 로 위반을 보고 고친다"]
+                + violations.map { "  " + render($0) }
+        case .wouldViolate(let violations):
+            return [prefix + "would-violate — 이 변경을 쓰면 인벤토리가 불변식을 어긴다. 파일은 그대로다"]
+                + violations.map { "  " + render($0) }
+        case .lockTimedOut(let path):
+            return [prefix + "lock-timeout \(path) — 다른 cc-lane 이 인벤토리를 쥐고 있다"]
+        case .lockFailed(let path, let code):
+            return [prefix + "lock-failed errno=\(code) \(path)"]
+        case .store(let path, let fault):
+            return [prefix + "write-failed \(path) — \(fault)"]
+        case .directoryUnavailable(let path, let reason):
+            return [prefix + "directory-unavailable \(path) — \(reason)"]
+        case .unknownAccount(let id):
+            return [prefix + "unknown-account \(id)"]
+        case .invalidAccountID(let id):
+            return [prefix + "invalid-account-id \(id) — 계정 디렉터리 이름으로 쓸 수 없는 id 다(예약어 shared·cc). "
+                    + "이미 있는 디렉터리를 올리려면 --config-dir 를 준다"]
+        case .configDirNotADirectory(let path):
+            return [prefix + "config-dir-not-a-directory \(path) — 링크가 아닌 실제 디렉터리여야 한다"]
+        case .provisionFailed(let path, let reason):
+            return [prefix + "provision-failed \(path) — \(reason). 인벤토리는 쓰지 않았다"]
+        case .nothingToSet:
+            return ["cc-lane: set 에는 바꿀 필드가 하나 이상 필요하다"]
+        case .retireReserved(let id):
+            return [prefix + "retire-reserved \(id) — 대화형 예약 계정은 은퇴시키지 않는다"]
+        case .retireNotDraining(let id, let state):
+            return [prefix + "retire-not-draining \(id) (unattended=\(state)) — "
+                    + "먼저 `cc-lane account set \(id) --unattended draining` 으로 새 임대를 끊는다"]
+        case .retireLiveLease(let id, let configDir, let run, let lineage):
+            return [prefix + "retire-live-lease \(id) — 런 \(run) 의 계보 \(lineage) 가 쥔 살아 있는 임대(또는 대기 예약)가 "
+                    + "\(configDir) 를 쥐고 있다 — 그 보유 프로세스가 끝난 뒤 다시 한다"]
+        case .retireUndecidable(let id, let configDir, let reason):
+            return [prefix + "retire-undecidable \(id) \(configDir) — 임대 표를 판정할 수 없다: \(reason)"]
+        }
+    }
+
+    /// 열을 맞춘 표. 마지막 열은 채우지 않는다.
+    static func table(_ rows: [[String]]) -> [String] {
+        guard let columns = rows.first?.count else { return [] }
+        var widths = [Int](repeating: 0, count: columns)
+        for row in rows {
+            for (index, cell) in row.enumerated() { widths[index] = max(widths[index], cell.count) }
+        }
+        return rows.map { row in
+            row.enumerated().map { index, cell in
+                index == columns - 1 ? cell : cell.padding(toLength: widths[index], withPad: " ", startingAt: 0)
+            }.joined(separator: "  ")
+        }
+    }
+}
