@@ -4,11 +4,12 @@ import Foundation
 // 리뷰 통과 시 이 파일의 프로토콜·값 타입·에러 택소노미가 동결되며,
 // 어댑터 구현(SecurityCLIKeychain·InMemoryKeychain)은 이 계약을 충족한다.
 //
-// **타입 다섯과 프로토콜만 `package` 이고 멤버는 넓히지 않는다.** 첫 소비자인 앱은 틱마다
-// 잠금 상태를 묻는 한 가지 일만 하며, 그 호출이 서명으로 끌고 오는 타입이 이 다섯이다 —
-// 프로토콜 요구사항의 서명에 슬롯·잠금 상태·keychain 참조·에러가, 에러의 케이스에 스텝이 실린다.
-// 요구사항은 프로토콜의 접근 수준을 따르므로 `read`·`write` 도 함께 보이게 되지만, 앱이 저장소를
-// 얻는 유일한 길(`KeychainStores`)이 그 둘을 부를 이유를 주지 않는다. 이니셜라이저와 저장
+// **타입 다섯과 잠금 탐침 프로토콜만 `package` 이고 멤버는 넓히지 않는다.** 첫 소비자인 앱은
+// 틱마다 잠금 상태를 묻는 한 가지 일만 하며, 그 호출이 서명으로 끌고 오는 타입이 이 다섯이다 —
+// 탐침의 서명에 슬롯·잠금 상태·에러가, 에러의 케이스에 keychain 참조와 스텝이 실린다.
+// 요구사항은 프로토콜의 접근 수준을 따르므로, 자격증명을 움직이는 `read`·`write` 와 `entryExists`·
+// `containingKeychain` 은 `package` 인 `KeychainLockProbe` 가 아니라 internal 인 `KeychainStore` 에
+// 둔다. 앱이 받는 값은 탐침 타입이라 그 넷은 앱에서 컴파일되지 않는다. 이니셜라이저와 저장
 // 프로퍼티는 internal 로 남는다 — 슬롯은 `KeychainStores` 가 이름 대수에서 만들어 건네고,
 // 앱이 서비스명 문자열을 직접 조립할 자리를 두지 않는다.
 
@@ -49,7 +50,13 @@ package enum KeychainLockStatus: Sendable, Equatable { case unlocked, locked }
 ///   read-back 재태깅이 다시 쓴다 → **`nativeFailure(op: .read)`는 생성되지 않는다**.
 package enum KeychainOp: Sendable, Equatable { case read, write, probeLock, locate }
 
-package protocol KeychainStore: Sendable {
+/// keychain 의 잠금 상태만 묻는 표면. 실행 타깃이 keychain 에서 부를 수 있는 것은 이것뿐이다.
+package protocol KeychainLockProbe: Sendable {
+    /// slot을 담은 keychain의 프롬프트 없는 잠금 사전점검. spawn하지 않는다.
+    func probeLockStatus(_ slot: KeychainSlot) async throws(KeychainError) -> KeychainLockStatus
+}
+
+internal protocol KeychainStore: KeychainLockProbe {
     /// 시크릿 블롭을 가져온다. 복호화하는 유일한 read이자 `security`를 spawn하는 유일한 read.
     /// 저장된 바이트를 그대로 반환하며 JSON 파싱은 하지 않는다(파싱은 상위 정규화 계층의 몫).
     ///
@@ -99,9 +106,6 @@ package protocol KeychainStore: Sendable {
 
     /// 존재 여부. in-process(속성만 조회, 시크릿 미반환)로 답하며 spawn하지 않는다.
     func entryExists(_ slot: KeychainSlot) async throws(KeychainError) -> Bool
-
-    /// slot을 담은 keychain의 프롬프트 없는 잠금 사전점검. spawn하지 않는다.
-    func probeLockStatus(_ slot: KeychainSlot) async throws(KeychainError) -> KeychainLockStatus
 
     /// slot을 실제로 담은 keychain을 ref-only locate로 이름 짓는다.
     /// spawn하지 않으며 잠긴 상태에서도 동작한다.

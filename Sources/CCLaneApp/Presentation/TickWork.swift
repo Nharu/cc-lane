@@ -20,11 +20,11 @@ struct TickResult: Equatable, Sendable {
 /// 틱 한 번의 일. **API 호출 0, 자식 프로세스 0** — 사용량 파일을 읽고, keychain 잠금 상태를
 /// 프롬프트 없이 in-process 로 묻는 것이 전부다.
 ///
-/// 자격증명 바이트는 만지지 않는다. `KeychainStore` 에서 부르는 것은 잠금 탐침 하나이고,
-/// 그 탐침은 속성만 조회하며 시크릿을 복호화하지 않는다.
+/// 자격증명 바이트는 만지지 않는다. 받는 keychain 은 잠금 탐침 타입이라 부를 수 있는 것이 탐침
+/// 하나뿐이고, 그 탐침은 속성만 조회하며 시크릿을 복호화하지 않는다.
 struct TickWork: Sendable {
     let reader: UsageSnapshotReader
-    let keychain: any KeychainStore
+    let keychain: any KeychainLockProbe
     /// 계정 슬롯의 account 속성.
     let keychainAccount: String
 
