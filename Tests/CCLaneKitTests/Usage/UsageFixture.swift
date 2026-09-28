@@ -1,0 +1,97 @@
+import Testing
+import Foundation
+@testable import CCLaneKit
+
+/// 사용량 발행기 시험의 임시 홈. 인벤토리·계정 디렉터리·사용량 파일·트래커 plist 가 전부 이 디렉터리
+/// 아래이므로 어떤 경로도 사용자의 실제 설정 디렉터리·키체인·인벤토리·트래커 plist 에 닿지 않는다.
+struct UsageFixture {
+    let inventory: InventoryFixture
+    let environment: UsageEnvironment
+
+    /// 고정 시계. 트래커 시각은 전부 이 값에서 상대로 잡는다.
+    static let now = Date(timeIntervalSince1970: 1_800_000_000)
+    static var nowEpoch: Double { now.timeIntervalSince1970 }
+
+    /// 합성 조직 uuid 둘. 실제 조직이 아니다.
+    static let orgA = "00000000-0000-4000-8000-000000000001"
+    static let orgB = "00000000-0000-4000-8000-000000000002"
+    /// `orgA` 의 sha256 앞 16 hex. 구현이 아니라 `shasum -a 256` 으로 따로 계산한 값이다.
+    static let orgAHash = "11e594f481958c10"
+
+    init(trash: FixtureTrash) throws {
+        inventory = try InventoryFixture(trash: trash)
+        environment = try UsageEnvironment.resolve(home: inventory.home, xdgConfigHome: nil, xdgStateHome: nil,
+                                                   trackerPlist: inventory.home + "/tracker/usage.plist")
+    }
+
+    var usageFile: URL { environment.usageFile }
+    var trackerPlist: URL { environment.trackerPlist }
+
+    func publisher(interval: Int64 = 60) -> UsagePublisher {
+        UsagePublisher(environment: environment, publishIntervalSeconds: interval)
+    }
+
+    /// 계정 디렉터리를 만들고, 조직이 주어지면 로그인한 모양의 `.claude.json` 을 둔다.
+    @discardableResult
+    func account(_ name: String, org: String?) throws -> String {
+        let directory = inventory.prefix + name
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        if let org {
+            let text = "{\"numStartups\": 3, \"oauthAccount\": {\"organizationUuid\": \"\(org)\", "
+                + "\"emailAddress\": \"fixture@example.invalid\"}}\n"
+            try Data(text.utf8).write(to: AccountIdentity.file(configDir: directory))
+        }
+        return directory
+    }
+
+    /// 인벤토리 파일. 계정은 `(id, config_dir)` 순서 그대로 싣는다.
+    func writeInventory(_ accounts: [(id: String, configDir: String)]) throws {
+        try inventory.write(InventoryFixture.document(accounts.map {
+            InventoryFixture.account($0.id, $0.configDir, unattended: "enabled")
+        }))
+    }
+
+    func writeTracker(_ profilesJSON: String, asBase64String: Bool = false, modifiedAgo: Double = 10) throws {
+        try FileManager.default.createDirectory(at: trackerPlist.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try Self.plist(profilesJSON, asBase64String: asBase64String).write(to: trackerPlist)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSince1970: Self.nowEpoch - modifiedAgo)],
+            ofItemAtPath: trackerPlist.path)
+    }
+
+    func usageBytes() throws -> Data? {
+        try StoreIO.readData(at: usageFile)
+    }
+
+    // MARK: - 트래커 픽스처
+
+    /// 트래커 plist. `profiles_v3` 는 JSON 바이트를 데이터로, 또는 그 base64 문자열로 싣는다.
+    static func plist(_ profilesJSON: String, asBase64String: Bool = false) throws -> Data {
+        let payload = Data(profilesJSON.utf8)
+        let value: Any = asBase64String ? payload.base64EncodedString() : payload
+        return try PropertyListSerialization.data(
+            fromPropertyList: ["profiles_v3": value, "otherKey": "untouched"], format: .binary, options: 0)
+    }
+
+    /// 유닉스 epoch 를 트래커 시각(2001-01-01 기준 초)으로.
+    static func cocoa(_ epoch: Double) -> Double { epoch - 978_307_200 }
+
+    /// 프로필 한 행의 JSON. 퍼센트는 **토큰 그대로** 싣는다 — 십진 변환의 정확성을 토큰 단위로 보기 위해서다.
+    static func profile(org: String? = orgA, weekly: String = "45", session: String? = "12.5",
+                        weeklyResetIn: Double? = 86_400, sessionResetIn: Double? = 3600,
+                        updatedAgo: Double? = 60) -> String {
+        var usage = ["\"weeklyPercentage\": \(weekly)"]
+        if let session { usage.append("\"sessionPercentage\": \(session)") }
+        if let weeklyResetIn { usage.append("\"weeklyResetTime\": \(cocoaToken(nowEpoch + weeklyResetIn))") }
+        if let sessionResetIn { usage.append("\"sessionResetTime\": \(cocoaToken(nowEpoch + sessionResetIn))") }
+        if let updatedAgo { usage.append("\"lastUpdated\": \(cocoaToken(nowEpoch - updatedAgo))") }
+        let orgField = org.map { "\"organizationId\": \"\($0)\", " } ?? ""
+        return "{\"name\": \"fixture\", \(orgField)\"claudeUsage\": {\(usage.joined(separator: ", "))}}"
+    }
+
+    private static func cocoaToken(_ epoch: Double) -> String {
+        let value = cocoa(epoch)
+        return value == value.rounded() ? String(Int64(value)) : String(value)
+    }
+}
