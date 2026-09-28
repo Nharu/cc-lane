@@ -1,0 +1,159 @@
+import Darwin
+import Foundation
+
+/// 사용량 발행의 실패. 어떤 케이스도 조직 식별자·이메일·자격 정보를 싣지 않는다 — 경로와 사유 토큰뿐이다.
+package enum UsagePublishError: Error, Equatable, Sendable {
+    /// 인벤토리가 없다. 라우팅이 꺼진 상태이고 조인할 계정이 없으므로 쓰지 않는다.
+    case inventoryAbsent(path: String)
+    /// 인벤토리를 읽지 못했거나 JSON 이 아니다.
+    case inventoryUnreadable(path: String, reason: String)
+    /// 인벤토리가 불변식을 어긴다. 깨진 인벤토리로 발행하면 라우터가 거부할 계정 목록을 관측으로 싣게 된다.
+    case inventoryInvalid(path: String, violations: [InventoryViolation])
+    /// 발행 주기는 양의 정수 초여야 한다. 판독기의 파일 신선도 규칙이 이 값의 배수로 잰다.
+    case invalidInterval(Int64)
+    case lockTimedOut(path: String)
+    case lockFailed(path: String, errno: Int32)
+    case directoryUnavailable(path: String, reason: String)
+    case store(path: String, StoreError)
+}
+
+/// 한 번 발행한 결과.
+package struct UsagePublishReport: Equatable, Sendable {
+    /// 트래커 판독 상태 토큰(`ok`·`unavailable`·`parse-error`).
+    package let trackerStatus: String
+    package let accountCount: Int
+    /// 트래커 행이 조인돼 창이 채워진 계정 수.
+    package let observedAccountCount: Int
+}
+
+/// 사용량 파일(`usage.json`)의 유일한 기록자.
+///
+/// 인벤토리의 계정마다 디렉터리의 신원(로그인 상태·조직 해시)을 읽고, 트래커의 살아 있는 행과 조직
+/// 해시로 조인해 두 창을 채운다 — `five_hour` 는 세션, `seven_day` 는 주간이다. 조인할 행이 없거나
+/// 트래커가 `ok` 가 아니면 두 창은 `null` 이고, 판독기는 그것을 `unknown` 으로 읽는다 — 결코 여유로
+/// 읽히지 않는다. 사용량의 출처는 트래커 하나다. CLI 서브커맨드는 사용량·리셋 필드를 내놓지 않으므로
+/// 부르지 않는다.
+///
+/// 기록은 같은 디렉터리 락 파일의 `flock` 아래에서 원자적으로 한다(임시 파일 → rename, 모드 600).
+/// 동시에 뜬 두 발행기가 서로의 파일을 반쯤 덮지 않게, 그리고 판독기가 옛 파일이나 새 파일만 보게.
+package struct UsagePublisher: Sendable {
+    let environment: UsageEnvironment
+    /// 발행 주기(초). 봉투의 `publish_interval_s` 로 실린다.
+    let publishIntervalSeconds: Int64
+    var lockBudget: Duration = .seconds(5)
+
+    package init(environment: UsageEnvironment, publishIntervalSeconds: Int64) {
+        self.environment = environment
+        self.publishIntervalSeconds = publishIntervalSeconds
+    }
+
+    var lockFile: URL {
+        environment.usageDirectory.appendingPathComponent(".\(environment.usageFile.lastPathComponent).lock")
+    }
+
+    /// 사용량 파일을 한 번 쓴다. 인벤토리가 없거나 깨졌으면 쓰지 않고 던지며, 기존 파일은 그대로다.
+    @discardableResult
+    package func publishOnce(now: Date) throws(UsagePublishError) -> UsagePublishReport {
+        guard publishIntervalSeconds > 0 else { throw .invalidInterval(publishIntervalSeconds) }
+        let accounts = try inventoryAccounts()
+        let tracker = TrackerIngest(plist: environment.trackerPlist).read(now: now)
+        let document = Self.document(accounts: accounts, tracker: tracker, now: now,
+                                     publishIntervalSeconds: publishIntervalSeconds)
+        try write(document.bytes)
+        return UsagePublishReport(
+            trackerStatus: tracker.status.rawValue,
+            accountCount: document.accounts.count,
+            observedAccountCount: document.accounts.filter { $0.sevenDay != nil || $0.fiveHour != nil }.count)
+    }
+
+    /// 인벤토리 계정과 트래커 판독에서 문서로. 신원 판독 외에는 I/O 가 없다.
+    static func document(accounts: [InventoryAccount], tracker: TrackerReading, now: Date,
+                         publishIntervalSeconds: Int64) -> UsageDocument {
+        let rows = tracker.status == .ok ? tracker.rows : []
+        let usage = accounts.map { account -> UsageAccount in
+            let identity = AccountIdentity.read(configDir: account.configDir)
+            let row = identity.orgHash.flatMap { hash in rows.first { $0.orgHash == hash } }
+            return UsageAccount(
+                id: account.id,
+                configDir: account.configDir,
+                orgHash: identity.orgHash,
+                login: identity.login,
+                status: nil,
+                fiveHour: row.flatMap { row in
+                    row.session.map { UsageWindow(tracker: $0, observedAt: row.lastUpdatedEpoch) }
+                },
+                sevenDay: row.map { UsageWindow(tracker: $0.weekly, observedAt: $0.lastUpdatedEpoch) })
+        }
+        return UsageDocument(
+            writtenAtEpoch: Int64(now.timeIntervalSince1970.rounded(.down)),
+            publishIntervalSeconds: publishIntervalSeconds,
+            accounts: usage)
+    }
+
+    private func inventoryAccounts() throws(UsagePublishError) -> [InventoryAccount] {
+        let inventory = environment.inventory
+        let store = InventoryStore(file: inventory.inventoryFile, prefix: inventory.configDirPrefix)
+        let path = inventory.inventoryFile.path
+        switch store.read() {
+        case .absent:
+            throw .inventoryAbsent(path: path)
+        case .unreadable(let reason):
+            throw .inventoryUnreadable(path: path, reason: reason)
+        case .present(let root):
+            let violations = InventoryValidator.violations(of: root, prefix: inventory.configDirPrefix)
+            guard violations.isEmpty, let draft = InventoryDraft(root) else {
+                throw .inventoryInvalid(path: path, violations: violations)
+            }
+            let accounts = draft.accounts.compactMap(InventoryAccount.init)
+            // 위반이 없는 문서의 계정 객체는 전부 타입으로 읽힌다. 하나라도 빠지면 검사와 판독이
+            // 갈린 것이므로 빠진 채 발행하지 않는다.
+            guard accounts.count == draft.accounts.count else {
+                throw .inventoryInvalid(path: path, violations: [])
+            }
+            return accounts
+        }
+    }
+
+    private func write(_ bytes: Data) throws(UsagePublishError) {
+        let directory = environment.usageDirectory
+        do {
+            try StoreIO.ensureDirectory(at: directory)
+        } catch {
+            throw .directoryUnavailable(path: directory.path, reason: error.localizedDescription)
+        }
+        let lockPath = lockFile.path
+        let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        if fd < 0 { throw .lockFailed(path: lockPath, errno: errno) }
+        defer { close(fd) }
+        try acquire(fd, path: lockPath)
+        defer { _ = flock(fd, LOCK_UN) }
+        let file = environment.usageFile
+        do {
+            try StoreIO.writeAtomic(bytes, to: file, permissions: .ownerReadWrite)
+        } catch let error as StoreError {
+            throw .store(path: file.path, error)
+        } catch {
+            throw .store(path: file.path, .writeFailed(errno: EIO))
+        }
+    }
+
+    private func acquire(_ fd: Int32, path: String) throws(UsagePublishError) {
+        let deadline = Date().addingTimeInterval(lockBudget.publisherSeconds)
+        while true {
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 { return }
+            let captured = errno
+            if captured == EINTR { continue }
+            guard captured == EWOULDBLOCK || captured == EAGAIN else {
+                throw .lockFailed(path: path, errno: captured)
+            }
+            if Date() >= deadline { throw .lockTimedOut(path: path) }
+            usleep(20_000)
+        }
+    }
+}
+
+private extension Duration {
+    var publisherSeconds: TimeInterval {
+        Double(components.seconds) + Double(components.attoseconds) / 1_000_000_000_000_000_000
+    }
+}
