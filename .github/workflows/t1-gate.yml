@@ -49,6 +49,20 @@ concurrency:
 permissions:
   contents: read
 
+# ── 러너 ────────────────────────────────────────────────────────────────────
+# 일곱 잡 모두 `ci.yml` 과 같은 **자기호스트 러너**에서 돈다. 호스티드 러너는 이 레포의 Actions
+# 과금이 차단돼 잡마다 스텝을 하나도 실행하지 못한 채 실패했고, 이 파일은 `ci.yml` 이 자기호스트로
+# 옮겨갈 때 함께 옮겨지지 않아 그 뒤로도 어느 PR 에서도 판정을 내지 못했다. 라벨 둘의 뜻은
+# `ci.yml` 의 러너 절과 같다.
+#
+# `ci.yml` 이 적어 둔 잃는 성질(병렬성·깨끗한 워크스페이스)에 더해 이 파일에서 달라지는 것 셋.
+#   (1) **줄이 길어진다** — 러너 한 대를 `ci.yml` 의 다섯 잡과 이 파일의 일곱 잡이 나눠 쓴다.
+#   (2) **`pool-width-canary` 가 재는 러너가 바뀐다** — 그 잡의 판정 대상은 러너의 성질이므로,
+#       이제 `macos-15` VM 이 아니라 이 레포 전용 기기의 협력 풀 폭을 잰다.
+#   (3) **리눅스 잡 둘이 macOS 에서 돈다** — `access-level-freeze` 의 스크립트는 BSD `grep`·`sed`
+#       로 돌고(해석이 다르면 스크립트의 술어 자기 점검이 배선 실패로 끝낸다), `workflow-lint` 는
+#       러너 기기에 `go` 가 설치돼 있어야 한다. 없으면 그 잡은 건너뛰지 않고 실패한다.
+
 jobs:
   # ── 협력 풀 폭 회귀 게이트 ────────────────────────────────────────────────
   #
@@ -60,7 +74,7 @@ jobs:
   # 대리값이 될 수 없다. `cores` 는 로그에만 남기고 판정에 쓰지 않는다.
   pool-width-canary:
     name: pool-width-canary
-    runs-on: macos-15
+    runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -241,7 +255,7 @@ jobs:
   # 조용히 변하는 것**이라, 사람이 `surface-change` 라벨로 그 변경을 인정하면 통과시킨다.
   api-surface-guard:
     name: api-surface-guard
-    runs-on: macos-15
+    runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 20
     # 라벨은 PR 의 성질이다. `push` 이벤트에는 라벨이 없어 탈출구가 원리적으로 존재하지
     # 않고, main 에 이미 들어온 커밋에 대해 「인정하라」고 요구할 상대도 없다.
@@ -421,7 +435,7 @@ jobs:
   # 건 실행에서만 나타난다.
   pool-saturation-deadline:
     name: pool-saturation-deadline
-    runs-on: macos-15
+    runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -499,7 +513,7 @@ jobs:
   # 커밋에서 다시 계산한다.
   t1-strict-pool-gate:
     name: t1-strict-pool-gate
-    runs-on: macos-15
+    runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -636,7 +650,7 @@ jobs:
   # 레그 상한이나 회차 수를 바꾸는 커밋은 이 값을 같은 커밋에서 다시 계산한다.
   coordination-suite-guard:
     name: coordination-suite-guard
-    runs-on: macos-15
+    runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -819,12 +833,13 @@ jobs:
   # 「실행되지 않음」으로 초록이 됐다. 이 잡은 그 삭제·개명이 빨개지는 지점을 하나 세운다.
   #
   # `ci.yml` 의 `build-test` 에서 같은 검사를 필수로 승격하는 것은 그 파일의 소관이라 여기서
-  # 하지 않는다. 리눅스 러너에 두는 이유는 검사가 `grep`·`sed`·`find` 만 쓰는 텍스트 검사라
-  # 플랫폼과 무관하고 macOS 는 10배 과금이기 때문이다. 스크립트 자신이 술어 자기 점검과
-  # 스캔 바닥을 갖고 있어, 이 러너의 `grep -E` 가 다르게 해석하면 그 자리에서 배선 실패로 끝난다.
+  # 하지 않는다. 검사가 `grep`·`sed`·`find` 만 쓰는 텍스트 검사라 플랫폼과 무관하다 — 과금이
+  # 막히기 전에는 그래서 리눅스 러너에 두었고, 지금은 다른 잡과 같은 자기호스트 러너에서 돈다.
+  # 스크립트 자신이 술어 자기 점검과 스캔 바닥을 갖고 있어, 이 러너의 `grep -E` 가 다르게
+  # 해석하면 그 자리에서 배선 실패로 끝난다.
   access-level-freeze:
     name: access-level-freeze
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -839,8 +854,8 @@ jobs:
   # 기동하지 않았다. 로컬에서 테스트가 초록인 것과 게이트가 실재하는 것은 다른 사실인데,
   # 그 구별이 두 번 놓쳐졌다 — 잡을 적어 넣은 것이 판정이 선 것으로 읽혔다.
   #
-  # 리눅스 러너에 두는 것은 과금 때문이다(macOS 는 10배). 재는 대상이 YAML 과 표현식이라
-  # 플랫폼과 무관하다.
+  # 재는 대상이 YAML 과 표현식이라 플랫폼과 무관하다. 과금이 막히기 전에는 그래서 리눅스 러너에
+  # 두었고, 지금은 다른 잡과 같은 자기호스트 러너에서 돈다 — 러너 기기에 `go` 가 있어야 한다.
   #
   # **이 배치가 닫지 못하는 것을 적어 둔다.** 자기 자신이 무효인 순간에는 GitHub 이 이 파일을
   # 적재하지 않으므로 이 잡도 뜨지 않는다 — 즉 이 잡은 **이 파일이 이번에 겪은 실패 그 자체를
@@ -849,7 +864,7 @@ jobs:
   # 자리로 옮기는 것이 후속이며, 그때까지의 실효 방어는 아래 로컬 절차다.
   workflow-lint:
     name: workflow-lint
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
