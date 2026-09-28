@@ -3,10 +3,19 @@ import Foundation
 // Keychain 어댑터의 동결 표면 — 하류 소비자가 여기에만 코딩한다.
 // 리뷰 통과 시 이 파일의 프로토콜·값 타입·에러 택소노미가 동결되며,
 // 어댑터 구현(SecurityCLIKeychain·InMemoryKeychain)은 이 계약을 충족한다.
+//
+// **타입 다섯과 잠금 탐침 프로토콜만 `package` 이고 멤버는 넓히지 않는다.** 첫 소비자인 앱은
+// 틱마다 잠금 상태를 묻는 한 가지 일만 하며, 그 호출이 서명으로 끌고 오는 타입이 이 다섯이다 —
+// 탐침의 서명에 슬롯·잠금 상태·에러가, 에러의 케이스에 keychain 참조와 스텝이 실린다.
+// 요구사항은 프로토콜의 접근 수준을 따르므로, 자격증명을 움직이는 `read`·`write` 와 `entryExists`·
+// `containingKeychain` 은 `package` 인 `KeychainLockProbe` 가 아니라 internal 인 `KeychainStore` 에
+// 둔다. 앱이 받는 값은 탐침 타입이라 그 넷은 앱에서 컴파일되지 않는다. 이니셜라이저와 저장
+// 프로퍼티는 internal 로 남는다 — 슬롯은 `KeychainStores` 가 이름 대수에서 만들어 건네고,
+// 앱이 서비스명 문자열을 직접 조립할 자리를 두지 않는다.
 
 /// CC 슬롯을 식별하는 값. 호출자는 항상 슬롯으로 사고하고 argv 조립이나
 /// 어느 keychain이 담는지는 신경 쓰지 않는다. Equatable/Hashable이라 더블·픽스처가 키로 삼는다.
-internal struct KeychainSlot: Sendable, Equatable, Hashable {
+package struct KeychainSlot: Sendable, Equatable, Hashable {
     internal let service: String   // CC 슬롯명 (예: "Claude Code-credentials-<suffix>")
     internal let account: String   // 레인 계정 (-a 인자)
     internal init(service: String, account: String) {
@@ -17,14 +26,14 @@ internal struct KeychainSlot: Sendable, Equatable, Hashable {
 
 /// ref-only locate가 이름 짓는 keychain 파일. 기본 keychain 복사(SecKeychainCopyDefault)가 아니라
 /// 슬롯을 실제로 담은 holder에서 도출한 경로를 담는다.
-internal struct KeychainRef: Sendable, Equatable {
+package struct KeychainRef: Sendable, Equatable {
     internal let path: String
     internal init(path: String) {
         self.path = path
     }
 }
 
-internal enum KeychainLockStatus: Sendable, Equatable { case unlocked, locked }
+package enum KeychainLockStatus: Sendable, Equatable { case unlocked, locked }
 
 /// 실패한 **내부 스텝**을 가리킨다 — 호출된 API 메서드가 아니다.
 /// `read`/`write`는 `security`를 spawn하는 연산이고, `locate`/`probeLock`은 그 앞단 네이티브 스텝이다.
@@ -39,9 +48,15 @@ internal enum KeychainLockStatus: Sendable, Equatable { case unlocked, locked }
 /// - `nativeFailure`는 `.locate`/`.probeLock`/`.write`만 싣는다. 네이티브 스텝은 pre-flight에만
 ///   있어 어떤 API 메서드든 여기서 실패하면 `.locate`/`.probeLock`으로 도착하고, `.write`는
 ///   read-back 재태깅이 다시 쓴다 → **`nativeFailure(op: .read)`는 생성되지 않는다**.
-internal enum KeychainOp: Sendable, Equatable { case read, write, probeLock, locate }
+package enum KeychainOp: Sendable, Equatable { case read, write, probeLock, locate }
 
-internal protocol KeychainStore: Sendable {
+/// keychain 의 잠금 상태만 묻는 표면. 실행 타깃이 keychain 에서 부를 수 있는 것은 이것뿐이다.
+package protocol KeychainLockProbe: Sendable {
+    /// slot을 담은 keychain의 프롬프트 없는 잠금 사전점검. spawn하지 않는다.
+    func probeLockStatus(_ slot: KeychainSlot) async throws(KeychainError) -> KeychainLockStatus
+}
+
+internal protocol KeychainStore: KeychainLockProbe {
     /// 시크릿 블롭을 가져온다. 복호화하는 유일한 read이자 `security`를 spawn하는 유일한 read.
     /// 저장된 바이트를 그대로 반환하며 JSON 파싱은 하지 않는다(파싱은 상위 정규화 계층의 몫).
     ///
@@ -92,9 +107,6 @@ internal protocol KeychainStore: Sendable {
     /// 존재 여부. in-process(속성만 조회, 시크릿 미반환)로 답하며 spawn하지 않는다.
     func entryExists(_ slot: KeychainSlot) async throws(KeychainError) -> Bool
 
-    /// slot을 담은 keychain의 프롬프트 없는 잠금 사전점검. spawn하지 않는다.
-    func probeLockStatus(_ slot: KeychainSlot) async throws(KeychainError) -> KeychainLockStatus
-
     /// slot을 실제로 담은 keychain을 ref-only locate로 이름 짓는다.
     /// spawn하지 않으며 잠긴 상태에서도 동작한다.
     func containingKeychain(_ slot: KeychainSlot) async throws(KeychainError) -> KeychainRef
@@ -110,7 +122,7 @@ internal protocol KeychainStore: Sendable {
 /// 시크릿이 아닌 위반 값은 그대로 싣는다(`serviceNameRejected`의 `service`).
 /// 그 밖의 연관값(`budget`·`exitCode`·`stderr`·`status`)은 라우팅 입력이 아니라 진단값이며,
 /// 분기 조건이 아니라 로그·보고용이다.
-internal enum KeychainError: Error, Sendable, Equatable {
+package enum KeychainError: Error, Sendable, Equatable {
     case entryMissing(slot: KeychainSlot)                                        // 슬롯 부재 — 로그인 안내로 라우팅
     case keychainLocked(keychain: KeychainRef)                                   // 잠긴 keychain — 게이트 닫고 상태 폴링
     case timedOut(op: KeychainOp, budget: Duration)                              // 예산 초과 — degraded/unknown-state

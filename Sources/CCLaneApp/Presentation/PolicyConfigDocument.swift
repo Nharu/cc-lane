@@ -1,0 +1,135 @@
+import Foundation
+import CCLaneKit
+
+// 정책 config(`cc-swap.config.json`)의 판독과 토글 기록.
+//
+// 이 파일에는 writer 가 둘이다 — 편집기의 사용자와 토글을 뒤집는 앱. 그래서 앱의 기록은
+// 언제나 **디스크에서 새로 읽은 문서**에 키 하나만 바꿔 원자적으로 되쓴다. 메모리에 들고 있던
+// 사본으로 되쓰면 그 사이 사용자가 고친 priority 가 조용히 사라진다.
+//
+// 이 판본이 읽고 쓰는 형태:
+//   lanes.<레인>.pool[]            — 원소는 `{"slug": …, "priority": …}` (우선순위 목록)
+//   accounts.<slug>.showInMenuBar  — 계정별 「상단바 표시」 토글, 없으면 표시
+// 이 밖의 키는 해석하지 않고 전부 보존한다.
+
+/// 판독된 정책 중 표현 계층이 쓰는 부분.
+struct PolicyConfig: Equatable, Sendable {
+    /// 레인 → 우선순위 순 slug. 같은 우선순위는 파일 순서를 따른다.
+    let priorityByLane: [String: [String]]
+    /// 계정별 상단바 표시 토글. 키가 없는 계정은 표시한다.
+    let menuBarToggles: [String: Bool]
+
+    static let empty = PolicyConfig(priorityByLane: [:], menuBarToggles: [:])
+
+    /// 어느 레인 우선순위에든 오른 slug.
+    var pooledSlugs: Set<String> { Set(priorityByLane.values.joined()) }
+
+    /// monitor-only ≡ 어느 레인 우선순위에도 없는 계정. 별도 플래그 없이 파생한다.
+    func isMonitorOnly(_ slug: String) -> Bool { !pooledSlugs.contains(slug) }
+
+    func showsInMenuBar(_ slug: String) -> Bool { menuBarToggles[slug] ?? true }
+
+    /// slug 가 우선순위에 오른 레인. 이름순.
+    func lanes(containing slug: String) -> [String] {
+        priorityByLane.filter { $0.value.contains(slug) }.map(\.key).sorted()
+    }
+}
+
+enum PolicyConfigError: Error, Equatable, Sendable {
+    /// 파일은 있으나 JSON 객체가 아니다. 이때 앱은 **되쓰지 않는다** — 되쓰면 사용자의 반쯤
+    /// 고친 문서를 앱의 한 키짜리 문서로 덮는다.
+    case notAJSONObject
+    case readFailed(String)
+    case writeFailed(String)
+}
+
+struct PolicyConfigDocument: Sendable {
+    static let lanesKey = "lanes"
+    static let poolKey = "pool"
+    static let slugKey = "slug"
+    static let priorityKey = "priority"
+    static let accountsKey = "accounts"
+    static let menuBarToggleKey = "showInMenuBar"
+
+    let url: URL
+    let writer: any AtomicFileWriting
+
+    init(url: URL, writer: any AtomicFileWriting = FileSystemAtomicWriter()) {
+        self.url = url
+        self.writer = writer
+    }
+
+    /// 매번 디스크에서 새로 읽는다. 파일이 없으면 빈 정책이다.
+    func load() throws(PolicyConfigError) -> PolicyConfig {
+        Self.interpret(try readObject() ?? [:])
+    }
+
+    /// 계정 하나의 상단바 토글을 바꾼다. 새로 읽은 문서에서 그 키 하나만 바꾸고 나머지는 보존한다.
+    @discardableResult
+    func setShowInMenuBar(_ shown: Bool, slug: String) throws(PolicyConfigError) -> PolicyConfig {
+        var root = try readObject() ?? [:]
+        var accounts = root[Self.accountsKey] as? [String: Any] ?? [:]
+        var entry = accounts[slug] as? [String: Any] ?? [:]
+        entry[Self.menuBarToggleKey] = shown
+        accounts[slug] = entry
+        root[Self.accountsKey] = accounts
+        let data: Data
+        do {
+            data = try JSONSerialization.data(
+                withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        } catch {
+            throw .writeFailed(String(describing: error))
+        }
+        do {
+            try writer.writeAtomic(data, to: url)
+        } catch {
+            throw .writeFailed(String(describing: error))
+        }
+        return Self.interpret(root)
+    }
+
+    private func readObject() throws(PolicyConfigError) -> [String: Any]? {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return nil
+        } catch {
+            throw .readFailed(String(describing: error))
+        }
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw .notAJSONObject
+        }
+        return object
+    }
+
+    /// 문서에서 표현 계층이 쓰는 부분만 뽑는다. 모르는 형태는 무시하고 실패하지 않는다 —
+    /// 이 판독은 표시용이고, 정책 검증은 그것을 소비하는 스케줄러의 몫이다.
+    static func interpret(_ root: [String: Any]) -> PolicyConfig {
+        var priorityByLane: [String: [String]] = [:]
+        if let lanes = root[lanesKey] as? [String: Any] {
+            for (lane, value) in lanes {
+                guard let pool = (value as? [String: Any])?[poolKey] as? [Any] else { continue }
+                let entries: [(slug: String, priority: Double, index: Int)] = pool.enumerated()
+                    .compactMap { index, raw in
+                        guard let entry = raw as? [String: Any],
+                              let slug = entry[slugKey] as? String, !slug.isEmpty else { return nil }
+                        let priority = UsageSnapshotReader.number(entry[priorityKey]) ?? .infinity
+                        return (slug, priority, index)
+                    }
+                priorityByLane[lane] = entries
+                    .sorted { ($0.priority, $0.index) < ($1.priority, $1.index) }
+                    .map(\.slug)
+            }
+        }
+        var toggles: [String: Bool] = [:]
+        if let accounts = root[accountsKey] as? [String: Any] {
+            for (slug, value) in accounts {
+                guard let flag = (value as? [String: Any])?[menuBarToggleKey] as? NSNumber,
+                      CFGetTypeID(flag) == CFBooleanGetTypeID() else { continue }
+                toggles[slug] = flag.boolValue
+            }
+        }
+        return PolicyConfig(priorityByLane: priorityByLane, menuBarToggles: toggles)
+    }
+}

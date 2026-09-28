@@ -1,0 +1,190 @@
+import Testing
+import Foundation
+@testable import CCLaneKit
+
+// 사용량 판독기의 픽스처 시험. 판독기 소스는 `AppPresentation` 심볼릭 링크로 앱 타깃과 같은
+// 파일을 이 모듈에 컴파일한다.
+@Suite struct UsageSnapshotReaderTests {
+    /// 고정 시각. 픽스처의 모든 epoch 는 이 값에서 상대로 잡는다.
+    private static let now = Date(timeIntervalSince1970: 1_800_000_000)
+    private static var nowEpoch: Double { now.timeIntervalSince1970 }
+
+    private static func window(utilization: Any = 0.42,
+                               resetsIn: Double? = 3600,
+                               observedAgo: Double = 60,
+                               source: Any? = "tracker") -> [String: Any] {
+        var w: [String: Any] = [
+            "utilization": utilization,
+            "observed_at_epoch": nowEpoch - observedAgo,
+        ]
+        if let resetsIn { w["resets_at_epoch"] = nowEpoch + resetsIn }
+        if let source { w["source"] = source }
+        return w
+    }
+
+    private static func account(_ id: String,
+                                fiveHour: Any? = window(),
+                                sevenDay: Any? = window(utilization: 0.1, resetsIn: 86_400)) -> [String: Any] {
+        var windows: [String: Any] = [:]
+        if let fiveHour { windows["five_hour"] = fiveHour }
+        if let sevenDay { windows["seven_day"] = sevenDay }
+        return [
+            "id": id,
+            "config_dir": "/Users/fixture/.claude-\(id)",
+            "org_hash": "0000",
+            "login": "ok",
+            "status": "allowed",
+            "exhausted_until_epoch": NSNull(),
+            "windows": windows,
+        ]
+    }
+
+    private static func fixture(schema: Any = "cc-lane-usage v1",
+                                writtenAgo: Double = 30,
+                                interval: Any = 60,
+                                accounts: [[String: Any]] = [account("a")]) -> Data {
+        let root: [String: Any] = [
+            "schema": schema,
+            "written_at_epoch": nowEpoch - writtenAgo,
+            "publish_interval_s": interval,
+            "accounts": accounts,
+        ]
+        return try! JSONSerialization.data(withJSONObject: root)
+    }
+
+    private static func decode(_ data: Data) -> UsageSnapshot {
+        UsageSnapshotReader.decode(data, now: now)
+    }
+
+    @Test func normalFileYieldsKnownWindows() {
+        let snapshot = Self.decode(Self.fixture())
+        #expect(snapshot.fileFailure == nil)
+        let usage = snapshot.usage(for: "a")
+        #expect(usage.fiveHour == .known(utilization: 0.42, resetsAtEpoch: Self.nowEpoch + 3600))
+        #expect(usage.sevenDay.knownUtilization == 0.1)
+        #expect(usage.status == "allowed")
+    }
+
+    @Test func schemaMismatchMakesEveryAccountUnknown() {
+        for schema in ["cc-lane-usage v2", "cc-lane-usage v1 ", "CC-LANE-USAGE V1"] {
+            let snapshot = Self.decode(Self.fixture(schema: schema))
+            #expect(snapshot.fileFailure == .schemaMismatch)
+            #expect(snapshot.usage(for: "a").fiveHour == .unknown(.schemaMismatch))
+        }
+    }
+
+    @Test func missingFileMakesEveryAccountUnknown() throws {
+        let dir = try presentationTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let reader = UsageSnapshotReader(path: dir.appendingPathComponent("cc-lane/usage.json"))
+        let snapshot = reader.read(now: Self.now)
+        #expect(snapshot.fileFailure == .fileMissing)
+        #expect(snapshot.usage(for: "a") == .unknown(id: "a", reason: .fileMissing))
+    }
+
+    @Test func unparseableFileMakesEveryAccountUnknown() {
+        #expect(Self.decode(Data("{ not json".utf8)).fileFailure == .parseFailed)
+        #expect(Self.decode(Data("[1, 2]".utf8)).fileFailure == .parseFailed)
+    }
+
+    /// 파일 신선도의 경계 — 정확히 3배는 신선하고, 넘으면 낡았다.
+    @Test func staleFileMakesEveryAccountUnknown() {
+        #expect(Self.decode(Self.fixture(writtenAgo: 180, interval: 60)).fileFailure == nil)
+        let stale = Self.decode(Self.fixture(writtenAgo: 181, interval: 60))
+        #expect(stale.fileFailure == .fileStale)
+        #expect(stale.usage(for: "a").fiveHour == .unknown(.fileStale))
+    }
+
+    @Test func missingFreshnessFieldsAreNotTreatedAsFresh() {
+        #expect(Self.decode(Self.fixture(interval: 0)).fileFailure == .envelopeMalformed)
+        #expect(Self.decode(Self.fixture(interval: "60")).fileFailure == .envelopeMalformed)
+    }
+
+    /// 창의 TTL 경계 — tracker 는 1800 초.
+    @Test func windowPastSourceTTLIsUnknown() {
+        let fresh = Self.decode(Self.fixture(accounts: [Self.account("a", fiveHour: Self.window(observedAgo: 1800))]))
+        #expect(fresh.usage(for: "a").fiveHour.knownUtilization == 0.42)
+        let stale = Self.decode(Self.fixture(accounts: [Self.account("a", fiveHour: Self.window(observedAgo: 1801))]))
+        #expect(stale.usage(for: "a").fiveHour == .unknown(.windowStale))
+        // 다른 창은 제 판정을 유지한다.
+        #expect(stale.usage(for: "a").sevenDay.knownUtilization == 0.1)
+    }
+
+    /// 리셋이 지난 창은 unknown 과 섞지 않으며, 창이 낡았어도 리셋 판정이 먼저다.
+    @Test func windowPastResetIsResetElapsedNotUnknown() {
+        let exact = Self.decode(Self.fixture(accounts: [Self.account("a", fiveHour: Self.window(resetsIn: 0))]))
+        #expect(exact.usage(for: "a").fiveHour == .resetElapsed)
+        let staleAndReset = Self.decode(Self.fixture(accounts: [
+            Self.account("a", fiveHour: Self.window(utilization: 0.99, resetsIn: -10, observedAgo: 5000)),
+        ]))
+        #expect(staleAndReset.usage(for: "a").fiveHour == .resetElapsed)
+        #expect(!staleAndReset.usage(for: "a").fiveHour.isUnknown)
+    }
+
+    @Test func sourceWithoutContractTTLIsUnknown() {
+        let unknownSource = Self.decode(Self.fixture(accounts: [Self.account("a", fiveHour: Self.window(source: "poll"))]))
+        #expect(unknownSource.usage(for: "a").fiveHour == .unknown(.sourceWithoutTTL))
+        let noSource = Self.decode(Self.fixture(accounts: [Self.account("a", fiveHour: Self.window(source: nil))]))
+        #expect(noSource.usage(for: "a").fiveHour == .unknown(.sourceWithoutTTL))
+    }
+
+    /// 1.0 을 넘는 사용률은 실제로 관측되며, 판독기도 표시도 클램프하지 않는다.
+    @Test func utilizationAboveOneIsNotClamped() {
+        let snapshot = Self.decode(Self.fixture(accounts: [Self.account("a", fiveHour: Self.window(utilization: 1.37))]))
+        let reading = snapshot.usage(for: "a").fiveHour
+        #expect(reading.knownUtilization == 1.37)
+        #expect(AccountPresentation.percentText(reading) == "137%")
+    }
+
+    @Test func malformedOrAbsentWindowsAreUnknown() {
+        let snapshot = Self.decode(Self.fixture(accounts: [
+            Self.account("a", fiveHour: nil, sevenDay: NSNull()),
+            Self.account("b", fiveHour: Self.window(utilization: true), sevenDay: ["source": "tracker"]),
+        ]))
+        #expect(snapshot.usage(for: "a").fiveHour == .unknown(.windowAbsent))
+        #expect(snapshot.usage(for: "a").sevenDay == .unknown(.windowAbsent))
+        #expect(snapshot.usage(for: "b").fiveHour == .unknown(.windowMalformed))
+        #expect(snapshot.usage(for: "b").sevenDay == .unknown(.windowMalformed))
+    }
+
+    @Test func accountAbsentFromFileIsUnknown() {
+        #expect(Self.decode(Self.fixture()).usage(for: "zz") == .unknown(id: "zz", reason: .accountAbsent))
+    }
+
+    /// unknown 은 어떤 표시 경로로도 여유(0%)로 읽히지 않는다.
+    @Test func unknownIsNeverRenderedAsHeadroom() {
+        for reason in [UsageUnknownReason.fileMissing, .fileStale, .windowStale, .sourceWithoutTTL] {
+            let reading = WindowReading.unknown(reason)
+            #expect(reading.knownUtilization == nil)
+            #expect(AccountPresentation.percentText(reading) == "?")
+        }
+    }
+
+    @Test func pathFollowsXDGStateHomeWhenNonEmpty() {
+        let xdg = UsageSnapshotReader.defaultPath(environment: ["XDG_STATE_HOME": "/x/state", "HOME": "/h"])
+        #expect(xdg?.path == "/x/state/cc-lane/usage.json")
+        let unset = UsageSnapshotReader.defaultPath(environment: ["HOME": "/h"])
+        #expect(unset?.path == "/h/.local/state/cc-lane/usage.json")
+        let empty = UsageSnapshotReader.defaultPath(environment: ["XDG_STATE_HOME": "", "HOME": "/h"])
+        #expect(empty?.path == "/h/.local/state/cc-lane/usage.json")
+        #expect(UsageSnapshotReader.defaultPath(environment: [:]) == nil)
+        #expect(UsageSnapshotReader(path: nil).read(now: Self.now).fileFailure == .pathUnresolved)
+    }
+
+    @Test func readerReadsFixtureFromDisk() throws {
+        let dir = try presentationTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = UsageSnapshotReader.defaultPath(environment: ["XDG_STATE_HOME": dir.path])!
+        try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Self.fixture().write(to: path)
+        #expect(UsageSnapshotReader(path: path).read(now: Self.now).usage(for: "a").fiveHour.knownUtilization == 0.42)
+    }
+}
+
+/// 이 디렉터리의 시험이 쓰는 임시 디렉터리. 호출자가 지운다.
+func presentationTemporaryDirectory() throws -> URL {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("cclane-presentation-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir
+}
