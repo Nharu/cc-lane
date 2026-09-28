@@ -14,7 +14,9 @@
 #       판정만 건너뛴다 — 자기 점검의 양성 대조군 전용이다.
 #   Scripts/mkapp.sh --self-check
 #       게이트 판별력 자기 점검. 위반을 심은 픽스처를 임시 디렉터리에 만들어 각각이 옳은 이유로
-#       실패하는지 단언한다. 서명 신원이 없어도 돌며, 신원이 필요한 경우만 SKIP 한다.
+#       실패하는지 단언한다. 기본은 ad-hoc 서명만 쓰며, 개발 신원으로 서명하는 경우는
+#       CC_LANE_SELF_CHECK_IDENTITY=1 일 때만 돌고(키체인 개인 키와 Apple 타임스탬프 서버를 쓴다)
+#       그 밖에는 사유를 인쇄하고 SKIP 한다.
 #
 # 서명 신원: --identity > CC_LANE_SIGN_IDENTITY > 기본 개발 신원.
 #
@@ -442,8 +444,15 @@ EOF
     check_gate "usage/--allow-adhoc 은 --check 전용" 2 - -- --allow-adhoc --skip-build
     check_gate "usage/--check 에 경로 없음" 2 - -- --check
 
-    # ── 신원이 있을 때만 도는 경우 ──
-    if identity_available "$identity"; then
+    # ── 옵트인하고 신원이 있을 때만 도는 경우 ──
+    # 개발 신원 서명은 키체인 개인 키를 쓰고 타임스탬프 서버에 접속하므로 가드의 기본 동작으로 두지
+    # 않는다. 잠긴 키체인이나 네트워크 불통에서 가드가 실패하고, 키 ACL 에 따라 키체인 프롬프트가
+    # 무인 실행을 막을 수 있다. 서명 없는 산출물·entitlement·액세서리 선언 변이는 위의 ad-hoc 경우가
+    # 덮는다.
+    if [ "${CC_LANE_SELF_CHECK_IDENTITY:-}" != 1 ]; then
+        echo "SKIP: CC_LANE_SELF_CHECK_IDENTITY=1 옵트인이 없어 개발 신원 서명 2건(엄격 통과·타임스탬프 없음)을 건너뜁니다 — 키체인 개인 키와 타임스탬프 서버를 쓰는 경우입니다"
+        SKIP=$((SKIP + 2))
+    elif identity_available "$identity"; then
         app="$(mkfixture identity-ts true dict)"
         if prep "identity-ts" codesign --force --options runtime --timestamp --sign "$identity" "$app/Contents/MacOS/$CLI_EXE" \
             && prep "identity-ts" codesign --force --options runtime --timestamp --sign "$identity" "$app"; then
