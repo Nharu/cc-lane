@@ -26,7 +26,7 @@ struct RebindFixture {
          parkingB: String = RebindFixture.parkingB,
          documentAccountUuid: String = "uuid-a", snapshotA: Bool = true) throws {
         let fm = FileManager.default
-        root = fm.temporaryDirectory.appendingPathComponent("cc-lane-rebind-\(UUID().uuidString)", isDirectory: true)
+        root = testTemporaryRoot.appendingPathComponent("cc-lane-rebind-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         trash.track(root)
         let laneRoot = root.appendingPathComponent("lane-cc", isDirectory: true)

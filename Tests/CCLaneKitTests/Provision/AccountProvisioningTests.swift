@@ -9,7 +9,7 @@ import Foundation
 
     /// 공유 원본 여섯 항목을 모두 갖춘 임시 홈.
     private func makeHome(omitting omitted: Set<SharedItem> = []) throws -> AccountHomeLayout {
-        let home = FileManager.default.temporaryDirectory
+        let home = testTemporaryRoot
             .appendingPathComponent("cc-lane-provision-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         trash.track(home)

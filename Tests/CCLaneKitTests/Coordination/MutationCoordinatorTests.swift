@@ -8,7 +8,7 @@ private struct BoomError: Error {}
     private let trash = FixtureTrash()
 
     private func makeVault() throws -> URL {
-        let vault = FileManager.default.temporaryDirectory
+        let vault = testTemporaryRoot
             .appendingPathComponent("cc-lane-coord-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
         return trash.track(vault)

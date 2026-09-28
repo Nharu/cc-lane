@@ -84,7 +84,7 @@ enum DifferentialFixtures {
     static func makeFixtureEnv(
         lanes: [String] = fixtureLanes
     ) -> (env: EngineEnv, cleanup: () -> Void) {
-        let root = FileManager.default.temporaryDirectory
+        let root = testTemporaryRoot
             .appendingPathComponent("cc-lane-diff-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let lanesRoot = root.appendingPathComponent("lanes", isDirectory: true)

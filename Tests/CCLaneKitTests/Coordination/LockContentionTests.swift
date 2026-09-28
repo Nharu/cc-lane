@@ -21,7 +21,7 @@ import CCLaneKit
     }
 
     private func makeFixture() throws -> Fixture {
-        let vault = FileManager.default.temporaryDirectory
+        let vault = testTemporaryRoot
             .appendingPathComponent("cc-lane-contend-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
         trash.track(vault)

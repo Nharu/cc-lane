@@ -702,7 +702,7 @@ jobs:
   # 이유는 머리말에 적었다.
   #
   # 픽스처 카운트 검사가 재는 것은 **정리 회귀**다. 스위트가 임시 픽스처를 정리하지 않으면
-  # `$TMPDIR` 에 실행마다 쌓이고, 그 누적은 이 검사를 첫 실행부터 결정적으로 실패시킨다 —
+  # 임시 디렉터리에 실행마다 쌓이고, 그 누적은 이 검사를 첫 실행부터 결정적으로 실패시킨다 —
   # 반대로 말해 정리가 착륙한 지금 이 검사가 없으면 새 스위트가 정리를 빠뜨려도 아무 잡도
   # 빨개지지 않는다.
   #
@@ -736,6 +736,31 @@ jobs:
             fi
           fi
 
+      # **픽스처는 이 잡 전용 디렉터리에만 만든다.** 이 러너는 같은 맥의 사용자 계정으로 돌고,
+      # macOS 의 `FileManager.default.temporaryDirectory` 는 `TMPDIR` 를 따르지 않고 사용자별
+      # `/var/folders/…/T` 를 돌려준다. 그 디렉터리는 같은 사용자의 다른 프로세스 — 다른 작업 트리에서
+      # 도는 테스트 — 도 함께 쓰므로, 거기서 전후 개수를 세면 남의 픽스처가 생기고 지워지는 것까지
+      # 세어져 코드와 무관하게 개수가 흔들린다. 테스트는 `CC_LANE_TEST_TMPDIR` 를 따르는 헬퍼
+      # `testTemporaryRoot` 로만 임시 경로를 얻으므로, 여기서 그 변수를 비어 있는 새 디렉터리로 준다.
+      #
+      # 헬퍼를 거치지 않는 호출이 하나라도 있으면 그 픽스처는 격리 밖으로 나가 아래 가드가 보지 못한다.
+      # 그래서 테스트 소스에서 `temporaryDirectory` 를 직접 부르는 자리를 먼저 막는다 — 헬퍼 정의
+      # 파일(타깃마다 한 벌)만 예외다.
+      - name: Isolate test temporary root
+        run: |
+          DIRECT="$(grep -rlE 'temporaryDirectory|NSTemporaryDirectory' Tests --include='*.swift' \
+            | grep -v '/TestTemporaryRoot\.swift$' || true)"
+          if [ -n "$DIRECT" ]; then
+            echo "::error::테스트 소스가 임시 디렉터리를 직접 얻습니다 — testTemporaryRoot 를 쓰십시오"
+            printf '%s\n' "$DIRECT"
+            exit 1
+          fi
+          D="$RUNNER_TEMP/cc-lane-test-tmp"
+          rm -rf "$D"
+          mkdir -p "$D"
+          echo "CC_LANE_TEST_TMPDIR=$D" >> "$GITHUB_ENV"
+          echo "CC_LANE_TEST_TMPDIR=$D"
+
       - name: Build
         run: swift build --build-tests
 
@@ -764,12 +789,15 @@ jobs:
           SUITE_FLOOR: 178
           CC_LANE_FIXTURE_PROBE: ${{ runner.temp }}/fixture-probe.txt
         run: |
-          TMP="${TMPDIR:-/tmp}"
+          # 이 잡 전용 디렉터리라 이름 글롭 없이 항목 전부를 센다 — 접두가 다른 픽스처도 누수다.
+          TMP="$CC_LANE_TEST_TMPDIR"
           # `ls -d <glob>` 이 아니라 `find` 로 센다 — 픽스처 이름에 비알파벳 문자가 들어가면
           # `ls` 출력이 줄 단위로 갈리지 않아 계수가 조용히 어긋난다(SC2012).
-          find "$TMP" -maxdepth 1 -name 'cc-lane-*' 2>/dev/null | wc -l | tr -d ' ' > "$RUNNER_TEMP/fixture-before"
+          find "$TMP" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ' > "$RUNNER_TEMP/fixture-before"
           echo "fixture_before=$(cat "$RUNNER_TEMP/fixture-before")"
           : > "$CC_LANE_FIXTURE_PROBE"
+          # 잔여 프로세스 가드가 「이 실행이 남긴 것」만 보도록, 스위트 전부터 있던 후보 pid 를 적어 둔다.
+          pgrep -P 1 -f 'grandchild.pid|sleep 30' > "$RUNNER_TEMP/residual-before" || true
 
           ( set +e
             ${{ steps.to.outputs.bin }} 600 swift test --skip RealKeychainFixtureSuite 2>&1
@@ -803,17 +831,24 @@ jobs:
       # 스위트가 어떻게 끝났든 실행된다. 세 가드가 각각 다른 실패를 잡는다:
       #   (1) 전후 개수 — 누수의 존재.
       #   (2) 프로브 파일 — 픽스처가 **실제로 만들어졌는지**(비어 있지 않음), 만들어진 자리가 전부
-      #       위 글롭이 세는 자리인지(부모 실경로 = `$TMP` 실경로, 이름 접두 `cc-lane-`) —
+      #       (1) 이 세는 자리인지(부모 실경로 = 격리 디렉터리 실경로, 이름 접두 `cc-lane-`) —
       #       이 둘이 성립하지 않으면 (1) 은 픽스처를 아예 보지 못한 채 초록이다 —, 그리고
       #       실행 뒤 그 경로가 하나도 남지 않았는지.
       #   (3) 잔여 프로세스 — 탈출한 손자는 그룹 종료로 회수되지 않으므로 여기서만 보인다.
+      #       머신 전체의 이름 매치로 보면 같은 사용자의 무관한 프로세스(다른 셸의 `sleep 30` 등)가
+      #       걸린다. 탈출한 손자는 부모가 끝나 launchd(PID 1)에 입양된 상태이므로 **PPID 1 이고
+      #       스위트 전에는 없던 pid** 만 잔여로 본다 — 부모가 살아 있는 프로세스는 이 실행의 잔여가 아니다.
       - name: Fixture and residual guards
         if: always()
         env:
           CC_LANE_FIXTURE_PROBE: ${{ runner.temp }}/fixture-probe.txt
         run: |
-          TMP="${TMPDIR:-/tmp}"
-          fixtures() { find "$TMP" -maxdepth 1 -name 'cc-lane-*' 2>/dev/null; }
+          TMP="$CC_LANE_TEST_TMPDIR"
+          if [ -z "$TMP" ] || [ ! -d "$TMP" ]; then
+            echo "::error::격리 디렉터리가 없습니다 — 격리 스텝이 시작되지 않았습니다"
+            exit 1
+          fi
+          fixtures() { find "$TMP" -mindepth 1 -maxdepth 1 2>/dev/null; }
           fail=0
 
           if [ ! -f "$RUNNER_TEMP/fixture-before" ]; then
@@ -852,9 +887,11 @@ jobs:
             echo "fixture_probed=$PROBED"
           fi
 
-          if pgrep -f 'grandchild.pid|sleep 30' >/dev/null; then
+          touch "$RUNNER_TEMP/residual-before"
+          RESIDUAL="$(pgrep -P 1 -f 'grandchild.pid|sleep 30' | grep -vxFf "$RUNNER_TEMP/residual-before" || true)"
+          if [ -n "$RESIDUAL" ]; then
             echo "::error::잔여 프로세스가 남았습니다"
-            pgrep -fl 'grandchild.pid|sleep 30' || true
+            for pid in $RESIDUAL; do ps -o pid=,ppid=,command= -p "$pid" || true; done
             fail=1
           fi
           exit "$fail"

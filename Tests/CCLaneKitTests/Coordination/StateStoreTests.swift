@@ -9,7 +9,7 @@ private struct Derived: Codable, Sendable, Equatable { var health: String }
     private let trash = FixtureTrash()
 
     private func tmpPath() throws -> URL {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cc-lane-state-\(UUID().uuidString)")
+        let dir = testTemporaryRoot.appendingPathComponent("cc-lane-state-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         trash.track(dir)
         return dir.appendingPathComponent("state.json")
