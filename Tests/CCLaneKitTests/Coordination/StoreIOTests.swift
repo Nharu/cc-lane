@@ -6,7 +6,7 @@ import CCLaneKit
     private let trash = FixtureTrash()
 
     private func tmpDir() throws -> URL {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cc-lane-storeio-\(UUID().uuidString)")
+        let dir = testTemporaryRoot.appendingPathComponent("cc-lane-storeio-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return trash.track(dir)
     }

@@ -71,7 +71,7 @@ import Foundation
     ///   계정을 이 스냅샷과 대조하므로, 없으면 로그인한 레인의 재바인딩이 거절된다.
     private func makeFixture(legacy: String? = "7", snapshotA: Bool = true) throws -> Fixture {
         let fm = FileManager.default
-        let root = fm.temporaryDirectory.appendingPathComponent("cc-lane-oracle-\(UUID().uuidString)", isDirectory: true)
+        let root = testTemporaryRoot.appendingPathComponent("cc-lane-oracle-\(UUID().uuidString)", isDirectory: true)
         let laneRoot = root.appendingPathComponent("lane-cc", isDirectory: true)
         try fm.createDirectory(at: laneRoot, withIntermediateDirectories: true)
         let env = EngineEnv(vaultRoot: root.appendingPathComponent("vault", isDirectory: true),

@@ -16,7 +16,7 @@ struct InventoryFixture {
     static let bootEpoch: Int64 = 1_790_000_000
 
     init(trash: FixtureTrash) throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = testTemporaryRoot
             .appendingPathComponent("cc-lane-inventory-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         trash.track(root)

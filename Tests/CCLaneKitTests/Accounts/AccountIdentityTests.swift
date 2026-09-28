@@ -9,7 +9,7 @@ import Foundation
     private static let uuid = "00000000-0000-4000-8000-000000000001"
 
     private func directory() throws -> String {
-        let root = FileManager.default.temporaryDirectory
+        let root = testTemporaryRoot
             .appendingPathComponent("cc-lane-identity-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         trash.track(root)

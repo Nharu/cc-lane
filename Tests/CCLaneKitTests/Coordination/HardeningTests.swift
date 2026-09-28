@@ -9,7 +9,7 @@ import CCLaneKit
     private let trash = FixtureTrash()
 
     private func tmpDir() throws -> URL {
-        let dir = FileManager.default.temporaryDirectory
+        let dir = testTemporaryRoot
             .appendingPathComponent("cc-lane-hard-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return trash.track(dir)
@@ -106,7 +106,7 @@ import CCLaneKit
     // MARK: - 감사 append 유실의 관측 가능성
 
     @Test func droppedAppendsAreObservable() throws {
-        let unwritable = FileManager.default.temporaryDirectory
+        let unwritable = testTemporaryRoot
             .appendingPathComponent("cc-lane-missing-\(UUID().uuidString)")
             .appendingPathComponent("log.jsonl")
         let log = AuditLog(path: unwritable)
@@ -120,7 +120,7 @@ import CCLaneKit
     /// 유실 카운터는 seam 요구사항이다 — 프로토콜 뒤에 있는 conformer도 반드시 답한다.
     /// 기본 구현을 주면 유실을 세지 않는 conformer가 "유실 없음"을 검사 없이 주장하게 된다.
     @Test func droppedAppendsIsReachableThroughSeam() throws {
-        let unwritable = FileManager.default.temporaryDirectory
+        let unwritable = testTemporaryRoot
             .appendingPathComponent("cc-lane-missing-\(UUID().uuidString)")
             .appendingPathComponent("log.jsonl")
         let seam: any AuditLogWriting = AuditLog(path: unwritable)

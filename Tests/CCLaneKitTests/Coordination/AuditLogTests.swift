@@ -7,7 +7,7 @@ import CCLaneKit
     private let trash = FixtureTrash()
 
     private func tmpDir() throws -> URL {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cc-lane-audit-\(UUID().uuidString)")
+        let dir = testTemporaryRoot.appendingPathComponent("cc-lane-audit-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return trash.track(dir)
     }
@@ -61,7 +61,7 @@ import CCLaneKit
     }
 
     @Test func appendToUnwritablePathIsNonFatal() {
-        let bad = FileManager.default.temporaryDirectory
+        let bad = testTemporaryRoot
             .appendingPathComponent("cc-lane-missing-\(UUID().uuidString)")
             .appendingPathComponent("log.jsonl")   // 부모 디렉토리 부재
         let log = AuditLog(path: bad)

@@ -183,7 +183,7 @@ import Foundation
 
 /// 이 디렉터리의 시험이 쓰는 임시 디렉터리. 호출자가 지운다.
 func presentationTemporaryDirectory() throws -> URL {
-    let dir = FileManager.default.temporaryDirectory
+    let dir = testTemporaryRoot
         .appendingPathComponent("cclane-presentation-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     return dir

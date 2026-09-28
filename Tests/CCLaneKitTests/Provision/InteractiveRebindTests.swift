@@ -20,7 +20,7 @@ import Foundation
 
     private func makeHarness(probe: FakeProcessProbe = FakeProcessProbe()) throws -> Harness {
         let fm = FileManager.default
-        let root = fm.temporaryDirectory.appendingPathComponent("cc-lane-front-\(UUID().uuidString)", isDirectory: true)
+        let root = testTemporaryRoot.appendingPathComponent("cc-lane-front-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         trash.track(root)
         let laneRoot = root.appendingPathComponent(".claude-work", isDirectory: true)

@@ -10,7 +10,7 @@ import CCLaneKit
                                  config: CoordinatorConfig,
                                  spawner: any ChildProcessSpawning,
                                  audit: InMemoryAuditLog) throws -> MutationCoordinator {
-        let vault = FileManager.default.temporaryDirectory
+        let vault = testTemporaryRoot
             .appendingPathComponent("cc-lane-witness-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
         trash.track(vault)

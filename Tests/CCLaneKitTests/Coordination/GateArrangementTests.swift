@@ -23,7 +23,7 @@ import CCLaneKit
 
     private func makeCoordinator(_ mechanism: FakeMutationMechanism,
                                  audit: InMemoryAuditLog = InMemoryAuditLog()) throws -> MutationCoordinator {
-        let vault = FileManager.default.temporaryDirectory
+        let vault = testTemporaryRoot
             .appendingPathComponent("cc-lane-arrange-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
         trash.track(vault)
