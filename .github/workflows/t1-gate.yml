@@ -796,6 +796,8 @@ jobs:
           find "$TMP" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ' > "$RUNNER_TEMP/fixture-before"
           echo "fixture_before=$(cat "$RUNNER_TEMP/fixture-before")"
           : > "$CC_LANE_FIXTURE_PROBE"
+          # 잔여 프로세스 가드가 「이 실행이 남긴 것」만 보도록, 스위트 전부터 있던 후보 pid 를 적어 둔다.
+          pgrep -P 1 -f 'grandchild.pid|sleep 30' > "$RUNNER_TEMP/residual-before" || true
 
           ( set +e
             ${{ steps.to.outputs.bin }} 600 swift test --skip RealKeychainFixtureSuite 2>&1
@@ -833,6 +835,9 @@ jobs:
       #       이 둘이 성립하지 않으면 (1) 은 픽스처를 아예 보지 못한 채 초록이다 —, 그리고
       #       실행 뒤 그 경로가 하나도 남지 않았는지.
       #   (3) 잔여 프로세스 — 탈출한 손자는 그룹 종료로 회수되지 않으므로 여기서만 보인다.
+      #       머신 전체의 이름 매치로 보면 같은 사용자의 무관한 프로세스(다른 셸의 `sleep 30` 등)가
+      #       걸린다. 탈출한 손자는 부모가 끝나 launchd(PID 1)에 입양된 상태이므로 **PPID 1 이고
+      #       스위트 전에는 없던 pid** 만 잔여로 본다 — 부모가 살아 있는 프로세스는 이 실행의 잔여가 아니다.
       - name: Fixture and residual guards
         if: always()
         env:
@@ -882,9 +887,11 @@ jobs:
             echo "fixture_probed=$PROBED"
           fi
 
-          if pgrep -f 'grandchild.pid|sleep 30' >/dev/null; then
+          touch "$RUNNER_TEMP/residual-before"
+          RESIDUAL="$(pgrep -P 1 -f 'grandchild.pid|sleep 30' | grep -vxFf "$RUNNER_TEMP/residual-before" || true)"
+          if [ -n "$RESIDUAL" ]; then
             echo "::error::잔여 프로세스가 남았습니다"
-            pgrep -fl 'grandchild.pid|sleep 30' || true
+            for pid in $RESIDUAL; do ps -o pid=,ppid=,command= -p "$pid" || true; done
             fail=1
           fi
           exit "$fail"
