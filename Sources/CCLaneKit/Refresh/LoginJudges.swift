@@ -1,0 +1,41 @@
+import Foundation
+
+// 실행 타깃이 로그인 판정기를 얻는 입구.
+//
+// 판정기의 어댑터(keychain 저장소·ACL 검사·릴레이·프로브·평문 조회)는 여기서만 조립하고 밖으로
+// 건네지 않는다. 입구는 경로와 사용자 이름을 문자열로 받는다 — 환경은 실행 타깃의 합성 루트가 읽고,
+// 엔진은 자기 루트를 해석하지 않는다.
+
+package enum LoginJudges {
+    /// 주입된 keychain 파일 하나로 스코프된 프로덕션 판정기. 부를 때마다 새 릴레이를 만들므로 프로세스에서
+    /// 한 번만 부르고, 돌려받은 판정기를 모든 판정 호출이 공유한다.
+    ///
+    /// `environmentUser` 는 합성 루트가 읽은 사용자 환경값, `systemUserName` 은 시스템 사용자 이름이다.
+    /// CC 는 앞의 것이 비어 있지 않으면 그것을 keychain 계정으로 쓴다.
+    package static func production(keychainPath: String, environmentUser: String?, systemUserName: String?,
+                                   policy: LoginJudgePolicy) -> LoginJudge {
+        let store = SecurityCLIKeychain(environment: InjectedLoginKeychainPath(keychainPath: keychainPath),
+                                        runner: SecuritySpawn())
+        let reader = LoginKeychainReader(store: store, access: LoginKeychainAccessCheck(keychainPath: keychainPath))
+        return LoginJudge(keychain: LoginKeychainRelay(reader: reader),
+                          plaintext: LoginFileStatPresence(),
+                          remote: LoginHTTPSProbe(timeout: policy.remoteTimeout),
+                          account: LoginKeychainAccount(environmentUser: environmentUser,
+                                                        systemUserName: systemUserName),
+                          now: Date.init,
+                          sleep: { duration in try await Task.sleep(for: duration) },
+                          deadlineArming: LoginDispatchDeadlineArming(),
+                          policy: policy)
+    }
+
+    /// 사용자 기본 keychain 의 파일 경로. CC 는 경로 없이 쓰므로 자격 항목이 여기에 있다. 풀지 못하면
+    /// 판정기를 조립하지 말아야 한다 — 추측한 경로는 풀 전체를 신선한 logged_out 으로 만든다.
+    package static func defaultKeychainPath() throws(KeychainError) -> String {
+        try LegacyKeychainAPI.defaultKeychainPath()
+    }
+}
+
+/// 입구가 받은 경로를 그대로 싣는 환경. 파일 밖에서 만들 일이 없어 private 이다.
+private struct InjectedLoginKeychainPath: KeychainEnvironment {
+    let keychainPath: String
+}
