@@ -17,7 +17,7 @@ import CCLaneKit
 
     /// `FD_CLOEXEC` 없이 연 읽기 전용 fd. 호출자가 닫는다.
     private func openInheritableFile() throws -> (fd: Int32, dev: String, ino: String) {
-        let url = FileManager.default.temporaryDirectory
+        let url = testTemporaryRoot
             .appendingPathComponent("cc-lane-inherit-\(UUID().uuidString)")
         try Data("x".utf8).write(to: url)
         trash.track(url)

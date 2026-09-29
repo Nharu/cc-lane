@@ -49,6 +49,20 @@ concurrency:
 permissions:
   contents: read
 
+# ── 러너 ────────────────────────────────────────────────────────────────────
+# 일곱 잡 모두 `ci.yml` 과 같은 **자기호스트 러너**에서 돈다. 호스티드 러너는 이 레포의 Actions
+# 과금이 차단돼 잡마다 스텝을 하나도 실행하지 못한 채 실패했고, 이 파일은 `ci.yml` 이 자기호스트로
+# 옮겨갈 때 함께 옮겨지지 않아 그 뒤로도 어느 PR 에서도 판정을 내지 못했다. 라벨 둘의 뜻은
+# `ci.yml` 의 러너 절과 같다.
+#
+# `ci.yml` 이 적어 둔 잃는 성질(병렬성·깨끗한 워크스페이스)에 더해 이 파일에서 달라지는 것 셋.
+#   (1) **줄이 길어진다** — 러너 한 대를 `ci.yml` 의 다섯 잡과 이 파일의 일곱 잡이 나눠 쓴다.
+#   (2) **`pool-width-canary` 가 재는 러너가 바뀐다** — 그 잡의 판정 대상은 러너의 성질이므로,
+#       이제 `macos-15` VM 이 아니라 이 레포 전용 기기의 협력 풀 폭을 잰다.
+#   (3) **리눅스 잡 둘이 macOS 에서 돈다** — `access-level-freeze` 의 스크립트는 BSD `grep`·`sed`
+#       로 돌고(해석이 다르면 스크립트의 술어 자기 점검이 배선 실패로 끝낸다), `workflow-lint` 는
+#       러너 기기에 `go` 가 설치돼 있어야 한다. 없으면 그 잡은 건너뛰지 않고 실패한다.
+
 jobs:
   # ── 협력 풀 폭 회귀 게이트 ────────────────────────────────────────────────
   #
@@ -60,7 +74,7 @@ jobs:
   # 대리값이 될 수 없다. `cores` 는 로그에만 남기고 판정에 쓰지 않는다.
   pool-width-canary:
     name: pool-width-canary
-    runs-on: macos-15
+    runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -105,15 +119,18 @@ jobs:
             exit 1
           fi
 
-          # 글롭이 정확히 하나로 해소되지 않으면 테스트를 돌리기 전에 끝낸다. 매치가 0개면
-          # 셸이 패턴 자체를 남기므로 개수가 1이어도 -e 가 거짓이 되어 같은 가지에서 잡힌다.
-          set -- "$BINDIR"/*.xctest
-          if [ "$#" -ne 1 ] || [ ! -e "$1" ]; then
-            echo "::error::*.xctest 글롭이 정확히 하나로 해소되지 않았습니다 (해소 항목 수 $#)"
-            for c in "$@"; do echo "  후보: $c"; done
+          # 번들은 글롭이 아니라 **이름으로** 지목한다. 이 스텝은 한때 「`*.xctest` 글롭이 정확히
+          # 하나로 해소된다」를 단언했는데, 그 전제는 테스트 타깃을 한 번들로 합쳐 내던 기존 빌드
+          # 시스템의 것이다. swiftbuild 로 바뀐 뒤로는 타깃마다 번들이 따로 나와(CCLaneKitTests·
+          # DifferentialTests·LegacySwapOracle) 그 단언이 테스트를 돌리기 전에 깨졌다.
+          # `PoolWidthCanaryTests` 는 CCLaneKitTests 타깃에 있으므로 그 번들 하나를 먹인다 —
+          # 테스트가 다른 타깃으로 옮겨가면 아래 개수 줄 검사가 적재 0건으로 잡는다.
+          BUNDLE="$BINDIR/CCLaneKitTests.xctest"
+          if [ ! -d "$BUNDLE" ]; then
+            echo "::error::CCLaneKitTests.xctest 번들이 없습니다 — $BINDIR"
+            for c in "$BINDIR"/*.xctest; do echo "  후보: $c"; done
             exit 1
           fi
-          BUNDLE="$1"
           # 인자는 번들 디렉터리가 아니라 번들 안쪽 바이너리다 — `.xctest` 디렉터리를 주면
           # `dlopen ... (not a file)` 로 거부된다.
           TESTBIN="$BUNDLE/Contents/MacOS/$(basename "$BUNDLE" .xctest)"
@@ -145,17 +162,43 @@ jobs:
           fi
           echo "FWDIR=$FWDIR"
 
+          # 번들이 요구하는 것은 Testing.framework 하나가 아니다. 이 패키지의 테스트가 전부
+          # swift-testing 이어도 번들은 XCTest 지원 dylib 에 링크돼 있어, 그것이 없으면 dlopen 이
+          # `@rpath/libXCTestSwiftSupport.dylib` 에서 먼저 막히고 helper 가 exit 133 으로 죽는다.
+          # `swift test` 는 이 경로도 대신 세워 주지만 helper 를 직접 부르면 없다.
+          LIBDIR=""
+          for c in \
+            "$DEVDIR/Platforms/MacOSX.platform/Developer/usr/lib" \
+            "$DEVDIR/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/macosx"; do
+            if [ -f "$c/libXCTestSwiftSupport.dylib" ]; then
+              LIBDIR="$c"
+              break
+            fi
+          done
+          if [ -z "$LIBDIR" ]; then
+            echo "::warning::후보 목록에서 libXCTestSwiftSupport.dylib 를 찾지 못했습니다 — $DEVDIR 아래를 훑습니다"
+            for c in $(${{ steps.to.outputs.bin }} 120 find "$DEVDIR" -maxdepth 8 -name 'libXCTestSwiftSupport.dylib' 2>/dev/null); do
+              LIBDIR="$(dirname "$c")"
+              echo "::warning::후보 목록 밖에서 찾았습니다 — 후보 목록을 이 경로로 갱신할 것: $LIBDIR"
+              break
+            done
+          fi
+          echo "LIBDIR=$LIBDIR"
+
           miss=0
           [ -x "$HELPER" ] || { echo "::error::HELPER 부재 또는 실행 불가: $HELPER"; miss=1; }
           [ -f "$TESTBIN" ] || { echo "::error::TESTBIN 부재: $TESTBIN"; miss=1; }
           [ -n "$FWDIR" ] && [ -f "$FWDIR/Testing.framework/Versions/A/Testing" ] \
             || { echo "::error::Testing.framework 미해소 — dlopen 이 요구하는 @rpath/Testing.framework/Versions/A/Testing 를 러너에서 찾지 못했습니다"; miss=1; }
+          [ -n "$LIBDIR" ] && [ -f "$LIBDIR/libXCTestSwiftSupport.dylib" ] \
+            || { echo "::error::libXCTestSwiftSupport.dylib 미해소 — dlopen 이 요구하는 @rpath/libXCTestSwiftSupport.dylib 를 러너에서 찾지 못했습니다"; miss=1; }
           [ "$miss" = 0 ] || exit 1
 
           {
             echo "HELPER=$HELPER"
             echo "TESTBIN=$TESTBIN"
             echo "FWDIR=$FWDIR"
+            echo "LIBDIR=$LIBDIR"
           } >> "$GITHUB_ENV"
 
       # 종료 코드를 파일로 되받는 이유: 이 워크플로는 `shell:` 를 지정하지 않아 기본 셸이
@@ -172,6 +215,7 @@ jobs:
             leg="$1"; shift
             ( set +e
               env "$@" DYLD_FRAMEWORK_PATH="$FWDIR" \
+                DYLD_LIBRARY_PATH="$LIBDIR" \
                 ${{ steps.to.outputs.bin }} 600 \
                 "$HELPER" --test-bundle-path "$TESTBIN" \
                 --testing-library swift-testing \
@@ -241,7 +285,7 @@ jobs:
   # 조용히 변하는 것**이라, 사람이 `surface-change` 라벨로 그 변경을 인정하면 통과시킨다.
   api-surface-guard:
     name: api-surface-guard
-    runs-on: macos-15
+    runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 20
     # 라벨은 PR 의 성질이다. `push` 이벤트에는 라벨이 없어 탈출구가 원리적으로 존재하지
     # 않고, main 에 이미 들어온 커밋에 대해 「인정하라」고 요구할 상대도 없다.
@@ -309,7 +353,11 @@ jobs:
               return 1
             }
             BINDIR="$(swift build --show-bin-path)"
+            # `-sdk` 를 명시한다. 빠지면 digester 가 표준 라이브러리를 찾지 못해
+            # 「Failed to load Swift stdlib」 로 죽는다 — `SDKROOT` 가 설정되지 않은 자기호스트
+            # 러너에서 관측됐다.
             "$DIGESTER" -dump-sdk -module CCLaneKit \
+              -sdk "$(xcrun --sdk macosx --show-sdk-path)" \
               -I "$BINDIR/Modules" -I "$BINDIR" \
               -o "$RUNNER_TEMP/$out" 2>&1 || {
               echo "::error::$out 표면 덤프가 실패했습니다"
@@ -421,7 +469,7 @@ jobs:
   # 건 실행에서만 나타난다.
   pool-saturation-deadline:
     name: pool-saturation-deadline
-    runs-on: macos-15
+    runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -499,7 +547,7 @@ jobs:
   # 커밋에서 다시 계산한다.
   t1-strict-pool-gate:
     name: t1-strict-pool-gate
-    runs-on: macos-15
+    runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -536,13 +584,15 @@ jobs:
             exit 1
           fi
 
-          set -- "$BINDIR"/*.xctest
-          if [ "$#" -ne 1 ] || [ ! -e "$1" ]; then
-            echo "::error::*.xctest 글롭이 정확히 하나로 해소되지 않았습니다 (해소 항목 수 $#)"
-            for c in "$@"; do echo "  후보: $c"; done
+          # 번들을 이름으로 지목하는 이유는 `pool-width-canary` 의 같은 스텝에 적었다. 게이트
+          # 목록 11건은 모두 CCLaneKitTests 타깃에 있으므로 그 번들 하나로 `GATE_COUNT` 가 그대로
+          # 성립한다.
+          BUNDLE="$BINDIR/CCLaneKitTests.xctest"
+          if [ ! -d "$BUNDLE" ]; then
+            echo "::error::CCLaneKitTests.xctest 번들이 없습니다 — $BINDIR"
+            for c in "$BINDIR"/*.xctest; do echo "  후보: $c"; done
             exit 1
           fi
-          BUNDLE="$1"
           TESTBIN="$BUNDLE/Contents/MacOS/$(basename "$BUNDLE" .xctest)"
 
           DEVDIR="$(xcode-select -p)"
@@ -565,18 +615,45 @@ jobs:
               fi
             done
           fi
+          echo "FWDIR=$FWDIR"
+
+          # 번들이 요구하는 것은 Testing.framework 하나가 아니다. 이 패키지의 테스트가 전부
+          # swift-testing 이어도 번들은 XCTest 지원 dylib 에 링크돼 있어, 그것이 없으면 dlopen 이
+          # `@rpath/libXCTestSwiftSupport.dylib` 에서 먼저 막히고 helper 가 exit 133 으로 죽는다.
+          # `swift test` 는 이 경로도 대신 세워 주지만 helper 를 직접 부르면 없다.
+          LIBDIR=""
+          for c in \
+            "$DEVDIR/Platforms/MacOSX.platform/Developer/usr/lib" \
+            "$DEVDIR/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/macosx"; do
+            if [ -f "$c/libXCTestSwiftSupport.dylib" ]; then
+              LIBDIR="$c"
+              break
+            fi
+          done
+          if [ -z "$LIBDIR" ]; then
+            echo "::warning::후보 목록에서 libXCTestSwiftSupport.dylib 를 찾지 못했습니다 — $DEVDIR 아래를 훑습니다"
+            for c in $(${{ steps.to.outputs.bin }} 120 find "$DEVDIR" -maxdepth 8 -name 'libXCTestSwiftSupport.dylib' 2>/dev/null); do
+              LIBDIR="$(dirname "$c")"
+              echo "::warning::후보 목록 밖에서 찾았습니다 — 후보 목록을 이 경로로 갱신할 것: $LIBDIR"
+              break
+            done
+          fi
+          echo "LIBDIR=$LIBDIR"
 
           miss=0
           [ -x "$HELPER" ] || { echo "::error::HELPER 부재 또는 실행 불가: $HELPER"; miss=1; }
           [ -f "$TESTBIN" ] || { echo "::error::TESTBIN 부재: $TESTBIN"; miss=1; }
           [ -n "$FWDIR" ] && [ -f "$FWDIR/Testing.framework/Versions/A/Testing" ] \
             || { echo "::error::Testing.framework 미해소"; miss=1; }
+          [ -n "$LIBDIR" ] && [ -f "$LIBDIR/libXCTestSwiftSupport.dylib" ] \
+            || { echo "::error::libXCTestSwiftSupport.dylib 미해소 — dlopen 이 요구하는 @rpath/libXCTestSwiftSupport.dylib 를 러너에서 찾지 못했습니다"; miss=1; }
           [ "$miss" = 0 ] || exit 1
 
           {
             echo "HELPER=$HELPER"
             echo "TESTBIN=$TESTBIN"
             echo "FWDIR=$FWDIR"
+            echo "LIBDIR=$LIBDIR"
           } >> "$GITHUB_ENV"
 
       - name: Gate legs (strict width, --no-parallel, 3x)
@@ -590,6 +667,7 @@ jobs:
             echo "::group::strict gate leg $i"
             ( set +e
               env LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 DYLD_FRAMEWORK_PATH="$FWDIR" \
+                DYLD_LIBRARY_PATH="$LIBDIR" \
                 ${{ steps.to.outputs.bin }} 600 \
                 "$HELPER" --test-bundle-path "$TESTBIN" \
                 --testing-library swift-testing \
@@ -624,7 +702,7 @@ jobs:
   # 이유는 머리말에 적었다.
   #
   # 픽스처 카운트 검사가 재는 것은 **정리 회귀**다. 스위트가 임시 픽스처를 정리하지 않으면
-  # `$TMPDIR` 에 실행마다 쌓이고, 그 누적은 이 검사를 첫 실행부터 결정적으로 실패시킨다 —
+  # 임시 디렉터리에 실행마다 쌓이고, 그 누적은 이 검사를 첫 실행부터 결정적으로 실패시킨다 —
   # 반대로 말해 정리가 착륙한 지금 이 검사가 없으면 새 스위트가 정리를 빠뜨려도 아무 잡도
   # 빨개지지 않는다.
   #
@@ -636,7 +714,7 @@ jobs:
   # 레그 상한이나 회차 수를 바꾸는 커밋은 이 값을 같은 커밋에서 다시 계산한다.
   coordination-suite-guard:
     name: coordination-suite-guard
-    runs-on: macos-15
+    runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -657,6 +735,31 @@ jobs:
               exit 1
             fi
           fi
+
+      # **픽스처는 이 잡 전용 디렉터리에만 만든다.** 이 러너는 같은 맥의 사용자 계정으로 돌고,
+      # macOS 의 `FileManager.default.temporaryDirectory` 는 `TMPDIR` 를 따르지 않고 사용자별
+      # `/var/folders/…/T` 를 돌려준다. 그 디렉터리는 같은 사용자의 다른 프로세스 — 다른 작업 트리에서
+      # 도는 테스트 — 도 함께 쓰므로, 거기서 전후 개수를 세면 남의 픽스처가 생기고 지워지는 것까지
+      # 세어져 코드와 무관하게 개수가 흔들린다. 테스트는 `CC_LANE_TEST_TMPDIR` 를 따르는 헬퍼
+      # `testTemporaryRoot` 로만 임시 경로를 얻으므로, 여기서 그 변수를 비어 있는 새 디렉터리로 준다.
+      #
+      # 헬퍼를 거치지 않는 호출이 하나라도 있으면 그 픽스처는 격리 밖으로 나가 아래 가드가 보지 못한다.
+      # 그래서 테스트 소스에서 `temporaryDirectory` 를 직접 부르는 자리를 먼저 막는다 — 헬퍼 정의
+      # 파일(타깃마다 한 벌)만 예외다.
+      - name: Isolate test temporary root
+        run: |
+          DIRECT="$(grep -rlE 'temporaryDirectory|NSTemporaryDirectory' Tests --include='*.swift' \
+            | grep -v '/TestTemporaryRoot\.swift$' || true)"
+          if [ -n "$DIRECT" ]; then
+            echo "::error::테스트 소스가 임시 디렉터리를 직접 얻습니다 — testTemporaryRoot 를 쓰십시오"
+            printf '%s\n' "$DIRECT"
+            exit 1
+          fi
+          D="$RUNNER_TEMP/cc-lane-test-tmp"
+          rm -rf "$D"
+          mkdir -p "$D"
+          echo "CC_LANE_TEST_TMPDIR=$D" >> "$GITHUB_ENV"
+          echo "CC_LANE_TEST_TMPDIR=$D"
 
       - name: Build
         run: swift build --build-tests
@@ -686,12 +789,15 @@ jobs:
           SUITE_FLOOR: 178
           CC_LANE_FIXTURE_PROBE: ${{ runner.temp }}/fixture-probe.txt
         run: |
-          TMP="${TMPDIR:-/tmp}"
+          # 이 잡 전용 디렉터리라 이름 글롭 없이 항목 전부를 센다 — 접두가 다른 픽스처도 누수다.
+          TMP="$CC_LANE_TEST_TMPDIR"
           # `ls -d <glob>` 이 아니라 `find` 로 센다 — 픽스처 이름에 비알파벳 문자가 들어가면
           # `ls` 출력이 줄 단위로 갈리지 않아 계수가 조용히 어긋난다(SC2012).
-          find "$TMP" -maxdepth 1 -name 'cc-lane-*' 2>/dev/null | wc -l | tr -d ' ' > "$RUNNER_TEMP/fixture-before"
+          find "$TMP" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ' > "$RUNNER_TEMP/fixture-before"
           echo "fixture_before=$(cat "$RUNNER_TEMP/fixture-before")"
           : > "$CC_LANE_FIXTURE_PROBE"
+          # 잔여 프로세스 가드가 「이 실행이 남긴 것」만 보도록, 스위트 전부터 있던 후보 pid 를 적어 둔다.
+          pgrep -P 1 -f 'grandchild.pid|sleep 30' > "$RUNNER_TEMP/residual-before" || true
 
           ( set +e
             ${{ steps.to.outputs.bin }} 600 swift test --skip RealKeychainFixtureSuite 2>&1
@@ -725,17 +831,24 @@ jobs:
       # 스위트가 어떻게 끝났든 실행된다. 세 가드가 각각 다른 실패를 잡는다:
       #   (1) 전후 개수 — 누수의 존재.
       #   (2) 프로브 파일 — 픽스처가 **실제로 만들어졌는지**(비어 있지 않음), 만들어진 자리가 전부
-      #       위 글롭이 세는 자리인지(부모 실경로 = `$TMP` 실경로, 이름 접두 `cc-lane-`) —
+      #       (1) 이 세는 자리인지(부모 실경로 = 격리 디렉터리 실경로, 이름 접두 `cc-lane-`) —
       #       이 둘이 성립하지 않으면 (1) 은 픽스처를 아예 보지 못한 채 초록이다 —, 그리고
       #       실행 뒤 그 경로가 하나도 남지 않았는지.
       #   (3) 잔여 프로세스 — 탈출한 손자는 그룹 종료로 회수되지 않으므로 여기서만 보인다.
+      #       머신 전체의 이름 매치로 보면 같은 사용자의 무관한 프로세스(다른 셸의 `sleep 30` 등)가
+      #       걸린다. 탈출한 손자는 부모가 끝나 launchd(PID 1)에 입양된 상태이므로 **PPID 1 이고
+      #       스위트 전에는 없던 pid** 만 잔여로 본다 — 부모가 살아 있는 프로세스는 이 실행의 잔여가 아니다.
       - name: Fixture and residual guards
         if: always()
         env:
           CC_LANE_FIXTURE_PROBE: ${{ runner.temp }}/fixture-probe.txt
         run: |
-          TMP="${TMPDIR:-/tmp}"
-          fixtures() { find "$TMP" -maxdepth 1 -name 'cc-lane-*' 2>/dev/null; }
+          TMP="$CC_LANE_TEST_TMPDIR"
+          if [ -z "$TMP" ] || [ ! -d "$TMP" ]; then
+            echo "::error::격리 디렉터리가 없습니다 — 격리 스텝이 시작되지 않았습니다"
+            exit 1
+          fi
+          fixtures() { find "$TMP" -mindepth 1 -maxdepth 1 2>/dev/null; }
           fail=0
 
           if [ ! -f "$RUNNER_TEMP/fixture-before" ]; then
@@ -774,9 +887,11 @@ jobs:
             echo "fixture_probed=$PROBED"
           fi
 
-          if pgrep -f 'grandchild.pid|sleep 30' >/dev/null; then
+          touch "$RUNNER_TEMP/residual-before"
+          RESIDUAL="$(pgrep -P 1 -f 'grandchild.pid|sleep 30' | grep -vxFf "$RUNNER_TEMP/residual-before" || true)"
+          if [ -n "$RESIDUAL" ]; then
             echo "::error::잔여 프로세스가 남았습니다"
-            pgrep -fl 'grandchild.pid|sleep 30' || true
+            for pid in $RESIDUAL; do ps -o pid=,ppid=,command= -p "$pid" || true; done
             fail=1
           fi
           exit "$fail"
@@ -819,12 +934,13 @@ jobs:
   # 「실행되지 않음」으로 초록이 됐다. 이 잡은 그 삭제·개명이 빨개지는 지점을 하나 세운다.
   #
   # `ci.yml` 의 `build-test` 에서 같은 검사를 필수로 승격하는 것은 그 파일의 소관이라 여기서
-  # 하지 않는다. 리눅스 러너에 두는 이유는 검사가 `grep`·`sed`·`find` 만 쓰는 텍스트 검사라
-  # 플랫폼과 무관하고 macOS 는 10배 과금이기 때문이다. 스크립트 자신이 술어 자기 점검과
-  # 스캔 바닥을 갖고 있어, 이 러너의 `grep -E` 가 다르게 해석하면 그 자리에서 배선 실패로 끝난다.
+  # 하지 않는다. 검사가 `grep`·`sed`·`find` 만 쓰는 텍스트 검사라 플랫폼과 무관하다 — 과금이
+  # 막히기 전에는 그래서 리눅스 러너에 두었고, 지금은 다른 잡과 같은 자기호스트 러너에서 돈다.
+  # 스크립트 자신이 술어 자기 점검과 스캔 바닥을 갖고 있어, 이 러너의 `grep -E` 가 다르게
+  # 해석하면 그 자리에서 배선 실패로 끝난다.
   access-level-freeze:
     name: access-level-freeze
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -839,8 +955,8 @@ jobs:
   # 기동하지 않았다. 로컬에서 테스트가 초록인 것과 게이트가 실재하는 것은 다른 사실인데,
   # 그 구별이 두 번 놓쳐졌다 — 잡을 적어 넣은 것이 판정이 선 것으로 읽혔다.
   #
-  # 리눅스 러너에 두는 것은 과금 때문이다(macOS 는 10배). 재는 대상이 YAML 과 표현식이라
-  # 플랫폼과 무관하다.
+  # 재는 대상이 YAML 과 표현식이라 플랫폼과 무관하다. 과금이 막히기 전에는 그래서 리눅스 러너에
+  # 두었고, 지금은 다른 잡과 같은 자기호스트 러너에서 돈다 — 러너 기기에 `go` 가 있어야 한다.
   #
   # **이 배치가 닫지 못하는 것을 적어 둔다.** 자기 자신이 무효인 순간에는 GitHub 이 이 파일을
   # 적재하지 않으므로 이 잡도 뜨지 않는다 — 즉 이 잡은 **이 파일이 이번에 겪은 실패 그 자체를
@@ -849,7 +965,7 @@ jobs:
   # 자리로 옮기는 것이 후속이며, 그때까지의 실효 방어는 아래 로컬 절차다.
   workflow-lint:
     name: workflow-lint
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

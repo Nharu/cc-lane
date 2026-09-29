@@ -12,7 +12,7 @@ import CCLaneKit
     private let trash = FixtureTrash()
 
     private func makeVault() throws -> URL {
-        let vault = FileManager.default.temporaryDirectory
+        let vault = testTemporaryRoot
             .appendingPathComponent("cc-lane-gate-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
         return trash.track(vault)

@@ -88,7 +88,7 @@ final class SaturationHarness: @unchecked Sendable {
         }
         let coordinator: MutationCoordinator
         do {
-            let directory = FileManager.default.temporaryDirectory
+            let directory = testTemporaryRoot
                 .appendingPathComponent("cc-lane-saturation-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             lock.lock(); vault = directory; lock.unlock()

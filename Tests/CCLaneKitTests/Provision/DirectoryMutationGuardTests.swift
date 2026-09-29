@@ -16,7 +16,7 @@ struct FakeProcessProbe: ProcessProbing {
     private static let fingerprint = "Fri Sep  4 00:35:25 2026"
 
     private func makeRoot() throws -> URL {
-        let root = FileManager.default.temporaryDirectory
+        let root = testTemporaryRoot
             .appendingPathComponent("cc-lane-lease-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         return trash.track(root)
