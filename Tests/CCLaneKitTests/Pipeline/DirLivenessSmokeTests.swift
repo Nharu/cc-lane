@@ -28,7 +28,7 @@ import Foundation
     }
 
     @Test func realChildrenAreAttributedToTheirDirectories() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cc-lane-census-\(UUID().uuidString)")
+        let root = testTemporaryRoot.appendingPathComponent("cc-lane-census-\(UUID().uuidString)")
         trash.track(root)
         let base = root.path
         // 질의하는 디렉터리는 모두 질의 전에 있어야 한다. 없으면 질의가 `.queryNonexistent` 로
