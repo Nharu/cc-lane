@@ -19,28 +19,38 @@ import CCLaneKit
         timeoutSeconds + 0.90 + 1.5
     }
 
-    @Test func happyPathReturnsStdoutAndExitZero() throws {
+    // 이 스위트는 동기 conformer 자체를 잰다 — `BoundChildSpawner`로 바꾸면 다른 표면을 검증하게
+    // 된다. 그래서 같은 동기 호출을 `OffPool`로 협력 워커 밖에서 부르고, 소요를 단언하는 테스트는
+    // 시작·끝 시각을 모두 그 안에서 찍는다.
+
+    @Test func happyPathReturnsStdoutAndExitZero() async throws {
         let spawner = ProcessGroupSpawner()
-        let result = try spawner.run("/bin/echo", arguments: ["hello"], timeout: .seconds(5))
+        let result = try await OffPool.run {
+            try spawner.run("/bin/echo", arguments: ["hello"], timeout: .seconds(5))
+        }
         #expect(result.exitCode == 0)
         #expect(String(decoding: result.stdout, as: UTF8.self) == "hello\n")
         #expect(result.pid > 0)
     }
 
-    @Test func nonZeroExitIsReportedNotThrown() throws {
+    @Test func nonZeroExitIsReportedNotThrown() async throws {
         let spawner = ProcessGroupSpawner()
-        let result = try spawner.run("/bin/sh", arguments: ["-c", "exit 42"], timeout: .seconds(5))
+        let result = try await OffPool.run {
+            try spawner.run("/bin/sh", arguments: ["-c", "exit 42"], timeout: .seconds(5))
+        }
         #expect(result.exitCode == 42)
     }
 
     /// 자식이 stdout write-end를 상속한 손자를 남기고 즉시 정상 종료한다.
     /// 수정 전에는 EOF가 오지 않아 배리어가 끝내 반환하지 않았다(영구 hang).
     /// 수정 후에는 정상 종료 경로의 무조건 그룹 kill이 손자를 거둬 즉시 EOF가 온다.
-    @Test func residualGrandchildInGroupDoesNotHang() throws {
+    @Test func residualGrandchildInGroupDoesNotHang() async throws {
         let spawner = ProcessGroupSpawner()
-        let start = Date()
-        let result = try spawner.run("/bin/sh", arguments: ["-c", "sleep 30 & exit 0"], timeout: .seconds(3))
-        let elapsed = Date().timeIntervalSince(start)
+        let (result, elapsed) = try await OffPool.run {
+            let start = Date()
+            let result = try spawner.run("/bin/sh", arguments: ["-c", "sleep 30 & exit 0"], timeout: .seconds(3))
+            return (result, Date().timeIntervalSince(start))
+        }
         #expect(result.exitCode == 0)
         #expect(elapsed < boundSeconds(timeoutSeconds: 3))
         // 자식은 즉시 수확되므로 timeout(3s)을 소모하지 않아야 한다.
@@ -51,16 +61,18 @@ import CCLaneKit
     ///
     /// 수정 전에는 시그널 종료 코드(143/137)를 담은 `ChildProcessResult`가 그대로 반환됐고,
     /// 그 값은 "도구가 143으로 끝났다"와 구별되지 않아 하류가 실패를 성공으로 소비했다.
-    @Test func timeoutPathThrowsKilledByTimeoutWithinBound() throws {
+    @Test func timeoutPathThrowsKilledByTimeoutWithinBound() async throws {
         let spawner = ProcessGroupSpawner()
-        let start = Date()
-        var thrown: Error?
-        do {
-            _ = try spawner.run("/bin/sleep", arguments: ["30"], timeout: .milliseconds(300))
-        } catch {
-            thrown = error
+        let (thrown, elapsed) = await OffPool.runNonThrowing { () -> ((any Error)?, TimeInterval) in
+            let start = Date()
+            var thrown: (any Error)?
+            do {
+                _ = try spawner.run("/bin/sleep", arguments: ["30"], timeout: .milliseconds(300))
+            } catch {
+                thrown = error
+            }
+            return (thrown, Date().timeIntervalSince(start))
         }
-        let elapsed = Date().timeIntervalSince(start)
         #expect(elapsed < boundSeconds(timeoutSeconds: 0.3))
         #expect(elapsed >= 0.3)
         guard case ChildSpawnError.killedByTimeout = try #require(thrown) else {
@@ -72,7 +84,7 @@ import CCLaneKit
     /// 절단 계약. 손자가 **그룹 밖으로 탈출**해 stdout write-end를 쥐면 사다리가 끝까지 가도
     /// EOF가 오지 않는다. 그 경우 부분 데이터를 정상 반환하지 않고 `outputDrainTimedOut`을 throw한다.
     /// 정리는 패턴 매칭이 아니라 pidfile의 **정확한 pid**로만 수행한다.
-    @Test func escapedGrandchildTruncationThrows() throws {
+    @Test func escapedGrandchildTruncationThrows() async throws {
         let dir = try tmpDir()
         let pidfile = dir.appendingPathComponent("grandchild.pid")
         // 손자는 자기 프로세스 그룹으로 탈출하고 자기 pid를 남긴 뒤 stdout을 쥔 채 잔다.
@@ -86,14 +98,16 @@ import CCLaneKit
         // timeout은 손자가 자리를 잡을 시간보다 넉넉해야 한다 — 짧으면 부모 sh가 타임아웃에 먼저
         // 죽어 손자가 탈출하기도 전에 시나리오가 무너진다(그러면 이 테스트는 아무것도 검증하지 않는다).
         let spawner = ProcessGroupSpawner()
-        let start = Date()
-        var thrown: Error?
-        do {
-            _ = try spawner.run("/bin/sh", arguments: ["-c", script], timeout: .seconds(5))
-        } catch {
-            thrown = error
+        let (thrown, elapsed) = await OffPool.runNonThrowing { () -> ((any Error)?, TimeInterval) in
+            let start = Date()
+            var thrown: (any Error)?
+            do {
+                _ = try spawner.run("/bin/sh", arguments: ["-c", script], timeout: .seconds(5))
+            } catch {
+                thrown = error
+            }
+            return (thrown, Date().timeIntervalSince(start))
         }
-        let elapsed = Date().timeIntervalSince(start)
 
         // 정확한 pid로만 정리
         let pidText = (try? String(contentsOf: pidfile, encoding: .utf8)) ?? ""
@@ -113,15 +127,17 @@ import CCLaneKit
     }
 
     /// 상한 초과는 절단이 아니라 **실패**다 — 상한에 걸린 출력을 반환하는 경로는 존재하지 않는다.
-    @Test func outputBeyondCapIsFailureNotTruncatedReturn() throws {
+    @Test func outputBeyondCapIsFailureNotTruncatedReturn() async throws {
         let spawner = ProcessGroupSpawner()
         // 스트림당 상한(8 MiB)을 확실히 넘기는 20 MiB.
-        var thrown: Error?
-        do {
-            _ = try spawner.run("/bin/dd", arguments: ["if=/dev/zero", "bs=1048576", "count=20"],
-                                timeout: .seconds(20))
-        } catch {
-            thrown = error
+        let thrown = await OffPool.runNonThrowing { () -> (any Error)? in
+            do {
+                _ = try spawner.run("/bin/dd", arguments: ["if=/dev/zero", "bs=1048576", "count=20"],
+                                    timeout: .seconds(20))
+                return nil
+            } catch {
+                return error
+            }
         }
         guard case ChildSpawnError.outputTooLarge(_, _, let limit) = try #require(thrown) else {
             Issue.record("expected outputTooLarge, got \(String(describing: thrown))")
@@ -132,10 +148,12 @@ import CCLaneKit
     }
 
     /// 복구 가능한 실행은 절단으로 오탐되지 않는다.
-    @Test func recoverableRunIsNotFalseFlaggedAsTruncated() throws {
+    @Test func recoverableRunIsNotFalseFlaggedAsTruncated() async throws {
         let spawner = ProcessGroupSpawner()
         // 출력을 내고 잠깐 뒤 정상 종료 — 사다리 1단계 안에서 EOF가 온다.
-        let result = try spawner.run("/bin/sh", arguments: ["-c", "echo out; sleep 0.1"], timeout: .seconds(5))
+        let result = try await OffPool.run {
+            try spawner.run("/bin/sh", arguments: ["-c", "echo out; sleep 0.1"], timeout: .seconds(5))
+        }
         #expect(result.exitCode == 0)
         #expect(String(decoding: result.stdout, as: UTF8.self) == "out\n")
     }
@@ -148,11 +166,13 @@ import CCLaneKit
     }
 
     /// onSpawn은 spawn 성공 직후 정확히 한 번 호출된다.
-    @Test func onSpawnFiresExactlyOnceWithLivePid() throws {
+    @Test func onSpawnFiresExactlyOnceWithLivePid() async throws {
         let spawner = ProcessGroupSpawner()
         let box = PidCollector()
-        let result = try spawner.run("/bin/echo", arguments: ["x"], timeout: .seconds(5),
-                                     onSpawn: { box.record($0) })
+        let result = try await OffPool.run {
+            try spawner.run("/bin/echo", arguments: ["x"], timeout: .seconds(5),
+                            onSpawn: { box.record($0) })
+        }
         #expect(box.pids.count == 1)
         #expect(box.pids.first == result.pid)
     }

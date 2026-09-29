@@ -89,7 +89,7 @@ import CCLaneKit
             Issue.record("전제 불성립: 두 번째 변형이 상한 안에 임계 구역에 들어가지 않았다")
             return
         }
-        let probe = try FlockHelper.probe(scriptURL: script, lockPath: lockPath)
+        let probe = try await FlockHelper.probe(scriptURL: script, lockPath: lockPath)
         let completedAtProbe = mech.read { $0.applyCompletedCount }
 
         _ = await first.outcome

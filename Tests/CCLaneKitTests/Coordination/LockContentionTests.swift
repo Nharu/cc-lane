@@ -67,9 +67,9 @@ import CCLaneKit
         let fixture = try makeFixture()
         let mech = FakeMutationMechanism()
         let coord = try makeCoordinator(fixture, mechanism: mech, budget: .seconds(5))
-        let holder = try FlockHelper.startHolder(scriptURL: fixture.scriptURL,
+        let holder = try await FlockHelper.startHolder(scriptURL: fixture.scriptURL,
                                                  lockPath: fixture.lockPath, seconds: 1.2)
-        defer { kill(holder.processIdentifier, SIGKILL); holder.waitUntilExit() }
+        defer { kill(holder.processIdentifier, SIGKILL); holder.release() }
 
         let handle = coord.submit(rebind("b"))
 
@@ -97,9 +97,9 @@ import CCLaneKit
         let fixture = try makeFixture()
         let mech = FakeMutationMechanism()
         let coord = try makeCoordinator(fixture, mechanism: mech, budget: .milliseconds(150))
-        let holder = try FlockHelper.startHolder(scriptURL: fixture.scriptURL,
+        let holder = try await FlockHelper.startHolder(scriptURL: fixture.scriptURL,
                                                  lockPath: fixture.lockPath, seconds: 2.0)
-        defer { kill(holder.processIdentifier, SIGKILL); holder.waitUntilExit() }
+        defer { kill(holder.processIdentifier, SIGKILL); holder.release() }
 
         let outcome = await coord.runBlocking(rebind("b"))
         guard case .fault(.lockHeldByOtherProcess) = outcome else {
@@ -116,9 +116,9 @@ import CCLaneKit
         let mech = FakeMutationMechanism()
         let audit = InMemoryAuditLog()
         let coord = try makeCoordinator(fixture, mechanism: mech, budget: .milliseconds(150), audit: audit)
-        let holder = try FlockHelper.startHolder(scriptURL: fixture.scriptURL,
+        let holder = try await FlockHelper.startHolder(scriptURL: fixture.scriptURL,
                                                  lockPath: fixture.lockPath, seconds: 2.0)
-        defer { kill(holder.processIdentifier, SIGKILL); holder.waitUntilExit() }
+        defer { kill(holder.processIdentifier, SIGKILL); holder.release() }
 
         let outcome = await coord.runBlocking(rebind("b"))
         guard case .fault(.lockHeldByOtherProcess(let contention)) = outcome else {
@@ -137,9 +137,9 @@ import CCLaneKit
         let fixture = try makeFixture()
         let mech = FakeMutationMechanism()
         let coord = try makeCoordinator(fixture, mechanism: mech, budget: .milliseconds(150))
-        let holder = try FlockHelper.startHolder(scriptURL: fixture.scriptURL,
+        let holder = try await FlockHelper.startHolder(scriptURL: fixture.scriptURL,
                                                  lockPath: fixture.lockPath, seconds: 2.0)
-        defer { kill(holder.processIdentifier, SIGKILL); holder.waitUntilExit() }
+        defer { kill(holder.processIdentifier, SIGKILL); holder.release() }
 
         let outcome = await coord.runBlocking(rebind("b"))
         guard case .fault(.lockHeldByOtherProcess(let contention)) = outcome else {
@@ -157,12 +157,30 @@ import CCLaneKit
         let fixture = try makeFixture()
         let mech = FakeMutationMechanism()
         let coord = try makeCoordinator(fixture, mechanism: mech, budget: .milliseconds(150))
-        let holder = try FlockHelper.startHolder(scriptURL: fixture.scriptURL,
-                                                 lockPath: fixture.lockPath, seconds: 0.5)
-
-        let first = coord.submit(rebind("b"))
-        try await Task.sleep(for: .milliseconds(40))   // 두 번째가 게이트에 파킹하도록 구성
-        let second = coord.submit(rebind("c"))
+        let requestB = rebind("b")
+        let requestC = rebind("c")
+        let diag = C13Diag()
+        defer { diag.emit() }
+        diag.stamp("start-holder-called")
+        // 경합 구성은 홀더의 전용 스레드가 "ACQUIRED" 직후에 한다. 테스트 태스크에서 하면 태스크의 재개
+        // 홉이 홀더 보유 시간을 잠식해, 첫 변형이 락을 시도할 때 홀더가 이미 물러나 있다.
+        let (holder, handles) = try await FlockHelper.startHolder(scriptURL: fixture.scriptURL,
+                                                                  lockPath: fixture.lockPath, seconds: 0.5) {
+            diag.stamp("hA")
+            diag.startLockAttemptPoller(coord)
+            let first = coord.submit(requestB)
+            diag.stamp("s1")
+            let spacing: Duration = .milliseconds(40)   // 두 번째가 게이트에 파킹하도록 구성
+            // off-pool: 홀더 전용 스레드 위의 간격이며 협력 스레드를 붙잡지 않는다
+            Thread.sleep(forTimeInterval: Double(spacing.components.seconds)
+                                          + Double(spacing.components.attoseconds) / 1e18)
+            let second = coord.submit(requestC)
+            diag.stamp("s2")
+            return (first: first, second: second)
+        }
+        diag.stamp("holder-returned")
+        defer { holder.release() }
+        let (first, second) = handles
 
         let firstSink = OutcomeSink()
         let secondSink = OutcomeSink()
@@ -170,8 +188,10 @@ import CCLaneKit
         Task.detached { secondSink.set(await second.outcome) }
 
         guard let firstOutcome = await firstSink.wait(upTo: 5) else {
+            diag.stamp("o1", "outcome=none")
             Issue.record("첫 변형이 종단하지 않았다"); return
         }
+        diag.stamp("o1", "outcome=\(firstOutcome)".replacingOccurrences(of: " ", with: "_"))
         guard case .fault(.lockHeldByOtherProcess) = firstOutcome else {
             Issue.record("전제 불성립: 경합이 만들어지지 않아 첫 종단이 \(firstOutcome)"); return
         }
@@ -179,12 +199,54 @@ import CCLaneKit
         #expect(secondOutcome != nil, "락 취득 실패 경로가 게이트를 넘기지 않아 후속 변형이 영구 파킹됐다")
 
         kill(holder.processIdentifier, SIGKILL)
-        holder.waitUntilExit()
+        await holder.reap()
 
         // 홀더가 물러난 뒤에는 정상 변형이 통과한다 — 게이트도 락도 남아 있지 않다.
         let recovered = await coord.runBlocking(rebind("d"))
         guard case .applied = recovered else {
             Issue.record("경합 이후 정상 변형이 통과하지 못했다: \(recovered)"); return
         }
+    }
+}
+
+/// 진단 전용(병합하지 않음). C13 창의 시각을 협력 풀 밖에서 찍어 두었다가, 판정이 끝난 뒤 한 번에
+/// stderr 로 낸다. 창 안에서는 아무것도 쓰지 않는다.
+final class C13Diag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lines: [String] = []
+
+    func stamp(_ event: String, _ extra: String = "") {
+        let wall = Date().timeIntervalSince1970
+        let uptime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        let thread = Thread.current.name.flatMap { $0.isEmpty ? nil : $0 } ?? (Thread.isMainThread ? "main" : "anon")
+        let line = String(format: "CC_DIAG c13 ev=%@ wall=%.6f up_ns=%llu thread=%@",
+                          event, wall, uptime, thread) + (extra.isEmpty ? "" : " " + extra)
+        lock.lock(); lines.append(line); lock.unlock()
+    }
+
+    /// 첫 변형의 락 시도 시각(L1)을 잰다. 조율기는 `acquireExclusive` 직전에 in-flight 미러를 켜므로,
+    /// 미러가 처음 켜진 값이 곧 L1 이다. 폴러는 전용 스레드에서 1 ms 마다 읽고 2 초에 멈춘다.
+    func startLockAttemptPoller(_ coord: MutationCoordinator) {
+        let thread = Thread { [self] in
+            let deadline = Date().addingTimeInterval(2)
+            while Date() < deadline {
+                if let began = coord.clock.inFlightSince() {
+                    stamp("L1", String(format: "began=%.6f", began.timeIntervalSince1970))
+                    return
+                }
+                usleep(1000)
+            }
+            stamp("L1", "began=none")
+        }
+        thread.name = "cc-lane.test.diag-poller"
+        thread.stackSize = 512 * 1024
+        thread.start()
+    }
+
+    func emit() {
+        let attempt = ProcessInfo.processInfo.environment["GITHUB_RUN_ATTEMPT"] ?? "-"
+        lock.lock(); let snapshot = lines; lock.unlock()
+        let body = snapshot.map { "\($0) pid=\(getpid()) attempt=\(attempt)" }.joined(separator: "\n") + "\n"
+        FileHandle.standardError.write(Data(body.utf8))
     }
 }
