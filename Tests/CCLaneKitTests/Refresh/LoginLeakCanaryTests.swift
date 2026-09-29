@@ -136,11 +136,14 @@ import Testing
         return [String(describing: value), String(reflecting: value), dumped]
     }
 
-    private static func expectClean(_ value: Any, _ label: String) {
-        var texts = renderings(value)
-        loginCollectStrings(value, into: &texts)
-        for text in texts {
-            #expect(!loginContainsCanary(text, allCanaries), "\(label) 에 카나리가 남았다: \(text.prefix(80))")
+    private static func expectClean(_ value: Any, _ label: String) async {
+        let scanned = await OffPool.runNonThrowing("cc-lane.test.leak-scan") {
+            var texts = renderings(value)
+            loginCollectStrings(value, into: &texts)
+            return texts.map { text in (text, loginContainsCanary(text, allCanaries)) }
+        }
+        for (text, leaked) in scanned {
+            #expect(!leaked, "\(label) 에 카나리가 남았다: \(text.prefix(80))")
         }
     }
 
@@ -198,12 +201,12 @@ import Testing
         })
 
         for judgment in result + next {
-            Self.expectClean(judgment, "판정 \(judgment.subject.id)")
-            Self.expectClean(judgment.carry, "carry \(judgment.subject.id)")
-            Self.expectClean(judgment.carry.token, "토큰 \(judgment.subject.id)")
-            Self.expectClean(judgment.verdict, "근거 \(judgment.subject.id)")
+            await Self.expectClean(judgment, "판정 \(judgment.subject.id)")
+            await Self.expectClean(judgment.carry, "carry \(judgment.subject.id)")
+            await Self.expectClean(judgment.carry.token, "토큰 \(judgment.subject.id)")
+            await Self.expectClean(judgment.verdict, "근거 \(judgment.subject.id)")
         }
-        Self.expectClean(result, "판정 배열")
+        await Self.expectClean(result, "판정 배열")
     }
 
     @Test func reflectionReachesOnlyTheFourStrings() async {
@@ -227,17 +230,17 @@ import Testing
         }
     }
 
-    @Test func tokensAndProjectionsRenderNoCanary() {
+    @Test func tokensAndProjectionsRenderNoCanary() async {
         let scenario = Self.scenario()
         for index in Outcome.allCases.map(\.rawValue) + [Self.rotatedIndex] {
-            Self.expectClean(F.bearer(index), "토큰 \(index)")
+            await Self.expectClean(F.bearer(index), "토큰 \(index)")
         }
         for data in scenario.blobs {
             let projection = LoginCredentialProjection.project(data)
-            Self.expectClean(projection, "투영")
+            await Self.expectClean(projection, "투영")
             if case .live(let credential) = projection {
-                Self.expectClean(credential, "살아 있는 자격")
-                Self.expectClean(credential.bearer, "자격의 토큰")
+                await Self.expectClean(credential, "살아 있는 자격")
+                await Self.expectClean(credential.bearer, "자격의 토큰")
             }
         }
     }
@@ -274,8 +277,8 @@ import Testing
             return false
         })
         for judgment in abandoned + wedged + after {
-            Self.expectClean(judgment, "판정 \(judgment.subject.id)")
+            await Self.expectClean(judgment, "판정 \(judgment.subject.id)")
         }
-        Self.expectClean(rig.relay, "릴레이")
+        await Self.expectClean(rig.relay, "릴레이")
     }
 }
