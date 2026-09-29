@@ -278,8 +278,8 @@ jobs:
   #
   # **기준선을 커밋하지 않는다.** 커밋된 기준선 파일은 표면을 넓히는 커밋이 같은 커밋에서
   # 기준선을 갱신하면 조용히 통과한다 — 가드가 자기 기준을 피심사자에게 맡기는 형태다.
-  # 대신 base 를 그 자리에서 체크아웃해 재어 비교한다. 그러면 기준선이 「이 PR 이 갈라져
-  # 나온 지점」으로 고정되고 PR 안에서는 손댈 수 없다.
+  # 대신 base 를 그 자리에서 체크아웃해 재어 비교한다. 그러면 기준선이 「이 PR 이 합쳐질
+  # main 의 지점」— merge ref 의 첫째 부모 — 으로 고정되고 PR 안에서는 손댈 수 없다.
   #
   # 라벨 탈출구를 두는 이유: 표면 변경 자체가 금지는 아니다. 금지되는 것은 **표면이
   # 조용히 변하는 것**이라, 사람이 `surface-change` 라벨로 그 변경을 인정하면 통과시킨다.
@@ -376,8 +376,18 @@ jobs:
           dump head.json || exit 1
           pkg_surface head-package.txt
 
-          BASE="${{ github.event.pull_request.base.sha }}"
-          echo "base sha=$BASE"
+          # **base 는 체크아웃된 merge ref 의 첫째 부모다.** head 를 잰 작업 트리는 merge ref —
+          # 그 시점 main 에 PR head 를 합친 커밋 — 이므로, 그 커밋이 합쳐진 바로 그 main 에서 재야
+          # 두 측정의 차이에 PR 의 변경만 남는다. 이벤트 페이로드의 `base.sha` 는 merge ref 보다
+          # 오래된 main 을 가리킬 수 있고, 그러면 PR 이 열린 뒤 main 에 들어온 표면 변경이 그 PR
+          # 의 변경으로 잡힌다. PR 을 닫았다 다시 열어도 그 값이 갱신되지 않은 사례가 관측됐다.
+          MERGE="$(git rev-parse HEAD)"
+          if ! BASE="$(git rev-parse --verify --quiet "$MERGE^1")" \
+            || [ "$(git rev-parse --verify --quiet "$MERGE^2")" != "${{ github.event.pull_request.head.sha }}" ]; then
+            echo "::error::체크아웃이 PR head 를 합친 merge ref 가 아닙니다 — base 를 정할 수 없으므로 통과시키지 않습니다"
+            exit 1
+          fi
+          echo "base sha=$BASE (merge ref $MERGE 의 첫째 부모)"
           git checkout --force --detach "$BASE"
           dump base.json || exit 1
           pkg_surface base-package.txt
