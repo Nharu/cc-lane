@@ -162,6 +162,7 @@ import CCLaneKit
         let diag = C13Diag()
         defer { diag.emit() }
         diag.stamp("start-holder-called")
+        diag.startSampler()
         // 경합 구성은 홀더의 전용 스레드가 "ACQUIRED" 직후에 한다. 테스트 태스크에서 하면 태스크의 재개
         // 홉이 홀더 보유 시간을 잠식해, 첫 변형이 락을 시도할 때 홀더가 이미 물러나 있다.
         let (holder, handles) = try await FlockHelper.startHolder(scriptURL: fixture.scriptURL,
@@ -239,6 +240,55 @@ final class C13Diag: @unchecked Sendable {
             stamp("L1", "began=none")
         }
         thread.name = "cc-lane.test.diag-poller"
+        thread.stackSize = 512 * 1024
+        thread.start()
+    }
+
+    /// 이 프로세스를 `sample` 로 2 초 떠서, 호출 나무의 스레드 머리줄과 이 레포 모듈 프레임 가운데
+    /// 표본 20 개 이상인 줄, 스택 꼭대기 요약을 stderr 로 낸다. 기동·대기·읽기는 모두 전용 스레드에서 하며, 쓰기는 표본
+    /// 창이 끝난 뒤에만 한다.
+    func startSampler() {
+        let pid = getpid()
+        let thread = Thread {
+            let path = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cc-lane-c13-sample-\(pid)-\(UUID().uuidString).txt").path
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/sample")
+            proc.arguments = [String(pid), "2", "1", "-mayDie", "-file", path]
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            let launched = Date().timeIntervalSince1970
+            do { try proc.run() } catch {
+                FileHandle.standardError.write(Data("CC_DIAG c13-sample launch-failed \(error)\n".utf8))
+                return
+            }
+            proc.waitUntilExit()
+            defer { try? FileManager.default.removeItem(atPath: path) }
+            let text = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+            let lines = text.components(separatedBy: "\n")
+            var out = [String(format: "CC_DIAG c13-sample begin launched=%.6f rc=%d lines=%d",
+                              launched, proc.terminationStatus, lines.count)]
+            var inGraph = false
+            var inTop = false
+            for line in lines {
+                if line.hasPrefix("Call graph") { inGraph = true; continue }
+                if line.hasPrefix("Total number in stack") { inGraph = false }
+                if line.hasPrefix("Sort by top of stack") { inTop = true }
+                if line.hasPrefix("Binary Images") { inTop = false }
+                if inTop { out.append("CC_SAMPLE top " + line); continue }
+                guard inGraph else { continue }
+                let isThreadHeader = line.hasPrefix("    ") && line.contains(" Thread_")
+                    && line.dropFirst(4).first?.isNumber == true
+                if isThreadHeader { out.append("CC_SAMPLE graph " + line); continue }
+                let digits = line.drop { " +!:|".contains($0) }.prefix { $0.isNumber }
+                if let count = Int(digits), count >= 20, line.contains("(in CCLaneKit") {
+                    out.append("CC_SAMPLE graph " + line)
+                }
+            }
+            out.append("CC_DIAG c13-sample end")
+            FileHandle.standardError.write(Data((out.joined(separator: "\n") + "\n").utf8))
+        }
+        thread.name = "cc-lane.test.diag-sampler"
         thread.stackSize = 512 * 1024
         thread.start()
     }
