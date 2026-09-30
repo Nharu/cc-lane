@@ -16,6 +16,9 @@ let package = Package(
         .executableTarget(name: "cc-lane",   dependencies: ["CCLaneKit"]),
         .executableTarget(name: "CCLaneApp", dependencies: ["CCLaneKit"]),
         .plugin(name: "EngineGuards", capability: .buildTool()),   // dependencies 없음 — /bin/bash로 shell-out
+        // 폭 카나리의 측정을 자식 프로세스로 돌리는 실행 파일. 제품 코드가 아니라 테스트 번들이 띄우는 도구라
+        // Tests 아래에 둔다. 의존 없음.
+        .executableTarget(name: "PoolWidthProbe", path: "Tests/PoolWidthProbe"),
         .testTarget(name: "CCLaneKitTests",    dependencies: ["CCLaneKit"],
             plugins: [ .plugin(name: "EngineGuards") ]),   // 테스트 모드 패턴 1-3
         .testTarget(name: "DifferentialTests", dependencies: ["CCLaneKit"],

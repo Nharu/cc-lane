@@ -87,7 +87,7 @@ import CCLaneKit
     /// 보유 중인 인스턴스에서 probe()를 불러도 진짜 락이 유지된다.
     /// 결함 형상에서는 probe가 self.fd를 재사용해 같은 OFD 재취득(no-op) 후 LOCK_UN으로
     /// 자기 락을 조용히 해제했다.
-    @Test func probeDoesNotReleaseHeldLock() throws {
+    @Test func probeDoesNotReleaseHeldLock() async throws {
         let vault = try tmpDir()
         let lock = try LaneLock(vaultDirectory: vault)
         #expect(try lock.acquireExclusive(within: .seconds(2)) == .acquired)
@@ -97,10 +97,10 @@ import CCLaneKit
         // probe 뒤에도 외부 프로세스는 여전히 락을 못 가져가야 한다.
         let script = try FlockHelper.materialize(trash: trash)
         let lockPath = vault.appendingPathComponent("cc-lane.lock").path
-        #expect(try FlockHelper.probe(scriptURL: script, lockPath: lockPath) == "BUSY")
+        #expect(try await FlockHelper.probe(scriptURL: script, lockPath: lockPath) == "BUSY")
 
         try lock.release()
-        #expect(try FlockHelper.probe(scriptURL: script, lockPath: lockPath) == "ACQUIRED")
+        #expect(try await FlockHelper.probe(scriptURL: script, lockPath: lockPath) == "ACQUIRED")
     }
 
     // MARK: - 감사 append 유실의 관측 가능성
@@ -165,7 +165,7 @@ import CCLaneKit
     /// 이 단언의 초록은 벽시계에 의존하지 않는다 — 배제가 있으면 끼어든 추가자는 우리가
     /// 락을 놓은 뒤에 쓰므로 순서와 무관하게 살아남는다. 아래 `sleep` 은 배제를 지웠을 때
     /// **빨개지는 쪽**을 확실히 하기 위한 것이지 초록의 조건이 아니다.
-    @Test func rewindDoesNotEraseConcurrentAppendersCompletedRecord() throws {
+    @Test func rewindDoesNotEraseConcurrentAppendersCompletedRecord() async throws {
         let dir = try tmpDir()
         let path = dir.appendingPathComponent("cc-lane.log.jsonl")
 
@@ -185,9 +185,13 @@ import CCLaneKit
             Thread.sleep(forTimeInterval: 0.05)
             return n
         })
-        log.append(AuditEvent(event: "partialrecord", actor: .cli, fields: [:]))
+        // 이음매의 `sleep`과 추가자 대기는 동기 blocking이므로 협력 워커 밖에서 돈다.
+        let interloperFinished = await OffPool.runNonThrowing {
+            log.append(AuditEvent(event: "partialrecord", actor: .cli, fields: [:]))
+            return done.wait(timeout: .now() + .seconds(10))
+        }
 
-        #expect(done.wait(timeout: .now() + .seconds(10)) == .success,
+        #expect(interloperFinished == .success,
                 "끼어든 추가자가 상한 안에 끝나지 않았다")
 
         let text = try String(contentsOf: path, encoding: .utf8)
@@ -208,26 +212,29 @@ import CCLaneKit
     ///
     /// 하한도 함께 잰다 — 상한만 재면 배제가 아예 서지 않아 즉시 돌아온 경우도 초록이 되고,
     /// 그때 이 단언은 유계성이 아니라 배제의 부재를 통과시킨다.
-    @Test func appendReturnsWithinBudgetWhenHolderIsStopped() throws {
+    @Test func appendReturnsWithinBudgetWhenHolderIsStopped() async throws {
         let dir = try tmpDir()
         let path = dir.appendingPathComponent("cc-lane.log.jsonl")
         let script = try FlockHelper.materialize(trash: trash)
 
-        let holder = try FlockHelper.startHolder(scriptURL: script,
-                                                 lockPath: path.appendingPathExtension("lock").path,
-                                                 seconds: 30)
+        let holder = try await FlockHelper.startHolder(scriptURL: script,
+                                                       lockPath: path.appendingPathExtension("lock").path,
+                                                       seconds: 30)
         #expect(kill(holder.processIdentifier, SIGSTOP) == 0)
         defer {
             // 멈춘 프로세스에는 SIGTERM이 전달돼도 처리되지 않는다 — 먼저 깨워야 수확된다.
             kill(holder.processIdentifier, SIGCONT)
-            holder.terminate()
-            holder.waitUntilExit()
+            kill(holder.processIdentifier, SIGTERM)
+            holder.release()
         }
 
         let log = AuditLog(path: path, lockBudget: .milliseconds(200))
-        let started = Date()
-        log.append(AuditEvent(event: "blocked", actor: .cli, fields: [:]))
-        let elapsed = Date().timeIntervalSince(started)
+        // 예산 동안의 대기는 협력 워커 밖에서 돌고, 소요는 그 안에서 잰다.
+        let elapsed = await OffPool.runNonThrowing {
+            let started = Date()
+            log.append(AuditEvent(event: "blocked", actor: .cli, fields: [:]))
+            return Date().timeIntervalSince(started)
+        }
 
         #expect(elapsed < 5, "멈춘 홀더 앞에서 예산 안에 돌아오지 않았다 — \(elapsed)초")
         #expect(elapsed >= 0.2, "예산을 기다린 흔적이 없다 — 배제가 서지 않았을 수 있다: \(elapsed)초")
@@ -250,14 +257,14 @@ import CCLaneKit
         let auditPath = vault.appendingPathComponent("cc-lane.log.jsonl")
         let audit = AuditLog(path: auditPath, lockBudget: .milliseconds(200))
 
-        let holder = try FlockHelper.startHolder(scriptURL: script,
-                                                 lockPath: auditPath.appendingPathExtension("lock").path,
-                                                 seconds: 30)
+        let holder = try await FlockHelper.startHolder(scriptURL: script,
+                                                       lockPath: auditPath.appendingPathExtension("lock").path,
+                                                       seconds: 30)
         #expect(kill(holder.processIdentifier, SIGSTOP) == 0)
         defer {
             kill(holder.processIdentifier, SIGCONT)
-            holder.terminate()
-            holder.waitUntilExit()
+            kill(holder.processIdentifier, SIGTERM)
+            holder.release()
         }
 
         let mech = FakeMutationMechanism()

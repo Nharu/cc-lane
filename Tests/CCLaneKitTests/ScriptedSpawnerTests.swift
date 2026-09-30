@@ -49,12 +49,13 @@ extension RealKeychainFixtureSuite {
         _ steps: [ScriptedSpawner.Step],
         _ body: (SecurityCLIKeychain, KeychainSlot, ScriptedSpawner) async throws -> Void
     ) async rethrows {
-        let fx = Fixture(); defer { fx.tearDown() }
-        let acct = account()
-        fx.seed(service: "svc", account: acct, password: "{}")
-        let spawner = ScriptedSpawner(steps)
-        let kc = SecurityCLIKeychain(environment: fx.env, runner: spawner)
-        try await body(kc, KeychainSlot(service: "svc", account: acct), spawner)
+        try await withFixture { fx in
+            let acct = account()
+            await fx.seed(service: "svc", account: acct, password: "{}")
+            let spawner = ScriptedSpawner(steps)
+            let kc = SecurityCLIKeychain(environment: fx.env, runner: spawner)
+            try await body(kc, KeychainSlot(service: "svc", account: acct), spawner)
+        }
     }
 
     // MARK: - read 분기
