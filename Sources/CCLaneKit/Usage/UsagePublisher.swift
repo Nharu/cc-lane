@@ -3,8 +3,6 @@ import Foundation
 
 /// 사용량 발행의 실패. 어떤 케이스도 조직 식별자·이메일·자격 정보를 싣지 않는다 — 경로와 사유 토큰뿐이다.
 package enum UsagePublishError: Error, Equatable, Sendable {
-    /// 인벤토리가 없다. 라우팅이 꺼진 상태이고 조인할 계정이 없으므로 쓰지 않는다.
-    case inventoryAbsent(path: String)
     /// 인벤토리를 읽지 못했거나 JSON 이 아니다.
     case inventoryUnreadable(path: String, reason: String)
     /// 인벤토리가 불변식을 어긴다. 깨진 인벤토리로 발행하면 라우터가 거부할 계정 목록을 관측으로 싣게 된다.
@@ -51,24 +49,34 @@ package struct UsagePublisher: Sendable {
         environment.usageDirectory.appendingPathComponent(".\(environment.usageFile.lastPathComponent).lock")
     }
 
-    /// 사용량 파일을 한 번 쓴다. 인벤토리가 없거나 깨졌으면 쓰지 않고 던지며, 기존 파일은 그대로다.
+    /// 사용량 파일을 한 번 쓴다.
+    ///
+    /// 인벤토리가 없으면 라우팅이 꺼진 정상 상태이므로 `accounts: []` 인 봉투를 쓴다. 인벤토리를 읽을 수
+    /// 없거나 불변식을 어기면 쓰지 않고 던지며, 기존 파일은 그대로다. 판정기를 부르지 않는다 — `login` 은
+    /// 호출자가 넘긴 스냅숏에서 읽는다.
     @discardableResult
-    package func publishOnce(now: Date) throws(UsagePublishError) -> UsagePublishReport {
+    package func publishOnce(now: Date, login: UsageLoginSource = .claudeJSON)
+        throws(UsagePublishError) -> UsagePublishReport {
         guard publishIntervalSeconds > 0 else { throw .invalidInterval(publishIntervalSeconds) }
+        // 시각은 한 번만 초로 내린다. 생존 판정·mtime 나이·`written_at_epoch` 가 같은 정수 시계를 쓴다.
+        let nowSeconds = Int64(now.timeIntervalSince1970.rounded(.down))
         let accounts = try inventoryAccounts()
-        let tracker = TrackerIngest(plist: environment.trackerPlist).read(now: now)
-        let document = Self.document(accounts: accounts, tracker: tracker, now: now,
-                                     publishIntervalSeconds: publishIntervalSeconds)
+        let tracker = TrackerIngest(plist: environment.trackerPlist).read(nowSeconds: nowSeconds)
+        let document = Self.document(accounts: accounts, tracker: tracker, nowSeconds: nowSeconds,
+                                     publishIntervalSeconds: publishIntervalSeconds, login: login)
         try write(document.bytes)
         return UsagePublishReport(
             trackerStatus: tracker.status.rawValue,
             accountCount: document.accounts.count,
-            observedAccountCount: document.accounts.filter { $0.sevenDay != nil || $0.fiveHour != nil }.count)
+            observedAccountCount: document.accounts.filter(\.isObserved).count)
     }
 
     /// 인벤토리 계정과 트래커 판독에서 문서로. 신원 판독 외에는 I/O 가 없다.
-    static func document(accounts: [InventoryAccount], tracker: TrackerReading, now: Date,
-                         publishIntervalSeconds: Int64) -> UsageDocument {
+    ///
+    /// 계정은 같은 조직 해시를 가진 행 가운데 plist 순서로 처음 살아 있는 행과 조인한다. 리셋 시각으로
+    /// 거르지 않는다 — 리셋이 지난 행도 판독기가 `reset_elapsed` 로 읽을 수 있게 싣는다.
+    static func document(accounts: [InventoryAccount], tracker: TrackerReading, nowSeconds: Int64,
+                         publishIntervalSeconds: Int64, login: UsageLoginSource) -> UsageDocument {
         let rows = tracker.status == .ok ? tracker.rows : []
         let usage = accounts.map { account -> UsageAccount in
             let identity = AccountIdentity.read(configDir: account.configDir)
@@ -77,15 +85,19 @@ package struct UsagePublisher: Sendable {
                 id: account.id,
                 configDir: account.configDir,
                 orgHash: identity.orgHash,
-                login: identity.login,
+                login: login.token(id: account.id, configDir: account.configDir, identity: identity),
                 status: nil,
-                fiveHour: row.flatMap { row in
-                    row.session.map { UsageWindow(tracker: $0, observedAt: row.lastUpdatedEpoch) }
+                fiveHour: row.flatMap {
+                    UsageWindow(percentRaw: $0.sessionPercentRaw, resetCocoa: $0.sessionResetCocoa,
+                                lastUpdatedCocoa: $0.lastUpdatedCocoa)
                 },
-                sevenDay: row.map { UsageWindow(tracker: $0.weekly, observedAt: $0.lastUpdatedEpoch) })
+                sevenDay: row.flatMap {
+                    UsageWindow(percentRaw: $0.weeklyPercentRaw, resetCocoa: $0.weeklyResetCocoa,
+                                lastUpdatedCocoa: $0.lastUpdatedCocoa)
+                })
         }
         return UsageDocument(
-            writtenAtEpoch: Int64(now.timeIntervalSince1970.rounded(.down)),
+            writtenAtEpoch: nowSeconds,
             publishIntervalSeconds: publishIntervalSeconds,
             accounts: usage)
     }
@@ -96,7 +108,7 @@ package struct UsagePublisher: Sendable {
         let path = inventory.inventoryFile.path
         switch store.read() {
         case .absent:
-            throw .inventoryAbsent(path: path)
+            return []
         case .unreadable(let reason):
             throw .inventoryUnreadable(path: path, reason: reason)
         case .present(let root):

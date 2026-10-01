@@ -1,0 +1,102 @@
+import CCLaneKit
+import Foundation
+
+/// `cc-lane usage …` 의 분해와 실행.
+///
+/// 출력 줄에는 보고의 세 필드, 안정 토큰, 파일 경로만 싣는다. 조직 uuid·이메일·행 이름·`org_hash`·
+/// `config_dir`·파서 오류 원문은 어느 줄에도 싣지 않는다.
+enum UsageCommands {
+    /// 발행 주기(초). 사용량 파일의 `publish_interval_s` 로 실린다.
+    static let publishIntervalSeconds: Int64 = 60
+
+    static func run(_ arguments: [String],
+                    environment: (_ trackerPlist: String?) throws(UsageEnvironmentError) -> UsageEnvironment) -> ExitCode {
+        guard let verb = arguments.first else {
+            Console.err(AccountCommands.usage)
+            return .usage
+        }
+        let trackerPlist: String?
+        do throws(UsageError) {
+            switch verb {
+            case "help", "-h", "--help":
+                try CommandLineParsing.parse(Array(arguments.dropFirst()), valued: [], flags: []).none()
+                Console.out(AccountCommands.usage)
+                return .success
+            case "publish":
+                trackerPlist = try parsePublish(Array(arguments.dropFirst()))
+            default:
+                throw UsageError(message: "모르는 하위 명령: usage \(verb)")
+            }
+        } catch {
+            Console.err("cc-lane: \(error.message)")
+            Console.err(AccountCommands.usage)
+            return .usage
+        }
+
+        let resolved: UsageEnvironment
+        do throws(UsageEnvironmentError) {
+            resolved = try environment(trackerPlist)
+        } catch {
+            Console.err("cc-lane: 환경 오류: \(render(error))")
+            return .refused
+        }
+        let report: UsagePublishReport
+        do throws(UsagePublishError) {
+            report = try UsagePublisher(environment: resolved, publishIntervalSeconds: publishIntervalSeconds)
+                .publishOnce(now: Date())
+        } catch {
+            for line in render(error) { Console.err(line) }
+            return .refused
+        }
+        Console.out("usage.json 발행: tracker=\(report.trackerStatus) accounts=\(report.accountCount) "
+                    + "observed=\(report.observedAccountCount)")
+        if report.trackerStatus == "parse-error" {
+            Console.err("cc-lane: 경고: 트래커 판독 결함(parse-error) — 모든 창을 unknown 으로 발행했다")
+            return .trackerDefect
+        }
+        return .success
+    }
+
+    /// `publish` 의 인자. 위치 인자는 없고, `--tracker-plist` 는 비어 있지 않은 절대 경로여야 한다.
+    static func parsePublish(_ rest: [String]) throws(UsageError) -> String? {
+        let parsed = try CommandLineParsing.parse(rest, valued: ["--tracker-plist"], flags: [])
+        try parsed.none()
+        guard let trackerPlist = parsed.values["--tracker-plist"] else { return nil }
+        guard trackerPlist.hasPrefix("/") else {
+            throw UsageError(message: "--tracker-plist 는 절대 경로여야 한다")
+        }
+        return trackerPlist
+    }
+
+    // MARK: 표현
+
+    static func render(_ error: UsageEnvironmentError) -> String {
+        switch error {
+        case .inventory(let inventory):
+            return AccountCommands.render(inventory)
+        case .trackerPlistNotAbsolute:
+            return "--tracker-plist 는 절대 경로여야 한다"
+        }
+    }
+
+    /// 거부 줄. 사유 원문(파서 오류·시스템 오류 문면)은 싣지 않고 안정 토큰과 경로만 싣는다.
+    static func render(_ error: UsagePublishError) -> [String] {
+        let prefix = "cc-lane: 거부: "
+        switch error {
+        case .inventoryUnreadable(let path, _):
+            return [prefix + "inventory-unreadable \(path)"]
+        case .inventoryInvalid(let path, let violations):
+            return AccountCommands.render(InventoryError.invalid(path: path, violations: violations))
+        case .invalidInterval(let seconds):
+            return [prefix + "invalid-interval \(seconds)"]
+        case .lockTimedOut(let path):
+            return [prefix + "lock-timeout \(path)"]
+        case .lockFailed(let path, let code):
+            return [prefix + "lock-failed errno=\(code) \(path)"]
+        case .directoryUnavailable(let path, _):
+            return [prefix + "directory-unavailable \(path)"]
+        case .store(let path, _):
+            return [prefix + "write-failed \(path)"]
+        }
+    }
+}
