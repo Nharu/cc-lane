@@ -1,0 +1,359 @@
+import Testing
+import Foundation
+@testable import CCLaneKit
+
+// `Scripts/mkapp.sh --check-installed` 의 세 종료 코드(0 수렴 / 2 적용 필요 / 4 판정 불가)를 픽스처 위에서 잰다.
+// 경우마다 스크립트 사본을 커밋한 임시 git 레포, 스텁 실행 파일을 넣은 `cc-lane.app`, 임시 bin 디렉터리를
+// 만들고 임시 `--install-dir`·`--bin-dir` 를 넘긴다 — 기본 경로·`/Applications`·실제 `launchctl` 에는 닿지
+// 않는다. 스크립트는 시작할 때 `TMPDIR` 아래에 작업 디렉터리를 만들므로 자식의 `TMPDIR` 은 그 경우의
+// 픽스처 디렉터리다. 스크립트가 git 과 bash 를 여러 번 fork 하므로 직렬로 돌린다.
+@Suite(.serialized) struct InstallProbeScriptTests {
+    private static let script = packageRootDirectory().appendingPathComponent("Scripts/mkapp.sh")
+    private static let undecidablePhrase = "mkapp: 판정 불가 — "
+
+    enum Stamp { case matching, different, missing }
+    enum Stub {
+        case token(String, exit: Int32)
+        /// 끝나지 않는다. pid 를 남기고 `sleep` 으로 자신을 바꾸므로 자식 프로세스가 없다.
+        case hang
+    }
+    enum Link { case absent, correct, elsewhere, regularFile }
+    enum Repo { case clean, untrackedInSources, notARepo }
+
+    struct Fixture {
+        var bundle = true
+        var stamp = Stamp.matching
+        var stub = Stub.token("enabled", exit: 0)
+        var cli = true
+        var link = Link.correct
+        var repo = Repo.clean
+    }
+
+    struct Outcome {
+        let status: Int32
+        let stderr: String
+        let elapsed: TimeInterval
+        /// 끝나지 않는 스텁이 남긴 pid. 스크립트가 끝난 뒤 살아 있으면 `stubAlive` 다.
+        let stubPid: pid_t?
+        let stubAlive: Bool
+    }
+
+    // MARK: - 픽스처
+
+    private struct Paths {
+        let root: URL
+        let repo: URL
+        let install: URL
+        let bin: URL
+        let scratch: URL
+        /// 셸의 `pwd -P` 와 같은 정규형의 설치 디렉터리.
+        let installCanonical: String
+        var bundle: URL { install.appendingPathComponent("cc-lane.app", isDirectory: true) }
+        var stubPidFile: URL { root.appendingPathComponent("stub-pid") }
+    }
+
+    /// 심볼릭 링크를 끝까지 푼 절대 경로. `resolvingSymlinksInPath()` 는 `/private` 를 떼므로 `pwd -P` 와
+    /// 다른 철자가 된다.
+    private static func physicalPath(_ url: URL) -> String {
+        guard let resolved = realpath(url.path, nil) else { return url.path }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+
+    private static func childEnvironment(tmp: URL) -> [String: String] {
+        var environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("GIT_") }
+        environment["TMPDIR"] = tmp.path
+        return environment
+    }
+
+    private static func write(_ text: String, to url: URL, executable: Bool = false) throws {
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(text.utf8).write(to: url)
+        if executable {
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        }
+    }
+
+    /// 동기 실행. 협력 풀 위에서 부르지 않는다 — 본문은 `OffPool.run` 안에서만 돈다.
+    private static func runBlocking(_ executable: String, _ arguments: [String],
+                                    environment: [String: String],
+                                    directory: URL? = nil) throws -> (status: Int32, stdout: String, stderr: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.environment = environment
+        if let directory { process.currentDirectoryURL = directory }
+        let stdout = Pipe()
+        let stderr = Pipe()
+        process.standardOutput = stdout
+        process.standardError = stderr
+        process.standardInput = FileHandle.nullDevice
+        try process.run()
+        let errData = stderr.fileHandleForReading.readDataToEndOfFile()
+        let outData = stdout.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus,
+                String(decoding: outData, as: UTF8.self),
+                String(decoding: errData, as: UTF8.self))
+    }
+
+    private struct FixtureError: Error, CustomStringConvertible {
+        let description: String
+    }
+
+    private static func git(_ arguments: [String], in repo: URL, environment: [String: String]) throws -> String {
+        let result = try runBlocking("/usr/bin/git", arguments, environment: environment, directory: repo)
+        guard result.status == 0 else {
+            throw FixtureError(description: "git \(arguments.joined(separator: " ")) rc=\(result.status): \(result.stderr)")
+        }
+        return result.stdout
+    }
+
+    /// 레포·설치본·링크를 만든다. 블로킹 — `OffPool.run` 안에서 부른다.
+    private static func prepare(_ fixture: Fixture, at paths: Paths) throws {
+        let environment = childEnvironment(tmp: paths.scratch)
+        let fm = FileManager.default
+        try fm.createDirectory(at: paths.scratch, withIntermediateDirectories: true)
+        try fm.createDirectory(at: paths.install, withIntermediateDirectories: true)
+        try fm.createDirectory(at: paths.bin, withIntermediateDirectories: true)
+
+        try fm.createDirectory(at: paths.repo.appendingPathComponent("Scripts"), withIntermediateDirectories: true)
+        try fm.copyItem(at: script, to: paths.repo.appendingPathComponent("Scripts/mkapp.sh"))
+        try write("// swift-tools-version: 6.0\n", to: paths.repo.appendingPathComponent("Package.swift"))
+        try write("x\n", to: paths.repo.appendingPathComponent("Sources/x"))
+        try write("x\n", to: paths.repo.appendingPathComponent("Plugins/x"))
+
+        var expected = "unused"
+        if fixture.repo != .notARepo {
+            _ = try git(["-c", "init.defaultBranch=main", "init", "-q"], in: paths.repo, environment: environment)
+            _ = try git(["add", "-A"], in: paths.repo, environment: environment)
+            _ = try git(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+                         "-c", "user.name=t", "-c", "user.email=t@t",
+                         "commit", "-q", "--no-verify", "-m", "fixture"],
+                        in: paths.repo, environment: environment)
+            expected = try git(["rev-parse", "HEAD:Package.swift", "HEAD:Sources", "HEAD:Plugins", "HEAD:Scripts/mkapp.sh"],
+                               in: paths.repo, environment: environment)
+                .split(separator: "\n").joined(separator: ",")
+        }
+        if fixture.repo == .untrackedInSources {
+            try write("y\n", to: paths.repo.appendingPathComponent("Sources/untracked"))
+        }
+
+        if fixture.bundle {
+            let contents = paths.bundle.appendingPathComponent("Contents", isDirectory: true)
+            var info: [String: Any] = ["CFBundleIdentifier": "cc-lane.app", "CFBundleExecutable": "CCLaneApp"]
+            switch fixture.stamp {
+            case .matching: info["CCLaneBuildInputs"] = expected
+            case .different: info["CCLaneBuildInputs"] = "0000000000000000000000000000000000000000,1111111111111111111111111111111111111111"
+            case .missing: break
+            }
+            try fm.createDirectory(at: contents, withIntermediateDirectories: true)
+            let data = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            try data.write(to: contents.appendingPathComponent("Info.plist"))
+
+            let stub: String
+            switch fixture.stub {
+            case .token(let token, let code):
+                stub = "#!/bin/bash\nprintf '%s\\n' '\(token)'\nexit \(code)\n"
+            case .hang:
+                stub = "#!/bin/bash\necho $$ > '\(paths.stubPidFile.path)'\nexec /bin/sleep 120\n"
+            }
+            try write(stub, to: contents.appendingPathComponent("MacOS/CCLaneApp"), executable: true)
+            if fixture.cli {
+                try write("#!/bin/bash\nexit 0\n", to: contents.appendingPathComponent("MacOS/cc-lane"), executable: true)
+            }
+        }
+
+        let link = paths.bin.appendingPathComponent("cc-lane")
+        switch fixture.link {
+        case .absent:
+            break
+        case .correct:
+            try fm.createSymbolicLink(atPath: link.path,
+                                      withDestinationPath: paths.installCanonical + "/cc-lane.app/Contents/MacOS/cc-lane")
+        case .elsewhere:
+            try fm.createSymbolicLink(atPath: link.path, withDestinationPath: "/usr/bin/true")
+        case .regularFile:
+            try write("not a link\n", to: link)
+        }
+    }
+
+    private static func makePaths() throws -> Paths {
+        let root = try presentationTemporaryDirectory()
+        let install = root.appendingPathComponent("install", isDirectory: true)
+        try FileManager.default.createDirectory(at: install, withIntermediateDirectories: true)
+        return Paths(root: root,
+                     repo: root.appendingPathComponent("repo", isDirectory: true),
+                     install: install,
+                     bin: root.appendingPathComponent("bin", isDirectory: true),
+                     scratch: root.appendingPathComponent("tmp", isDirectory: true),
+                     installCanonical: physicalPath(install))
+    }
+
+    // MARK: - 실행
+
+    private func probe(_ fixture: Fixture, extraArguments: [String] = []) async throws -> Outcome {
+        let paths = try Self.makePaths()
+        defer { try? FileManager.default.removeItem(at: paths.root) }
+        return try await OffPool.run("cc-lane.test.install-probe") {
+            try Self.prepare(fixture, at: paths)
+            let arguments = [paths.repo.appendingPathComponent("Scripts/mkapp.sh").path, "--check-installed"]
+                + extraArguments + ["--install-dir", paths.install.path, "--bin-dir", paths.bin.path]
+            let start = Date()
+            let result = try Self.runBlocking("/bin/bash", arguments,
+                                              environment: Self.childEnvironment(tmp: paths.scratch))
+            let elapsed = Date().timeIntervalSince(start)
+            var stubPid: pid_t?
+            if let text = try? String(contentsOf: paths.stubPidFile, encoding: .utf8) {
+                stubPid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            let alive = stubPid.map { kill($0, 0) == 0 } ?? false
+            if let stubPid, alive { kill(stubPid, SIGKILL) }
+            return Outcome(status: result.status, stderr: result.stderr, elapsed: elapsed,
+                           stubPid: stubPid, stubAlive: alive)
+        }
+    }
+
+    /// 프로브가 아닌 인자 조합. 레포 사본 위에서 스크립트만 부른다.
+    private func runScript(_ arguments: (Paths) -> [String]) async throws -> Outcome {
+        let paths = try Self.makePaths()
+        defer { try? FileManager.default.removeItem(at: paths.root) }
+        let scriptArguments = [paths.repo.appendingPathComponent("Scripts/mkapp.sh").path] + arguments(paths)
+        return try await OffPool.run("cc-lane.test.install-probe") {
+            try Self.prepare(Fixture(), at: paths)
+            let start = Date()
+            let result = try Self.runBlocking(
+                "/bin/bash", scriptArguments,
+                environment: Self.childEnvironment(tmp: paths.scratch))
+            return Outcome(status: result.status, stderr: result.stderr,
+                           elapsed: Date().timeIntervalSince(start), stubPid: nil, stubAlive: false)
+        }
+    }
+
+    private func expectUndecidable(_ outcome: Outcome) {
+        #expect(outcome.status == 4, "\(outcome.stderr)")
+        #expect(outcome.stderr.contains(Self.undecidablePhrase), "\(outcome.stderr)")
+    }
+
+    // MARK: - 적용 필요(2)
+
+    @Test func emptyInstallDirectoryNeedsApply() async throws {
+        let outcome = try await probe(Fixture(bundle: false, link: .absent))
+        #expect(outcome.status == 2, "\(outcome.stderr)")
+    }
+
+    @Test func differentStampNeedsApply() async throws {
+        let outcome = try await probe(Fixture(stamp: .different))
+        #expect(outcome.status == 2, "\(outcome.stderr)")
+    }
+
+    @Test func missingStampNeedsApply() async throws {
+        let outcome = try await probe(Fixture(stamp: .missing))
+        #expect(outcome.status == 2, "\(outcome.stderr)")
+    }
+
+    /// 스탬프 없는 번들의 실행 파일은 부르지 않는다 — 끝나지 않는 스텁이어도 곧바로 끝난다.
+    @Test func missingStampDoesNotCallStatusQuery() async throws {
+        let outcome = try await probe(Fixture(stamp: .missing, stub: .hang))
+        #expect(outcome.status == 2, "\(outcome.stderr)")
+        #expect(outcome.elapsed < 5, "elapsed \(outcome.elapsed)")
+        #expect(outcome.stubPid == nil)
+    }
+
+    @Test func notRegisteredNeedsApply() async throws {
+        let outcome = try await probe(Fixture(stub: .token("notRegistered", exit: 0)))
+        #expect(outcome.status == 2, "\(outcome.stderr)")
+    }
+
+    @Test func notFoundNeedsApply() async throws {
+        let outcome = try await probe(Fixture(stub: .token("notFound", exit: 0)))
+        #expect(outcome.status == 2, "\(outcome.stderr)")
+    }
+
+    @Test func missingLinkNeedsApply() async throws {
+        let outcome = try await probe(Fixture(link: .absent))
+        #expect(outcome.status == 2, "\(outcome.stderr)")
+    }
+
+    @Test func linkPointingElsewhereNeedsApply() async throws {
+        let outcome = try await probe(Fixture(link: .elsewhere))
+        #expect(outcome.status == 2, "\(outcome.stderr)")
+    }
+
+    @Test func incompleteBundleNeedsApply() async throws {
+        let outcome = try await probe(Fixture(cli: false))
+        #expect(outcome.status == 2, "\(outcome.stderr)")
+    }
+
+    // MARK: - 수렴(0)
+
+    @Test func convergedInstallationIsZero() async throws {
+        let outcome = try await probe(Fixture())
+        #expect(outcome.status == 0, "\(outcome.stderr)")
+    }
+
+    // MARK: - 판정 불가(4)
+
+    @Test func requiresApprovalIsUndecidable() async throws {
+        expectUndecidable(try await probe(Fixture(stub: .token("requiresApproval", exit: 0))))
+    }
+
+    @Test func unknownTokenIsUndecidable() async throws {
+        expectUndecidable(try await probe(Fixture(stub: .token("unknown:7", exit: 0))))
+    }
+
+    @Test func failingStatusQueryIsUndecidable() async throws {
+        expectUndecidable(try await probe(Fixture(stub: .token("enabled", exit: 3))))
+    }
+
+    /// 상태 조회가 10초 안에 끝나지 않으면 프로브가 그 프로세스를 내리고 4 로 끝난다.
+    @Test func hangingStatusQueryIsUndecidableAndReaped() async throws {
+        let outcome = try await probe(Fixture(stub: .hang))
+        expectUndecidable(outcome)
+        #expect(outcome.stubPid != nil, "스텁이 불리지 않았다")
+        #expect(!outcome.stubAlive, "스텁 프로세스가 남았다")
+        #expect(outcome.elapsed >= 10, "elapsed \(outcome.elapsed)")
+    }
+
+    @Test func regularFileAtLinkIsUndecidable() async throws {
+        expectUndecidable(try await probe(Fixture(link: .regularFile)))
+    }
+
+    @Test func untrackedInputIsUndecidable() async throws {
+        expectUndecidable(try await probe(Fixture(repo: .untrackedInSources)))
+    }
+
+    @Test func nonRepositoryIsUndecidable() async throws {
+        expectUndecidable(try await probe(Fixture(repo: .notARepo)))
+    }
+
+    @Test func probeUsageFailureIsUndecidable() async throws {
+        let outcome = try await probe(Fixture(), extraArguments: ["--bogus"])
+        #expect(outcome.status == 4, "\(outcome.stderr)")
+    }
+
+    // MARK: - 기존 옵션과 새 조합의 사용법 실패(2)
+
+    @Test func unknownArgumentStaysUsageFailure() async throws {
+        let outcome = try await runScript { _ in ["--bogus"] }
+        #expect(outcome.status == 2, "\(outcome.stderr)")
+    }
+
+    @Test func allowAdhocAloneStaysUsageFailure() async throws {
+        let outcome = try await runScript { _ in ["--allow-adhoc"] }
+        #expect(outcome.status == 2, "\(outcome.stderr)")
+    }
+
+    @Test func installDirWithoutModeIsUsageFailure() async throws {
+        let outcome = try await runScript { paths in ["--install-dir", paths.install.path] }
+        #expect(outcome.status == 2, "\(outcome.stderr)")
+    }
+
+    @Test func installWithoutRegisterIsUsageFailure() async throws {
+        let outcome = try await runScript { paths in
+            ["--install", "--install-dir", paths.install.path, "--bin-dir", paths.bin.path]
+        }
+        #expect(outcome.status == 2, "\(outcome.stderr)")
+    }
+}
