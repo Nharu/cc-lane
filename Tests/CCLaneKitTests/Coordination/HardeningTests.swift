@@ -5,7 +5,7 @@ import Darwin
 import CCLaneKit
 
 /// PR 리뷰가 지적한 개별 하드닝 항목들의 회귀 게이트.
-@Suite struct HardeningTests {
+@Suite(.offPool) struct HardeningTests {
     private let trash = FixtureTrash()
 
     private func tmpDir() throws -> URL {

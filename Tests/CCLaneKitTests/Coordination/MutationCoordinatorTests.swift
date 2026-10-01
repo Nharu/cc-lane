@@ -4,7 +4,16 @@ import CCLaneKit
 
 private struct BoomError: Error {}
 
-@Suite struct MutationCoordinatorTests {
+/// 여러 큐에서 불리는 주입 시계가 남기는 큐 레이블 기록.
+private final class QueueLabelLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var labels: [String] = []
+
+    func append(_ label: String) { lock.lock(); labels.append(label); lock.unlock() }
+    func snapshot() -> [String] { lock.lock(); defer { lock.unlock() }; return labels }
+}
+
+@Suite(.offPool) struct MutationCoordinatorTests {
     private let trash = FixtureTrash()
 
     private func makeVault() throws -> URL {
@@ -216,9 +225,8 @@ private struct BoomError: Error {}
     /// 형상이 그것이다.
     ///
     /// 데드라인을 넉넉히 잡는 이유는 전제가 자주 깨지면 검사가 결함이 아니라 러너 부하를 재게 되기
-    /// 때문이다. 오퍼레이션은 협력 풀에서 시작하므로, 같은 프로세스에서 병렬로 도는 풀 점유 테스트와
-    /// 스위트 전체의 부하가 겹치면 그 시작이 수백 ms 밀린다 — 400 ms 데드라인이 그렇게 모자랐던
-    /// 것이 CI에서 관측됐다. 스포너는 테스트가 풀 때까지 자식을 붙잡으므로 데드라인을 늘려도
+    /// 때문이다. 스위트 전체의 부하가 겹치면 자식 등록이 수백 ms 밀린다 — 400 ms 데드라인이 그렇게
+    /// 모자랐던 것이 CI에서 관측됐다. 스포너는 테스트가 풀 때까지 자식을 붙잡으므로 데드라인을 늘려도
     /// 테스트 시간은 데드라인만큼만 는다. 전제가 깨진 실행은 조용히 통과하지 않고 위 메시지로 실패한다.
     @Test func stuckReportCarriesLiveChildPid() async throws {
         let mech = FakeMutationMechanism()
@@ -319,9 +327,9 @@ private struct BoomError: Error {}
     /// 그대로 물려받는 구현에서는 롤백이 약 1200ms 만에 유기되어 exit 4로 끝나고, 잔여를 보장하는
     /// 구현에서는 깨끗한 롤백(exit 2)으로 끝난다.
     ///
-    /// apply 와 데드라인 사이의 여유(1200ms)를 넉넉히 두는 이유는 전체 스위트가 협력 풀을 포화시키는
-    /// 테스트와 병렬로 돌기 때문이다 — 스텝 태스크의 기동이 수백 ms 밀리면 apply 자체가 유기되어
-    /// 이 테스트가 재려는 것과 무관한 사유로 stuck 종단이 난다(실측: 500ms/800ms 구성에서 재현).
+    /// apply 와 데드라인 사이의 여유(1200ms)를 넉넉히 두는 이유는 전체 스위트가 병렬로 돌기
+    /// 때문이다 — 스텝 태스크의 기동이 수백 ms 밀리면 apply 자체가 유기되어 이 테스트가 재려는 것과
+    /// 무관한 사유로 stuck 종단이 난다(실측: 500ms/800ms 구성에서 재현).
     @Test func autoRollbackGetsBudgetAfterLateForwardFailure() async throws {
         let mech = FakeMutationMechanism()
         mech.configure {
@@ -417,7 +425,7 @@ private struct BoomError: Error {}
         for _ in 0..<200 {
             completed = mech.read { $0.applyCompletedCount }
             if completed > 0 { break }
-            try await Task.sleep(for: .milliseconds(20))
+            await OffPool.pause(.milliseconds(20))
         }
         #expect(completed == 1)
     }
@@ -428,7 +436,7 @@ private struct BoomError: Error {}
         mech.configure { $0.applyDelay = .milliseconds(300) }
         let coord = try makeCoordinator(mech)
         let handle = coord.submit(rebind("b"))
-        try await Task.sleep(for: .milliseconds(100))
+        await OffPool.pause(.milliseconds(100))
         #expect(coord.clock.inFlightSince() != nil)
         _ = await handle.outcome
         #expect(coord.clock.inFlightSince() == nil)
@@ -454,6 +462,44 @@ private struct BoomError: Error {}
         #expect(labels.first == "cc-lane.coordinator", "전용 직렬 실행자가 아니다: \(labels)")
     }
 
+    /// 데드라인 경로의 주입 시계는 **코디네이터 큐 위에서만** 읽힌다.
+    ///
+    /// 데드라인 레이스가 코디네이터 격리를 벗어나 비격리 함수로 돌면, 남은 시간을 재는 시계 호출이
+    /// 협력 풀에서 일어나고 데드라인 효과의 전달이 풀 포화에 밀린다. 시간 창 없이 레이블로 잰다.
+    @Test func injectedClockIsReadOnCoordinatorQueue() async throws {
+        let labels = QueueLabelLog()
+        let mech = FakeMutationMechanism()
+        mech.configure { $0.applyDelay = .milliseconds(20) }
+        let coord = try makeCoordinator(mech, now: {
+            labels.append(currentQueueLabel())
+            return Date()
+        })
+
+        _ = await coord.runBlocking(rebind("b"))
+
+        let seen = labels.snapshot()
+        #expect(!seen.isEmpty, "전제 불성립: 주입 시계가 한 번도 불리지 않았다")
+        #expect(seen.allSatisfy { $0 == "cc-lane.coordinator" }, "주입 시계가 코디네이터 큐 밖에서 읽혔다: \(seen)")
+    }
+
+    /// mechanism 스텝은 진입부터 동기 지연을 마칠 때까지 **스텝 실행기의 큐에서** 돈다.
+    ///
+    /// 스텝을 분리 태스크로 되돌리면 스텝의 시작과 재개가 협력 풀을 거친다. 스텝 실행기는
+    /// macOS 15부터이므로 그 아래에서는 레이블을 단언하지 않는다.
+    @Test func fakeStepRunsOnStepExecutorQueue() async throws {
+        let mech = FakeMutationMechanism()
+        mech.configure { $0.applyDelay = .milliseconds(20) }
+        let coord = try makeCoordinator(mech)
+
+        _ = await coord.runBlocking(rebind("b"))
+
+        let labels = mech.read { $0.applyQueueLabels }
+        if #available(macOS 15, *) {
+            #expect(labels.count == 2, "전제 불성립: apply 진입·지연 뒤 레이블이 둘이 아니다: \(labels)")
+            #expect(labels.allSatisfy { $0 == "cc-lane.coordinator.step" }, "스텝이 스텝 실행기 밖에서 돌았다: \(labels)")
+        }
+    }
+
     /// 디바운스 창 안 중복 submit은 첫 요청의 **종단 결과를 그대로 받는다**.
     ///
     /// 별도의 "병합됨" 결과를 돌려주면 소비자는 무엇이 일어났는지 알 수 없고 재제출 판단 근거도
@@ -467,7 +513,7 @@ private struct BoomError: Error {}
         }
         let coord = try makeCoordinator(mech, config: CoordinatorConfig(debounceWindow: .seconds(5)))
         let first = coord.submit(rebind("b"))
-        try await Task.sleep(for: .milliseconds(60))   // 첫 요청이 디바운스 원장에 기록될 시간
+        await OffPool.pause(.milliseconds(60))   // 첫 요청이 디바운스 원장에 기록될 시간
         let second = coord.submit(rebind("b"))
 
         #expect(await second.outcome == .applied(binding))
@@ -487,7 +533,7 @@ private struct BoomError: Error {}
         }
         let coord = try makeCoordinator(mech, config: CoordinatorConfig(debounceWindow: .seconds(5)))
         let first = coord.submit(rebind("b"))
-        try await Task.sleep(for: .milliseconds(60))
+        await OffPool.pause(.milliseconds(60))
         let second = coord.submit(rebind("b"))
 
         let firstOutcome = await first.outcome

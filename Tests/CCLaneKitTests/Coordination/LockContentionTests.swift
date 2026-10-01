@@ -11,7 +11,7 @@ import CCLaneKit
 ///
 /// 홀더는 **별도 프로세스**다. 같은 프로세스에서 재취득하면 같은 open file description이라 rc=0
 /// no-op이 되어 경합이 아예 만들어지지 않는다.
-@Suite struct LockContentionTests {
+@Suite(.offPool) struct LockContentionTests {
     private let trash = FixtureTrash()
 
     private struct Fixture {
@@ -78,7 +78,7 @@ import CCLaneKit
         let deadline = Date().addingTimeInterval(1.0)
         while Date() < deadline {
             if coord.clock.inFlightSince() != nil { seenInFlight = true; break }
-            try await Task.sleep(for: .milliseconds(10))
+            await OffPool.pause(.milliseconds(10))
         }
         #expect(seenInFlight, "락 대기 구간이 clock 미러에 나타나지 않았다 — 미러를 취득 이후에 찍고 있다")
         #expect(mech.read { $0.applyCount } == 0, "전제 불성립: 락을 이미 취득해 대기 구간이 없었다")

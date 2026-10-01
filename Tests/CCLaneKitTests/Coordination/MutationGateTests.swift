@@ -8,7 +8,7 @@ import CCLaneKit
 /// 축약 **배치**(파킹된 요청의 병합 여부)는 별도 스위트가 호출 횟수만으로 판정한다 — 병합 신호가
 /// 결과 케이스에서 사라졌으므로 귀속을 단언할 대상이 없고, 귀속을 검사하던 테스트는 사살할 결함이
 /// 없어 폐기됐다.
-@Suite struct MutationGateTests {
+@Suite(.offPool) struct MutationGateTests {
     private let trash = FixtureTrash()
 
     private func makeVault() throws -> URL {
@@ -81,7 +81,7 @@ import CCLaneKit
 
         let entryDeadline = Date().addingTimeInterval(10)
         while mech.read({ $0.applyCount }) < 2 && Date() < entryDeadline {
-            try await Task.sleep(for: .milliseconds(10))
+            await OffPool.pause(.milliseconds(10))
         }
         guard mech.read({ $0.applyCount }) >= 2 else {
             _ = await first.outcome
@@ -125,7 +125,7 @@ import CCLaneKit
         let coord = try makeCoordinator(mech, vault: try makeVault(),
                                         config: CoordinatorConfig(debounceWindow: .seconds(5)))
         let first = coord.submit(rebind(.cc, "b"))
-        try await Task.sleep(for: .milliseconds(100))   // 첫 변형이 게이트를 쥔 상태
+        await OffPool.pause(.milliseconds(100))   // 첫 변형이 게이트를 쥔 상태
         let second = coord.submit(rebind(.cc, "c"))
         _ = await first.outcome
         _ = await second.outcome
@@ -154,7 +154,7 @@ import CCLaneKit
                                         config: CoordinatorConfig(stuckDeadline: .milliseconds(80),
                                                                   debounceWindow: .zero))
         let wedged = coord.submit(rebind(.cc, "b"))
-        try await Task.sleep(for: .milliseconds(30))
+        await OffPool.pause(.milliseconds(30))
         let parked = coord.submit(rebind(.cci, "c"))
 
         let wedgedOutcome = await wedged.outcome
@@ -179,7 +179,7 @@ import CCLaneKit
                                         sidecarWriter: InMemoryAtomicWriter(),
                                         config: CoordinatorConfig(debounceWindow: .zero))
         let holder = coord.submit(rebind(.cc, "b"))
-        try await Task.sleep(for: .milliseconds(80))
+        await OffPool.pause(.milliseconds(80))
         let parked = coord.submit(rebind(.cci, "c"))
         _ = await holder.outcome
         _ = await parked.outcome

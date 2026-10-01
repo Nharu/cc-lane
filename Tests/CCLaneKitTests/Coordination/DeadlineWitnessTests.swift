@@ -3,7 +3,7 @@ import Foundation
 import CCLaneKit
 
 /// 데드라인 증인의 회귀 게이트.
-@Suite struct DeadlineWitnessTests {
+@Suite(.offPool) struct DeadlineWitnessTests {
     private let trash = FixtureTrash()
 
     private func makeCoordinator(_ mechanism: FakeMutationMechanism,
@@ -34,8 +34,8 @@ import CCLaneKit
     /// 전제는 스포너의 등록 시각이 나른다 — 감사 이벤트의 `step_started`는 `apply` 본문이 돌기
     /// 전에 켜지므로 "자식이 등록됐다"를 보증하지 않는다.
     ///
-    /// 데드라인이 넉넉한 이유는 오퍼레이션이 협력 풀에서 시작하기 때문이다 — 같은 프로세스의 풀
-    /// 점유 테스트와 스위트 전체의 부하가 겹치면 시작이 400 ms를 넘겨 밀리는 것이 CI에서 관측됐다.
+    /// 데드라인이 넉넉한 이유는 자식 등록이 데드라인 발화보다 먼저여야 전제가 서기 때문이다 —
+    /// 스위트 전체의 부하가 겹치면 등록이 400 ms를 넘겨 밀리는 것이 CI에서 관측됐다.
     @Test func stuckReportSnapshotsChildAtDeadline() async throws {
         let mech = FakeMutationMechanism()
         mech.configure { $0.spawnsDuringApply = true }
