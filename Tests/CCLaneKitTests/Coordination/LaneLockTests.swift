@@ -3,7 +3,7 @@ import Foundation
 import Darwin
 import CCLaneKit
 
-@Suite struct LaneLockTests {
+@Suite(.offPool) struct LaneLockTests {
     private let trash = FixtureTrash()
 
     private func tmpVault() throws -> URL {
