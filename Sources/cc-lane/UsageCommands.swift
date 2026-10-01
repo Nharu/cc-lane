@@ -6,8 +6,9 @@ import Foundation
 /// 출력 줄에는 보고의 세 필드, 안정 토큰, 파일 경로만 싣는다. 조직 uuid·이메일·행 이름·`org_hash`·
 /// `config_dir`·파서 오류 원문은 어느 줄에도 싣지 않는다.
 enum UsageCommands {
-    /// 발행 주기(초). 사용량 파일의 `publish_interval_s` 로 실린다.
-    static let publishIntervalSeconds: Int64 = 60
+    /// 발행 주기(초). 사용량 파일의 `publish_interval_s` 로 실린다. 주기 발행 잡의 `StartInterval` 과 같은
+    /// 값이어야 하므로 Kit 의 주기 상수를 가리킨다.
+    static let publishIntervalSeconds: Int64 = PublishSchedule.intervalSeconds
 
     static func run(_ arguments: [String],
                     environment: (_ trackerPlist: String?) throws(UsageEnvironmentError) -> UsageEnvironment) -> ExitCode {
@@ -32,7 +33,14 @@ enum UsageCommands {
             Console.err(AccountCommands.usage)
             return .usage
         }
+        return publish(trackerPlist: trackerPlist, environment: environment)
+    }
 
+    /// 인자 해석 뒤의 1회 발행. 환경 해석, 발행, 요약 줄·경고 줄·거부 줄, 종료 코드까지다.
+    /// `publish-agent run` 이 같은 프로세스에서 이 함수를 부른다.
+    static func publish(trackerPlist: String?,
+                        environment: (_ trackerPlist: String?) throws(UsageEnvironmentError) -> UsageEnvironment)
+        -> ExitCode {
         let resolved: UsageEnvironment
         do throws(UsageEnvironmentError) {
             resolved = try environment(trackerPlist)
