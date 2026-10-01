@@ -1,0 +1,465 @@
+import Testing
+import Foundation
+@testable import CCLaneKit
+
+/// `register`·`unregister`·`status` 의 순서. launchctl 은 가짜이고, `bootstrap` 이 잡의 한 번 실행을 흉내 낸다.
+@Suite struct PublishAgentRegistrarTests {
+    private let trash = FixtureTrash()
+    private static let unchanged = PublishAgentRegistrar.unchanged
+    private static let retained = PublishAgentRegistrar.retained
+
+    private func fixture() throws -> RunnerFixture { try RunnerFixture(trash: trash) }
+
+    private func gui(_ fixture: RunnerFixture) -> String { "gui/\(fixture.uid)" }
+    private func service(_ fixture: RunnerFixture) -> String { "gui/\(fixture.uid)/\(PublishAgentSpec.label)" }
+
+    private func plistBytes(_ fixture: RunnerFixture) -> Data? { try? StoreIO.readData(at: fixture.plistURL) }
+
+    private func writtenSpec(_ fixture: RunnerFixture) -> PublishAgentSpec? {
+        guard let data = plistBytes(fixture), case .ours(let spec) = PublishAgentSpec.parse(data) else { return nil }
+        return spec
+    }
+
+    // MARK: register — 순서와 결과
+
+    @Test func firstRegistrationRunsTheSequenceAndSucceeds() throws {
+        let fixture = try fixture()
+        let launchctl = FakeLaunchctl(onBootstrap: fixture.standardRun())
+        let report = fixture.registrar(launchctl: launchctl).register()
+        #expect(report.exit == .success, "\(report)")
+        #expect(launchctl.calls == [["print", gui(fixture)], ["print", service(fixture)],
+                                    ["bootstrap", gui(fixture), fixture.plistURL.path]])
+        #expect(report.out.contains("프로그램 경로: \(RunnerFixture.programPath)"))
+        #expect(report.out.contains("plist: \(fixture.plistURL.path)"))
+        #expect(report.out.contains("  summary: published 1 account"))
+        #expect(report.err.isEmpty)
+        let spec = try #require(writtenSpec(fixture))
+        #expect(spec.token == RunnerFixture.tokenA)
+        #expect(spec.programPath == RunnerFixture.programPath)
+        #expect(spec.interval == 60)
+        var info = stat()
+        #expect(stat(fixture.plistURL.path, &info) == 0)
+        #expect(info.st_mode & 0o777 == 0o644)
+        #expect(stat(fixture.launchAgents.path, &info) == 0)
+        #expect(info.st_mode & 0o777 == 0o700)
+        #expect(stat(try fixture.log().directory.path, &info) == 0)
+        #expect(info.st_mode & 0o777 == 0o700)
+    }
+
+    @Test func reRegistrationBootsOutAndChangesTheToken() throws {
+        let fixture = try fixture()
+        try fixture.writePlist(try fixture.spec(token: RunnerFixture.tokenB))
+        let launchctl = FakeLaunchctl(serviceLoaded: true, onBootstrap: fixture.standardRun())
+        let report = fixture.registrar(launchctl: launchctl, token: RunnerFixture.tokenC).register()
+        #expect(report.exit == .success, "\(report)")
+        #expect(launchctl.calls == [["print", gui(fixture)], ["print", service(fixture)], ["bootout", service(fixture)],
+                                    ["bootstrap", gui(fixture), fixture.plistURL.path]])
+        #expect(writtenSpec(fixture)?.token == RunnerFixture.tokenC)
+    }
+
+    @Test func overlappingRunsOnlyAcceptTheNewToken() throws {
+        let fixture = try fixture()
+        let lines: (PublishAgentSpec) -> Void = { spec in
+            let log = try? fixture.log()
+            try? fixture.publish(into: fixture.usage.environment)
+            try? RunnerFixture.append(["old summary", RunnerFixture.runnerLine(token: RunnerFixture.tokenB),
+                                       "manual summary", RunnerFixture.runnerLine(token: nil),
+                                       "new summary", RunnerFixture.runnerLine(token: spec.token)], to: log!)
+        }
+        let report = fixture.registrar(launchctl: FakeLaunchctl(onBootstrap: lines)).register()
+        #expect(report.exit == .success, "\(report)")
+        #expect(report.out.contains("  new summary"))
+        #expect(!report.out.contains("  old summary"))
+    }
+
+    @Test func overlappingRunsWithoutTheNewTokenFailAfterTheBudget() throws {
+        let fixture = try fixture()
+        let lines: (PublishAgentSpec) -> Void = { _ in
+            try? fixture.publish(into: fixture.usage.environment)
+            try? RunnerFixture.append([RunnerFixture.runnerLine(token: RunnerFixture.tokenB),
+                                       RunnerFixture.runnerLine(token: nil)], to: try! fixture.log())
+        }
+        let sleeps = SleepRecorder()
+        let report = fixture.registrar(launchctl: FakeLaunchctl(onBootstrap: lines), sleeps: sleeps).register()
+        #expect(report.exit == .refused)
+        #expect(report.err.first == Self.retained)
+        #expect(sleeps.total == .seconds(20))
+        #expect(writtenSpec(fixture) != nil)
+    }
+
+    @Test func silentJobFailsAfterTwentySecondsAndKeepsTheRegistration() throws {
+        let fixture = try fixture()
+        let sleeps = SleepRecorder()
+        let report = fixture.registrar(launchctl: FakeLaunchctl(), sleeps: sleeps).register()
+        #expect(report.exit == .refused)
+        #expect(report.err.first == Self.retained)
+        #expect(sleeps.total == .seconds(20))
+        #expect(writtenSpec(fixture)?.token == RunnerFixture.tokenA)
+    }
+
+    @Test func bootoutFailureChangesNothing() throws {
+        let fixture = try fixture()
+        try fixture.writePlist(try fixture.spec(token: RunnerFixture.tokenB))
+        let before = plistBytes(fixture)
+        let launchctl = FakeLaunchctl(serviceLoaded: true, onBootstrap: fixture.standardRun())
+        launchctl.script(.bootout, exit: 5, stderr: "Boot-out failed: 5: Input/output error")
+        let report = fixture.registrar(launchctl: launchctl).register()
+        #expect(report.exit == .refused)
+        #expect(report.err.first == Self.unchanged)
+        #expect(plistBytes(fixture) == before)
+        #expect(!launchctl.calls.contains { $0.first == "bootstrap" })
+    }
+
+    @Test func bootstrapFailureOnFirstRegistrationRemovesThePlist() throws {
+        let fixture = try fixture()
+        let launchctl = FakeLaunchctl()
+        launchctl.script(.bootstrap, exit: 5, stderr: "Bootstrap failed: 5: Input/output error\nmore")
+        let report = fixture.registrar(launchctl: launchctl).register()
+        #expect(report.exit == .refused)
+        #expect(report.err.first == PublishAgentRegistrar.notRegistered)
+        #expect(report.err.contains("launchctl: Bootstrap failed: 5: Input/output error"))
+        #expect(plistBytes(fixture) == nil)
+    }
+
+    @Test func bootstrapFailureOnReRegistrationDoesNotRestoreTheOldPlist() throws {
+        let fixture = try fixture()
+        try fixture.writePlist(try fixture.spec(token: RunnerFixture.tokenB))
+        let launchctl = FakeLaunchctl(serviceLoaded: true)
+        launchctl.script(.bootstrap, exit: 5)
+        let report = fixture.registrar(launchctl: launchctl).register()
+        #expect(report.exit == .refused)
+        #expect(report.err.first == PublishAgentRegistrar.notRegistered)
+        #expect(plistBytes(fixture) == nil)
+    }
+
+    @Test func trackerDefectExitIsFour() throws {
+        let fixture = try fixture()
+        let report = fixture.registrar(launchctl: FakeLaunchctl(onBootstrap: fixture.standardRun(exit: 4))).register()
+        #expect(report.exit == .trackerDefect, "\(report)")
+        #expect(report.err.isEmpty)
+    }
+
+    @Test func refusedRunExitIsOneWithRegistrationKept() throws {
+        let fixture = try fixture()
+        let report = fixture.registrar(launchctl: FakeLaunchctl(onBootstrap: fixture.standardRun(exit: 1))).register()
+        #expect(report.exit == .refused)
+        #expect(report.err.first == Self.retained)
+        #expect(writtenSpec(fixture) != nil)
+    }
+
+    @Test func envelopeFailureIsOneWithRegistrationKept() throws {
+        let fixture = try fixture()
+        let onlyLine: (PublishAgentSpec) -> Void = { spec in
+            try? RunnerFixture.append([RunnerFixture.runnerLine(token: spec.token)], to: try! fixture.log())
+        }
+        let report = fixture.registrar(launchctl: FakeLaunchctl(onBootstrap: onlyLine)).register()
+        #expect(report.exit == .refused)
+        #expect(report.err.first == Self.retained)
+        #expect(report.out.contains { $0.hasPrefix("확인 봉투: 실패") })
+    }
+
+    // MARK: register — 사전 거부
+
+    private func expectRefusedUntouched(_ report: PublishAgentReport, _ fixture: RunnerFixture,
+                                        _ launchctl: FakeLaunchctl, calls: Int = 0,
+                                        sourceLocation: SourceLocation = #_sourceLocation) {
+        #expect(report.exit == .refused, sourceLocation: sourceLocation)
+        #expect(report.err.first == Self.unchanged, sourceLocation: sourceLocation)
+        #expect(launchctl.calls.count == calls, "\(launchctl.calls)", sourceLocation: sourceLocation)
+    }
+
+    @Test func foreignAndUnparseablePlistAreLeftByteForByte() throws {
+        for bytes in [Data("garbage <<<".utf8),
+                      try PropertyListSerialization.data(fromPropertyList: ["Label": "com.example.other"],
+                                                         format: .xml, options: 0)] {
+            let fixture = try fixture()
+            try StoreIO.ensureDirectory(at: fixture.launchAgents)
+            try bytes.write(to: fixture.plistURL)
+            let launchctl = FakeLaunchctl()
+            let report = fixture.registrar(launchctl: launchctl).register()
+            expectRefusedUntouched(report, fixture, launchctl)
+            #expect(plistBytes(fixture) == bytes)
+        }
+    }
+
+    @Test func ephemeralAndBuildPathsAreRefused() throws {
+        let fixture = try fixture()
+        for path in ["/tmp/cc-lane", "/private/tmp/x/cc-lane", "/private/var/folders/ab/T/cc-lane",
+                     "/Users/fixture/repo/.build/release/cc-lane"] {
+            let launchctl = FakeLaunchctl()
+            let report = fixture.registrar(launchctl: launchctl, executablePath: path).register()
+            expectRefusedUntouched(report, fixture, launchctl)
+            #expect(report.err.contains { $0.contains("make clean") })
+            #expect(report.err.contains(PublishAgentRegistrar.applyCommand))
+        }
+        #expect(!PublishAgentRegistrar.isEphemeral("/opt/x.build/cc-lane"))
+        #expect(!PublishAgentRegistrar.isEphemeral("/tmpdir/cc-lane"))
+        #expect(plistBytes(fixture) == nil)
+    }
+
+    @Test func missingOrNonExecutableProgramIsRefused() throws {
+        let fixture = try fixture()
+        let missing = FakeLaunchctl()
+        expectRefusedUntouched(fixture.registrar(launchctl: missing, executablePath: nil).register(), fixture, missing)
+        let blocked = FakeLaunchctl()
+        expectRefusedUntouched(fixture.registrar(launchctl: blocked, isExecutable: { _ in false }).register(),
+                               fixture, blocked)
+    }
+
+    @Test func unresolvableEnvironmentIsRefused() throws {
+        let fixture = try fixture()
+        for (home, state) in [("relative/home", nil), ("", nil), (fixture.home + "/", nil),
+                              (fixture.home, "relative/state")] as [(String, String?)] {
+            let launchctl = FakeLaunchctl()
+            let report = fixture.registrar(launchctl: launchctl, home: home, xdgStateHome: state).register()
+            expectRefusedUntouched(report, fixture, launchctl)
+        }
+    }
+
+    @Test func missingGuiDomainIsRefusedWithoutTheStateLookup() throws {
+        let fixture = try fixture()
+        let launchctl = FakeLaunchctl()
+        launchctl.script(.printDomain, exit: 113)
+        let lookups = LookupCounter()
+        let report = fixture.registrar(launchctl: launchctl, launchdStateHome: {
+            lookups.hit()
+            return .value("")
+        }).register()
+        expectRefusedUntouched(report, fixture, launchctl, calls: 1)
+        #expect(lookups.count == 0)
+    }
+
+    @Test func stateHomeComparisonTable() throws {
+        // 통과하는 경우는 등록을 끝까지 돌리므로 경우마다 새 홈을 쓴다. 상태 루트는 그 홈 아래다.
+        let passing: [(String) -> (String?, PublishAgentRegistrar.LookupResult)] = [
+            { _ in (nil, .value("")) },
+            { _ in ("", .value("\n")) },
+            { home in (home + "/state", .value(home + "/state\n")) },
+            { home in (home + "/state", .value(home + "/state")) },
+        ]
+        for make in passing {
+            let fixture = try self.fixture()
+            let (shell, launchd) = make(fixture.home)
+            let report = fixture.registrar(launchctl: FakeLaunchctl(onBootstrap: fixture.standardRun()),
+                                           xdgStateHome: shell, launchdStateHome: { launchd }).register()
+            #expect(report.exit == .success, "\(String(describing: shell)) \(launchd): \(report)")
+        }
+        let fixture = try fixture()
+        let state = fixture.home + "/state"
+        let other = fixture.home + "/other-state"
+        let refused: [(String?, PublishAgentRegistrar.LookupResult)] = [
+            (state, .value("")), (nil, .value(state)), (state, .value(other)), (state, .failed("getenv exit 1")),
+            (nil, .failed("getenv exit 1")),
+        ]
+        for (shell, launchd) in refused {
+            let launchctl = FakeLaunchctl()
+            let report = fixture.registrar(launchctl: launchctl, xdgStateHome: shell,
+                                           launchdStateHome: { launchd }).register()
+            expectRefusedUntouched(report, fixture, launchctl, calls: 1)
+            #expect(report.err.contains(RunnerFixture.prescription), "\(report)")
+            #expect(report.err.contains { $0.hasPrefix("셸: ") })
+        }
+    }
+
+    @Test func accountHomeComparison() throws {
+        let fixture = try fixture()
+        let link = fixture.home + "-link"
+        #expect(symlink(fixture.home, link) == 0)
+        trash.track(URL(fileURLWithPath: link))
+        let refused: [PublishAgentRegistrar.LookupResult] = [
+            .value("/Users/someone-else"), .failed("no entry"), .value(link),
+        ]
+        for result in refused {
+            let launchctl = FakeLaunchctl()
+            let report = fixture.registrar(launchctl: launchctl, accountHome: { result }).register()
+            expectRefusedUntouched(report, fixture, launchctl)
+            #expect(report.err.contains("셸의 HOME: \(fixture.home)"))
+        }
+        let report = fixture.registrar(launchctl: FakeLaunchctl(onBootstrap: fixture.standardRun()),
+                                       accountHome: { .value(fixture.home) }).register()
+        #expect(report.exit == .success)
+    }
+
+    // MARK: unregister
+
+    @Test func unregisterWithNothingInstalled() throws {
+        let fixture = try fixture()
+        let launchctl = FakeLaunchctl()
+        let report = fixture.registrar(launchctl: launchctl).unregister()
+        #expect(report.exit == .success)
+        #expect(report.out == [PublishAgentRegistrar.nothingInstalled])
+        #expect(launchctl.calls == [["print", service(fixture)]])
+    }
+
+    @Test func unregisterBootsOutRemovesThePlistAndKeepsTheData() throws {
+        let fixture = try fixture()
+        let launchctl = FakeLaunchctl(onBootstrap: fixture.standardRun())
+        #expect(fixture.registrar(launchctl: launchctl).register().exit == .success)
+        let log = try fixture.log()
+        try Data().write(to: log.lockPath)
+        try Data("old\n".utf8).write(to: log.rotatedPath)
+        let loaded = FakeLaunchctl(serviceLoaded: true)
+        let report = fixture.registrar(launchctl: loaded).unregister()
+        #expect(report.exit == .success)
+        #expect(loaded.calls == [["print", service(fixture)], ["bootout", service(fixture)]])
+        #expect(plistBytes(fixture) == nil)
+        for kept in [fixture.usage.usageFile, log.path, log.rotatedPath, log.lockPath] {
+            #expect(FileManager.default.fileExists(atPath: kept.path), "\(kept.path)")
+        }
+    }
+
+    @Test func unregisterBootoutFailureKeepsThePlist() throws {
+        let fixture = try fixture()
+        try fixture.writePlist(try fixture.spec())
+        let launchctl = FakeLaunchctl(serviceLoaded: true)
+        launchctl.script(.bootout, exit: 5)
+        let report = fixture.registrar(launchctl: launchctl).unregister()
+        #expect(report.exit == .refused)
+        #expect(plistBytes(fixture) != nil)
+    }
+
+    @Test func unregisterLeavesForeignPlistAlone() throws {
+        let fixture = try fixture()
+        try StoreIO.ensureDirectory(at: fixture.launchAgents)
+        let bytes = try PropertyListSerialization.data(fromPropertyList: ["Label": "com.example.other"],
+                                                       format: .xml, options: 0)
+        try bytes.write(to: fixture.plistURL)
+        let launchctl = FakeLaunchctl(serviceLoaded: true)
+        let report = fixture.registrar(launchctl: launchctl).unregister()
+        #expect(report.exit == .refused)
+        #expect(launchctl.calls.isEmpty)
+        #expect(plistBytes(fixture) == bytes)
+    }
+
+    // MARK: status
+
+    /// 정상 설치 — 실재하는 실행 파일을 고정 경로로 둔 plist, 로그의 실행 줄, 신선한 사용량 파일.
+    private func installed(_ fixture: RunnerFixture, xdgStateHome: String? = nil,
+                           interval: Int64 = RunnerFixture.interval) throws -> PublishAgentSpec {
+        let program = URL(fileURLWithPath: fixture.home).appendingPathComponent("bin/cc-lane")
+        try FileManager.default.createDirectory(at: program.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n".utf8).write(to: program)
+        #expect(chmod(program.path, 0o755) == 0)
+        let spec = try fixture.spec(programPath: program.path, xdgStateHome: xdgStateHome, interval: interval)
+        try fixture.writePlist(spec)
+        let environment = try fixture.environment(xdgStateHome: xdgStateHome)
+        try fixture.publish(into: environment)
+        try RunnerFixture.append(["summary", RunnerFixture.runnerLine(token: spec.token)],
+                                 to: PublishAgentLog(environment: environment))
+        return spec
+    }
+
+    private func status(_ fixture: RunnerFixture, _ spec: PublishAgentSpec, loaded: Bool = true,
+                        clock: Date = RunnerFixture.now, xdgStateHome: String? = nil,
+                        launchd: PublishAgentRegistrar.LookupResult? = nil,
+                        accountHome: PublishAgentRegistrar.LookupResult? = nil,
+                        executablePath: String? = nil) -> PublishAgentReport {
+        let launchdValue = launchd ?? .value(spec.xdgStateHome ?? "")
+        let accountValue = accountHome ?? .value(fixture.home)
+        return fixture.registrar(launchctl: FakeLaunchctl(serviceLoaded: loaded),
+                                 executablePath: executablePath ?? spec.programPath,
+                                 isExecutable: { access($0, X_OK) == 0 }, xdgStateHome: xdgStateHome, clock: clock,
+                                 launchdStateHome: { launchdValue }, accountHome: { accountValue }).status()
+    }
+
+    @Test func statusHealthyIsZero() throws {
+        let fixture = try fixture()
+        let spec = try installed(fixture)
+        let report = status(fixture, spec)
+        #expect(report.exit == .success, "\(report)")
+        #expect(report.out.contains("마지막 실행 줄: \(RunnerFixture.runnerLine(token: spec.token)) "
+                                    + "(\(PublishAgentLog.fileName))"))
+    }
+
+    @Test func statusReportsEachDrift() throws {
+        let cases: [(String, (RunnerFixture, PublishAgentSpec) throws -> PublishAgentReport)] = [
+            ("고정 경로 없음", { fixture, spec in
+                try FileManager.default.removeItem(atPath: spec.programPath)
+                return self.status(fixture, spec)
+            }),
+            ("실행 불가", { fixture, spec in
+                #expect(chmod(spec.programPath, 0o644) == 0)
+                return self.status(fixture, spec)
+            }),
+            ("호출한 실행 파일과 다름", { fixture, spec in
+                self.status(fixture, spec, executablePath: "/opt/elsewhere/cc-lane")
+            }),
+            ("로그 디렉터리 없음", { fixture, spec in
+                try FileManager.default.removeItem(at: try fixture.log().directory)
+                return self.status(fixture, spec)
+            }),
+            ("앱이 보는 상태 루트와 다름", { fixture, spec in
+                self.status(fixture, spec, launchd: .value(fixture.home + "/elsewhere\n"))
+            }),
+            ("앱이 보는 상태 루트를 확인하지 못함", { fixture, spec in
+                self.status(fixture, spec, launchd: .failed("getenv exit 1"))
+            }),
+            ("앱이 보는 홈과 다름", { fixture, spec in
+                self.status(fixture, spec, accountHome: .value("/Users/someone-else"))
+            }),
+            ("앱이 보는 홈을 확인하지 못함", { fixture, spec in
+                self.status(fixture, spec, accountHome: .failed("no entry"))
+            }),
+            ("파일 낡음", { fixture, spec in
+                self.status(fixture, spec, clock: RunnerFixture.now.addingTimeInterval(181))
+            }),
+            ("봉투 틀림", { fixture, spec in
+                #expect(chmod(fixture.usage.usageFile.path, 0o644) == 0)
+                return self.status(fixture, spec)
+            }),
+        ]
+        for (reason, run) in cases {
+            let fixture = try fixture()
+            let spec = try installed(fixture)
+            let report = try run(fixture, spec)
+            #expect(report.exit == .drifted, "\(reason): \(report)")
+            #expect(report.err.contains { $0.hasPrefix(reason) }, "\(reason): \(report.err)")
+        }
+    }
+
+    @Test func statusReportsStartIntervalDrift() throws {
+        let fixture = try fixture()
+        let spec = try installed(fixture, interval: 120)
+        let report = status(fixture, spec)
+        #expect(report.exit == .drifted)
+        #expect(report.err.contains { $0.hasPrefix("StartInterval 어긋남") })
+    }
+
+    @Test func statusHalfOrNotInstalledIsOneAndOutranksDrift() throws {
+        let fixture = try fixture()
+        let spec = try installed(fixture)
+        let half = status(fixture, spec, loaded: false, accountHome: .value("/Users/someone-else"))
+        #expect(half.exit == .refused)
+        #expect(half.err.first?.hasPrefix("반쯤 설치됨") == true)
+
+        try FileManager.default.removeItem(at: fixture.plistURL)
+        let jobOnly = status(fixture, spec, loaded: true)
+        #expect(jobOnly.exit == .refused)
+        let none = status(fixture, spec, loaded: false)
+        #expect(none.exit == .refused)
+        #expect(none.err == ["설치 안 됨"])
+    }
+
+    @Test func statusUsesThePlistEnvironmentForTheStateRoot() throws {
+        let fixture = try fixture()
+        let plistState = fixture.home + "/agent-state"
+        let spec = try installed(fixture, xdgStateHome: plistState)
+        let report = status(fixture, spec, xdgStateHome: fixture.home + "/shell-state")
+        #expect(report.exit == .success, "\(report)")
+        #expect(report.out.contains("이 plist 토큰의 마지막 실행 줄: \(RunnerFixture.runnerLine(token: spec.token)) "
+                                    + "(\(PublishAgentLog.fileName))"))
+    }
+
+    @Test func statusPrintsTheLastLineAndTheLastLineOfThePlistToken() throws {
+        let fixture = try fixture()
+        let spec = try installed(fixture)
+        let manual = RunnerFixture.runnerLine(at: RunnerFixture.nowEpoch + 1, token: nil)
+        try RunnerFixture.append(["manual summary", manual], to: try fixture.log())
+        let report = status(fixture, spec)
+        #expect(report.exit == .success)
+        #expect(report.out.contains("마지막 실행 줄: \(manual) (\(PublishAgentLog.fileName))"))
+        #expect(report.out.contains("이 plist 토큰의 마지막 실행 줄: \(RunnerFixture.runnerLine(token: spec.token)) "
+                                    + "(\(PublishAgentLog.fileName))"))
+    }
+}
