@@ -340,7 +340,9 @@ private struct BoomError: Error {}
         let coord = try makeCoordinator(mech, config: CoordinatorConfig(stuckDeadline: .milliseconds(1500),
                                                                         rollbackBudget: .seconds(3)))
 
+        diagBind("test.autoRollback", coord, mech)
         let outcome = await coord.runBlocking(rebind("b"))
+        diagStamp("test.autoRollback", "resumed", coord)
         guard case .autoRolledBack(let report) = outcome else {
             Issue.record("롤백이 소진된 전진 데드라인을 물려받았다 — 종단이 \(outcome)"); return
         }
@@ -382,7 +384,9 @@ private struct BoomError: Error {}
                                         config: CoordinatorConfig(stuckDeadline: .seconds(2)),
                                         now: { Date().addingTimeInterval(-3600) })
 
+        diagBind("test.lagging", coord, mech)
         let outcome = await coord.runBlocking(rebind("b"))
+        diagStamp("test.lagging", "resumed", coord)
         #expect(outcome == .applied(binding),
                 "뒤처진 주입 시계에서 데드라인이 예산을 쓰기 전에 발화했다 — 종단이 \(outcome)")
     }
@@ -402,9 +406,11 @@ private struct BoomError: Error {}
                                         config: CoordinatorConfig(stuckDeadline: .milliseconds(200)),
                                         now: { Date().addingTimeInterval(3600) })
 
+        diagBind("test.leading", coord, mech)
         let start = Date()
         let outcome = await coord.runBlocking(rebind("b"))
         let elapsed = Date().timeIntervalSince(start)
+        diagStamp("test.leading", "resumed", coord, extra: "elapsed_ms=\(Int(elapsed * 1000))")
         guard case .fault(.unreapableChildLockRetained) = outcome else {
             Issue.record("앞선 주입 시계에서 데드라인이 발화하지 않았다 — 종단이 \(outcome)"); return
         }

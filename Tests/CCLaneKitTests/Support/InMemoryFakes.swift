@@ -8,6 +8,25 @@ func currentQueueLabel() -> String {
     String(cString: __dispatch_queue_get_label(nil))
 }
 
+/// 진단 전용 홉 스탬프의 시험 쪽 짝. 제품 쪽과 같은 줄 형식이며 `c`는 객체 주소다.
+func diagStamp(_ site: String, _ phase: String, _ object: AnyObject, extra: String = "") {
+    var thread: UInt64 = 0
+    pthread_threadid_np(nil, &thread)
+    let label = currentQueueLabel()
+    let pool = label.contains("cooperative") ? 1 : 0
+    let c = String(UInt(bitPattern: ObjectIdentifier(object)), radix: 16)
+    let tail = extra.isEmpty ? "" : " " + extra
+    let line = "CCDIAG v1 \(site) \(phase) t=\(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) thr=\(thread)"
+        + " q=\(label) pool=\(pool) c=\(c)\(tail)\n"
+    FileHandle.standardError.write(Data(line.utf8))
+}
+
+/// 시험이 코디네이터와 가짜 구현을 한 줄로 묶는 스탬프. 가짜 쪽 `w5` 줄의 `c`가 `m=`과 같다.
+func diagBind(_ site: String, _ coordinator: AnyObject, _ mechanism: AnyObject) {
+    diagStamp(site, "bind", coordinator,
+              extra: "m=" + String(UInt(bitPattern: ObjectIdentifier(mechanism)), radix: 16))
+}
+
 /// 현재 스레드의 mach 포트. 스레드 동일성 판정에 쓴다.
 ///
 /// `Thread.current`의 객체 동일성을 쓰지 않는 이유는, Foundation 밖에서 만들어진 스레드에서는
@@ -141,6 +160,7 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
     }
 
     private nonisolated(nonsending) func applyBody(spawn: BoundChildSpawner) async throws -> MutationApplyResult {
+        diagStamp("w5", "apply", self)
         let (delay, error, result, spawns): (Duration?, Error?, MutationApplyResult, Bool) = {
             lock.lock(); defer { lock.unlock() }
             state.applyCount += 1
@@ -159,6 +179,7 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
     }
 
     nonisolated(nonsending) func rollback(_ lane: LaneID, spawn: BoundChildSpawner) async throws -> RollbackEffect {
+        diagStamp("w5", "rollback", self)
         let (delay, error, report): (Duration?, Error?, RollbackEffect) = {
             lock.lock(); defer { lock.unlock() }
             state.rollbackCount += 1
@@ -170,6 +191,7 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
     }
 
     nonisolated(nonsending) func verify(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws {
+        diagStamp("w5", "verify", self)
         let (delay, error): (Duration?, Error?) = {
             lock.lock(); defer { lock.unlock() }
             state.verifyCount += 1

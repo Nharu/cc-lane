@@ -163,6 +163,8 @@ import CCLaneKit
         // 홉이 홀더 보유 시간을 잠식해, 첫 변형이 락을 시도할 때 홀더가 이미 물러나 있다.
         let (holder, handles) = try await FlockHelper.startHolder(scriptURL: fixture.scriptURL,
                                                                   lockPath: fixture.lockPath, seconds: 0.5) {
+            diagBind("test.c13", coord, mech)
+            diagStamp("test.c13", "hA", coord)
             let first = coord.submit(requestB)
             let spacing: Duration = .milliseconds(40)   // 두 번째가 게이트에 파킹하도록 구성
             // off-pool: 홀더 전용 스레드 위의 간격이며 협력 스레드를 붙잡지 않는다
@@ -182,6 +184,7 @@ import CCLaneKit
         guard let firstOutcome = await firstSink.wait(upTo: 5) else {
             Issue.record("첫 변형이 종단하지 않았다"); return
         }
+        diagStamp("test.c13", "first", coord, extra: "outcome=\(String(describing: firstOutcome).prefix(40).replacingOccurrences(of: " ", with: "_"))")
         guard case .fault(.lockHeldByOtherProcess) = firstOutcome else {
             Issue.record("전제 불성립: 경합이 만들어지지 않아 첫 종단이 \(firstOutcome)"); return
         }

@@ -212,6 +212,7 @@ package actor MutationCoordinator {
     package nonisolated func submit(_ request: MutationRequest) -> MutationHandle {
         let id = UUID()
         let box = OutcomeBox()
+        HopStamp.mark("g2", "enq", HopStamp.id(self))
         if #available(macOS 15, *) {
             // 변형 태스크를 **코디네이터 큐 위에서** 만든다. 격리된 문맥에서 만든 태스크는 첫 조각이
             // 이 큐로 곧장 enqueue되어 협력 풀을 거치지 않는다 — 풀이 포화돼도 변형 시작이 밀리지
@@ -220,6 +221,7 @@ package actor MutationCoordinator {
                 _ = self.assumeIsolated { coordinator in
                     Task {
                         _ = coordinator
+                        HopStamp.mark("g2", "run", HopStamp.id(coordinator))
                         let outcome = await coordinator.run(request, id: id, box: box, allowDebounce: true)
                         box.fulfill(outcome)
                     }
@@ -228,6 +230,7 @@ package actor MutationCoordinator {
         } else {
             // macOS 14에서는 첫 조각이 협력 풀을 거친다. 이 경로는 CI가 돌지 않는다.
             Task.detached { [self] in
+                HopStamp.mark("g2", "run", HopStamp.id(self))
                 let outcome = await run(request, id: id, box: box, allowDebounce: true)
                 box.fulfill(outcome)
             }
@@ -242,6 +245,7 @@ package actor MutationCoordinator {
         let box = OutcomeBox()
         let outcome = await run(request, id: UUID(), box: box, allowDebounce: false)
         box.fulfill(outcome)
+        HopStamp.mark("rb", "return", HopStamp.id(self))
         return outcome
     }
 
@@ -299,6 +303,7 @@ package actor MutationCoordinator {
         let mutationDeadline = beganAt.addingTimeInterval(config.stuckDeadline.asTimeInterval)
 
         let acquisition: LaneLockAcquisition
+        HopStamp.mark("L1", "try", HopStamp.id(self))
         do {
             acquisition = try laneLock.acquireExclusive(within: config.lockAcquireBudget)
         } catch let error as LockError {
@@ -509,9 +514,11 @@ package actor MutationCoordinator {
                      actor: request.actor,
                      fields: ["queue_depth": .int(gateWaiters.count + 1)])
 
+        HopStamp.mark("gate", "park", HopStamp.id(self))
         let admission = await withCheckedContinuation { (continuation: CheckedContinuation<GateAdmission, Never>) in
             gateWaiters.append(GateWaiter(id: id, request: request, box: box, continuation: continuation))
         }
+        HopStamp.mark("gate", "resumed", HopStamp.id(self))
         switch admission {
         case .admitted: return .admitted
         case .refusedStuckHolder: return .refusedStuckHolder
@@ -804,9 +811,14 @@ package actor MutationCoordinator {
 
         func race<T: Sendable>(_ relay: StepRelay<T>,
                                witness: OSAllocatedUnfairLock<DeadlineWitness>,
+                               c: UInt,
                                _ operation: @escaping StepOperation<T>) async -> StepResult<T>? {
-            await StepHost().launch(relay, witness: witness, operation)
-            return relay.blockingWait()
+            HopStamp.mark("wW", "run", c)
+            await StepHost().launch(relay, witness: witness, c: c, operation)
+            HopStamp.mark("wW", "wait", c)
+            let result = relay.blockingWait()
+            HopStamp.mark("wW", "settled", c)
+            return result
         }
     }
 
@@ -818,13 +830,16 @@ package actor MutationCoordinator {
 
         func launch<T: Sendable>(_ relay: StepRelay<T>,
                                  witness: OSAllocatedUnfairLock<DeadlineWitness>,
+                                 c: UInt,
                                  _ operation: @escaping StepOperation<T>) {
             // 격리된 문맥에서 만든 태스크라 첫 조각이 이 큐로 곧장 enqueue된다. 취소하지 않고 버릴 수
             // 있도록 구조화되지 않은 태스크로 띄운다.
             Task {
                 _ = self
+                HopStamp.mark("w2", "run", c)
                 witness.withLock { $0.operationStarted = true }
                 relay.fulfill(await operation())
+                HopStamp.mark("w2", "done", c)
             }
         }
     }
@@ -870,14 +885,36 @@ package actor MutationCoordinator {
         // 시계를 주입했을 때 즉시 발화하거나 발화하지 않는다. 기다리는 것은 그 남은 시간뿐이며
         // 단조 `DispatchTime`으로 기다린다.
         timer.schedule(deadline: .now() + max(0, absolute.timeIntervalSince(now())))
+        let c = HopStamp.id(self)
         timer.setEventHandler {
             // 이 핸들러는 blocking하지 않는다 — 락 갱신 두 번이 전부다.
             let pids = tracker.inFlightPids()
             witness.withLock { $0.inFlightPids = pids }
+            HopStamp.mark("w", "fire", c)
             relay.timedOut()
         }
+        HopStamp.mark("w", "arm", c)
         timer.resume()
 
-        return await StepWaiter().race(relay, witness: witness, operation)
+        let result = await StepWaiter().race(relay, witness: witness, c: c, operation)
+        HopStamp.mark("w3", "resumed", c)
+        return result
+    }
+}
+
+/// 진단 전용 홉 스탬프. 한 줄을 표준 오류로 쓴다 — 현재 디스패치 큐 레이블과 그것이 협력 풀인지를
+/// 실어, 창 안의 각 잡이 어느 실행자에서 시작했는지를 카나리 로그에서 읽게 한다.
+enum HopStamp {
+    static func id(_ object: AnyObject) -> UInt { UInt(bitPattern: ObjectIdentifier(object)) }
+
+    static func mark(_ site: String, _ phase: String, _ c: UInt, extra: String = "") {
+        var thread: UInt64 = 0
+        pthread_threadid_np(nil, &thread)
+        let label = String(cString: __dispatch_queue_get_label(nil))
+        let pool = label.contains("cooperative") ? 1 : 0
+        let tail = extra.isEmpty ? "" : " " + extra
+        let line = "CCDIAG v1 \(site) \(phase) t=\(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) thr=\(thread)"
+            + " q=\(label) pool=\(pool) c=\(String(c, radix: 16))\(tail)\n"
+        FileHandle.standardError.write(Data(line.utf8))
     }
 }
