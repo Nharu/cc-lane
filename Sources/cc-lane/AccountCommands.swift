@@ -11,6 +11,10 @@ enum ExitCode: Int32 {
     /// `check` 에서 인벤토리는 유효하나 드리프트한 계정이 있다. 라우터가 그 계정만 빼고 가므로 밤을
     /// 멈추지 않는 부류라 1 과 가른다.
     case drifted = 3
+    /// `usage publish` 에서 트래커 판독이 `parse-error` 다. 모든 창을 `null` 로 한 파일은 썼다 — 트래커는
+    /// 도는데 우리가 읽지 못하는 결함이라 사람이 들여다봐야 한다. 라우터 엔진이 쓰는 종료 코드 4 와는
+    /// 다른 뜻이다.
+    case trackerDefect = 4
 }
 
 enum Console {
@@ -34,6 +38,8 @@ enum AccountCommands {
           cc-lane account set <id> [--unattended enabled|draining|disabled]
                                    [--interactive-reserved true|false] [--label <이름>]
           cc-lane account retire <id>
+          cc-lane usage publish [--tracker-plist <절대 경로>]
+          cc-lane usage help
           cc-lane --version
 
         add 는 --config-dir 가 없으면 $HOME/.claude-<id> 를 만들고 공유 링크를 준비한다. 새 계정의
@@ -41,8 +47,10 @@ enum AccountCommands {
         사람의 대화형 디렉터리 $HOME/.claude-cc 는 --config-dir 와 --interactive-reserved 로만 올린다.
         retire 는 draining 계정만 받고, 인벤토리 항목만 뺀다. 디렉터리와 키체인 슬롯은 draining 전에
         시작한 자동 운행 런이 모두 끝난 뒤에 사람이 치운다.
+        usage publish 는 트래커 plist 를 한 번 읽어 인벤토리 계정마다 사용량 창을 usage.json 에 쓴다.
 
         종료 코드: 0 성공 · 1 거부/인벤토리 깨짐/불변식 위반 · 2 사용법 오류 · 3 check 에서 드리프트
+                   · 4 usage publish 에서 트래커 판독 결함
         """
 
     static func run(_ arguments: [String], lifecycle: () throws(InventoryEnvironmentError) -> AccountLifecycle) -> ExitCode {

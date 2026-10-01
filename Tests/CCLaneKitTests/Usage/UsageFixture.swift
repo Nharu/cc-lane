@@ -52,12 +52,30 @@ struct UsageFixture {
     }
 
     func writeTracker(_ profilesJSON: String, asBase64String: Bool = false, modifiedAgo: Double = 10) throws {
+        try writeTrackerFile(Self.plist(profilesJSON, asBase64String: asBase64String),
+                             modifiedAt: Self.nowEpoch - modifiedAgo)
+    }
+
+    /// `profiles_v3` 에 plist 값을 그대로 싣는 트래커. 값이 `nil` 이면 키를 싣지 않는다.
+    func writeTrackerValue(_ value: Any?, format: PropertyListSerialization.PropertyListFormat = .binary,
+                           modifiedAt: Double) throws {
+        var root: [String: Any] = ["other": 1]
+        if let value { root[TrackerIngest.profilesKey] = value }
+        try writeTrackerFile(PropertyListSerialization.data(fromPropertyList: root, format: format, options: 0),
+                             modifiedAt: modifiedAt)
+    }
+
+    /// 트래커 자리에 원시 파일 바이트를 쓰고 mtime 을 맞춘다. mtime 은 소수 초도 그대로 둔다.
+    func writeTrackerFile(_ bytes: Data, modifiedAt: Double) throws {
         try FileManager.default.createDirectory(at: trackerPlist.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)
-        try Self.plist(profilesJSON, asBase64String: asBase64String).write(to: trackerPlist)
-        try FileManager.default.setAttributes(
-            [.modificationDate: Date(timeIntervalSince1970: Self.nowEpoch - modifiedAgo)],
-            ofItemAtPath: trackerPlist.path)
+        try bytes.write(to: trackerPlist)
+        try setTrackerModified(modifiedAt)
+    }
+
+    func setTrackerModified(_ epoch: Double) throws {
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: epoch)],
+                                              ofItemAtPath: trackerPlist.path)
     }
 
     func usageBytes() throws -> Data? {
@@ -78,8 +96,8 @@ struct UsageFixture {
     static func cocoa(_ epoch: Double) -> Double { epoch - 978_307_200 }
 
     /// 프로필 한 행의 JSON. 퍼센트는 **토큰 그대로** 싣는다 — 십진 변환의 정확성을 토큰 단위로 보기 위해서다.
-    static func profile(org: String? = orgA, weekly: String = "45", session: String? = "12.5",
-                        weeklyResetIn: Double? = 86_400, sessionResetIn: Double? = 3600,
+    static func profile(org: String? = orgA, name: String = "fixture", weekly: String = "45",
+                        session: String? = "12.5", weeklyResetIn: Double? = 86_400, sessionResetIn: Double? = 3600,
                         updatedAgo: Double? = 60) -> String {
         var usage = ["\"weeklyPercentage\": \(weekly)"]
         if let session { usage.append("\"sessionPercentage\": \(session)") }
@@ -87,7 +105,7 @@ struct UsageFixture {
         if let sessionResetIn { usage.append("\"sessionResetTime\": \(cocoaToken(nowEpoch + sessionResetIn))") }
         if let updatedAgo { usage.append("\"lastUpdated\": \(cocoaToken(nowEpoch - updatedAgo))") }
         let orgField = org.map { "\"organizationId\": \"\($0)\", " } ?? ""
-        return "{\"name\": \"fixture\", \(orgField)\"claudeUsage\": {\(usage.joined(separator: ", "))}}"
+        return "{\"name\": \"\(name)\", \(orgField)\"claudeUsage\": {\(usage.joined(separator: ", "))}}"
     }
 
     private static func cocoaToken(_ epoch: Double) -> String {

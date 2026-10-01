@@ -1,0 +1,91 @@
+import Testing
+import Foundation
+
+/// 사용량 발행 소스는 키체인·판정기·프로세스 환경·자식 프로세스를 이름으로 부르지 않는다.
+///
+/// 발행은 `.claude.json` 과 트래커 plist 만 읽는다. 판정은 비동기이고 발행 경로 밖에서 돌아야 하므로
+/// 판정 결과는 스냅숏 값으로만 들어오고, 환경은 조립 지점이 읽어 주입한다. 이름이 소스에 나타나는 순간
+/// 그 경계가 깨진 것이다.
+@Suite struct UsageSourceInvariantTests {
+    private struct SourceFile {
+        let name: String
+        let text: String
+    }
+
+    private static let root = packageRootDirectory()
+    private static let usageDirectory = "Sources/CCLaneKit/Usage"
+    private static let commandFile = "Sources/cc-lane/UsageCommands.swift"
+
+    /// 스캔이 반드시 읽어야 하는 파일. 하나라도 없으면 스캔 배선이 끊긴 것이다.
+    private static let requiredUsageFiles: Set<String> = [
+        "UsageLogin.swift", "UsagePublisher.swift", "TrackerIngest.swift", "BoundedFileRead.swift",
+    ]
+
+    /// 부분 문자열로 찾는 금지 낱말.
+    private static let forbidden = [
+        "SecItem", "Keychain", "kSecClass", "import Security", "accessToken", "refreshToken", "Process(",
+        "LoginJudges", "LoginCarry", "getenv", "ProcessInfo",
+    ]
+    /// 낱말 경계로 찾는 금지 낱말 — `LoginJudgment` 와 가른다.
+    private static let forbiddenWords = ["LoginJudge"]
+
+    private static func sources() throws -> [SourceFile] {
+        let directory = root.appendingPathComponent(usageDirectory, isDirectory: true)
+        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            .filter { $0.hasSuffix(".swift") }
+            .sorted()
+        var found = try names.map {
+            SourceFile(name: $0, text: try String(contentsOf: directory.appendingPathComponent($0), encoding: .utf8))
+        }
+        let command = root.appendingPathComponent(commandFile)
+        found.append(SourceFile(name: command.lastPathComponent,
+                                text: try String(contentsOf: command, encoding: .utf8)))
+        return found
+    }
+
+    private static func offenses(_ file: SourceFile) -> [String] {
+        var found = forbidden.filter { file.text.contains($0) }
+        for word in forbiddenWords {
+            var searchRange = file.text.startIndex..<file.text.endIndex
+            while let hit = file.text.range(of: word, range: searchRange) {
+                let before = hit.lowerBound == file.text.startIndex ? nil : file.text[file.text.index(before: hit.lowerBound)]
+                let after = hit.upperBound == file.text.endIndex ? nil : file.text[hit.upperBound]
+                if !isIdentifier(before) && !isIdentifier(after) {
+                    found.append(word)
+                    break
+                }
+                searchRange = hit.upperBound..<file.text.endIndex
+            }
+        }
+        return found.map { "[\(file.name) 의 \($0)]" }
+    }
+
+    private static func isIdentifier(_ character: Character?) -> Bool {
+        guard let character else { return false }
+        return character.isLetter || character.isNumber || character == "_"
+    }
+
+    @Test func everyScannedFileWasRead() throws {
+        let sources = try Self.sources()
+        let names = Set(sources.map(\.name))
+        #expect(Self.requiredUsageFiles.isSubset(of: names),
+                "스캔이 읽지 못한 파일: \(Self.requiredUsageFiles.subtracting(names).sorted())")
+        #expect(names.contains("UsageCommands.swift"))
+        #expect(sources.count >= 6, "사용량 소스를 다 찾지 못했다 — 스캔 배선이 끊겼다: \(sources.count)")
+        #expect(sources.allSatisfy { !$0.text.isEmpty })
+    }
+
+    @Test func usageSourcesCarryNoForbiddenName() throws {
+        let found = try Self.sources().flatMap(Self.offenses)
+        #expect(found.isEmpty, "사용량 소스가 금지된 이름을 담고 있다: \(found.joined(separator: ", "))")
+    }
+
+    /// 검사기 자신이 공허하지 않다 — 금지 낱말과 낱말 경계를 실제로 잡는다.
+    @Test func scannerCatchesEachForbiddenName() {
+        for word in Self.forbidden + Self.forbiddenWords {
+            let file = SourceFile(name: "probe", text: "let x = \(word)")
+            #expect(!Self.offenses(file).isEmpty, "\(word)")
+        }
+        #expect(Self.offenses(SourceFile(name: "probe", text: "LoginJudgment LoginJudged")).isEmpty)
+    }
+}

@@ -51,7 +51,7 @@ import Foundation
               "id": "spare",
               "config_dir": "\(prefix)spare",
               "org_hash": null,
-              "login": "unknown",
+              "login": null,
               "status": null,
               "exhausted_until_epoch": null,
               "windows": {
@@ -185,7 +185,7 @@ import Foundation
         try fixture.writeInventory([("work", work)])
         try fixture.publisher().publishOnce(now: UsageFixture.now)
         let written = try text(fixture)
-        #expect(written.contains("\"login\": \"logged-out\","))
+        #expect(written.contains("\"login\": \"logged_out\","))
         #expect(written.contains("\"org_hash\": null,"))
     }
 
@@ -203,12 +203,32 @@ import Foundation
 
     // MARK: - 인벤토리 세 상태
 
-    @Test func absentInventoryWritesNothing() throws {
+    /// 인벤토리가 없으면 라우팅이 꺼진 정상 상태다 — 계정 없는 봉투를 쓴다.
+    @Test func absentInventoryWritesEmptyEnvelope() throws {
         let fixture = try UsageFixture(trash: trash)
-        #expect(throws: UsagePublishError.inventoryAbsent(path: fixture.inventory.inventory.path)) {
-            try fixture.publisher().publishOnce(now: UsageFixture.now)
+        try fixture.writeTracker("[\(UsageFixture.profile())]")
+        let report = try fixture.publisher().publishOnce(now: UsageFixture.now)
+        #expect(report == UsagePublishReport(trackerStatus: "ok", accountCount: 0, observedAccountCount: 0))
+        guard case .object(let envelope) = try CanonJSON.parse(try #require(try fixture.usageBytes())) else {
+            Issue.record("봉투가 객체가 아니다"); return
         }
-        #expect(try fixture.usageBytes() == nil)
+        #expect(envelope.keys == ["schema", "written_at_epoch", "publish_interval_s", "accounts"])
+        guard case .present(.array(let accounts)) = envelope.get("accounts") else {
+            Issue.record("accounts 가 배열이 아니다"); return
+        }
+        #expect(accounts.isEmpty)
+    }
+
+    @Test func invalidInventoryLeavesExistingFileUntouched() throws {
+        let fixture = try standard()
+        try fixture.publisher().publishOnce(now: UsageFixture.now)
+        let before = try fixture.usageBytes()
+        let work = fixture.inventory.prefix + "work"
+        try fixture.writeInventory([("work", work + "/")])
+        #expect(throws: UsagePublishError.self) {
+            try fixture.publisher().publishOnce(now: UsageFixture.now.addingTimeInterval(60))
+        }
+        #expect(try fixture.usageBytes() == before)
     }
 
     @Test func unreadableInventoryLeavesExistingFileUntouched() throws {
@@ -240,6 +260,174 @@ import Foundation
             try fixture.publisher(interval: 0).publishOnce(now: UsageFixture.now)
         }
         #expect(try fixture.usageBytes() == nil)
+    }
+
+    // MARK: - 조인
+
+    /// 같은 조직의 행이 여럿이면 plist 순서로 처음 살아 있는 행과 조인한다.
+    @Test func joinsTheFirstAliveRowOfTheSameOrganization() throws {
+        let fixture = try UsageFixture(trash: trash)
+        let work = try fixture.account("work", org: UsageFixture.orgA)
+        try fixture.writeInventory([("work", work)])
+        try fixture.writeTracker("[\(UsageFixture.profile(weekly: "10", updatedAgo: 7200)), "
+                                 + "\(UsageFixture.profile(weekly: "20")), "
+                                 + "\(UsageFixture.profile(weekly: "30"))]")
+        try fixture.publisher().publishOnce(now: UsageFixture.now)
+        #expect(try text(fixture).contains("\"utilization\": 0.2,"))
+    }
+
+    // MARK: - login
+
+    /// 첫 계정의 `login`. JSON `null` 이면 `nil` 이다.
+    private func publishedLogin(_ fixture: UsageFixture, login: UsageLoginSource = .claudeJSON) throws -> String? {
+        try fixture.publisher().publishOnce(now: UsageFixture.now, login: login)
+        guard case .object(let envelope) = try CanonJSON.parse(try #require(try fixture.usageBytes())),
+              case .present(.array(let accounts)) = envelope.get("accounts"),
+              case .object(let account)? = accounts.first
+        else { Issue.record("계정 모양이 다르다"); return "모양 다름" }
+        switch account.get("login") {
+        case .present(.null): return nil
+        case .present(.string(let token)): return token.value
+        default: Issue.record("login 이 문자열도 null 도 아니다"); return "모양 다름"
+        }
+    }
+
+    @Test func claudeJSONLoginMapping() throws {
+        let cases: [(bytes: String?, expected: String?)] = [
+            ("{\"oauthAccount\": {\"organizationUuid\": \"\(UsageFixture.orgA)\"}}", "ok"),
+            ("{\"numStartups\": 1}", "logged_out"),
+            (nil, nil),
+            ("\u{FEFF}{\"numStartups\": 1}", nil),
+            ("[1, 2]", nil),
+        ]
+        for (bytes, expected) in cases {
+            let fixture = try UsageFixture(trash: trash)
+            let work = try fixture.account("work", org: nil)
+            if let bytes { try Data(bytes.utf8).write(to: AccountIdentity.file(configDir: work)) }
+            try fixture.writeInventory([("work", work)])
+            #expect(try publishedLogin(fixture) == expected, "\(bytes ?? "없음")")
+        }
+    }
+
+    @Test func judgedLoginTakesTheSingleMatchingSubject() throws {
+        let fixture = try UsageFixture(trash: trash)
+        let work = try fixture.account("work", org: UsageFixture.orgA)
+        try fixture.writeInventory([("work", work)])
+        let subject = LoginSubject(id: "work", configDir: work)
+        let other = LoginSubject(id: "other", configDir: work)
+        let login = try publishedLogin(fixture, login: .judged([
+            UsageLoginEntry(subject: other, token: .ok),
+            UsageLoginEntry(subject: subject, token: .revoked),
+        ]))
+        #expect(login == "revoked")
+    }
+
+    /// 일치하는 주체가 없거나 둘 이상이면 `null` 이다. `.claude.json` 판정으로 대신 채우지 않는다.
+    @Test func judgedLoginWithoutASingleMatchIsNull() throws {
+        let fixture = try UsageFixture(trash: trash)
+        let work = try fixture.account("work", org: UsageFixture.orgA)
+        try fixture.writeInventory([("work", work)])
+        let subject = LoginSubject(id: "work", configDir: work)
+        let entries: [[UsageLoginEntry]] = [
+            [],
+            [UsageLoginEntry(subject: subject, token: .ok), UsageLoginEntry(subject: subject, token: .ok)],
+            [UsageLoginEntry(subject: LoginSubject(id: "work", configDir: work + "/"), token: .ok)],
+        ]
+        for judged in entries {
+            #expect(try publishedLogin(fixture, login: .judged(judged)) == nil)
+        }
+    }
+
+    // MARK: - 발행 바이트의 불변식
+
+    /// 계정마다 `exhausted_until_epoch` 는 발행된 창 가운데 소진이고 리셋이 있는 창의 최대 리셋이고,
+    /// `observed` 는 null 아닌 창을 가진 계정 수이며, 숫자는 따로 계산한 값과 같은 비트다.
+    @Test func publishedBytesAgreeWithTheirWindows() throws {
+        let fixture = try UsageFixture(trash: trash)
+        let orgC = "00000000-0000-4000-8000-000000000003"
+        let orgD = "00000000-0000-4000-8000-000000000004"
+        let a = try fixture.account("a", org: UsageFixture.orgA)
+        let b = try fixture.account("b", org: UsageFixture.orgB)
+        let c = try fixture.account("c", org: orgC)
+        let d = try fixture.account("d", org: orgD)
+        let e = try fixture.account("e", org: nil)
+        try fixture.writeInventory([("a", a), ("b", b), ("c", c), ("d", d), ("e", e)])
+        try fixture.writeTracker("["
+            + UsageFixture.profile(org: UsageFixture.orgA, weekly: "100", session: "120.5") + ", "
+            + UsageFixture.profile(org: UsageFixture.orgB, weekly: "101", session: "33.3", weeklyResetIn: nil) + ", "
+            + UsageFixture.profile(org: orgC, weekly: "99.99", session: nil) + ", "
+            + UsageFixture.profile(org: UsageFixture.orgA, weekly: "5") + "]")
+        let report = try fixture.publisher().publishOnce(now: UsageFixture.now)
+        #expect(report.observedAccountCount == 3)
+
+        let bytes = try #require(try fixture.usageBytes())
+        guard case .object(let envelope) = try CanonJSON.parse(bytes),
+              case .present(.array(let accounts)) = envelope.get("accounts")
+        else { Issue.record("봉투 모양이 다르다"); return }
+        var observed = 0
+        for case .object(let account) in accounts {
+            guard case .present(.object(let windows)) = account.get("windows") else {
+                Issue.record("windows 가 객체가 아니다"); continue
+            }
+            var exhausted: Double?
+            var hasWindow = false
+            for key in ["five_hour", "seven_day"] {
+                guard case .present(.object(let window)) = windows.get(key) else { continue }
+                hasWindow = true
+                guard case .present(.number(let number)) = window.get("utilization"),
+                      let utilization = number.doubleValue
+                else { Issue.record("utilization 이 숫자가 아니다"); continue }
+                if utilization >= 1, case .present(.number(let reset)) = window.get("resets_at_epoch"),
+                   let resetEpoch = reset.doubleValue {
+                    exhausted = max(exhausted ?? resetEpoch, resetEpoch)
+                }
+            }
+            if hasWindow { observed += 1 }
+            switch account.get("exhausted_until_epoch") {
+            case .present(.number(let value)): #expect(value.doubleValue?.bitPattern == exhausted?.bitPattern)
+            case .present(.null): #expect(exhausted == nil)
+            default: Issue.record("exhausted_until_epoch 모양이 다르다")
+            }
+        }
+        #expect(observed == report.observedAccountCount)
+
+        let written = String(decoding: bytes, as: UTF8.self)
+        // 분율과 리셋은 원시 토큰에서 따로 계산한 값이다.
+        for (raw, token) in [(120.5, "1.205"), (100.0, "1"), (101.0, "1.01"), (33.3, "0.33299999999999996"),
+                           (99.99, "0.9998999999999999")] {
+            #expect(written.contains("\"utilization\": \(token),"), "\(raw)")
+            #expect((raw / 100).bitPattern == Double(token)?.bitPattern, "\(raw)")
+        }
+        // a 는 두 창 모두 소진이라 더 늦은 리셋(주간), b 는 주간 리셋이 없어 세션 창도 소진이 아니므로 null.
+        #expect(written.contains("\"exhausted_until_epoch\": 1800086400,"))
+        #expect(!written.contains("\"utilization\": 0.05,"))
+    }
+
+    // MARK: - 신원 비노출
+
+    /// 합성 조직 uuid·이메일·행 이름이 발행 바이트에도, 보고와 오류 값에도 나오지 않는다.
+    @Test func identityValuesReachNoOutput() throws {
+        let fixture = try UsageFixture(trash: trash)
+        let work = try fixture.account("work", org: UsageFixture.orgA)
+        try fixture.writeInventory([("work", work)])
+        let rowName = "Synthetic Row Name 7f3a"
+        try fixture.writeTracker("[\(UsageFixture.profile(name: rowName))]")
+        let report = try fixture.publisher().publishOnce(now: UsageFixture.now)
+        try fixture.writeInventory([("work", work + "/")])
+        var failure: UsagePublishError?
+        do {
+            try fixture.publisher().publishOnce(now: UsageFixture.now)
+        } catch {
+            failure = error
+        }
+        let outputs = [String(decoding: try #require(try fixture.usageBytes()), as: UTF8.self),
+                       String(describing: report), String(describing: try #require(failure))]
+        for output in outputs {
+            for secret in [UsageFixture.orgA, "fixture@example.invalid", rowName] {
+                #expect(!output.contains(secret))
+            }
+        }
+        #expect(outputs[0].contains("\"org_hash\": \"\(UsageFixture.orgAHash)\""))
     }
 
     // MARK: - 판독기와의 계약 왕복

@@ -26,6 +26,15 @@ struct CCLaneCLI {
                     xdgConfigHome: environment["XDG_CONFIG_HOME"],
                     xdgStateHome: environment["XDG_STATE_HOME"]))
             }
+        case "usage":
+            code = UsageCommands.run(Array(arguments.dropFirst())) { trackerPlist throws(UsageEnvironmentError) in
+                let environment = ProcessInfo.processInfo.environment
+                return try UsageEnvironment.resolve(
+                    home: environment["HOME"],
+                    xdgConfigHome: environment["XDG_CONFIG_HOME"],
+                    xdgStateHome: environment["XDG_STATE_HOME"],
+                    trackerPlist: trackerPlist)
+            }
         default:
             Console.err("cc-lane: 모르는 명령: \(arguments[0])")
             Console.err(AccountCommands.usage)
