@@ -181,6 +181,10 @@ package final class AuditLog: AuditLogWriting, Sendable {
         // (B) 경합 시 skip. 굶지 않는다 — 이 호출자는 회전을 *수행할* 필요가 없고 회전이
         // *일어나 있기만* 하면 되며, 승자가 지금 그것을 하고 있다. 홀더가 시프트 도중 죽어도
         // flock은 crash-exact라 다음 호출자가 이어서 완료한다.
+        // 경합이 승자 없이 나기도 한다 — 같은 프로세스가 자식을 띄우는 순간 그 자식이 exec 전까지
+        // 락 파일의 open file description을 붙잡아, 직전에 닫은 락이 아직 쥐어진 것으로 보인다
+        // (`O_CLOEXEC`·`POSIX_SPAWN_CLOEXEC_DEFAULT`로도 없어지지 않는 창). 그때 이 호출은 아무
+        // 회전도 일어나지 않은 채 돌아가고, 회전은 다음 호출로 미뤄진다.
         if flock(fd, LOCK_EX | LOCK_NB) != 0 { return }
 
         // (C) 권위 있는 재검사. 이것이 없으면 두 프로세스가 (A)를 통과한 뒤 직렬화돼 패자가

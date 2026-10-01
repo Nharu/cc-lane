@@ -49,7 +49,7 @@ import CCLaneKit
         let path = dir.appendingPathComponent("cc-lane.log.jsonl")
         let log = AuditLog(path: path, rotateAtBytes: 50, keptGenerations: 3, pid: 1)
         for i in 0..<20 { log.append(AuditEvent(event: "event-\(i)", actor: .cli, fields: [:])) }
-        log.rotateIfNeeded()
+        log.rotateRidingOutTransientHolders(path: path, threshold: 50)
 
         #expect(FileManager.default.fileExists(atPath: path.appendingPathExtension("1").path))
         // 회전 후 현재 로그는 inode 스왑으로 비어 있다가 새 append로 다시 채워진다.
