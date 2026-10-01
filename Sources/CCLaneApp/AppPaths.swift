@@ -13,6 +13,8 @@ struct AppPaths {
     let usageFile: URL?
     let keychainPath: String
     let keychainAccount: String
+    /// 앱이 자기 번들의 CLI 로 맞추는 링크. 셸 쪽 적용·프로브의 기본 `--bin-dir` 도 같은 홈에서 낸다.
+    let cliLinkFile: URL
 
     static func resolve(environment: [String: String]) -> AppPaths {
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -34,6 +36,7 @@ struct AppPaths {
             configFile: ccLane.appendingPathComponent(AppLayout.configFileName),
             usageFile: UsageSnapshotReader.defaultPath(environment: environment),
             keychainPath: home.appendingPathComponent("Library/Keychains/login.keychain-db").path,
-            keychainAccount: NSUserName())
+            keychainAccount: NSUserName(),
+            cliLinkFile: home.appendingPathComponent(".local/bin/cc-lane"))
     }
 }

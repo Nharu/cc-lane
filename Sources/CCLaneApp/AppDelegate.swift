@@ -78,6 +78,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
         }
 
         auditLog = AuditLog(path: paths.auditLogFile)
+        healCLILink()
         let store = StateStore<AppDurableState, AppDerivedState>(path: paths.env.vault.stateFile)
         stateStore = store
         do {
@@ -149,6 +150,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
                 빠진 것: \(error.missing.map(\.rawValue))
                 """)
         }
+    }
+
+    // MARK: - CLI 링크
+
+    /// 잠금을 얻은 인스턴스만 부른다. 치유가 실패해도 앱은 계속 뜬다. 행위자는 `.watchdog` 이다 —
+    /// 사람이 촉발하지 않은 자동 교정이다.
+    private func healCLILink() {
+        let healer = CLILinkHealer(bundleURL: Bundle.main.bundleURL.resolvingSymlinksInPath(),
+                                   linkURL: paths.cliLinkFile)
+        let event: String
+        switch healer.heal() {
+        case .notApplicable, .alreadyCorrect:
+            return
+        case .healed:
+            event = "cli_link_healed"
+        case .blocked:
+            event = "cli_link_blocked"
+        case .targetMissing:
+            event = "cli_link_target_missing"
+        case .failed(let reason):
+            Self.log.error("cli link heal failed: \(reason, privacy: .public)")
+            return
+        }
+        auditLog?.append(event: event, actor: .watchdog,
+                         fields: ["link": .string(healer.linkURL.path),
+                                  "target": .string(healer.targetPath)])
     }
 
     private func refuseToRun(_ message: String) {

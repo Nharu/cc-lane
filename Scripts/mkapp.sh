@@ -3,12 +3,18 @@
 #
 # SwiftPM 은 .app 을 조립하지 않으므로 번들 레이아웃·Info.plist·LaunchAgent plist·codesign 은
 # 이 스크립트가 소유한다. 게이트는 의도가 아니라 결과를 지킨다 — 서명이 끝난 산출물을 심문하므로
-# entitlement 가 어떤 경로로 들어왔든(파일, 떠도는 플래그, 툴체인 변경) 잡는다. 설치·로그인 항목
-# 등록·노터라이즈는 하지 않는다.
+# entitlement 가 어떤 경로로 들어왔든(파일, 떠도는 플래그, 툴체인 변경) 잡는다. 노터라이즈는 하지
+# 않는다. 설치와 로그인 항목 등록은 적용 모드만 한다.
 #
 # 사용법:
 #   Scripts/mkapp.sh [--out DIR] [--identity NAME] [--skip-build]
 #       release 빌드 → DIR/CC Lane.app 조립 → 서명 → 엄격 게이트. DIR 기본값은 .build/app.
+#   Scripts/mkapp.sh --install --register-login-item [--identity NAME] [--out DIR] [--install-dir DIR] [--bin-dir DIR]
+#       적용. 입력 스탬프를 넣어 빌드·서명 → 스테이징 사본 엄격 게이트 → 옛 설치본 정지 → 교체 →
+#       BIN/cc-lane 링크 → 로그인 항목 등록 → 사후 조건. 설치 이름은 cc-lane.app 이다.
+#       INSTALL 기본값은 /Applications, BIN 기본값은 사용자 데이터베이스의 홈 아래 .local/bin 이다.
+#   Scripts/mkapp.sh --check-installed [--install-dir DIR] [--bin-dir DIR]
+#       읽기 전용 프로브. 설치본·입력 스탬프·등록 상태·링크로 적용이 필요한지 판정한다.
 #   Scripts/mkapp.sh --check APP [--allow-adhoc]
 #       이미 있는 번들에 게이트만 적용한다(쓰기 없음). --allow-adhoc 은 개발 신원·타임스탬프
 #       판정만 건너뛴다 — 자기 점검의 양성 대조군 전용이다.
@@ -21,6 +27,9 @@
 # 서명 신원: --identity > CC_LANE_SIGN_IDENTITY > 기본 개발 신원.
 #
 # 종료 코드: 0=통과 / 1=게이트 위반 또는 자기 점검 실패 / 2=사용법·배선 실패 / 3=서명 신원 부재.
+#   프로브 모드(--check-installed): 0=수렴 / 2=적용 필요 / 4=판정 불가(사용법·배선 실패 포함).
+#   적용 모드(--install --register-login-item): 0=성공 / 1=사전 점검·감시 시간 초과·게이트·정지·등록·
+#   사후 조건 실패 / 2=사용법·배선 실패 / 3=서명 신원 부재. 실패한 단계를 되돌리지 않는다.
 set -u
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -34,19 +43,89 @@ CLI_EXE="cc-lane"
 BUNDLE_ID="cc-lane.app"
 MIN_MACOS="14.0"
 DEFAULT_IDENTITY="Apple Development: Jae Hyun Lee (LDR64SH4N5)"
+# 설치본의 디렉토리 이름과 CLI 링크 이름. 문자열이 같아도 BUNDLE_ID 를 파일 이름으로 쓰지 않는다 —
+# 파일 이름과 launchd 레이블을 묶지 않기 위해서다.
+INSTALL_NAME="cc-lane.app"
+LINK_NAME="cc-lane"
+
+# 프로브 모드는 인자 해석보다 먼저 정한다. 그 모드의 사용법·배선 실패가 2(적용 필요)로 접히지
+# 않고 4(판정 불가)로 끝나야 하기 때문이다.
+PROBE=0
+for _arg in "$@"; do
+    [ "$_arg" = "--check-installed" ] && PROBE=1
+done
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/cc-mkapp.XXXXXX")"
-trap 'rm -rf "$WORK"' EXIT
+# 적용 2단계가 만든 스테이징 자리. 옛 번들을 그 안으로 옮긴 뒤에는 지우지 않고 경로를 남긴다.
+STAGE=""
+STAGE_KEEP=0
+cleanup() {
+    rm -rf "$WORK"
+    [ -n "$STAGE" ] || return 0
+    if [ "$STAGE_KEEP" -eq 1 ]; then
+        echo "mkapp: 옛 번들이 스테이징 자리에만 남아 있어 지우지 않았습니다: $STAGE/old.app" >&2
+    else
+        rm -rf "$STAGE"
+    fi
+}
+trap cleanup EXIT
+
+undecidable() {
+    echo "mkapp: 판정 불가 — $1" >&2
+    exit 4
+}
 
 usage_fail() {
+    [ "$PROBE" -eq 1 ] && undecidable "$1"
     echo "mkapp: $1" >&2
-    echo "mkapp: 사용법: mkapp.sh [--out DIR] [--identity NAME] [--skip-build] | --check APP [--allow-adhoc] | --self-check" >&2
+    echo "mkapp: 사용법: mkapp.sh [--out DIR] [--identity NAME] [--skip-build] | --check APP [--allow-adhoc] | --self-check | --install --register-login-item [--identity NAME] [--out DIR] [--install-dir DIR] [--bin-dir DIR] | --check-installed [--install-dir DIR] [--bin-dir DIR]" >&2
     exit 2
 }
 
 wiring_fail() {
+    [ "$PROBE" -eq 1 ] && undecidable "$1"
     echo "mkapp: $1" >&2
     exit 2
+}
+
+apply_fail() {
+    echo "mkapp: 적용 실패 — $1" >&2
+    exit 1
+}
+
+# 프로브는 판정 불가(4), 적용은 실패(1)로 끝나는 공통 실패.
+mode_fail() {
+    [ "$PROBE" -eq 1 ] && undecidable "$1"
+    apply_fail "$1"
+}
+
+# run_with_deadline <초> <stdout 파일> <stderr 파일> <명령...>
+# 명령을 띄우고 감시자가 정해진 시간 뒤 내린다. 대상과 감시자를 모두 거둔다. 시간 초과는
+# DEADLINE_HIT=1 로 알린다. /bin/bash 3.2 의 기본 기능만 쓴다 — timeout·gtimeout 은 기본 macOS 에
+# 없다. 감시자의 대기는 1초 단위로 돈다.
+DEADLINE_HIT=0
+run_with_deadline() {
+    local limit="$1" out="$2" err="$3" target watcher rc
+    shift 3
+    DEADLINE_HIT=0
+    rm -f "$WORK/deadline-hit"
+    "$@" >"$out" 2>"$err" </dev/null &
+    target=$!
+    (
+        n=0
+        while [ "$n" -lt "$limit" ]; do sleep 1; n=$((n + 1)); done
+        : >"$WORK/deadline-hit"
+        kill -TERM "$target" 2>/dev/null
+        n=0
+        while [ "$n" -lt 2 ] && kill -0 "$target" 2>/dev/null; do sleep 1; n=$((n + 1)); done
+        kill -KILL "$target" 2>/dev/null
+    ) </dev/null >/dev/null 2>&1 &
+    watcher=$!
+    wait "$target" 2>/dev/null; rc=$?
+    kill -TERM "$watcher" 2>/dev/null
+    wait "$watcher" 2>/dev/null
+    [ -e "$WORK/deadline-hit" ] && DEADLINE_HIT=1
+    return "$rc"
 }
 
 # ── 템플릿 ──────────────────────────────────────────────────────────────────
@@ -223,8 +302,10 @@ identity_available() {
 
 # ── 조립 ────────────────────────────────────────────────────────────────────
 
+# build_app <출력 디렉터리> <신원> <빌드 건너뜀: 1|0> [입력 스탬프]
+# 스탬프는 적용 모드만 넘긴다. 넘기지 않으면 기본 모드와 똑같은 명령만 돈다.
 build_app() {
-    local out_dir="$1" identity="$2" skip_build="$3"
+    local out_dir="$1" identity="$2" skip_build="$3" stamp="${4:-}"
     local bin version app
 
     if ! identity_available "$identity"; then
@@ -251,21 +332,337 @@ build_app() {
     cp "$bin/$APP_EXE" "$app/Contents/MacOS/$APP_EXE"
     cp "$bin/$CLI_EXE" "$app/Contents/MacOS/$CLI_EXE"
     write_info_plist "$app/Contents/Info.plist" true "$version"
+    # 서명 전에 넣어야 서명이 이 값을 봉인한다. 서명 뒤에 넣으면 서명이 깨진다.
+    if [ -n "$stamp" ]; then
+        plutil -insert CCLaneBuildInputs -string "$stamp" "$app/Contents/Info.plist" \
+            || wiring_fail "Info.plist 에 입력 스탬프를 넣지 못했습니다"
+    fi
     write_agent_plist "$app/Contents/Library/LaunchAgents/$BUNDLE_ID.plist" dict
     plutil -lint -s "$app/Contents/Info.plist" "$app/Contents/Library/LaunchAgents/$BUNDLE_ID.plist" \
         || wiring_fail "plist 검사 실패"
 
     # 안쪽부터 서명한다. entitlement 인자는 어떤 경로로도 넘기지 않고 --deep 서명도 쓰지 않는다.
-    codesign --force --options runtime --timestamp --sign "$identity" "$app/Contents/MacOS/$CLI_EXE" >&2 \
-        || { echo "mkapp: 서명 실패: $app/Contents/MacOS/$CLI_EXE" >&2; exit 1; }
-    codesign --force --options runtime --timestamp --sign "$identity" "$app" >&2 \
-        || { echo "mkapp: 서명 실패: $app" >&2; exit 1; }
+    if [ -n "$stamp" ]; then
+        sign_with_deadline "$identity" "$app/Contents/MacOS/$CLI_EXE"
+        sign_with_deadline "$identity" "$app"
+    else
+        codesign --force --options runtime --timestamp --sign "$identity" "$app/Contents/MacOS/$CLI_EXE" >&2 \
+            || { echo "mkapp: 서명 실패: $app/Contents/MacOS/$CLI_EXE" >&2; exit 1; }
+        codesign --force --options runtime --timestamp --sign "$identity" "$app" >&2 \
+            || { echo "mkapp: 서명 실패: $app" >&2; exit 1; }
+    fi
 
     if ! gate_bundle "$app" 1; then
         echo "mkapp: 게이트 실패 — 위반 $VIOLATIONS 건: $app" >&2
         exit 1
     fi
     echo "mkapp: 서명·게이트 통과 $version — $app"
+}
+
+# sign_with_deadline <신원> <경로> — 적용 모드의 서명. 키체인 허용 창은 무인 실행에서 아무도 답하지
+# 않으므로 300초에서 끊고 이유를 남긴다.
+sign_with_deadline() {
+    local rc
+    run_with_deadline 300 "$WORK/sign.out" "$WORK/sign.err" \
+        codesign --force --options runtime --timestamp --sign "$1" "$2"
+    rc=$?
+    cat "$WORK/sign.err" >&2
+    if [ "$DEADLINE_HIT" -eq 1 ]; then
+        apply_fail "서명이 300초 안에 끝나지 않았습니다(키체인 허용 창을 기다렸을 수 있습니다): $2"
+    fi
+    [ "$rc" -eq 0 ] || apply_fail "서명 실패: $2"
+}
+
+# ── 설치 경로·입력 스탬프 ───────────────────────────────────────────────────
+
+# resolve_install_paths — INSTALL_DIR·BIN_DIR 를 고정한다. 링크 텍스트를 바이트 단위로 비교하므로
+# 설치 디렉토리는 심볼릭 링크를 푼 절대 경로로 고정하고, 이후 모든 경로를 이 값으로 만든다.
+# BIN 기본값은 $HOME 이 아니라 사용자 데이터베이스의 홈이다 — 앱이 치유하는 링크와 같은 파일이어야 한다.
+resolve_install_paths() {
+    local dir="${INSTALL_DIR_ARG:-/Applications}" home
+    INSTALL_DIR="$(CDPATH='' cd -- "$dir" 2>/dev/null && pwd -P)"
+    [ -n "$INSTALL_DIR" ] || mode_fail "설치 디렉토리를 찾을 수 없습니다: $dir"
+    if [ -n "$BIN_DIR_ARG" ]; then
+        BIN_DIR="$BIN_DIR_ARG"
+        case "$BIN_DIR" in
+            /*) : ;;
+            *) BIN_DIR="$(pwd -P)/$BIN_DIR" ;;
+        esac
+    else
+        home="$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null \
+            | sed -e 's/^NFSHomeDirectory:[[:space:]]*//' -e 's/^[[:space:]]*//' | sed -n '/./{p;q;}')"
+        case "$home" in
+            /*) : ;;
+            *) mode_fail "사용자 데이터베이스에서 홈 디렉토리를 얻지 못했습니다" ;;
+        esac
+        BIN_DIR="$home/.local/bin"
+    fi
+}
+
+# stamp_inputs — 이 트리를 설치하면 나올 번들의 입력 스탬프를 stdout 에 낸다. 네 입력 경로의 HEAD
+# 객체 id 를 이 순서로 `,` 로 잇는다. 1=계산할 수 없음, 3=입력 경로가 더러움.
+# 물려받은 git 환경 변수가 다른 저장소를 가리키면 적용과 프로브가 함께 그 저장소를 재고도 서로
+# 맞을 수 있으므로 지우고, ROOT 가 저장소 최상위인지 확인한다.
+stamp_inputs() (
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR
+    cd "$ROOT" 2>/dev/null || exit 1
+    top="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 1
+    [ "$top" = "$(pwd -P)" ] || exit 1
+    ids="$(GIT_OPTIONAL_LOCKS=0 git rev-parse HEAD:Package.swift HEAD:Sources HEAD:Plugins HEAD:Scripts/mkapp.sh 2>/dev/null)" \
+        || exit 1
+    dirty="$(GIT_OPTIONAL_LOCKS=0 git status --porcelain --untracked-files=all -- Package.swift Sources Plugins Scripts/mkapp.sh 2>/dev/null)" \
+        || exit 1
+    [ -z "$dirty" ] || exit 3
+    printf '%s\n' "$ids" | paste -sd ',' -
+)
+
+# ── 프로세스·launchd ────────────────────────────────────────────────────────
+
+# exe_path_of <pid> — 실행 파일의 실제 경로. `ps -o comm=` 은 argv[0] 을 내므로 launchd 가
+# BundleProgram 으로 띄운 설치본이 상대 경로로 보인다. 얻지 못하면 빈 문자열이다.
+exe_path_of() {
+    lsof -p "$1" -a -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1
+}
+
+# scan_app_processes <실행 파일 경로> — 이름이 APP_EXE 인 프로세스를 실제 경로로 가른다.
+# MATCH_PIDS 는 그 경로로 도는 pid, OTHER_COUNT 는 다른 경로(또는 경로를 못 얻은 살아 있는 pid)의 수다.
+MATCH_PIDS=""
+OTHER_COUNT=0
+scan_app_processes() {
+    local want="$1" pid path pids
+    MATCH_PIDS=""
+    OTHER_COUNT=0
+    pids="$(pgrep -x "$APP_EXE" 2>/dev/null)"
+    while IFS= read -r pid; do
+        [ -n "$pid" ] || continue
+        path="$(exe_path_of "$pid")"
+        if [ -z "$path" ]; then
+            kill -0 "$pid" 2>/dev/null && OTHER_COUNT=$((OTHER_COUNT + 1))
+        elif [ "$path" = "$want" ]; then
+            MATCH_PIDS="${MATCH_PIDS:+$MATCH_PIDS }$pid"
+        else
+            OTHER_COUNT=$((OTHER_COUNT + 1))
+        fi
+    done <<EOF
+$pids
+EOF
+}
+
+# job_running — 잡이 `state = running` 이면 0 이고 JOB_PID 에 pid 를 둔다.
+JOB_PID=""
+job_running() {
+    local state
+    JOB_PID=""
+    run_with_deadline 10 "$WORK/job.out" "$WORK/job.err" launchctl print "gui/$(id -u)/$BUNDLE_ID" || return 1
+    state="$(sed -n 's/^[[:space:]]*state = //p' "$WORK/job.out" | head -n 1)"
+    [ "$state" = running ] || return 1
+    JOB_PID="$(sed -n 's/^[[:space:]]*pid = \([0-9][0-9]*\)[[:space:]]*$/\1/p' "$WORK/job.out" | head -n 1)"
+    [ -n "$JOB_PID" ]
+}
+
+job_loaded() {
+    run_with_deadline 10 "$WORK/job.out" "$WORK/job.err" launchctl print "gui/$(id -u)/$BUNDLE_ID"
+}
+
+# wait_job_running <초> — 1초 간격으로 잡이 뜨기를 기다린다.
+wait_job_running() {
+    local n=0
+    while :; do
+        job_running && return 0
+        [ "$n" -ge "$1" ] && return 1
+        sleep 1
+        n=$((n + 1))
+    done
+}
+
+# ── 프로브 ──────────────────────────────────────────────────────────────────
+
+# probe_installed — 위에서부터 처음 걸리는 줄이 결과다. 순서도 판정의 일부다: 번들 구조와 스탬프를
+# 확인한 뒤에야 설치본의 실행 파일을 부른다. 스탬프 없는 번들은 이 명령이 설치한 것이 아니므로
+# argv 모드를 가졌다고 믿을 수 없다. launchctl·환경 변수·게이트는 판정에 쓰지 않고 WORK 밖에는
+# 쓰지 않는다.
+probe_installed() {
+    local B="$INSTALL_DIR/$INSTALL_NAME" L="$BIN_DIR/$LINK_NAME"
+    local stamp rc installed token
+
+    stamp="$(stamp_inputs)"; rc=$?
+    case "$rc" in
+        0) : ;;
+        3) undecidable "입력 경로(Package.swift Sources Plugins Scripts/mkapp.sh)에 수정되었거나 추적되지 않는 파일이 있습니다" ;;
+        *) undecidable "입력 스탬프를 계산할 수 없습니다 — git 작업 트리의 최상위가 아니거나 git 을 쓸 수 없습니다: $ROOT" ;;
+    esac
+
+    if [ -e "$L" ] && [ ! -L "$L" ]; then
+        undecidable "링크 자리에 심볼릭 링크가 아닌 것이 있습니다: $L"
+    fi
+
+    if [ ! -f "$B/Contents/Info.plist" ] \
+        || [ ! -f "$B/Contents/MacOS/$APP_EXE" ] || [ ! -x "$B/Contents/MacOS/$APP_EXE" ] \
+        || [ ! -f "$B/Contents/MacOS/$CLI_EXE" ] || [ ! -x "$B/Contents/MacOS/$CLI_EXE" ]; then
+        echo "mkapp: 적용 필요 — 설치본이 없거나 구조가 불완전합니다: $B" >&2
+        exit 2
+    fi
+
+    installed="$(plutil -extract CCLaneBuildInputs raw -o - "$B/Contents/Info.plist" 2>/dev/null)"
+    if [ -z "$installed" ]; then
+        echo "mkapp: 적용 필요 — 설치본에 입력 스탬프가 없습니다: $B" >&2
+        exit 2
+    fi
+
+    run_with_deadline 10 "$WORK/status.out" "$WORK/status.err" "$B/Contents/MacOS/$APP_EXE" --login-item-status
+    rc=$?
+    [ "$DEADLINE_HIT" -eq 0 ] || undecidable "로그인 항목 상태 조회가 10초 안에 끝나지 않았습니다"
+    [ "$rc" -eq 0 ] || undecidable "로그인 항목 상태 조회가 $rc 로 끝났습니다"
+    token="$(head -n 1 "$WORK/status.out")"
+    case "$token" in
+        enabled|notRegistered|notFound) : ;;
+        requiresApproval) undecidable "로그인 항목이 사람의 승인을 기다립니다(requiresApproval)" ;;
+        *) undecidable "알 수 없는 로그인 항목 상태: $token" ;;
+    esac
+
+    if [ "$installed" != "$stamp" ]; then
+        echo "mkapp: 적용 필요 — 설치본의 입력 스탬프가 이 트리와 다릅니다" >&2
+        exit 2
+    fi
+    case "$token" in
+        notRegistered|notFound)
+            echo "mkapp: 적용 필요 — 로그인 항목이 등록돼 있지 않습니다($token)" >&2
+            exit 2 ;;
+    esac
+    if [ ! -L "$L" ] || [ "$(readlink "$L")" != "$B/Contents/MacOS/$CLI_EXE" ]; then
+        echo "mkapp: 적용 필요 — 링크가 없거나 설치본을 가리키지 않습니다: $L" >&2
+        exit 2
+    fi
+    echo "mkapp: 수렴 — $B"
+    exit 0
+}
+
+# ── 적용 ────────────────────────────────────────────────────────────────────
+
+# install_and_register — 사전 점검 → 빌드·서명·스테이징 → 정지 → 교체 → 링크 → 등록 → 사후 조건.
+# GUI 인스턴스를 띄우는 것은 새 등록의 RunAtLoad 하나뿐이다. 등록 명령으로 실행 파일을 부르는
+# 프로세스는 argv 모드라 메뉴바를 그리지 않고 잠금을 잡지 않는다.
+install_and_register() {
+    local B="$INSTALL_DIR/$INSTALL_NAME" L="$BIN_DIR/$LINK_NAME"
+    local exe="$INSTALL_DIR/$INSTALL_NAME/Contents/MacOS/$APP_EXE"
+    local stamp rc entry pid n token tmp
+
+    # 1. 사전 점검 — 아무것도 바꾸지 않는다.
+    if ! identity_available "$IDENTITY"; then
+        echo "mkapp: 서명 신원을 찾을 수 없습니다: $IDENTITY" >&2
+        exit 3
+    fi
+    stamp="$(stamp_inputs)"; rc=$?
+    case "$rc" in
+        0) : ;;
+        3) apply_fail "입력 경로(Package.swift Sources Plugins Scripts/mkapp.sh)에 수정되었거나 추적되지 않는 파일이 있습니다" ;;
+        *) apply_fail "입력 스탬프를 계산할 수 없습니다: $ROOT" ;;
+    esac
+    if [ -e "$L" ] && [ ! -L "$L" ]; then
+        apply_fail "링크 자리에 심볼릭 링크가 아닌 것이 있어 덮어쓰지 않습니다: $L"
+    fi
+    scan_app_processes "$exe"
+    [ "$OTHER_COUNT" -eq 0 ] || apply_fail "설치 경로가 아닌 곳에서 도는 $APP_EXE 가 있습니다"
+    if [ ! -e "$B" ] && job_loaded; then
+        apply_fail "설치본이 없는데 $BUNDLE_ID 잡이 적재돼 있습니다"
+    fi
+    for entry in "$INSTALL_DIR"/.cc-lane-install.*; do
+        [ -e "$entry" ] || continue
+        [ -e "$entry/old.app" ] && apply_fail "앞선 적용이 남긴 옛 번들이 있습니다: $entry/old.app"
+        rm -rf "$entry" || apply_fail "앞선 적용이 남긴 스테이징 자리를 지우지 못했습니다: $entry"
+    done
+
+    # 2. 빌드·서명·스테이징. 실행 중인 앱과 등록에 닿지 않으므로 정지보다 앞에 둔다.
+    build_app "$OUT_DIR" "$IDENTITY" 0 "$stamp"
+    STAGE="$(mktemp -d "$INSTALL_DIR/.cc-lane-install.XXXXXX")" || { STAGE=""; apply_fail "스테이징 자리를 만들지 못했습니다: $INSTALL_DIR"; }
+    mkdir "$STAGE/new" && ditto "$OUT_DIR/$APP_NAME.app" "$STAGE/new/$INSTALL_NAME" \
+        || apply_fail "스테이징 사본을 만들지 못했습니다"
+    if ! gate_bundle "$STAGE/new/$INSTALL_NAME" 1; then
+        apply_fail "스테이징 사본의 게이트 실패 — 위반 $VIOLATIONS 건"
+    fi
+
+    # 3. 정지. 이 명령이 설치한 번들이면 옛 바이너리로 등록을 해제하고, 그렇지 않은 번들의 잡은 내린다.
+    if [ -d "$B" ]; then
+        if [ -n "$(plutil -extract CCLaneBuildInputs raw -o - "$B/Contents/Info.plist" 2>/dev/null)" ]; then
+            run_with_deadline 15 "$WORK/unreg.out" "$WORK/unreg.err" "$exe" --unregister-login-item
+            rc=$?
+            [ "$DEADLINE_HIT" -eq 0 ] || apply_fail "옛 설치본의 등록 해제가 15초 안에 끝나지 않았습니다"
+            [ "$rc" -eq 0 ] || apply_fail "옛 설치본의 등록 해제 실패(rc=$rc): $(head -n 1 "$WORK/unreg.err")"
+        elif job_loaded; then
+            run_with_deadline 15 "$WORK/bootout.out" "$WORK/bootout.err" launchctl bootout "gui/$(id -u)/$BUNDLE_ID"
+            rc=$?
+            [ "$DEADLINE_HIT" -eq 0 ] && [ "$rc" -eq 0 ] \
+                || apply_fail "옛 설치본의 잡을 내리지 못했습니다(rc=$rc): $(head -n 1 "$WORK/bootout.err")"
+        fi
+    fi
+    scan_app_processes "$exe"
+    for pid in $MATCH_PIDS; do
+        kill -TERM "$pid" 2>/dev/null
+    done
+    n=0
+    while [ -n "$MATCH_PIDS" ]; do
+        [ "$n" -ge 15 ] && apply_fail "설치 경로의 $APP_EXE 가 15초 안에 끝나지 않았습니다: $MATCH_PIDS"
+        sleep 1
+        n=$((n + 1))
+        scan_app_processes "$exe"
+    done
+
+    # 4. 교체. 같은 볼륨 안의 이름 바꾸기다. 옛 번들을 옮긴 뒤 실패하면 그 자리를 남긴다.
+    if [ -e "$B" ]; then
+        mv "$B" "$STAGE/old.app" || apply_fail "옛 번들을 옮기지 못했습니다: $B"
+        STAGE_KEEP=1
+    fi
+    mv "$STAGE/new/$INSTALL_NAME" "$B" || apply_fail "새 번들을 제자리에 놓지 못했습니다: $B"
+    STAGE_KEEP=0
+    rm -rf "$STAGE"
+    STAGE=""
+
+    # 5. 링크. 같은 디렉토리의 임시 링크를 옮긴다. `mv -h` 는 대상이 디렉토리를 가리키는 링크여도
+    # 따라 들어가지 않고 링크 자체를 바꾼다.
+    mkdir -p "$BIN_DIR" || apply_fail "링크 디렉토리를 만들지 못했습니다: $BIN_DIR"
+    tmp="$BIN_DIR/.$LINK_NAME.mkapp.$$"
+    rm -f "$tmp"
+    ln -s "$B/Contents/MacOS/$CLI_EXE" "$tmp" || apply_fail "임시 링크를 만들지 못했습니다: $tmp"
+    mv -f -h "$tmp" "$L" || { rm -f "$tmp"; apply_fail "링크를 바꾸지 못했습니다: $L"; }
+
+    # 6. 등록. 직접 실행이 잡을 적재하지 못했을 때만 open 경유로 다시 등록한다.
+    run_with_deadline 15 "$WORK/reg.out" "$WORK/reg.err" "$exe" --register-login-item
+    [ "$DEADLINE_HIT" -eq 0 ] || apply_fail "로그인 항목 등록이 15초 안에 끝나지 않았습니다"
+    token="$(head -n 1 "$WORK/reg.out")"
+    [ "$token" = requiresApproval ] \
+        && apply_fail "로그인 항목이 사람의 승인을 기다립니다 — 시스템 설정의 로그인 항목에서 cc-lane 을 허용한 뒤 다시 적용합니다"
+    if wait_job_running 10; then
+        echo "mkapp: 등록 경로 — 직접 실행" >&2
+    else
+        run_with_deadline 15 "$WORK/unreg.out" "$WORK/unreg.err" "$exe" --unregister-login-item
+        [ "$DEADLINE_HIT" -eq 0 ] || apply_fail "등록 해제가 15초 안에 끝나지 않았습니다"
+        rm -f "$WORK/reg.out" "$WORK/reg.err"
+        run_with_deadline 15 "$WORK/open.out" "$WORK/open.err" \
+            open -n -W --stdout "$WORK/reg.out" --stderr "$WORK/reg.err" -a "$B" --args --register-login-item
+        [ "$DEADLINE_HIT" -eq 0 ] || apply_fail "open 경유 등록이 15초 안에 끝나지 않았습니다"
+        token="$(head -n 1 "$WORK/reg.out" 2>/dev/null)"
+        [ "$token" = requiresApproval ] \
+            && apply_fail "로그인 항목이 사람의 승인을 기다립니다 — 시스템 설정의 로그인 항목에서 cc-lane 을 허용한 뒤 다시 적용합니다"
+        wait_job_running 15 || apply_fail "등록 뒤 잡이 적재되지 않았습니다(상태: ${token:-없음})"
+        echo "mkapp: 등록 경로 — open 경유" >&2
+    fi
+
+    # 7. 사후 조건(최대 20초). 잡이 돌고, 설치 경로의 프로세스가 정확히 그 pid 하나이고, 다른 경로가 없다.
+    n=0
+    while :; do
+        if job_running; then
+            scan_app_processes "$exe"
+            [ "$OTHER_COUNT" -eq 0 ] && [ "$MATCH_PIDS" = "$JOB_PID" ] && break
+        fi
+        [ "$n" -ge 20 ] \
+            && apply_fail "사후 조건 실패 — 잡 pid ${JOB_PID:-없음}, 설치 경로의 프로세스 ${MATCH_PIDS:-없음}, 다른 경로 $OTHER_COUNT 개"
+        sleep 1
+        n=$((n + 1))
+    done
+
+    # 8. 실패한 단계는 되돌리지 않는다.
+    echo "mkapp: 적용 완료 — $B (pid $JOB_PID)"
+    exit 0
 }
 
 # ── 자기 점검 ───────────────────────────────────────────────────────────────
@@ -484,12 +881,21 @@ IDENTITY_ARG=""
 SKIP_BUILD=0
 CHECK_APP=""
 ALLOW_ADHOC=0
+OUT_SET=0
+INSTALL=0
+REGISTER=0
+INSTALL_DIR_ARG=""
+INSTALL_DIR_SET=0
+BIN_DIR_ARG=""
+BIN_DIR_SET=0
+INSTALL_DIR=""
+BIN_DIR=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --out)
             [ $# -ge 2 ] && [ -n "$2" ] || usage_fail "--out 에 디렉터리가 필요합니다"
-            OUT_DIR="$2"; shift 2 ;;
+            OUT_DIR="$2"; OUT_SET=1; shift 2 ;;
         --identity)
             [ $# -ge 2 ] && [ -n "$2" ] || usage_fail "--identity 에 신원 이름이 필요합니다"
             IDENTITY_ARG="$2"; shift 2 ;;
@@ -502,16 +908,52 @@ while [ $# -gt 0 ]; do
             ALLOW_ADHOC=1; shift ;;
         --self-check)
             MODE=self; shift ;;
+        --install)
+            INSTALL=1; shift ;;
+        --register-login-item)
+            REGISTER=1; shift ;;
+        --check-installed)
+            shift ;;
+        --install-dir)
+            [ $# -ge 2 ] && [ -n "$2" ] || usage_fail "--install-dir 에 디렉터리가 필요합니다"
+            INSTALL_DIR_ARG="$2"; INSTALL_DIR_SET=1; shift 2 ;;
+        --bin-dir)
+            [ $# -ge 2 ] && [ -n "$2" ] || usage_fail "--bin-dir 에 디렉터리가 필요합니다"
+            BIN_DIR_ARG="$2"; BIN_DIR_SET=1; shift 2 ;;
         *)
             usage_fail "모르는 인자: $1" ;;
     esac
 done
+
+# 새 두 모드의 조합 규칙. 기존 여섯 옵션의 단독 동작과 기존 조합은 아래 마지막 분기를 지나 그대로다.
+if [ "$PROBE" -eq 1 ]; then
+    if [ "$OUT_SET" -eq 1 ] || [ -n "$IDENTITY_ARG" ] || [ "$SKIP_BUILD" -eq 1 ] || [ "$MODE" != build ] \
+        || [ "$ALLOW_ADHOC" -eq 1 ] || [ "$INSTALL" -eq 1 ] || [ "$REGISTER" -eq 1 ]; then
+        usage_fail "--check-installed 는 --install-dir·--bin-dir 와만 씁니다"
+    fi
+    MODE=probe
+elif [ "$INSTALL" -eq 1 ] || [ "$REGISTER" -eq 1 ]; then
+    [ "$INSTALL" -eq 1 ] && [ "$REGISTER" -eq 1 ] \
+        || usage_fail "--install 과 --register-login-item 은 함께만 씁니다"
+    if [ "$SKIP_BUILD" -eq 1 ] || [ "$MODE" != build ] || [ "$ALLOW_ADHOC" -eq 1 ]; then
+        usage_fail "적용 모드는 --identity·--out·--install-dir·--bin-dir 만 받습니다"
+    fi
+    MODE=apply
+elif [ "$INSTALL_DIR_SET" -eq 1 ] || [ "$BIN_DIR_SET" -eq 1 ]; then
+    usage_fail "--install-dir·--bin-dir 는 --check-installed 또는 --install --register-login-item 과 함께만 씁니다"
+fi
 
 [ "$ALLOW_ADHOC" -eq 1 ] && [ "$MODE" != check ] && usage_fail "--allow-adhoc 은 --check 와 함께만 씁니다"
 
 IDENTITY="${IDENTITY_ARG:-${CC_LANE_SIGN_IDENTITY:-$DEFAULT_IDENTITY}}"
 
 case "$MODE" in
+    probe)
+        resolve_install_paths
+        probe_installed ;;
+    apply)
+        resolve_install_paths
+        install_and_register ;;
     build)
         build_app "$OUT_DIR" "$IDENTITY" "$SKIP_BUILD" ;;
     check)
