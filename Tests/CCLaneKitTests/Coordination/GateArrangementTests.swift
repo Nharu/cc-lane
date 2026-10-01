@@ -13,7 +13,7 @@ import CCLaneKit
 ///
 /// **모든 대기는 유계다.** 홀더가 살아 있는 동안의 무계 대기는 술어가 깨진 구현에서 실패가 아니라
 /// hang이 되고, 그 hang은 어느 명제가 깨졌는지 말해 주지 않는다.
-@Suite struct GateArrangementTests {
+@Suite(.offPool) struct GateArrangementTests {
     private let trash = FixtureTrash()
 
     /// 파킹이 정착하기까지의 하한. 단언이 아니라 구성이다.
@@ -58,7 +58,7 @@ import CCLaneKit
         let deadline = Date().addingTimeInterval(entryBudget.asSeconds)
         while Date() < deadline {
             if observed() >= target { return }
-            try await Task.sleep(for: .milliseconds(10))
+            await OffPool.pause(.milliseconds(10))
         }
         Issue.record("전제 불성립: \(what)이 \(entryBudget) 안에 \(target)회에 도달하지 못했다 (관측 \(observed())회)")
     }
@@ -83,9 +83,9 @@ import CCLaneKit
         let holder = coord.submit(rollback())
         try await requireStepEntry({ mech.read { $0.rollbackCount } }, atLeast: 1, what: "홀더 롤백의 스텝 진입")
         let parked = coord.submit(rollback())
-        try await Task.sleep(for: parkingFloor)
+        await OffPool.pause(parkingFloor)
         let third = coord.submit(rollback())
-        try await Task.sleep(for: parkingFloor)
+        await OffPool.pause(parkingFloor)
 
         _ = await holder.outcome
         _ = await parked.outcome
@@ -113,7 +113,7 @@ import CCLaneKit
         try await requireStepEntry({ parkedCount(audit) }, atLeast: 2, what: "뒤쪽 waiter의 파킹")
         // 이 요청은 선두가 아니라 뒤쪽 waiter로 병합돼야 한다.
         let merged = coord.submit(rebind(.cc, "b"))
-        try await Task.sleep(for: parkingFloor)
+        await OffPool.pause(parkingFloor)
 
         _ = await holder.outcome
         _ = await head.outcome
@@ -140,7 +140,7 @@ import CCLaneKit
         let parked = coord.submit(rebind(.cc, "b"))
         try await requireStepEntry({ parkedCount(audit) }, atLeast: 1, what: "동일 요청의 파킹")
         let merged = coord.submit(rebind(.cc, "b"))
-        try await Task.sleep(for: parkingFloor)
+        await OffPool.pause(parkingFloor)
 
         _ = await holder.outcome
         _ = await parked.outcome
@@ -160,7 +160,7 @@ import CCLaneKit
         let holder = coord.submit(rebind(.cc, "b"))
         try await requireStepEntry({ mech.read { $0.applyCount } }, atLeast: 1, what: "홀더 rebind의 스텝 진입")
         let parked = coord.submit(rebind(.cc, "b"))
-        try await Task.sleep(for: parkingFloor)
+        await OffPool.pause(parkingFloor)
         let cli = await coord.runBlocking(rebind(.cc, "b", actor: .cli))
 
         _ = await holder.outcome
@@ -184,13 +184,13 @@ import CCLaneKit
         let holder = coord.submit(rebind(.cc, "b"))
         try await requireStepEntry({ mech.read { $0.applyCount } }, atLeast: 1, what: "홀더 rebind의 스텝 진입")
         let parked = coord.submit(rebind(.cc, "b"))
-        try await Task.sleep(for: parkingFloor)
+        await OffPool.pause(parkingFloor)
         // 같은 intent·precondition, 다른 키 → 키 비교를 제거하면 병합된다.
         let sameIntentOtherKey = coord.submit(rebind(.cc, "b", key: .rebind(.cci)))
-        try await Task.sleep(for: parkingFloor)
+        await OffPool.pause(parkingFloor)
         // 같은 키, 다른 intent → 술어를 키만으로 축소하면 병합된다.
         let sameKeyOtherIntent = coord.submit(rebind(.cc, "c"))
-        try await Task.sleep(for: parkingFloor)
+        await OffPool.pause(parkingFloor)
 
         _ = await holder.outcome
         _ = await parked.outcome

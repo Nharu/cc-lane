@@ -4,14 +4,7 @@ import CCLaneKit
 
 private struct BoomError: Error {}
 
-/// 경과를 재는 시험 본문을 협력 풀 밖의 전용 직렬 큐에 올리는 전역 액터.
-@globalActor actor VictimClockActor {
-    static let shared = VictimClockActor()
-    private let queue = DispatchSerialQueue(label: "cc-lane.test.victim")
-    nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
-}
-
-@Suite struct MutationCoordinatorTests {
+@Suite(.offPool) struct MutationCoordinatorTests {
     private let trash = FixtureTrash()
 
     private func makeVault() throws -> URL {
@@ -223,9 +216,8 @@ private struct BoomError: Error {}
     /// 형상이 그것이다.
     ///
     /// 데드라인을 넉넉히 잡는 이유는 전제가 자주 깨지면 검사가 결함이 아니라 러너 부하를 재게 되기
-    /// 때문이다. 오퍼레이션은 협력 풀에서 시작하므로, 같은 프로세스에서 병렬로 도는 풀 점유 테스트와
-    /// 스위트 전체의 부하가 겹치면 그 시작이 수백 ms 밀린다 — 400 ms 데드라인이 그렇게 모자랐던
-    /// 것이 CI에서 관측됐다. 스포너는 테스트가 풀 때까지 자식을 붙잡으므로 데드라인을 늘려도
+    /// 때문이다. 스위트 전체의 부하가 겹치면 자식 등록이 수백 ms 밀린다 — 400 ms 데드라인이 그렇게
+    /// 모자랐던 것이 CI에서 관측됐다. 스포너는 테스트가 풀 때까지 자식을 붙잡으므로 데드라인을 늘려도
     /// 테스트 시간은 데드라인만큼만 는다. 전제가 깨진 실행은 조용히 통과하지 않고 위 메시지로 실패한다.
     @Test func stuckReportCarriesLiveChildPid() async throws {
         let mech = FakeMutationMechanism()
@@ -326,9 +318,9 @@ private struct BoomError: Error {}
     /// 그대로 물려받는 구현에서는 롤백이 약 1200ms 만에 유기되어 exit 4로 끝나고, 잔여를 보장하는
     /// 구현에서는 깨끗한 롤백(exit 2)으로 끝난다.
     ///
-    /// apply 와 데드라인 사이의 여유(1200ms)를 넉넉히 두는 이유는 전체 스위트가 협력 풀을 포화시키는
-    /// 테스트와 병렬로 돌기 때문이다 — 스텝 태스크의 기동이 수백 ms 밀리면 apply 자체가 유기되어
-    /// 이 테스트가 재려는 것과 무관한 사유로 stuck 종단이 난다(실측: 500ms/800ms 구성에서 재현).
+    /// apply 와 데드라인 사이의 여유(1200ms)를 넉넉히 두는 이유는 전체 스위트가 병렬로 돌기
+    /// 때문이다 — 스텝 태스크의 기동이 수백 ms 밀리면 apply 자체가 유기되어 이 테스트가 재려는 것과
+    /// 무관한 사유로 stuck 종단이 난다(실측: 500ms/800ms 구성에서 재현).
     @Test func autoRollbackGetsBudgetAfterLateForwardFailure() async throws {
         let mech = FakeMutationMechanism()
         mech.configure {
@@ -395,11 +387,7 @@ private struct BoomError: Error {}
     ///
     /// 데드라인은 벽시계 기준으로 한 시간 뒤다. 타이머가 벽시계로 남은 시간을 재면 발화하지 않아
     /// 변형의 유일한 상한이 사라지고, apply가 지연을 다 쓴 뒤 성공으로 끝난다.
-    ///
-    /// 본문은 전용 큐의 시험 액터에서 돈다. 비격리 시험 본문이면 `runBlocking`에서 돌아오는 재개가
-    /// 협력 풀 잡이 되어, 포화된 풀이 그 재개를 미는 만큼이 데드라인과 무관하게 경과에 더해진다.
-    /// 상한·지연·데드라인·측정 지점은 그대로다.
-    @VictimClockActor @Test func leadingInjectedClockStillBoundsMutation() async throws {
+    @Test func leadingInjectedClockStillBoundsMutation() async throws {
         let mech = FakeMutationMechanism()
         mech.configure { $0.applyDelay = .seconds(1) }
         let coord = try makeCoordinator(mech,
@@ -434,7 +422,7 @@ private struct BoomError: Error {}
         for _ in 0..<200 {
             completed = mech.read { $0.applyCompletedCount }
             if completed > 0 { break }
-            try await Task.sleep(for: .milliseconds(20))
+            await OffPool.pause(.milliseconds(20))
         }
         #expect(completed == 1)
     }
@@ -445,7 +433,7 @@ private struct BoomError: Error {}
         mech.configure { $0.applyDelay = .milliseconds(300) }
         let coord = try makeCoordinator(mech)
         let handle = coord.submit(rebind("b"))
-        try await Task.sleep(for: .milliseconds(100))
+        await OffPool.pause(.milliseconds(100))
         #expect(coord.clock.inFlightSince() != nil)
         _ = await handle.outcome
         #expect(coord.clock.inFlightSince() == nil)
@@ -484,7 +472,7 @@ private struct BoomError: Error {}
         }
         let coord = try makeCoordinator(mech, config: CoordinatorConfig(debounceWindow: .seconds(5)))
         let first = coord.submit(rebind("b"))
-        try await Task.sleep(for: .milliseconds(60))   // 첫 요청이 디바운스 원장에 기록될 시간
+        await OffPool.pause(.milliseconds(60))   // 첫 요청이 디바운스 원장에 기록될 시간
         let second = coord.submit(rebind("b"))
 
         #expect(await second.outcome == .applied(binding))
@@ -504,7 +492,7 @@ private struct BoomError: Error {}
         }
         let coord = try makeCoordinator(mech, config: CoordinatorConfig(debounceWindow: .seconds(5)))
         let first = coord.submit(rebind("b"))
-        try await Task.sleep(for: .milliseconds(60))
+        await OffPool.pause(.milliseconds(60))
         let second = coord.submit(rebind("b"))
 
         let firstOutcome = await first.outcome

@@ -152,13 +152,13 @@ final class VerifyFailingMechanism: MutationMechanism {
     let inner: KeychainRebindMechanism
     init(_ inner: KeychainRebindMechanism) { self.inner = inner }
     func observe(_ lane: LaneID) throws -> LaneObservation { try inner.observe(lane) }
-    nonisolated(nonsending) func apply(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws -> MutationApplyResult {
+    func apply(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws -> MutationApplyResult {
         try await inner.apply(intent, spawn: spawn)
     }
-    nonisolated(nonsending) func rollback(_ lane: LaneID, spawn: BoundChildSpawner) async throws -> RollbackEffect {
+    func rollback(_ lane: LaneID, spawn: BoundChildSpawner) async throws -> RollbackEffect {
         try await inner.rollback(lane, spawn: spawn)
     }
-    nonisolated(nonsending) func verify(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws {
+    func verify(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws {
         if case .rebind = intent { throw Injected() }
         try await inner.verify(intent, spawn: spawn)
     }

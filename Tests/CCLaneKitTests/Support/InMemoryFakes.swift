@@ -142,10 +142,10 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
         return state.observation
     }
 
-    // 세 스텝은 `nonisolated(nonsending)`이라 코디네이터가 스텝을 띄운 전용 큐에서 돈다. 지연은 그
+    // 세 스텝은 코디네이터가 스텝마다 만든 전용 실행기를 선호하는 태스크 안에서 돈다. 지연은 그
     // 스레드 위의 동기 블록이다 — 프로덕션 seam이 자식 blocking을 전용 스레드로 오프로드하는 것과 같은
     // 형상이며 협력 워커를 점유하지 않는다.
-    nonisolated(nonsending) func apply(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws -> MutationApplyResult {
+    func apply(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws -> MutationApplyResult {
         // 풀 점유 분기는 본문 **전체**를 협력 워커로 넘긴다. 시작 카운트도 그 워커 위에서 올라야
         // 하네스가 시작을 관측한 시점에 워커가 이미 점유돼 있다.
         if read({ $0.applyBlocksOnPool }) { return try await applyOnCooperativeWorker(spawn: spawn) }
@@ -159,7 +159,7 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
         try await Task.detached { try await self.applyBody(spawn: spawn) }.value
     }
 
-    private nonisolated(nonsending) func applyBody(spawn: BoundChildSpawner) async throws -> MutationApplyResult {
+    private func applyBody(spawn: BoundChildSpawner) async throws -> MutationApplyResult {
         diagStamp("w5", "apply", self)
         let (delay, error, result, spawns): (Duration?, Error?, MutationApplyResult, Bool) = {
             lock.lock(); defer { lock.unlock() }
@@ -178,7 +178,7 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
         return result
     }
 
-    nonisolated(nonsending) func rollback(_ lane: LaneID, spawn: BoundChildSpawner) async throws -> RollbackEffect {
+    func rollback(_ lane: LaneID, spawn: BoundChildSpawner) async throws -> RollbackEffect {
         diagStamp("w5", "rollback", self)
         let (delay, error, report): (Duration?, Error?, RollbackEffect) = {
             lock.lock(); defer { lock.unlock() }
@@ -190,7 +190,7 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
         return report
     }
 
-    nonisolated(nonsending) func verify(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws {
+    func verify(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws {
         diagStamp("w5", "verify", self)
         let (delay, error): (Duration?, Error?) = {
             lock.lock(); defer { lock.unlock() }
@@ -314,7 +314,7 @@ struct BlockingChildSpawner: ChildProcessSpawning {
             let deadline = Date().addingTimeInterval(seconds)
             while Date() < deadline {
                 if hasExited { return true }
-                try? await Task.sleep(for: .milliseconds(20))
+                await OffPool.pause(.milliseconds(20))
             }
             return hasExited
         }
@@ -420,7 +420,7 @@ final class OutcomeSink: @unchecked Sendable {
         let deadline = Date().addingTimeInterval(seconds)
         while Date() < deadline {
             if let value { return value }
-            try? await Task.sleep(for: .milliseconds(20))
+            await OffPool.pause(.milliseconds(20))
         }
         return value
     }

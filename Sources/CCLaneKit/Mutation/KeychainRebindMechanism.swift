@@ -87,7 +87,7 @@ final class KeychainRebindMechanism: MutationMechanism {
                                laneGeneration: Int(LaneGenerationWriter.laneGeneration(of: document)))
     }
 
-    nonisolated(nonsending) func apply(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws -> MutationApplyResult {
+    func apply(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws -> MutationApplyResult {
         guard case .rebind(let lane, let targetRaw) = intent else { throw RebindMechanismError.unsupportedIntent }
         attempts.withLock { $0[lane] = false }
 
@@ -142,7 +142,7 @@ final class KeychainRebindMechanism: MutationMechanism {
                                     generationAfter: Int(after)))
     }
 
-    nonisolated(nonsending) func rollback(_ lane: LaneID, spawn: BoundChildSpawner) async throws -> RollbackEffect {
+    func rollback(_ lane: LaneID, spawn: BoundChildSpawner) async throws -> RollbackEffect {
         let documentURL = try documentFile(lane)
         let wroteNothing = attempts.withLock { state -> Bool in
             defer { state[lane] = nil }
@@ -233,7 +233,7 @@ final class KeychainRebindMechanism: MutationMechanism {
         return RollbackEffect(restoredGeneration: Int(restored))
     }
 
-    nonisolated(nonsending) func verify(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws {
+    func verify(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws {
         switch intent {
         case .rebind(let lane, let targetRaw):
             guard let target = AccountSlug(targetRaw) else { throw RebindMechanismError.invalidSlug(targetRaw) }

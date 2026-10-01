@@ -3,7 +3,7 @@ import Foundation
 @testable import CCLaneKit
 
 // off-executor Process 브리지 — keychain과 무관한 실 자식으로 spawn 코어를 검증한다.
-@Suite struct SecuritySpawnTests {
+@Suite(.offPool) struct SecuritySpawnTests {
     @Test func returnsExitAndStdout() async throws {
         let spawner = SecuritySpawn(executablePath: "/bin/echo")
         let result = try await spawner.run(.read, arguments: ["hello"], stdin: nil, deadline: .seconds(2))

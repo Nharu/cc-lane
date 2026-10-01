@@ -749,11 +749,9 @@ package actor MutationCoordinator {
         case failed(StepFailure)
     }
 
-    /// mechanism 스텝 클로저의 타입. `nonisolated(nonsending)`이라 본문이 **호출자의 실행자**, 곧
-    /// 스텝 호스트의 전용 큐에서 돈다 — 평범한 비격리 async 클로저였다면 본문이 협력 풀로 넘어간다.
-    /// `@Sendable`은 유지한다(빼면 캡처에 걸린 `Sendable` 강제가 조용히 사라진다). 함수 타입 안에
-    /// 이 속성을 직접 쓰면 파싱되지 않아 별칭으로 둔다.
-    private typealias StepOperation<T: Sendable> = nonisolated(nonsending) @Sendable () async -> StepResult<T>
+    /// mechanism 스텝 클로저의 타입. 비격리 클로저이므로 본문과 그 안의 비격리 async 호출은 태스크가
+    /// 선호하는 실행기에서 돈다 — 스텝 태스크는 스텝마다 만든 전용 실행기를 선호한다.
+    private typealias StepOperation<T: Sendable> = @Sendable () async -> StepResult<T>
 
     /// 1-producer/1-consumer 단일 승자 relay. 프로듀서는 둘(오퍼레이션 완료·데드라인 만료)이지만
     /// 먼저 도착한 쪽만 승자가 되고 세마포어를 정확히 한 번 올린다.
@@ -803,7 +801,7 @@ package actor MutationCoordinator {
     /// 거친다. 코디네이터 큐를 직접 막으면 그 요청들이 스텝이 끝날 때까지 줄을 서 축약 계약이 뒤집힌다.
     ///
     /// 액터 간 호출과 반환은 대상 실행자로 곧장 enqueue되므로 협력 풀을 거치지 않는다. 대기와 스텝
-    /// 실행은 서로 다른 액터여야 한다 — 같은 큐라면 스텝의 첫 조각이 블록된 대기 뒤에 줄을 서 모든
+    /// 실행은 서로 다른 큐여야 한다 — 같은 큐라면 스텝의 첫 조각이 블록된 대기 뒤에 줄을 서 모든
     /// 스텝이 데드라인까지 간다.
     private actor StepWaiter {
         private let queue = DispatchSerialQueue(label: "cc-lane.coordinator.wait")
@@ -812,9 +810,25 @@ package actor MutationCoordinator {
         func race<T: Sendable>(_ relay: StepRelay<T>,
                                witness: OSAllocatedUnfairLock<DeadlineWitness>,
                                c: UInt,
-                               _ operation: @escaping StepOperation<T>) async -> StepResult<T>? {
+                               _ operation: @escaping StepOperation<T>) -> StepResult<T>? {
             HopStamp.mark("wW", "run", c)
-            await StepHost().launch(relay, witness: witness, c: c, operation)
+            let step: @Sendable () async -> Void = {
+                HopStamp.mark("w2", "run", c)
+                witness.withLock { $0.operationStarted = true }
+                relay.fulfill(await operation())
+                HopStamp.mark("w2", "done", c)
+            }
+            // 취소하지 않고 버릴 수 있도록 구조화되지 않은 태스크로 띄운다. 이 액터를 캡처하지 않으므로
+            // 태스크는 비격리다.
+            if #available(macOS 15, *) {
+                // 시작·재개·본문이 전부 스텝 실행기의 큐에서 돈다. 스텝마다 새 실행기라, 유기된 스텝이
+                // 자기 지연을 다 쓰는 동안 그 스레드를 쥐고 있어도 다음 스텝과 스레드를 나누지 않는다.
+                Task(executorPreference: StepExecutor()) { await step() }
+            } else {
+                // macOS 14에서는 스텝이 협력 풀에서 돈다. 데드라인은 아래 대기가 풀 밖에서 받으므로
+                // 그대로 끊지만, 스텝의 진행은 풀 포화에 밀린다. 이 경로는 CI가 돌지 않는다.
+                Task.detached { await step() }
+            }
             HopStamp.mark("wW", "wait", c)
             let result = relay.blockingWait()
             HopStamp.mark("wW", "settled", c)
@@ -822,25 +836,15 @@ package actor MutationCoordinator {
         }
     }
 
-    /// 스텝 오퍼레이션을 띄우는 액터. 스텝마다 새로 만든다 — 유기된 스텝이 자기 지연을 다 쓰는 동안
-    /// 그 큐 스레드를 쥐고 있어도 다음 변형의 스텝과 스레드를 나누지 않는다.
-    private actor StepHost {
-        private let queue = DispatchSerialQueue(label: "cc-lane.coordinator.step")
-        nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+    /// 받은 잡을 자기 직렬 큐에서 돌리는 태스크 실행기. 이것을 선호하는 스텝 태스크는 시작과 재개가
+    /// 협력 풀을 거치지 않는다.
+    @available(macOS 15, *)
+    private final class StepExecutor: TaskExecutor {
+        private let queue = DispatchQueue(label: "cc-lane.coordinator.step")
 
-        func launch<T: Sendable>(_ relay: StepRelay<T>,
-                                 witness: OSAllocatedUnfairLock<DeadlineWitness>,
-                                 c: UInt,
-                                 _ operation: @escaping StepOperation<T>) {
-            // 격리된 문맥에서 만든 태스크라 첫 조각이 이 큐로 곧장 enqueue된다. 취소하지 않고 버릴 수
-            // 있도록 구조화되지 않은 태스크로 띄운다.
-            Task {
-                _ = self
-                HopStamp.mark("w2", "run", c)
-                witness.withLock { $0.operationStarted = true }
-                relay.fulfill(await operation())
-                HopStamp.mark("w2", "done", c)
-            }
+        func enqueue(_ job: consuming ExecutorJob) {
+            let job = UnownedJob(job)
+            queue.async { job.runSynchronously(on: self.asUnownedTaskExecutor()) }
         }
     }
 
@@ -858,11 +862,11 @@ package actor MutationCoordinator {
     /// 이 조합은 정상 동작에서 도달 가능하다. `DispatchSource` 타이머는 자기 큐를 가지므로 그 결합이
     /// 끊어진다.
     ///
-    /// **효과 전달도 협력 스레드풀 밖에 있다.** 이 함수는 코디네이터 격리로 돌고, 스텝은 스텝 호스트
+    /// **효과 전달도 협력 스레드풀 밖에 있다.** 이 함수는 코디네이터 격리로 돌고, 스텝은 스텝 실행기의
     /// 큐에서 시작하며, 대기는 대기 액터 큐의 동기 블록이고, 결과는 액터 간 반환으로 돌아온다. 창 안에
     /// 협력 풀 잡이 없으므로 풀이 포화돼도 발화한 데드라인의 효과가 밀리지 않는다.
     ///
-    /// **알려진 한계**: 스텝 호스트의 태스크가 데드라인 발화 **이후에** 시작하면 증인이 비어
+    /// **알려진 한계**: 스텝 태스크가 데드라인 발화 **이후에** 시작하면 증인이 비어
     /// `childPid`가 `nil`이 된다. 그 `nil`은 "자식 없음"이 아니라 **미상**이며, 감사 이벤트의
     /// `step_started`가 둘을 가른다.
     ///
