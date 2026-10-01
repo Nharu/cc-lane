@@ -212,9 +212,25 @@ package actor MutationCoordinator {
     package nonisolated func submit(_ request: MutationRequest) -> MutationHandle {
         let id = UUID()
         let box = OutcomeBox()
-        Task.detached { [self] in
-            let outcome = await run(request, id: id, box: box, allowDebounce: true)
-            box.fulfill(outcome)
+        if #available(macOS 15, *) {
+            // 변형 태스크를 **코디네이터 큐 위에서** 만든다. 격리된 문맥에서 만든 태스크는 첫 조각이
+            // 이 큐로 곧장 enqueue되어 협력 풀을 거치지 않는다 — 풀이 포화돼도 변형 시작이 밀리지
+            // 않는다. 큐 블록 안에서 격리를 단언하려면 런타임의 `checkIsolated`가 필요해 macOS 15부터다.
+            queue.async {
+                _ = self.assumeIsolated { coordinator in
+                    Task {
+                        _ = coordinator
+                        let outcome = await coordinator.run(request, id: id, box: box, allowDebounce: true)
+                        box.fulfill(outcome)
+                    }
+                }
+            }
+        } else {
+            // macOS 14에서는 첫 조각이 협력 풀을 거친다. 이 경로는 CI가 돌지 않는다.
+            Task.detached { [self] in
+                let outcome = await run(request, id: id, box: box, allowDebounce: true)
+                box.fulfill(outcome)
+            }
         }
         return MutationHandle(id: id, box: box)
     }
@@ -726,20 +742,32 @@ package actor MutationCoordinator {
         case failed(StepFailure)
     }
 
-    /// 1-producer/1-consumer 단일-resume relay. 프로듀서는 둘(오퍼레이션 완료·데드라인 만료)이지만
-    /// 먼저 도착한 쪽만 승자가 되고, continuation은 락 **밖**에서 승자만 resume하며 같은 임계 구역에서
-    /// 치워지므로 2중 resume이 구조적으로 불가능하다.
+    /// mechanism 스텝 클로저의 타입. `nonisolated(nonsending)`이라 본문이 **호출자의 실행자**, 곧
+    /// 스텝 호스트의 전용 큐에서 돈다 — 평범한 비격리 async 클로저였다면 본문이 협력 풀로 넘어간다.
+    /// `@Sendable`은 유지한다(빼면 캡처에 걸린 `Sendable` 강제가 조용히 사라진다). 함수 타입 안에
+    /// 이 속성을 직접 쓰면 파싱되지 않아 별칭으로 둔다.
+    private typealias StepOperation<T: Sendable> = nonisolated(nonsending) @Sendable () async -> StepResult<T>
+
+    /// 1-producer/1-consumer 단일 승자 relay. 프로듀서는 둘(오퍼레이션 완료·데드라인 만료)이지만
+    /// 먼저 도착한 쪽만 승자가 되고 세마포어를 정확히 한 번 올린다.
     ///
-    /// **취소 불응이 이 타입의 계약이다**: 대기 continuation의 실패 타입은 `Never`이고 취소 핸들러를
-    /// 달지 않는다. 취소가 relay를 통해 전달되면 실행 중인 자격증명 변형이 반쯤 적용된 채 끊길 수
-    /// 있으므로, "취소 응답성 개선"으로 `withTaskCancellationHandler`를 얹는 것이 정확히 그 회귀다.
+    /// 대기는 continuation이 아니라 **세마포어 위의 동기 블록**이다. continuation의 재개는 대기자의
+    /// 격리와 무관하게 먼저 전역 협력 실행자로 enqueue되므로, 풀이 포화되면 데드라인이 발화해도 그
+    /// 효과가 풀이 풀릴 때까지 전달되지 않는다. 블록은 협력 스레드가 아닌 대기 액터의 전용 큐
+    /// 스레드에서만 일어난다.
+    ///
+    /// **취소 불응이 이 타입의 계약이다**: 세마포어 대기는 취소를 관측하지 않는다. 취소가 relay를 통해
+    /// 전달되면 실행 중인 자격증명 변형이 반쯤 적용된 채 끊길 수 있으므로, "취소 응답성 개선"으로
+    /// `withTaskCancellationHandler`나 시한부 대기를 얹는 것이 정확히 그 회귀다. 시한이 없는 대기가
+    /// 끝나는 근거는 타이머다 — 타이머를 무장한 **뒤에** 스텝을 띄우고 대기하므로 핸들러가 반드시
+    /// 승자를 정한다.
     private final class StepRelay<T: Sendable>: Sendable {
         private struct Settlement {
             var isSettled = false
             var value: StepResult<T>?
-            var waiter: CheckedContinuation<StepResult<T>?, Never>?
         }
         private let state = OSAllocatedUnfairLock(initialState: Settlement())
+        private let settled = DispatchSemaphore(value: 0)
 
         /// 오퍼레이션 완료. 이미 승자가 있으면(유기된 태스크의 뒤늦은 도착) 조용히 버린다.
         func fulfill(_ value: StepResult<T>) { settle(value) }
@@ -747,25 +775,56 @@ package actor MutationCoordinator {
         func timedOut() { settle(nil) }
 
         private func settle(_ value: StepResult<T>?) {
-            let pending: CheckedContinuation<StepResult<T>?, Never>? = state.withLock { s in
-                if s.isSettled { return nil }
+            let won: Bool = state.withLock { s in
+                if s.isSettled { return false }
                 s.isSettled = true
                 s.value = value
-                let waiting = s.waiter
-                s.waiter = nil
-                return waiting
+                return true
             }
-            pending?.resume(returning: value)
+            if won { settled.signal() }
         }
 
-        func wait() async -> StepResult<T>? {
-            await withCheckedContinuation { (continuation: CheckedContinuation<StepResult<T>?, Never>) in
-                let settled: StepResult<T>?? = state.withLock { s in
-                    if s.isSettled { return .some(s.value) }
-                    s.waiter = continuation
-                    return nil
-                }
-                if let settled { continuation.resume(returning: settled) }
+        /// 승자가 정해질 때까지 **호출 스레드를** 막는다. 동기 함수라 async 문맥에서도 부를 수 있다.
+        func blockingWait() -> StepResult<T>? {
+            settled.wait()
+            return state.withLock { $0.value }
+        }
+    }
+
+    /// 스텝 하나를 기다리는 액터. 코디네이터는 이 액터를 await하며 **블록되지 않고 suspend**한다 —
+    /// 그래서 스텝 동안에도 뒤이은 요청이 코디네이터 큐에서 디바운스·게이트 파킹·축약을 지금처럼
+    /// 거친다. 코디네이터 큐를 직접 막으면 그 요청들이 스텝이 끝날 때까지 줄을 서 축약 계약이 뒤집힌다.
+    ///
+    /// 액터 간 호출과 반환은 대상 실행자로 곧장 enqueue되므로 협력 풀을 거치지 않는다. 대기와 스텝
+    /// 실행은 서로 다른 액터여야 한다 — 같은 큐라면 스텝의 첫 조각이 블록된 대기 뒤에 줄을 서 모든
+    /// 스텝이 데드라인까지 간다.
+    private actor StepWaiter {
+        private let queue = DispatchSerialQueue(label: "cc-lane.coordinator.wait")
+        nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+
+        func race<T: Sendable>(_ relay: StepRelay<T>,
+                               witness: OSAllocatedUnfairLock<DeadlineWitness>,
+                               _ operation: @escaping StepOperation<T>) async -> StepResult<T>? {
+            await StepHost().launch(relay, witness: witness, operation)
+            return relay.blockingWait()
+        }
+    }
+
+    /// 스텝 오퍼레이션을 띄우는 액터. 스텝마다 새로 만든다 — 유기된 스텝이 자기 지연을 다 쓰는 동안
+    /// 그 큐 스레드를 쥐고 있어도 다음 변형의 스텝과 스레드를 나누지 않는다.
+    private actor StepHost {
+        private let queue = DispatchSerialQueue(label: "cc-lane.coordinator.step")
+        nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+
+        func launch<T: Sendable>(_ relay: StepRelay<T>,
+                                 witness: OSAllocatedUnfairLock<DeadlineWitness>,
+                                 _ operation: @escaping StepOperation<T>) {
+            // 격리된 문맥에서 만든 태스크라 첫 조각이 이 큐로 곧장 enqueue된다. 취소하지 않고 버릴 수
+            // 있도록 구조화되지 않은 태스크로 띄운다.
+            Task {
+                _ = self
+                witness.withLock { $0.operationStarted = true }
+                relay.fulfill(await operation())
             }
         }
     }
@@ -784,20 +843,20 @@ package actor MutationCoordinator {
     /// 이 조합은 정상 동작에서 도달 가능하다. `DispatchSource` 타이머는 자기 큐를 가지므로 그 결합이
     /// 끊어진다.
     ///
-    /// **알려진 한계**: 협력 풀 폭이 1이거나 다른 blocking 협력 태스크가 있는 폭 ≥ 2에서 오퍼레이션
-    /// 태스크가 데드라인 발화 **이후에** 시작하면 증인이 비어 `childPid`가 `nil`이 된다. 그 `nil`은
-    /// "자식 없음"이 아니라 **미상**이며, 감사 이벤트의 `step_started`가 둘을 가른다.
+    /// **효과 전달도 협력 스레드풀 밖에 있다.** 이 함수는 코디네이터 격리로 돌고, 스텝은 스텝 호스트
+    /// 큐에서 시작하며, 대기는 대기 액터 큐의 동기 블록이고, 결과는 액터 간 반환으로 돌아온다. 창 안에
+    /// 협력 풀 잡이 없으므로 풀이 포화돼도 발화한 데드라인의 효과가 밀리지 않는다.
+    ///
+    /// **알려진 한계**: 스텝 호스트의 태스크가 데드라인 발화 **이후에** 시작하면 증인이 비어
+    /// `childPid`가 `nil`이 된다. 그 `nil`은 "자식 없음"이 아니라 **미상**이며, 감사 이벤트의
+    /// `step_started`가 둘을 가른다.
     ///
     /// 변형 본문에는 **취소를 전파하는 suspension point가 없어야 한다** — mechanism 스텝을 감싸는
     /// 유일한 대기 지점이 이 relay여야 하며, 취소 전파형 await를 본문에 추가하면 위 보장이 컴파일
     /// 신호 없이 깨진다.
-    ///
-    /// nonisolated — 코디네이터의 전용 직렬 실행자에 올라타지 않는다. operation 파라미터 타입은
-    /// `@escaping @Sendable`로 고정한다(`sending`으로 완화하면 캡처에 걸린 `Sendable` 강제가
-    /// 조용히 사라진다).
-    private nonisolated func withDeadline<T: Sendable>(
+    private func withDeadline<T: Sendable>(
         until absolute: Date,
-        _ operation: @escaping @Sendable () async -> StepResult<T>
+        _ operation: @escaping StepOperation<T>
     ) async -> StepResult<T>? {
         let relay = StepRelay<T>()
         let witness = deadlineWitness
@@ -819,10 +878,6 @@ package actor MutationCoordinator {
         }
         timer.resume()
 
-        Task.detached {
-            witness.withLock { $0.operationStarted = true }
-            relay.fulfill(await operation())
-        }
-        return await relay.wait()
+        return await StepWaiter().race(relay, witness: witness, operation)
     }
 }

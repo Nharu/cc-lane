@@ -4,6 +4,13 @@ import CCLaneKit
 
 private struct BoomError: Error {}
 
+/// 경과를 재는 시험 본문을 협력 풀 밖의 전용 직렬 큐에 올리는 전역 액터.
+@globalActor actor VictimClockActor {
+    static let shared = VictimClockActor()
+    private let queue = DispatchSerialQueue(label: "cc-lane.test.victim")
+    nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+}
+
 @Suite struct MutationCoordinatorTests {
     private let trash = FixtureTrash()
 
@@ -384,7 +391,11 @@ private struct BoomError: Error {}
     ///
     /// 데드라인은 벽시계 기준으로 한 시간 뒤다. 타이머가 벽시계로 남은 시간을 재면 발화하지 않아
     /// 변형의 유일한 상한이 사라지고, apply가 지연을 다 쓴 뒤 성공으로 끝난다.
-    @Test func leadingInjectedClockStillBoundsMutation() async throws {
+    ///
+    /// 본문은 전용 큐의 시험 액터에서 돈다. 비격리 시험 본문이면 `runBlocking`에서 돌아오는 재개가
+    /// 협력 풀 잡이 되어, 포화된 풀이 그 재개를 미는 만큼이 데드라인과 무관하게 경과에 더해진다.
+    /// 상한·지연·데드라인·측정 지점은 그대로다.
+    @VictimClockActor @Test func leadingInjectedClockStillBoundsMutation() async throws {
         let mech = FakeMutationMechanism()
         mech.configure { $0.applyDelay = .seconds(1) }
         let coord = try makeCoordinator(mech,

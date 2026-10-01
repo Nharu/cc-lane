@@ -253,9 +253,11 @@ package protocol MutationMechanism: Sendable {
     /// 구간에서 코디네이터의 데드라인 **밖에** 실행되므로, 여기서 막히면 어떤 상한도 그것을 끊지
     /// 못하고 미러에도 나타나지 않는다. 라이브 설정 파일의 로컬 읽기 정도만 허용된다.
     func observe(_ lane: LaneID) throws -> LaneObservation
-    func apply(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws -> MutationApplyResult  // rebind→.rebound, refresh→.refreshed, migrate→.migrated
-    func rollback(_ lane: LaneID, spawn: BoundChildSpawner) async throws -> RollbackEffect              // lane-bearing만
-    func verify(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws                        // intent-parameterized
+    // 세 스텝은 `nonisolated(nonsending)`이다 — 코디네이터가 스텝을 띄운 전용 큐에서 본문이 그대로
+    // 돈다. 이 표시를 직접 단 구현만 그렇고, 표시 없는 구현은 요구를 만족하되 본문이 협력 풀에서 돈다.
+    nonisolated(nonsending) func apply(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws -> MutationApplyResult  // rebind→.rebound, refresh→.refreshed, migrate→.migrated
+    nonisolated(nonsending) func rollback(_ lane: LaneID, spawn: BoundChildSpawner) async throws -> RollbackEffect              // lane-bearing만
+    nonisolated(nonsending) func verify(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws                        // intent-parameterized
 }
 
 /// mechanism 롤백이 실제로 수행한 일.
