@@ -56,7 +56,11 @@ permissions:
 # `ci.yml` 의 러너 절과 같다.
 #
 # `ci.yml` 이 적어 둔 잃는 성질(병렬성·깨끗한 워크스페이스)에 더해 이 파일에서 달라지는 것 셋.
-#   (1) **줄이 길어진다** — 러너 한 대를 `ci.yml` 의 다섯 잡과 이 파일의 일곱 잡이 나눠 쓴다.
+#   (1) **잠금을 함께 쓴다** — 같은 라벨의 러너(최대 4대, 한 호스트)를 `ci.yml` 의 다섯 잡과 이
+#       파일의 일곱 잡이 나눠 받고, 두 파일의 잠금 잡이 같은 호스트 전역 잠금
+#       `Scripts/ci-host-lock.sh` 에 줄을 선다. 잠금의 단계(`Host lock (shared)` →
+#       `Host lock (exclusive)` → `Host lock release`)와 대기 상한 W·`timeout-minutes` 의 계산은
+#       `ci.yml` 의 러너 절과 같다. `access-level-freeze` 만 잠금을 쓰지 않는다.
 #   (2) **`pool-width-canary` 가 재는 러너가 바뀐다** — 그 잡의 판정 대상은 러너의 성질이므로,
 #       이제 `macos-15` VM 이 아니라 이 레포 전용 기기의 협력 풀 폭을 잰다.
 #   (3) **리눅스 잡 둘이 macOS 에서 돈다** — `access-level-freeze` 의 스크립트는 BSD `grep`·`sed`
@@ -75,9 +79,13 @@ jobs:
   pool-width-canary:
     name: pool-width-canary
     runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 25
+    timeout-minutes: 265
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # 마지막 인자는 이 잡의 작업 상한(분)이다. `timeout-minutes` 는 여기에 2W 를 더한 값이다.
+      - name: Host lock (shared)
+        run: ./Scripts/ci-host-lock.sh acquire sh pool-width-canary 25
 
       - name: Resolve timeout binary
         id: to
@@ -201,6 +209,10 @@ jobs:
             echo "LIBDIR=$LIBDIR"
           } >> "$GITHUB_ENV"
 
+      - name: Host lock (exclusive)
+        run: |
+          "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" acquire ex pool-width-canary 25
+
       # 종료 코드를 파일로 되받는 이유: 이 워크플로는 `shell:` 를 지정하지 않아 기본 셸이
       # `bash -e`(pipefail 없음)이므로 `| tee` 파이프라인의 상태는 `tee` 의 0 이 되어
       # **거짓 초록**이 된다. 반대로 나중에 `shell: bash` 가 붙으면 pipefail 이 켜져 `-e` 가
@@ -272,6 +284,11 @@ jobs:
           [ "$S" -lt "$D" ] || { echo "::error::차등 부재 — strict $S >= default $D"; fail=1; }
           exit "$fail"
 
+      - name: Host lock release
+        if: always()
+        run: |
+          if [ -x "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" ]; then "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" release; fi
+
   # ── 공개 표면 가드 ────────────────────────────────────────────────────────
   #
   # 판정 대상이 표면 diff 라 코드 착륙 순서와 무관하게 처음부터 의미가 있다.
@@ -286,7 +303,7 @@ jobs:
   api-surface-guard:
     name: api-surface-guard
     runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 20
+    timeout-minutes: 140
     # 라벨은 PR 의 성질이다. `push` 이벤트에는 라벨이 없어 탈출구가 원리적으로 존재하지
     # 않고, main 에 이미 들어온 커밋에 대해 「인정하라」고 요구할 상대도 없다.
     if: github.event_name == 'pull_request'
@@ -295,6 +312,12 @@ jobs:
         with:
           # base 와 head 를 둘 다 재려면 두 커밋이 로컬에 있어야 한다.
           fetch-depth: 0
+
+      # 잡 전체가 공유 잠금이다. `timeout-minutes` 는 작업 상한 20 에 W 를 한 번 더한 값이다.
+      # 첫 획득이 스크립트를 `$RUNNER_TEMP` 로 복사해 두므로, 아래 덤프가 작업 트리를 base 로
+      # 바꿔도 해제는 같은 스크립트로 돈다.
+      - name: Host lock (shared)
+        run: ./Scripts/ci-host-lock.sh acquire sh api-surface-guard 20
 
       - name: Resolve digester
         run: |
@@ -468,6 +491,11 @@ jobs:
           echo "::error::표면(public 또는 package)이 변경됐는데 surface-change 라벨이 없습니다. 변경이 의도된 것이면 라벨을 붙이십시오"
           exit 1
 
+      - name: Host lock release
+        if: always()
+        run: |
+          if [ -x "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" ]; then "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" release; fi
+
   # ── 풀 포화 데드라인 회귀 ─────────────────────────────────────────────────
   #
   # 판정 대상이 이 저장소의 회귀 테스트라, 그 테스트가 착륙한 뒤에야 의미가 있다.
@@ -480,9 +508,12 @@ jobs:
   pool-saturation-deadline:
     name: pool-saturation-deadline
     runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 15
+    timeout-minutes: 255
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Host lock (shared)
+        run: ./Scripts/ci-host-lock.sh acquire sh pool-saturation-deadline 15
 
       - name: Resolve timeout binary
         id: to
@@ -508,6 +539,10 @@ jobs:
       - name: Build
         run: swift build --build-tests
 
+      - name: Host lock (exclusive)
+        run: |
+          "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" acquire ex pool-saturation-deadline 15
+
       - name: Saturation deadline regression
         run: |
           ( set +e
@@ -530,6 +565,11 @@ jobs:
             exit 1
           }
 
+      - name: Host lock release
+        if: always()
+        run: |
+          if [ -x "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" ]; then "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" release; fi
+
   # ── STRICT 폭 차단 게이트 ─────────────────────────────────────────────────
   #
   # 협력 풀 폭 1에서 조율 게이트 목록을 `--no-parallel` 로 3회 돌린다. 세 요소가 전부 필수다.
@@ -550,17 +590,21 @@ jobs:
   #
   # 잡 이름이 `ci.yml` 의 `strict-pool-gate` 와 다른 이유는 머리말에 적었다.
   #
-  # **잡 상한은 `O + 3T ≤ timeout-minutes` 를 만족해야 한다.** T 는 회당 상한 600초(10분),
+  # **작업 상한은 `O + 3T ≤ 작업 상한` 을 만족해야 한다.** T 는 회당 상한 600초(10분),
   # O 는 체크아웃·coreutils 대체 설치·빌드·번들 해소의 고정 비용이다. 상한이 내부 예산 3T 와
   # 같으면 O 만큼 모자라 최악의 경우 완주할 수 없고, 잡 취소는 `::error::` 를 남기지 않아
   # 인프라 문제로 오진된다. 30 + O ≤ 35 로 잡는다 — T 나 회차 수를 바꾸는 커밋은 이 값을 같은
   # 커밋에서 다시 계산한다.
+  # `timeout-minutes` = 작업 상한 35 + 2W = 275, 잠금 대기는 작업 상한에서 빠진다.
   t1-strict-pool-gate:
     name: t1-strict-pool-gate
     runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 35
+    timeout-minutes: 275
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Host lock (shared)
+        run: ./Scripts/ci-host-lock.sh acquire sh t1-strict-pool-gate 35
 
       - name: Resolve timeout binary
         id: to
@@ -666,6 +710,10 @@ jobs:
             echo "LIBDIR=$LIBDIR"
           } >> "$GITHUB_ENV"
 
+      - name: Host lock (exclusive)
+        run: |
+          "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" acquire ex t1-strict-pool-gate 35
+
       - name: Gate legs (strict width, --no-parallel, 3x)
         run: |
           # 목록·상수의 단일 소유 지점. 위 머리말의 갱신 규율이 이 두 줄을 가리킨다.
@@ -706,6 +754,11 @@ jobs:
           done
           exit "$fail"
 
+      - name: Host lock release
+        if: always()
+        run: |
+          if [ -x "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" ]; then "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" release; fi
+
   # ── 기본 폭 스위트의 누수·잔여·축약 배치 가드 ─────────────────────────────
   #
   # 설계는 이 셋을 잡 `build-test` 안에 두었으나 그 잡은 `ci.yml` 소유다. 이름을 달리해 세우는
@@ -716,18 +769,22 @@ jobs:
   # 반대로 말해 정리가 착륙한 지금 이 검사가 없으면 새 스위트가 정리를 빠뜨려도 아무 잡도
   # 빨개지지 않는다.
   #
-  # **잡 상한은 `O + 22 ≤ 35` 로 잡는다.** 내부 예산은 전체 스위트 600초 + 축약 배치 3 × 240초
+  # **작업 상한은 `O + 22 ≤ 35` 로 잡는다.** 내부 예산은 전체 스위트 600초 + 축약 배치 3 × 240초
   # = 1320초 = 22분이고, O 는 체크아웃·coreutils 대체 설치·빌드의 고정 비용이다. 앞 판본은
   # 600 + 3 × 600 = 40분 예산을 30분 잡 캡 아래 두어, 최악의 경우 잡이 예산에 도달하기 전에
   # 취소됐다 — 그리고 취소는 뒤의 가드 스텝을 실행하지 않으므로 누수·잔여 검사가 **없는
   # 채로** 끝났다. 축약 배치는 다섯 테스트가 몇 초 안에 끝나는 스위트라 240초도 넉넉하다.
   # 레그 상한이나 회차 수를 바꾸는 커밋은 이 값을 같은 커밋에서 다시 계산한다.
+  # `timeout-minutes` = 작업 상한 35 + 2W = 275, 잠금 대기는 작업 상한에서 빠진다.
   coordination-suite-guard:
     name: coordination-suite-guard
     runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 35
+    timeout-minutes: 275
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Host lock (shared)
+        run: ./Scripts/ci-host-lock.sh acquire sh coordination-suite-guard 35
 
       - name: Resolve timeout binary
         id: to
@@ -773,6 +830,11 @@ jobs:
 
       - name: Build
         run: swift build --build-tests
+
+      # 배타 창은 아래 스위트부터 잡 끝까지 하나다 — 잔여 검사의 전·후 스냅숏이 그 안에 든다.
+      - name: Host lock (exclusive)
+        run: |
+          "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" acquire ex coordination-suite-guard 35
 
       # `RealKeychainFixtureSuite` 는 제외한다 — 이 잡이 재는 것은 조율 스위트의 위생이고,
       # 그 스위트는 별도 잡의 소관이다.
@@ -848,6 +910,10 @@ jobs:
       #       머신 전체의 이름 매치로 보면 같은 사용자의 무관한 프로세스(다른 셸의 `sleep 30` 등)가
       #       걸린다. 탈출한 손자는 부모가 끝나 launchd(PID 1)에 입양된 상태이므로 **PPID 1 이고
       #       스위트 전에는 없던 pid** 만 잔여로 본다 — 부모가 살아 있는 프로세스는 이 실행의 잔여가 아니다.
+      #       전(`Default-width suite`)·후(이 스텝) 스냅숏은 한 배타 잠금 창 안에 있다. 이런 고아를
+      #       만드는 다른 잡의 스텝도 모두 배타 창에서 돌므로 창 안에서 남의 고아가 새로 생기지 않고,
+      #       창 이전의 고아는 전 스냅숏에 이미 잡혀 빠진다. 잠금 프로세스(보유자·획득 대기·잠금 자기
+      #       시험)는 argv 에 `sleep 30`·`grandchild.pid` 를 담지 않으므로 이 이름 매치에 걸리지 않는다.
       - name: Fixture and residual guards
         if: always()
         env:
@@ -936,6 +1002,11 @@ jobs:
           done
           exit "$fail"
 
+      - name: Host lock release
+        if: always()
+        run: |
+          if [ -x "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" ]; then "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" release; fi
+
   # ── 접근 수준 동결 ────────────────────────────────────────────────────────
   #
   # `Scripts/check-access-levels.sh` 를 **부재 분기 없이** 실행한다. 스크립트가 없으면 이 스텝이
@@ -976,24 +1047,77 @@ jobs:
   workflow-lint:
     name: workflow-lint
     runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 10
+    timeout-minutes: 130
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # 잡 전체가 공유 잠금이다. `timeout-minutes` 는 작업 상한 10 에 W 를 한 번 더한 값이다.
+      - name: Host lock (shared)
+        run: ./Scripts/ci-host-lock.sh acquire sh workflow-lint 10
 
       # 버전 고정 `go install` 로 받는다 — 모듈 프록시의 체크섬 데이터베이스가 검증하므로
       # 다이제스트를 손으로 적어 넣지 않고도 고정이 된다. `go` 가 없으면 건너뛰지 않고
       # 실패한다: 문법 게이트가 조용히 통과하는 것이 이 잡이 막으려는 바로 그 형상이다.
+      #
+      # 바이너리는 이 잡 전용 `GOBIN` 에 둔다. 기본 `$(go env GOPATH)/bin` 은 같은 계정의 모든
+      # 러너가 함께 쓰므로, 두 잡이 겹치면 한쪽이 다른 쪽이 실행 중인 바이너리를 덮어쓴다.
       - name: Install actionlint
         run: |
           command -v go >/dev/null 2>&1 || {
             echo "::error::go 를 찾지 못해 actionlint 를 설치할 수 없습니다 — 문법 게이트를 통과시키지 않습니다"
             exit 1
           }
-          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          GOBIN="$RUNNER_TEMP/bin" go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      # 호스트 잠금 장치의 자기 시험. 사설 잠금 디렉터리와 가짜 Worker 를 쓰므로 실제 호스트
+      # 잠금과 이 잡의 공유 잠금을 건드리지 않는다. 스크립트가 없으면 건너뛰지 않고 실패한다.
+      - name: Host lock self-test
+        run: ./Scripts/test-ci-host-lock.sh
+
+      # 보유자가 스텝을 넘어 사는지를 실제 러너에서 본다. 가짜 Worker 없이 조상을 걸어 실제
+      # `Runner.Worker` 를 기록해야 하므로, 잠금 디렉터리만 사설 경로로 바꾼다. 작업 상한은 이 잡의
+      # `timeout-minutes` 값이다 — 기준 시각이 실제 잡 시작이고 실제 공유 잠금 대기가 사설 상태에
+      # 들지 않으므로, 더 작으면 상한이 이 잡의 스텝을 끝낼 수 있다.
+      - name: Host lock cross-step survival (start)
+        env:
+          CC_LANE_HOST_LOCK_DIR: ${{ runner.temp }}/host-lock-s12/lock
+          CC_LANE_HOST_LOCK_STATE_DIR: ${{ runner.temp }}/host-lock-s12/state
+        run: |
+          ./Scripts/ci-host-lock.sh acquire ex s12 130
+          hp="$(cat "$CC_LANE_HOST_LOCK_STATE_DIR/holder.pid")"
+          wp="$(sed -n 's/^worker_pid=//p' "$CC_LANE_HOST_LOCK_STATE_DIR/state")"
+          comm=""
+          if [ -n "$wp" ]; then comm="$(ps -o comm= -p "$wp" || true)"; fi
+          echo "holder=$hp worker=$wp comm=$comm"
+          case "$comm" in
+            *Runner.Worker) ;;
+            *) echo "::error::기록한 조상이 Runner.Worker 가 아닙니다: pid='$wp' comm='$comm'"; exit 1 ;;
+          esac
+          echo "S12_HOLDER_PID=$hp" >> "$GITHUB_ENV"
+
+      - name: Host lock cross-step survival (check)
+        env:
+          CC_LANE_HOST_LOCK_DIR: ${{ runner.temp }}/host-lock-s12/lock
+          CC_LANE_HOST_LOCK_STATE_DIR: ${{ runner.temp }}/host-lock-s12/state
+        run: |
+          fail=0
+          if kill -0 "$S12_HOLDER_PID" 2>/dev/null; then
+            echo "보유자 $S12_HOLDER_PID 가 다음 스텝에서도 살아 있습니다"
+          else
+            echo "::error::보유자 $S12_HOLDER_PID 가 스텝 경계에서 사라졌습니다"
+            fail=1
+          fi
+          "$CC_LANE_HOST_LOCK_STATE_DIR/ci-host-lock.sh" release || fail=1
+          exit "$fail"
 
       # 인자 없이 부르면 `.github/workflows/` 전량을 잰다. 셸 린터를 **끄지 않는다** —
       # 두 워크플로 다 지금 지적 0건이라 끄지 않아도 기준선이 초록이고, 끄면 이 게이트가
       # 재는 면이 좁아진다.
       - name: Lint workflows
         run: actionlint -color
+
+      - name: Host lock release
+        if: always()
+        run: |
+          if [ -x "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" ]; then "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" release; fi
