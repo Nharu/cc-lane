@@ -106,6 +106,9 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
         /// `observe`가 실행된 디스패치 큐의 레이블. `observe`는 데드라인 밖에서 액터 격리 상태로
         /// 호출되는 유일한 훅이라, 여기서 관측한 레이블이 코디네이터 실행자의 정체다.
         var observeQueueLabels: [String] = []
+        /// `apply`가 진입한 시점과 동기 지연을 마친 시점의 디스패치 큐 레이블. 스텝이 협력 풀이 아니라
+        /// 코디네이터가 스텝마다 만든 전용 실행기의 큐에서 도는지를 관측한다.
+        var applyQueueLabels: [String] = []
     }
 
     private let lock = NSLock()
@@ -123,12 +126,30 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
         return state.observation
     }
 
+    // 세 스텝은 코디네이터가 스텝마다 만든 전용 실행기를 선호하는 태스크 안에서 돈다. 지연은 그
+    // 스레드 위의 동기 블록이다 — 프로덕션 seam이 자식 blocking을 전용 스레드로 오프로드하는 것과 같은
+    // 형상이며 협력 워커를 점유하지 않는다.
     func apply(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws -> MutationApplyResult {
-        let (delay, error, result, spawns, onPool): (Duration?, Error?, MutationApplyResult, Bool, Bool) = {
+        // 풀 점유 분기는 본문 **전체**를 협력 워커로 넘긴다. 시작 카운트도 그 워커 위에서 올라야
+        // 하네스가 시작을 관측한 시점에 워커가 이미 점유돼 있다.
+        if read({ $0.applyBlocksOnPool }) { return try await applyOnCooperativeWorker(spawn: spawn) }
+        return try await applyBody(spawn: spawn)
+    }
+
+    /// 우선순위 없는 분리 태스크라 본문이 협력 풀에서 돈다 — 그 위에서 지연을 동기로 블록해 워커를 쥔다.
+    /// 포화 하네스의 점유 태스크도 우선순위 없는 분리 태스크이므로, 이 워커는 구성상 그들과 같은 QoS
+    /// 버킷에 든다.
+    private func applyOnCooperativeWorker(spawn: BoundChildSpawner) async throws -> MutationApplyResult {
+        try await Task.detached { try await self.applyBody(spawn: spawn) }.value
+    }
+
+    private func applyBody(spawn: BoundChildSpawner) async throws -> MutationApplyResult {
+        let entryLabel = currentQueueLabel()
+        let (delay, error, result, spawns): (Duration?, Error?, MutationApplyResult, Bool) = {
             lock.lock(); defer { lock.unlock() }
             state.applyCount += 1
-            return (state.applyDelay, state.applyError, state.applyResult,
-                    state.spawnsDuringApply, state.applyBlocksOnPool)
+            state.applyQueueLabels.append(entryLabel)
+            return (state.applyDelay, state.applyError, state.applyResult, state.spawnsDuringApply)
         }()
         configure {
             $0.concurrentApply += 1
@@ -136,10 +157,12 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
         }
         defer { configure { $0.concurrentApply -= 1 } }
         if spawns { _ = try? await spawn.run("/usr/bin/true", arguments: []) }
-        if let delay {
-            if onPool { blockUncancellably(for: delay) } else { await blockOffPool(for: delay) }
+        if let delay { blockUncancellably(for: delay) }
+        let settledLabel = currentQueueLabel()
+        configure {
+            $0.applyQueueLabels.append(settledLabel)
+            $0.applyCompletedCount += 1
         }
-        configure { $0.applyCompletedCount += 1 }
         if let error { throw error }
         return result
     }
@@ -150,7 +173,7 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
             state.rollbackCount += 1
             return (state.rollbackDelay, state.rollbackError, state.rollback)
         }()
-        if let delay { await blockOffPool(for: delay) }
+        if let delay { blockUncancellably(for: delay) }
         if let error { throw error }
         return report
     }
@@ -161,7 +184,7 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
             state.verifyCount += 1
             return (state.verifyDelay, state.verifyError)
         }()
-        if let delay { await blockOffPool(for: delay) }
+        if let delay { blockUncancellably(for: delay) }
         if let error { throw error }
     }
 }
@@ -224,32 +247,13 @@ final class InMemoryAtomicWriter: AtomicFileWriting, @unchecked Sendable {
 }
 
 /// 취소를 관측하지 않는 동기 대기. 실제 mechanism의 blocking spawn을 흉내낸다.
+///
+/// 유기 경로의 "취소되지 않고 뒤늦게 완주"라는 성질이 이 대기에 기댄다.
 func blockUncancellably(for duration: Duration) {
     let seconds = Double(duration.components.seconds)
         + Double(duration.components.attoseconds) / 1_000_000_000_000_000_000
     let deadline = Date().addingTimeInterval(seconds)
     while Date() < deadline { usleep(2000) }
-}
-
-/// 협력 워커를 점유하지 않는 취소 불응 대기.
-///
-/// 프로덕션 seam이 자식 프로세스의 blocking을 전용 스레드로 오프로드하므로, 페이크가 협력 워커
-/// 위에서 블록하면 페이크가 프로덕션보다 **더 나쁜** 형상을 재현하게 된다. 그 차이는 조작이 아니라
-/// 충실도 문제다 — 협력 풀 폭이 좁은 실행에서 페이크가 감시자와 워커를 다퉈, 재려던 결함이 아니라
-/// 페이크의 점유를 재게 된다.
-///
-/// `withCheckedContinuation`은 취소를 관측하지 않으므로 유기 경로의 "취소되지 않고 뒤늦게 완주"라는
-/// 성질은 그대로 유지된다.
-func blockOffPool(for duration: Duration) async {
-    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-        let thread = Thread {
-            blockUncancellably(for: duration)
-            continuation.resume()
-        }
-        thread.name = "cc-lane.test.offpool"
-        thread.stackSize = 512 * 1024
-        thread.start()
-    }
 }
 
 /// onSpawn 후 취소 불응으로 블록하는 스포너 페이크. 코디네이터가 데드라인에 스텝을 유기하는
@@ -297,7 +301,7 @@ struct BlockingChildSpawner: ChildProcessSpawning {
             let deadline = Date().addingTimeInterval(seconds)
             while Date() < deadline {
                 if hasExited { return true }
-                try? await Task.sleep(for: .milliseconds(20))
+                await OffPool.pause(.milliseconds(20))
             }
             return hasExited
         }
@@ -403,7 +407,7 @@ final class OutcomeSink: @unchecked Sendable {
         let deadline = Date().addingTimeInterval(seconds)
         while Date() < deadline {
             if let value { return value }
-            try? await Task.sleep(for: .milliseconds(20))
+            await OffPool.pause(.milliseconds(20))
         }
         return value
     }

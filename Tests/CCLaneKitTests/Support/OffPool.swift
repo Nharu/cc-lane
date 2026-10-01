@@ -1,4 +1,5 @@
 import Foundation
+import Testing
 
 /// 동기 blocking 본문을 협력 스레드풀 밖의 전용 `Thread`에서 돌리고 그 완료를 continuation으로 잇는다.
 ///
@@ -51,5 +52,55 @@ enum OffPool {
             thread.start()
         }
         return boxed.value
+    }
+
+    /// 시험의 관찰 간격 대기. `Task.sleep`과 같은 일을 하되 깨우는 쪽이 디스패치 타이머다.
+    ///
+    /// `Task.sleep`의 재개는 태스크가 전용 실행기를 선호해도 먼저 협력 풀을 거친다 — 풀이 포화되면
+    /// 그만큼 늦게 깨어난다. continuation 재개는 선호 실행기로 곧장 가므로, `.offPool` 트레이트 아래의
+    /// 본문은 이 대기로 풀과 무관하게 깨어난다. 트레이트 밖에서는 `Task.sleep`처럼 풀에서 깨어난다.
+    /// 취소를 관측하지 않으므로 유계 폴링의 간격과 구성용 하한에만 쓴다.
+    static func pause(_ duration: Duration) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            pauseQueue.asyncAfter(deadline: .now() + duration.asSeconds) { continuation.resume() }
+        }
+    }
+
+    private static let pauseQueue = DispatchQueue(label: "cc-lane.test.off-pool.pause")
+}
+
+/// 시험 본문을 협력 스레드풀 밖의 전용 직렬 큐에서 돌리는 트레이트.
+///
+/// 본문이 그 큐를 실행기로 선호하므로 액터에서의 반환과 continuation 재개가 그 큐로 곧장 돌아온다.
+/// 같은 프로세스의 다른 시험이 협력 풀을 붙잡고 있어도 본문의 벽시계 관찰이 그만큼 밀리지 않는다 —
+/// 시간 창은 그대로 두고 관찰자만 풀에서 떼어 내는 격리다. 본문의 대기는 `Task.sleep`이 아니라
+/// `OffPool.pause`여야 한다. 태스크 실행기 선호가 macOS 15부터라 그 아래에서는 본문을 그대로 돌린다.
+struct OffPoolTrait: SuiteTrait, TestTrait, TestScoping {
+    var isRecursive: Bool { true }
+
+    func provideScope(for test: Test, testCase: Test.Case?,
+                      performing function: @Sendable () async throws -> Void) async throws {
+        guard testCase != nil, #available(macOS 15, *) else {
+            try await function()
+            return
+        }
+        // 시험마다 새 큐다. 한 큐를 나누면 병렬로 도는 시험들이 서로의 관찰을 줄 세운다.
+        try await withTaskExecutorPreference(ObserverExecutor()) { try await function() }
+    }
+}
+
+extension Trait where Self == OffPoolTrait {
+    /// `OffPoolTrait`.
+    static var offPool: Self { Self() }
+}
+
+/// 받은 잡을 자기 직렬 큐에서 돌리는 태스크 실행기.
+@available(macOS 15, *)
+private final class ObserverExecutor: TaskExecutor {
+    private let queue = DispatchQueue(label: "cc-lane.test.observer")
+
+    func enqueue(_ job: consuming ExecutorJob) {
+        let job = UnownedJob(job)
+        queue.async { job.runSynchronously(on: self.asUnownedTaskExecutor()) }
     }
 }
