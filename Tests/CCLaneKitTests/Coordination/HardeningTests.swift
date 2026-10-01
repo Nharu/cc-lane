@@ -313,7 +313,7 @@ import CCLaneKit
 
         for round in 0..<3 {
             for i in 0..<20 { log.append(AuditEvent(event: "r\(round)-\(i)", actor: .cli, fields: [:])) }
-            log.rotateIfNeeded()
+            log.rotateRidingOutTransientHolders(path: path, threshold: 50)
             let size = (try? Data(contentsOf: path))?.count ?? 0
             #expect(size == 0, "회전 \(round)회차가 수행되지 않았다")
         }
@@ -333,7 +333,7 @@ import CCLaneKit
         try Data("gen2".utf8).write(to: path.appendingPathExtension("2"))
         try Data("gen3".utf8).write(to: path.appendingPathExtension("3"))
         for i in 0..<20 { log.append(AuditEvent(event: "e\(i)", actor: .cli, fields: [:])) }
-        log.rotateIfNeeded()
+        log.rotateRidingOutTransientHolders(path: path, threshold: 50)
 
         #expect(FileManager.default.fileExists(atPath: path.appendingPathExtension("1").path),
                 "중단 지점부터 재개하지 않아 현재 로그가 이관되지 않았다")
