@@ -79,6 +79,13 @@ package enum MutationIntent: Sendable, Equatable {
     /// 이 케이스가 없으면 마이그레이션은 `rebind`로 위장해야 하는데, 그러면 감사 로그와 사이드카가
     /// "사용자가 계정을 바꿨다"고 말하게 되어 되돌릴 대상을 잘못 지목한다.
     case migrate(lane: LaneID)
+    /// 기증자 계정의 grant 를 레인에 빌려 온다. 한 번의 변형은 차용 기록의 한 단계만 나아가고,
+    /// 정착을 기다리는 일은 변형 밖에서 다음 진행이 이어 간다.
+    case borrow(lane: LaneID, donor: BorrowDonor)
+    /// 빌려 온 grant 를 기증자에게 돌려주고 홈 grant 를 레인에 되돌린다.
+    case unborrow(lane: LaneID)
+    /// 차용 기록의 현재 단계를 보고 할 일이 있으면 한 단계 나아간다. 할 일이 없으면 아무것도 쓰지 않는다.
+    case reconcileBorrow(lane: LaneID)
 }
 
 /// 실행 시점에 락 안에서 재검증하는 CAS. 데몬이 락 밖에서 결정하므로 결정↔락 취득 사이 수동 스왑이 낄 수 있다.
@@ -93,6 +100,9 @@ package enum CoalescingKey: Sendable, Hashable {
     case rollback(LaneID)
     case refresh(slug: String)
     case migrate(LaneID)
+    case borrow(LaneID)
+    case unborrow(LaneID)
+    case reconcileBorrow(LaneID)
 }
 
 package struct MutationRequest: Sendable {

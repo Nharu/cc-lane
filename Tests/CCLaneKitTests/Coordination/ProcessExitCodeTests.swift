@@ -56,6 +56,39 @@ import CCLaneKit
         #expect(MutationFault.lockHeldByStuckHolder.errorCode == "LOCK_HELD_BY_STUCK_HOLDER")
     }
 
+    // MARK: - 차용
+
+    private let transition = BorrowTransition(lane: .cc, before: .intent(.admit), after: .intent(.park),
+                                              donorID: "u1", notBeforeEpoch: nil)
+    private let dispute = BorrowDisputeReport(lane: .cc, phase: .intent(.empty), slot: .donor)
+
+    /// 할 일이 없어 기록을 그대로 둔 진행도 0 이다 — 단계가 옮겨졌는지는 `before`·`after` 가 나른다.
+    @Test func borrowTransitionIsZero() {
+        #expect(ProcessExitCode.code(for: .borrowTransitioned(transition)) == 0)
+        let idle = BorrowTransition(lane: .cc, before: .borrowed(.steady), after: .borrowed(.steady),
+                                    donorID: "u1", notBeforeEpoch: 1_790_416_900)
+        #expect(ProcessExitCode.code(for: .borrowTransitioned(idle)) == 0)
+    }
+
+    @Test func borrowRefusalsAndStepFailuresAreOne() {
+        #expect(ProcessExitCode.code(for: .fault(.borrowRefused(.wiringAbsent))) == 1)
+        #expect(ProcessExitCode.code(for: .fault(.borrowRefused(.admitRefused))) == 1)
+        #expect(ProcessExitCode.code(for: .fault(.laneHeldByBorrow(.borrowed(.steady)))) == 1)
+        #expect(ProcessExitCode.code(for: .fault(.laneHeldByBorrow(nil))) == 1)
+        #expect(ProcessExitCode.code(for: .fault(.borrowStepFailed(.step(.other("x"))))) == 1)
+        #expect(ProcessExitCode.code(for: .fault(.borrowStepFailed(.publishFailed))) == 1)
+
+        #expect(MutationFault.borrowRefused(.recordBusy).errorCode == "BORROW_REFUSED")
+        #expect(MutationFault.laneHeldByBorrow(nil).errorCode == "LANE_HELD_BY_BORROW")
+        #expect(MutationFault.borrowStepFailed(.recheckMismatch).errorCode == "BORROW_STEP_FAILED")
+    }
+
+    /// 분쟁은 아무것도 쓰지 않고 기록을 보존한다 — 레인 드리프트와 같은 3 이다.
+    @Test func borrowSlotDisputeIsThree() {
+        #expect(ProcessExitCode.code(for: .fault(.borrowSlotDisputed(dispute))) == 3)
+        #expect(MutationFault.borrowSlotDisputed(dispute).errorCode == "BORROW_SLOT_DISPUTED")
+    }
+
     /// exit 2 payload가 원인을 나른다 — 없으면 롤백 성공 경로에서 원인이 완전히 소실된다.
     @Test func rollbackReportCarriesCauseOnlyWhenThereIsOne() {
         #expect(rollback.cause == .other("boom"))

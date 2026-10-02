@@ -272,7 +272,7 @@ final class KeychainRebindMechanism: MutationMechanism {
             guard pool.bindings.first(where: { $0.lane == lane.rawValue })?.slug == backup.previousSlug.rawValue else {
                 throw RebindMechanismError.verifyMismatch("롤백 뒤 풀 바인딩이 이전 계정이 아니다")
             }
-        case .refresh, .migrate:
+        case .refresh, .migrate, .borrow, .unborrow, .reconcileBorrow:
             throw RebindMechanismError.unsupportedIntent
         }
     }

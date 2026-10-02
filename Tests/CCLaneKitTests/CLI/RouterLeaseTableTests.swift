@@ -49,6 +49,7 @@ import Foundation
         try put(f, Self.goldenName, Self.golden(configDir: f.accountDirectory("work")))
         let holder = RouterLease.Holder(pid: 4242, fingerprint: InventoryFixture.fingerprint)
         #expect(table(f).read() == .table([RouterLease(runID: "20260926-0e084ae8", lineage: "S1#implement", kind: "grant",
+                                                       account: "work",
                                                        configDir: f.accountDirectory("work"), holders: [holder])]))
         #expect(RouterLeaseTable.key(run: "20260926-0e084ae8", lineage: "S1#implement") + ".lease" == Self.goldenName)
     }
@@ -104,6 +105,51 @@ import Foundation
         try FileManager.default.createDirectory(at: leases.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("x".utf8).write(to: leases)
         #expect(table(f).admit(directory: work(f)) == .refusedUndecidable(.notADirectory(path: leases.path)))
+    }
+
+    // MARK: - 그룹 판정
+
+    private func group(_ f: InventoryFixture, _ ids: String...) -> [BorrowGroupMember] {
+        ids.map { BorrowGroupMember(id: $0, configDir: f.accountDirectory($0)) }
+    }
+
+    @Test func leaseKeepsTheValidatedAccount() throws {
+        let f = try fixture()
+        try f.writeLease(run: "run-1", lineage: "S2", configDir: f.accountDirectory("work"), holders: [(501, "x")],
+                         account: "u3")
+        guard case .table(let leases) = table(f).read() else { Issue.record("표가 읽혀야 한다"); return }
+        #expect(leases.map(\.account) == ["u3"])
+    }
+
+    /// 디렉터리는 그룹 밖이어도 계정 id 가 그룹 안이면 거부한다.
+    @Test func groupAdmitRefusesOnAccountAlone() throws {
+        let f = try fixture()
+        try f.writeLease(run: "run-1", lineage: "S2", configDir: "/elsewhere/.claude-x",
+                         holders: [(501, InventoryFixture.fingerprint)], account: "u4")
+        let probe = FakeProcessProbe(alive: [501], starts: [501: try recordedStart()])
+        #expect(table(f, probe).admit(group: group(f, "u3", "u4"))
+                == .refusedLiveLease(run: "run-1", lineage: "S2", kind: "grant"))
+        #expect(table(f, probe).admit(group: group(f, "u3")) == .allow)
+    }
+
+    /// 계정 id 는 그룹 밖이어도 디렉터리가 구성원의 것이면 거부한다. 끝 슬래시 철자 차이도 같은 자리다.
+    @Test func groupAdmitRefusesOnDirectoryAlone() throws {
+        let f = try fixture()
+        try f.writeLease(run: "run-1", lineage: "S3", configDir: f.accountDirectory("u4") + "/",
+                         holders: [(502, InventoryFixture.fingerprint)], kind: "wait", account: "renamed")
+        let probe = FakeProcessProbe(alive: [502], starts: [502: try recordedStart()])
+        #expect(table(f, probe).admit(group: group(f, "u3", "u4"))
+                == .refusedLiveLease(run: "run-1", lineage: "S3", kind: "wait"))
+        #expect(table(f, probe).admit(group: group(f, "u3")) == .allow)
+    }
+
+    @Test func groupAdmitIgnoresDeadHoldersAndClosesOnUndecidable() throws {
+        let f = try fixture()
+        try f.writeLease(run: "run-1", lineage: "S2", configDir: f.accountDirectory("u3"),
+                         holders: [(501, InventoryFixture.fingerprint)], account: "u3")
+        #expect(table(f, FakeProcessProbe(alive: [])).admit(group: group(f, "u3")) == .allow)
+        let broken = try put(f, "run-1+s9.lease", "{not json", modified: InventoryFixture.bootEpoch + 60)
+        #expect(table(f).admit(group: group(f, "u3")) == .refusedUndecidable(.entryUnreadable(path: broken.path)))
     }
 
     // MARK: - 나열 집합

@@ -23,6 +23,8 @@ package enum MutationOutcome: Sendable, Equatable {
     case autoRolledBack(RollbackReport)                                                           // exit 2 — 변형 중 실패, 자동 롤백 성공
     case rolledBack(RollbackReport)                                                               // exit 2 — 사용자 의도 rollback 성공
     case fault(MutationFault)                                                                     // exit 1/3/4
+    /// exit 0 — 차용 의도가 기록을 한 단계 옮겼거나, 할 일이 없어 그대로 두었다(`before == after`).
+    case borrowTransitioned(BorrowTransition)
 }
 
 /// 서브프로세스 정수 exit code가 잃는 정밀도를 나르는 타입 있는 fault. CLI 프론트엔드가 프로세스 exit code로 매핑한다.
@@ -48,6 +50,15 @@ package enum MutationFault: Error, Sendable, Equatable {
     case configCorrupt                                  // exit 1 — refuse-to-start(preflight)
     case store(StoreError)                              // exit 1 — preflight store 읽기/디코드 실패
     case refreshFailed(slug: String, cause: StepFailure)// exit 1 — refresh apply/verify 실패(account-scoped, lane 롤백 없음)
+    /// exit 1 — 첫 키체인 쓰기 전의 차용 거부. 키체인은 손대지 않았다.
+    case borrowRefused(BorrowRefusal)
+    /// exit 1 — 차용 기록이 레인을 쥐고 있어 차용 외 변형을 거부했다. `nil` 은 기록이 손상이라 단계를
+    /// 모른다는 뜻이다 — 단계를 지어내면 실재하는 단계와 구별되지 않는다.
+    case laneHeldByBorrow(BorrowPhase?)
+    /// exit 1 — 반환·진행의 한 단계가 실패했다. 기록은 그 단계에 남고 다음 진행이 이어 간다.
+    case borrowStepFailed(BorrowStepFailure)
+    /// exit 3 — 슬롯에 예상 밖의 것이 있어 아무것도 쓰지 않고 기록을 보존했다.
+    case borrowSlotDisputed(BorrowDisputeReport)
 
     /// OUR 네임스페이스 안정 문자열.
     package var errorCode: String {
@@ -62,6 +73,10 @@ package enum MutationFault: Error, Sendable, Equatable {
         case .configCorrupt:               return "CONFIG_CORRUPT"
         case .store(let error):            return error.code
         case .refreshFailed:               return "REFRESH_FAILED"
+        case .borrowRefused:               return "BORROW_REFUSED"
+        case .laneHeldByBorrow:            return "LANE_HELD_BY_BORROW"
+        case .borrowStepFailed:            return "BORROW_STEP_FAILED"
+        case .borrowSlotDisputed:          return "BORROW_SLOT_DISPUTED"
         }
     }
 }
@@ -70,16 +85,17 @@ package enum MutationFault: Error, Sendable, Equatable {
 ///
 /// - 0: 성공, 또는 기대된 경합으로 아무 일도 하지 않음
 /// - 1: **거부 또는 복구 없는 실패.** 대부분은 변형을 시작하기 전의 preflight 거부이지만,
-///   `.refreshFailed`는 예외로 **apply 이후**에 나온다 — refresh는 account-scoped·laneless라
-///   되돌릴 lane 스냅샷이 없어 롤백 경로 자체가 없기 때문이다. 따라서 exit 1을 "아무것도
+///   `.refreshFailed`와 `.borrowStepFailed`는 예외로 **apply 이후**에 나온다 — refresh는
+///   account-scoped·laneless라 되돌릴 lane 스냅샷이 없어 롤백 경로 자체가 없고, 반환·진행의 실패는
+///   되돌리는 대신 기록의 단계를 유지해 다음 진행이 이어 가기 때문이다. 따라서 exit 1을 "아무것도
 ///   바뀌지 않았다"로 읽어선 안 되고, "이 도구가 되돌릴 것이 없다"로 읽어야 한다
 /// - 2: 변형이 실패했으나 롤백이 성공함
-/// - 3: 롤백을 거부함(레인이 드리프트해 스냅샷을 보존함)
-/// - 4: 롤백이 실패했거나 자식을 수확하지 못해 상태가 불명 — 유일한 "손으로 고쳐라"
+/// - 3: 상태를 보존하고 아무것도 쓰지 않은 거부(레인 드리프트, 슬롯 분쟁)
+/// - 4: 롤백이 실패했거나 자식을 수확하지 못해 상태가 불명 — "손으로 고쳐라"
 package enum ProcessExitCode {
     package static func code(for outcome: MutationOutcome) -> Int32 {
         switch outcome {
-        case .applied, .refreshed, .droppedPreconditionMismatch: return 0
+        case .applied, .refreshed, .droppedPreconditionMismatch, .borrowTransitioned: return 0
         case .autoRolledBack, .rolledBack:                       return 2
         case .fault(let fault):                                  return code(for: fault)
         }
@@ -87,10 +103,11 @@ package enum ProcessExitCode {
 
     package static func code(for fault: MutationFault) -> Int32 {
         switch fault {
-        case .rollbackRefusedLaneDrifted:                       return 3
+        case .rollbackRefusedLaneDrifted, .borrowSlotDisputed:  return 3
         case .rollbackFailedStateUnknown, .unreapableChildLockRetained: return 4
         case .keychainLocked, .lockHeldByStuckHolder, .lockHeldByOtherProcess,
-             .laneLockUnavailable, .configCorrupt, .store, .refreshFailed: return 1
+             .laneLockUnavailable, .configCorrupt, .store, .refreshFailed,
+             .borrowRefused, .laneHeldByBorrow, .borrowStepFailed: return 1
         }
     }
 }
