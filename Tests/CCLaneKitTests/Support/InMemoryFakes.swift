@@ -98,13 +98,20 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
         var concurrentApply = 0
         var peakApply = 0
         var applyCount = 0
+        /// apply·verify가 받은 의도. 의도별 메커니즘 선택을 관측한다.
+        var appliedIntents: [MutationIntent] = []
+        var verifiedIntents: [MutationIntent] = []
+        /// rollback이 받은 레인.
+        var rolledBackLanes: [LaneID] = []
         /// apply가 지연을 다 소모하고 **끝까지 완주한** 횟수. 유기된 스텝이 뒤늦게 완료됨을 관측한다.
         var applyCompletedCount = 0
         var observeCount = 0
         var verifyCount = 0
         var rollbackCount = 0
         /// `observe`가 실행된 디스패치 큐의 레이블. `observe`는 데드라인 밖에서 액터 격리 상태로
-        /// 호출되는 유일한 훅이라, 여기서 관측한 레이블이 코디네이터 실행자의 정체다.
+        /// 호출되는 유일한 **메커니즘** 훅이라, 여기서 관측한 레이블이 코디네이터 실행자의 정체다.
+        /// 차용 배제 검사도 같은 자리(잠금 아래, 데드라인 밖)에서 돌지만 메커니즘을 부르지 않고
+        /// 기록·풀 파일만 읽으므로 이 페이크에는 나타나지 않는다.
         var observeQueueLabels: [String] = []
         /// `apply`가 진입한 시점과 동기 지연을 마친 시점의 디스패치 큐 레이블. 스텝이 협력 풀이 아니라
         /// 코디네이터가 스텝마다 만든 전용 실행기의 큐에서 도는지를 관측한다.
@@ -130,6 +137,7 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
     // 스레드 위의 동기 블록이다 — 프로덕션 seam이 자식 blocking을 전용 스레드로 오프로드하는 것과 같은
     // 형상이며 협력 워커를 점유하지 않는다.
     func apply(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws -> MutationApplyResult {
+        configure { $0.appliedIntents.append(intent) }
         // 풀 점유 분기는 본문 **전체**를 협력 워커로 넘긴다. 시작 카운트도 그 워커 위에서 올라야
         // 하네스가 시작을 관측한 시점에 워커가 이미 점유돼 있다.
         if read({ $0.applyBlocksOnPool }) { return try await applyOnCooperativeWorker(spawn: spawn) }
@@ -171,6 +179,7 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
         let (delay, error, report): (Duration?, Error?, RollbackEffect) = {
             lock.lock(); defer { lock.unlock() }
             state.rollbackCount += 1
+            state.rolledBackLanes.append(lane)
             return (state.rollbackDelay, state.rollbackError, state.rollback)
         }()
         if let delay { blockUncancellably(for: delay) }
@@ -182,6 +191,7 @@ final class FakeMutationMechanism: MutationMechanism, @unchecked Sendable {
         let (delay, error): (Duration?, Error?) = {
             lock.lock(); defer { lock.unlock() }
             state.verifyCount += 1
+            state.verifiedIntents.append(intent)
             return (state.verifyDelay, state.verifyError)
         }()
         if let delay { blockUncancellably(for: delay) }
@@ -244,6 +254,76 @@ final class InMemoryAtomicWriter: AtomicFileWriting, @unchecked Sendable {
     }
 
     func recorded() -> [(url: URL, data: Data)] { lock.lock(); defer { lock.unlock() }; return writes }
+}
+
+/// 메모리 차용 기록 저장소. 판독 결과를 직접 놓고, 쓰기 실패를 횟수로 주입한다.
+final class InMemoryBorrowRecordStore: BorrowRecordStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: BorrowRecordRead
+    private var written: [BorrowRecord] = []
+    /// 앞으로 실패시킬 쓰기 번호(1부터, 이 저장소에 들어온 쓰기 시도 순서).
+    private var failingAttempts: Set<Int> = []
+    private var attempts = 0
+
+    init(_ initial: BorrowRecordRead = .absent) { current = initial }
+
+    func failWrite(attempt: Int) { lock.lock(); failingAttempts.insert(attempt); lock.unlock() }
+    func set(_ read: BorrowRecordRead) { lock.lock(); current = read; lock.unlock() }
+
+    func read() -> BorrowRecordRead { lock.lock(); defer { lock.unlock() }; return current }
+
+    func write(_ record: BorrowRecord) throws {
+        lock.lock(); defer { lock.unlock() }
+        attempts += 1
+        if failingAttempts.contains(attempts) { throw StoreError.renameFailed(errno: 1) }
+        written.append(record)
+        current = .valid(record)
+    }
+
+    /// 성공한 쓰기들. 실패한 시도는 남지 않는다.
+    var writes: [BorrowRecord] { lock.lock(); defer { lock.unlock() }; return written }
+    var writeAttempts: Int { lock.lock(); defer { lock.unlock() }; return attempts }
+}
+
+/// 차용 가짜 메커니즘. 리바인드 페이크와 같은 계수·주입 표면을 쓰고 적용 결과만 차용 결과로 둔다.
+///
+/// 리바인드 페이크와 **다른 인스턴스**여야 의도별 선택을 관측할 수 있다 — 같은 인스턴스를 두 자리에
+/// 넣으면 어느 메커니즘이 불렸는지 계수로 가를 수 없다.
+func makeBorrowFakeMechanism(lane: LaneID = .cc) -> FakeMutationMechanism {
+    let fake = FakeMutationMechanism()
+    fake.configure {
+        $0.applyResult = .borrowTransitioned(BorrowTransition(lane: lane, before: .none, after: .intent(.admit),
+                                                              donorID: "u1", notBeforeEpoch: nil))
+    }
+    return fake
+}
+
+/// `BorrowPublishing` 페이크. 호출 수를 세고 오류를 주입한다.
+final class FakeBorrowPublisher: BorrowPublishing, @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    private var error: Error?
+
+    func fail(with error: Error?) { lock.lock(); self.error = error; lock.unlock() }
+
+    func publishOnce(now: Date) throws {
+        lock.lock(); defer { lock.unlock() }
+        count += 1
+        if let error { throw error }
+    }
+
+    var publishCount: Int { lock.lock(); defer { lock.unlock() }; return count }
+}
+
+/// 시험용 차용 배선. 경로는 모두 `root` 아래이고 실제 상태 디렉터리에 닿지 않는다.
+func makeBorrowWiring(mechanism: any MutationMechanism, store: any BorrowRecordStoring, root: URL,
+                      publisher: any BorrowPublishing = FakeBorrowPublisher()) -> BorrowWiring {
+    BorrowWiring(mechanism: mechanism, recordStore: store,
+                 exclusion: BorrowExclusion(poolFile: root.appendingPathComponent("pool.json")),
+                 recordFile: root.appendingPathComponent("borrow.json"),
+                 usageFile: root.appendingPathComponent("usage.json"),
+                 leasesDirectory: root.appendingPathComponent("leases", isDirectory: true),
+                 publisher: publisher)
 }
 
 /// 취소를 관측하지 않는 동기 대기. 실제 mechanism의 blocking spawn을 흉내낸다.

@@ -8,6 +8,11 @@ struct RouterLease: Equatable, Sendable {
     let lineage: String
     /// 라우터가 쓰는 값은 `grant`(부여)와 `wait`(대기 예약)다. 판독은 비어 있지 않은 문자열이면 받는다.
     let kind: String
+    /// 임대가 겨냥한 인벤토리 계정 id. 검증이 비어 있지 않음을 이미 확인한 값이다.
+    ///
+    /// 차용의 그룹 판정이 디렉터리와 함께 이 값을 본다 — 라우터는 계정 단위로 부여하므로, 디렉터리
+    /// 철자만 보면 같은 계정을 다른 철자로 겨냥한 임대를 놓친다.
+    let account: String
     /// **축자 문자열이다.** 빈 문자열일 수 있고, 그런 기록은 어느 디렉터리도 겨냥하지 않는다.
     let configDir: String
     let holders: [Holder]
@@ -77,6 +82,30 @@ struct RouterLeaseTable: Sendable {
                 && LeaseDirectoryMatch.isSameDirectory(lease.configDir, directory)
                 && Self.isLive(lease, probe: probe) {
                 return .refusedLiveLease(run: lease.runID, lineage: lease.lineage, kind: lease.kind)
+            }
+            return .allow
+        }
+    }
+
+    /// 기증자 그룹의 어느 구성원이든 겨냥한 살아 있는 기록(부여와 대기 모두)이 있으면 거부한다.
+    ///
+    /// 겨냥의 단위는 계정 id 와 디렉터리 둘이다. 라우터는 계정으로 부여하고 디렉터리는 축자로 적으므로,
+    /// 한쪽만 보면 다른 철자의 디렉터리나 다른 계정 이름으로 같은 자리를 겨냥한 임대를 놓친다.
+    /// 판정할 때마다 표를 새로 읽는다 — 호출자가 기록을 쓴 **뒤에** 읽어야 양쪽이 서로를 본다.
+    func admit(group: [BorrowGroupMember]) -> RouterLeaseVerdict {
+        switch read() {
+        case .undecidable(let fault):
+            return .refusedUndecidable(fault)
+        case .table(let leases):
+            let ids = Set(group.map(\.id))
+            let directories = group.map { URL(fileURLWithPath: $0.configDir) }
+            for lease in leases where Self.isLive(lease, probe: probe) {
+                let accountHit = ids.contains(lease.account)
+                let directoryHit = !lease.configDir.isEmpty
+                    && directories.contains { LeaseDirectoryMatch.isSameDirectory(lease.configDir, $0) }
+                if accountHit || directoryHit {
+                    return .refusedLiveLease(run: lease.runID, lineage: lease.lineage, kind: lease.kind)
+                }
             }
             return .allow
         }
@@ -179,7 +208,7 @@ struct RouterLeaseTable: Sendable {
         }
         guard nonEmpty(object, "nonce") != nil else { return .invalid("nonce") }
         guard isInteger(object.get("seq")) else { return .invalid("seq") }
-        guard nonEmpty(object, "account") != nil, let configDir = InventoryValidator.string(object, "config_dir") else {
+        guard let account = nonEmpty(object, "account"), let configDir = InventoryValidator.string(object, "config_dir") else {
             return .invalid("account")
         }
         guard case .present(.array(let items)) = object.get("holders"), !items.isEmpty else { return .invalid("holders") }
@@ -212,7 +241,8 @@ struct RouterLeaseTable: Sendable {
                   InventoryValidator.string(object, "observed") != nil
             else { return .invalid("grant-fields") }
         }
-        return .valid(RouterLease(runID: run, lineage: lineage, kind: kind, configDir: configDir, holders: holders))
+        return .valid(RouterLease(runID: run, lineage: lineage, kind: kind, account: account, configDir: configDir,
+                                  holders: holders))
     }
 
     private static func nonEmpty(_ object: JSONObject, _ key: String) -> String? {

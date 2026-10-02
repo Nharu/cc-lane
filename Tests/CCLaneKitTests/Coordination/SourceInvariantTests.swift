@@ -15,6 +15,17 @@ import CCLaneKit
             .appendingPathComponent("Coordination")
     }
 
+    /// 차용 소스. 기록 단계·거부 사유가 모두 닫힌 열거라 조율 디렉터리와 같은 금지를 받는다.
+    private var borrowDirectory: URL {
+        packageRootDirectory()
+            .appendingPathComponent("Sources")
+            .appendingPathComponent("CCLaneKit")
+            .appendingPathComponent("Borrow")
+    }
+
+    /// 닫힌 열거 금지가 걸리는 디렉터리들.
+    private var closedEnumDirectories: [URL] { [coordinationDirectory, borrowDirectory] }
+
     private func swiftFiles(in directory: URL) throws -> [URL] {
         try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "swift" }
@@ -57,21 +68,58 @@ import CCLaneKit
         #expect(files.count >= 10, "조율 소스를 찾지 못했다 — 경로 유도가 빗나갔다: \(coordinationDirectory.path)")
     }
 
+    @Test func borrowSourcesAreReachableFromTests() throws {
+        let names = Set(try swiftFiles(in: borrowDirectory).map(\.lastPathComponent))
+        for expected in ["BorrowRecord.swift", "BorrowAdmission.swift", "QuotaGroupMap.swift", "BorrowExclusion.swift"] {
+            #expect(names.contains(expected), "차용 소스 \(expected) 를 찾지 못했다: \(borrowDirectory.path)")
+        }
+    }
+
     /// 닫힌 열거를 스위치하는 엔진 코드에 `default:` 절이 없다.
     ///
-    /// 검사 범위를 조율 디렉터리로 좁힌다 — keychain 쪽의 세 `default:`는 스위치 대상이 `Int32`
+    /// 검사 범위를 조율·차용 디렉터리로 좁힌다 — keychain 쪽의 세 `default:`는 스위치 대상이 `Int32`
     /// exit code와 `OSStatus`, 즉 열거가 아니라 **열린 정수 도메인**이라 Swift가 `default:`를
     /// 요구하는 자리다. 소스 전역 0건을 요구하면 그 세 곳 때문에 결정적으로 실패한다.
     @Test func closedEnumSwitchesKeepNoDefaultClause() throws {
         var offenders: [String] = []
-        for file in try swiftFiles(in: coordinationDirectory) {
-            let text = try String(contentsOf: file, encoding: .utf8)
-            for (index, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated()
-            where line.trimmingCharacters(in: .whitespaces).hasPrefix("default:") {
-                offenders.append("\(file.lastPathComponent):\(index + 1)")
+        for directory in closedEnumDirectories {
+            for file in try swiftFiles(in: directory) {
+                let text = try String(contentsOf: file, encoding: .utf8)
+                for (index, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated()
+                where line.trimmingCharacters(in: .whitespaces).hasPrefix("default:") {
+                    offenders.append("\(file.lastPathComponent):\(index + 1)")
+                }
             }
         }
-        #expect(offenders.isEmpty, "조율 소스에 default: 절이 있다 — 새 케이스가 조용히 접힌다: \(offenders)")
+        #expect(offenders.isEmpty, "조율·차용 소스에 default: 절이 있다 — 새 케이스가 조용히 접힌다: \(offenders)")
+    }
+
+    /// 와일드카드 갈래 `case _:` 도 `default:` 와 같은 접힘이다. 철자만 바꾼 우회를 막는다.
+    @Test func closedEnumSwitchesKeepNoWildcardCase() throws {
+        var offenders: [String] = []
+        for directory in closedEnumDirectories {
+            for file in try swiftFiles(in: directory) {
+                let text = try String(contentsOf: file, encoding: .utf8)
+                for (index, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+                    let compact = line.filter { !$0.isWhitespace }
+                    if compact.hasPrefix("case_:") { offenders.append("\(file.lastPathComponent):\(index + 1)") }
+                }
+            }
+        }
+        #expect(offenders.isEmpty, "조율·차용 소스에 case _: 갈래가 있다 — 새 케이스가 조용히 접힌다: \(offenders)")
+    }
+
+    /// 차용 의도 셋이 각각 조정자의 스위치 지점 다섯 곳 이상에 착지했다 — 실행 경로, 실패 경로, 큐 축약,
+    /// 레인 귀속, 사이드카 slug. 마이그레이션 검사와 같은 이유로 텍스트를 잰다.
+    @Test func borrowIntentsReachEveryEngineSwitch() throws {
+        let lines = try source("MutationCoordinator.swift")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { $0.hasPrefix("case ") }
+        for intent in ["borrow", "unborrow", "reconcileBorrow"] {
+            let sites = lines.filter { casePatternTokens(in: $0).contains(intent) }
+            #expect(sites.count >= 5, "\(intent) 를 다루는 스위치 지점이 \(sites.count)곳뿐이다: \(sites)")
+        }
     }
 
     /// 감사 행위자 열거의 **모든** 케이스가 망라적 스위치에 등장한다.

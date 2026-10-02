@@ -1,0 +1,257 @@
+import Testing
+import Foundation
+@testable import CCLaneKit
+
+/// `intent/admit` 한 단계. 그룹 입력은 ``QuotaGroupMapTests`` 의 공유 픽스처이고, 임대 표는 임시 홈
+/// 아래에서 라우터가 쓰는 모양으로 둔다.
+@Suite struct BorrowAdmissionTests {
+    private let trash = FixtureTrash()
+
+    static let donor = BorrowDonor(id: "u1", configDir: QuotaGroupMapTests.dir("u1"), triggerWindow: .fiveHour,
+                                   homeWindows: BorrowHomeWindows(
+                                       fiveHour: BorrowWindowReading(utilizationBP: 9_900, resetsAtEpoch: 1_790_420_000),
+                                       sevenDay: .unknown))
+    static let laneConfigDir = "/fixture/.claude-cc"
+    static let epoch: Int64 = 1_790_416_800
+
+    private struct Rig {
+        let fixture: InventoryFixture
+        let usageFile: URL
+        let start: Int64
+
+        /// 살아 있는 보유자 하나를 가진 임대를 라우터 모양으로 쓴다.
+        func dropLease(lineage: String, configDir: String, account: String, kind: String = "grant") {
+            _ = try? fixture.writeLease(run: "run-1", lineage: lineage, configDir: configDir,
+                                        holders: [(501, InventoryFixture.fingerprint)], kind: kind, account: account)
+        }
+
+        var probe: FakeProcessProbe { FakeProcessProbe(alive: [501], starts: [501: start]) }
+
+        func admission(_ store: any BorrowRecordStoring, usageFile: URL? = nil,
+                       afterRename: @escaping @Sendable () -> Void = {}) -> BorrowAdmission {
+            BorrowAdmission(store: store,
+                            leases: RouterLeaseTable(leasesDirectory: fixture.environment.leasesDirectory, probe: probe,
+                                                     bootEpoch: { InventoryFixture.bootEpoch }),
+                            usageFile: usageFile ?? self.usageFile,
+                            now: { BorrowAdmissionTests.epoch }, nonce: { "0123456789abcdef0123456789abcdef" },
+                            identity: { QuotaGroupMapTests.identity($0) }, afterRename: afterRename)
+        }
+    }
+
+    private func rig() throws -> Rig {
+        let fixture = try InventoryFixture(trash: trash)
+        let usageFile = URL(fileURLWithPath: fixture.home).appendingPathComponent("usage.json")
+        try Data(QuotaGroupMapTests.usageText.utf8).write(to: usageFile)
+        let start = try #require(ProcessFingerprint.wallClockSeconds(InventoryFixture.fingerprint))
+        return Rig(fixture: fixture, usageFile: usageFile, start: start)
+    }
+
+    private func admit(_ admission: BorrowAdmission) -> Result<BorrowRecord, BorrowRefusal> {
+        admission.admit(laneConfigDir: Self.laneConfigDir, home: "work", donor: Self.donor,
+                        inventory: QuotaGroupMapTests.inventory)
+    }
+
+    static let expectedGroup = ["u1", "u2", "u5", "u6", "u7"].map(QuotaGroupMapTests.member)
+
+    // MARK: - 성공
+
+    @Test func admitWritesIntentWithTheFixedGroup() throws {
+        let r = try rig()
+        let store = InMemoryBorrowRecordStore()
+        guard case .success(let record) = admit(r.admission(store)) else { Issue.record("허용되어야 한다"); return }
+        #expect(record.phase == .intent(.admit))
+        #expect(record.donor == BorrowRecordDonor(id: "u1", configDir: QuotaGroupMapTests.dir("u1"),
+                                                  group: Self.expectedGroup))
+        #expect(record.home == "work" && record.triggerWindow == .fiveHour)
+        #expect(record.homeWindows == Self.donor.homeWindows)
+        #expect(record.sinceEpoch == Self.epoch && record.writtenAtEpoch == Self.epoch)
+        #expect(store.writes == [record])
+    }
+
+    /// 파일 저장소에서도 같은 기록이 디스크에 남는다.
+    @Test func admitPersistsThroughTheFileStore() throws {
+        let r = try rig()
+        let file = BorrowRecordFile(url: URL(fileURLWithPath: r.fixture.home).appendingPathComponent("borrow.json"))
+        guard case .success(let record) = admit(r.admission(file)) else { Issue.record("허용되어야 한다"); return }
+        #expect(file.read() == .valid(record))
+    }
+
+    /// `none` 기록은 차용 없음이다.
+    @Test func noneRecordIsAdmitted() throws {
+        let r = try rig()
+        let none = BorrowRecordTests.record(.none).revertedToNone(at: 1)
+        let store = InMemoryBorrowRecordStore(.valid(none))
+        guard case .success = admit(r.admission(store)) else { Issue.record("허용되어야 한다"); return }
+    }
+
+    // MARK: - 쓰기 전 거부
+
+    @Test func refusalsBeforeTheWriteLeaveTheRecordUntouched() throws {
+        let r = try rig()
+        let busy = InMemoryBorrowRecordStore(.valid(BorrowRecordTests.record(.borrowed(.steady))))
+        #expect(admit(r.admission(busy)) == .failure(.recordBusy))
+        #expect(busy.writeAttempts == 0)
+
+        let corrupt = InMemoryBorrowRecordStore(.corrupt)
+        #expect(admit(r.admission(corrupt)) == .failure(.recordCorrupt))
+        #expect(corrupt.writeAttempts == 0)
+
+        let unusable = InMemoryBorrowRecordStore()
+        let missing = URL(fileURLWithPath: r.fixture.home).appendingPathComponent("absent-usage.json")
+        #expect(admit(r.admission(unusable, usageFile: missing)) == .failure(.usageUnusable))
+        #expect(unusable.writeAttempts == 0)
+
+        let unknown = InMemoryBorrowRecordStore()
+        let orphan = BorrowDonor(id: "u3", configDir: QuotaGroupMapTests.dir("u3"), triggerWindow: .manual,
+                                 homeWindows: .unknown)
+        #expect(r.admission(unknown).admit(laneConfigDir: Self.laneConfigDir, home: "work", donor: orphan,
+                                           inventory: QuotaGroupMapTests.inventory) == .failure(.donorGroupUnknown))
+        #expect(unknown.writeAttempts == 0)
+    }
+
+    @Test func failedRenameRefusesWithoutAWrite() throws {
+        let r = try rig()
+        let store = InMemoryBorrowRecordStore()
+        store.failWrite(attempt: 1)
+        let consulted = Flag()
+        #expect(admit(r.admission(store, afterRename: { consulted.set() })) == .failure(.recordWriteFailed))
+        #expect(store.writes.isEmpty)
+        #expect(store.read() == .absent)
+        #expect(!consulted.value, "쓰기가 실패하면 임대 판정으로 가지 않는다")
+    }
+
+    // MARK: - rename 뒤의 임대
+
+    /// 계정 id 만 그룹에 맞는 임대가 rename 과 임대 판독 사이에 들어온다.
+    @Test func leaseMatchingOnlyAnAccountIdRevertsToNone() throws {
+        let r = try rig()
+        let store = InMemoryBorrowRecordStore()
+        let admission = r.admission(store) { r.dropLease(lineage: "S2", configDir: "/elsewhere/.claude-x", account: "u2") }
+        #expect(admit(admission) == .failure(.admitRefused))
+        try expectRevertedToNone(store)
+    }
+
+    /// 디렉터리만 그룹에 맞는 임대(계정 이름은 다르다)가 같은 틈에 들어온다.
+    @Test func leaseMatchingOnlyADirectoryRevertsToNone() throws {
+        let r = try rig()
+        let store = InMemoryBorrowRecordStore()
+        let admission = r.admission(store) {
+            r.dropLease(lineage: "S3", configDir: QuotaGroupMapTests.dir("u6"), account: "renamed", kind: "wait")
+        }
+        #expect(admit(admission) == .failure(.admitRefused))
+        try expectRevertedToNone(store)
+    }
+
+    /// 그룹 밖 임대는 막지 않는다.
+    @Test func leaseOutsideTheGroupIsAllowed() throws {
+        let r = try rig()
+        let store = InMemoryBorrowRecordStore()
+        let admission = r.admission(store) { r.dropLease(lineage: "S4", configDir: QuotaGroupMapTests.dir("u4"), account: "u4") }
+        guard case .success = admit(admission) else { Issue.record("허용되어야 한다"); return }
+        #expect(store.writes.count == 1)
+    }
+
+    @Test func undecidableLeaseTableRevertsToNone() throws {
+        let r = try rig()
+        let store = InMemoryBorrowRecordStore()
+        let leases = r.fixture.environment.leasesDirectory
+        // 부팅 뒤에 쓰인 깨진 임대 하나. 표 전체가 판정 불가가 된다.
+        let admission = r.admission(store) {
+            try? FileManager.default.createDirectory(at: leases, withIntermediateDirectories: true)
+            let broken = leases.appendingPathComponent("run-1+s9.lease")
+            try? Data("{not json".utf8).write(to: broken)
+            try? FileManager.default.setAttributes(
+                [.modificationDate: Date(timeIntervalSince1970: TimeInterval(InventoryFixture.bootEpoch + 60))],
+                ofItemAtPath: broken.path)
+        }
+        #expect(admit(admission) == .failure(.leaseTableUndecidable))
+        try expectRevertedToNone(store)
+    }
+
+    /// 철회 쓰기가 실패하면 `intent/admit` 이 남고 거부 사유는 쓰기 실패다.
+    @Test func failedRevertReportsWriteFailure() throws {
+        let r = try rig()
+        let store = InMemoryBorrowRecordStore()
+        store.failWrite(attempt: 2)
+        let admission = r.admission(store) { r.dropLease(lineage: "S2", configDir: "/elsewhere/.claude-x", account: "u2") }
+        #expect(admit(admission) == .failure(.recordWriteFailed))
+        guard case .valid(let left) = store.read() else { Issue.record("기록이 남아야 한다"); return }
+        #expect(left.phase == .intent(.admit))
+    }
+
+    // MARK: - 조정자를 거친 판정
+
+    /// 적용 단계에서 admit 만 하는 메커니즘. 거부를 조정자가 보는 결함으로 던진다 — 차용 메커니즘이
+    /// 적용 안에서 admit 을 부르는 자리와 같은 모양이다.
+    private struct AdmittingMechanism: MutationMechanism {
+        let admission: BorrowAdmission
+
+        func observe(_ lane: LaneID) throws -> LaneObservation { throw RebindMechanismError.unsupportedIntent }
+
+        func apply(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws -> MutationApplyResult {
+            guard case .borrow(let lane, let donor) = intent else { throw RebindMechanismError.unsupportedIntent }
+            switch admission.admit(laneConfigDir: BorrowAdmissionTests.laneConfigDir, home: "work", donor: donor,
+                                   inventory: QuotaGroupMapTests.inventory) {
+            case .success:
+                return .borrowTransitioned(BorrowTransition(lane: lane, before: .none, after: .intent(.admit),
+                                                            donorID: donor.id, notBeforeEpoch: nil))
+            case .failure(let refusal):
+                throw MutationFault.borrowRefused(refusal)
+            }
+        }
+
+        func rollback(_ lane: LaneID, spawn: BoundChildSpawner) async throws -> RollbackEffect {
+            throw RebindMechanismError.unsupportedIntent
+        }
+
+        func verify(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws {}
+    }
+
+    /// rename 과 임대 판독 사이에 들어온 그룹 임대를 조정자가 `borrowRefused(.admitRefused)` 로 내고, 디스크
+    /// 기록은 `none` 이며 자식은 하나도 뜨지 않는다. 계정만 맞는 임대와 디렉터리만 맞는 임대 둘 다다.
+    @Test func coordinatorSurfacesTheRefusalWithNoSpawn() async throws {
+        let drops: [(lineage: String, configDir: String, account: String, kind: String)] = [
+            ("S2", "/elsewhere/.claude-x", "u2", "grant"),
+            ("S3", QuotaGroupMapTests.dir("u6"), "renamed", "wait"),
+        ]
+        for drop in drops {
+            let r = try rig()
+            let file = BorrowRecordFile(url: URL(fileURLWithPath: r.fixture.home).appendingPathComponent("borrow.json"))
+            let admission = r.admission(file) {
+                r.dropLease(lineage: drop.lineage, configDir: drop.configDir, account: drop.account, kind: drop.kind)
+            }
+            let vault = URL(fileURLWithPath: r.fixture.home).appendingPathComponent("vault", isDirectory: true)
+            try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
+            let spawner = TimeoutRecordingSpawner()
+            let rebind = FakeMutationMechanism()
+            let coordinator = MutationCoordinator(
+                vaultDirectory: vault, laneLock: try LaneLock(vaultDirectory: vault), mechanism: rebind,
+                childSpawner: spawner, audit: InMemoryAuditLog(), sidecarWriter: InMemoryAtomicWriter(),
+                borrow: makeBorrowWiring(mechanism: AdmittingMechanism(admission: admission), store: file, root: vault))
+            let outcome = await coordinator.runBlocking(MutationRequest(
+                intent: .borrow(lane: .cc, donor: Self.donor), precondition: .none, actor: .cli,
+                coalescingKey: .borrow(.cc)))
+            #expect(outcome == .fault(.borrowRefused(.admitRefused)), "\(drop.lineage)")
+            guard case .valid(let left) = file.read() else { Issue.record("기록이 있어야 한다"); continue }
+            #expect(left.phase == .none && left.donor == nil)
+            #expect(spawner.timeouts.isEmpty, "spawn 0")
+            #expect(rebind.read { $0.applyCount } == 0 && rebind.read { $0.rollbackCount } == 0)
+        }
+    }
+
+    private func expectRevertedToNone(_ store: InMemoryBorrowRecordStore) throws {
+        let writes = store.writes
+        #expect(writes.map(\.phase) == [.intent(.admit), .none])
+        #expect(writes.first?.donor?.group == Self.expectedGroup)
+        guard case .valid(let last) = store.read() else { Issue.record("기록이 있어야 한다"); return }
+        #expect(last.phase == .none && last.donor == nil)
+    }
+}
+
+/// 한 번 켜지는 깃발. 훅이 불렸는지 관측한다.
+final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var on = false
+    func set() { lock.lock(); on = true; lock.unlock() }
+    var value: Bool { lock.lock(); defer { lock.unlock() }; return on }
+}

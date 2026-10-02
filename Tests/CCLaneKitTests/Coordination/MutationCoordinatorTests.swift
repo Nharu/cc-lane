@@ -541,4 +541,170 @@ private final class QueueLabelLog: @unchecked Sendable {
         #expect(firstOutcome == secondOutcome)
         #expect(ProcessExitCode.code(for: secondOutcome) == 4)
     }
+
+    // MARK: - 차용 의도
+
+    /// 리바인드 페이크와 차용 배선을 함께 둔 코디네이터. 배선이 `nil` 이면 기본값 경로와 같다.
+    private func makeBorrowCoordinator(rebind: FakeMutationMechanism, borrow: BorrowWiring?,
+                                       config: CoordinatorConfig = .init()) throws -> MutationCoordinator {
+        let vault = try makeVault()
+        return MutationCoordinator(vaultDirectory: vault, laneLock: try LaneLock(vaultDirectory: vault),
+                                   mechanism: rebind, childSpawner: NoopChildSpawner(), audit: InMemoryAuditLog(),
+                                   sidecarWriter: InMemoryAtomicWriter(), config: config, borrow: borrow)
+    }
+
+    private func wiring(_ mechanism: FakeMutationMechanism,
+                        store: InMemoryBorrowRecordStore = InMemoryBorrowRecordStore()) throws -> BorrowWiring {
+        makeBorrowWiring(mechanism: mechanism, store: store, root: try makeVault())
+    }
+
+    private static let donor = BorrowDonor(id: "u1", configDir: "/fixture/.claude-u1", triggerWindow: .manual,
+                                           homeWindows: .unknown)
+
+    private func borrowRequest() -> MutationRequest {
+        MutationRequest(intent: .borrow(lane: .cc, donor: Self.donor), precondition: .none, actor: .menubar,
+                        coalescingKey: .borrow(.cc))
+    }
+
+    private func unborrowRequest() -> MutationRequest {
+        MutationRequest(intent: .unborrow(lane: .cc), precondition: .none, actor: .menubar,
+                        coalescingKey: .unborrow(.cc))
+    }
+
+    private func reconcileRequest() -> MutationRequest {
+        MutationRequest(intent: .reconcileBorrow(lane: .cc), precondition: .none, actor: .scheduler,
+                        coalescingKey: .reconcileBorrow(.cc))
+    }
+
+    /// 차용 적용이 타입 없는 오류를 던지면 롤백은 차용 메커니즘의 것이다. 리바인드 메커니즘은 손대지
+    /// 않는다 — 그쪽 롤백은 리바인드 백업이 가리키는 계정으로 레인을 되돌린다.
+    @Test func borrowApplyFailureRollsBackThroughTheBorrowMechanism() async throws {
+        let rebind = FakeMutationMechanism()
+        let borrow = makeBorrowFakeMechanism()
+        borrow.configure {
+            $0.applyError = BoomError()
+            $0.rollback = RollbackEffect(restoredGeneration: 9)
+        }
+        let coord = try makeBorrowCoordinator(rebind: rebind, borrow: try wiring(borrow))
+        let outcome = await coord.runBlocking(borrowRequest())
+        guard case .autoRolledBack(let report) = outcome else {
+            Issue.record("expected autoRolledBack, got \(outcome)"); return
+        }
+        #expect(report.lane == .cc && report.restoredGeneration == 9 && report.reason == .applyThrew)
+        #expect(report.cause != nil)
+        #expect(borrow.read { $0.rollbackCount } == 1)
+        #expect(borrow.read { $0.rolledBackLanes } == [.cc])
+        #expect(rebind.read { $0.rollbackCount } == 0)
+        #expect(rebind.read { $0.applyCount } == 0)
+        #expect(rebind.read { $0.observeCount } == 0)
+    }
+
+    @Test func borrowVerifyFailureRollsBackThroughTheBorrowMechanism() async throws {
+        let rebind = FakeMutationMechanism()
+        let borrow = makeBorrowFakeMechanism()
+        borrow.configure { $0.verifyError = BoomError() }
+        let coord = try makeBorrowCoordinator(rebind: rebind, borrow: try wiring(borrow))
+        guard case .autoRolledBack(let report) = await coord.runBlocking(borrowRequest()) else {
+            Issue.record("expected autoRolledBack"); return
+        }
+        #expect(report.reason == .verifyFailed)
+        #expect(borrow.read { $0.rollbackCount } == 1)
+        #expect(rebind.read { $0.rollbackCount } == 0 && rebind.read { $0.verifyCount } == 0)
+    }
+
+    /// 성공한 차용 단계는 적용 결과를 그대로 싣고, 검증도 차용 메커니즘이 받는다.
+    @Test func borrowSuccessCarriesTheTransition() async throws {
+        let rebind = FakeMutationMechanism()
+        let borrow = makeBorrowFakeMechanism()
+        let coord = try makeBorrowCoordinator(rebind: rebind, borrow: try wiring(borrow))
+        let outcome = await coord.runBlocking(borrowRequest())
+        #expect(outcome == .borrowTransitioned(BorrowTransition(lane: .cc, before: .none, after: .intent(.admit),
+                                                                donorID: "u1", notBeforeEpoch: nil)))
+        #expect(ProcessExitCode.code(for: outcome) == 0)
+        #expect(borrow.read { $0.appliedIntents } == [.borrow(lane: .cc, donor: Self.donor)])
+        #expect(borrow.read { $0.verifiedIntents } == [.borrow(lane: .cc, donor: Self.donor)])
+        #expect(rebind.read { $0.applyCount } == 0 && rebind.read { $0.verifyCount } == 0)
+    }
+
+    /// 배선이 없으면 어떤 메커니즘도 부르지 않고 거부한다.
+    @Test func unwiredBorrowIntentsAreRefusedBeforeAnyApply() async throws {
+        let rebind = FakeMutationMechanism()
+        let coord = try makeBorrowCoordinator(rebind: rebind, borrow: nil)
+        for request in [borrowRequest(), unborrowRequest(), reconcileRequest()] {
+            #expect(await coord.runBlocking(request) == .fault(.borrowRefused(.wiringAbsent)))
+        }
+        #expect(rebind.read { $0.applyCount } == 0)
+        #expect(rebind.read { $0.verifyCount } == 0)
+        #expect(rebind.read { $0.rollbackCount } == 0)
+    }
+
+    /// 타입 있는 결함은 롤백 없이 그대로 나간다. 기록 쓰기 실패 거부도 같고, 저장소에는 쓰기가 없다.
+    @Test func typedBorrowFaultIsNotRolledBack() async throws {
+        let rebind = FakeMutationMechanism()
+        let borrow = makeBorrowFakeMechanism()
+        borrow.configure { $0.applyError = MutationFault.borrowRefused(.recordWriteFailed) }
+        let store = InMemoryBorrowRecordStore()
+        let coord = try makeBorrowCoordinator(rebind: rebind, borrow: try wiring(borrow, store: store))
+        #expect(await coord.runBlocking(borrowRequest()) == .fault(.borrowRefused(.recordWriteFailed)))
+        #expect(borrow.read { $0.rollbackCount } == 0 && rebind.read { $0.rollbackCount } == 0)
+        #expect(store.writeAttempts == 0)
+    }
+
+    /// 반환·진행의 실패는 되돌리지 않고 단계를 유지한다.
+    @Test func unborrowAndReconcileFailuresAreStepFailuresWithoutRollback() async throws {
+        for request in [unborrowRequest(), reconcileRequest()] {
+            let rebind = FakeMutationMechanism()
+            let borrow = makeBorrowFakeMechanism()
+            borrow.configure { $0.applyError = BoomError() }
+            let coord = try makeBorrowCoordinator(rebind: rebind, borrow: try wiring(borrow))
+            let outcome = await coord.runBlocking(request)
+            guard case .fault(.borrowStepFailed(.step(.other))) = outcome else {
+                Issue.record("expected borrowStepFailed, got \(outcome)"); continue
+            }
+            #expect(ProcessExitCode.code(for: outcome) == 1)
+            #expect(borrow.read { $0.rollbackCount } == 0 && rebind.read { $0.rollbackCount } == 0)
+        }
+    }
+
+    /// 차용 중에는 레인 `cc` 의 리바인드가 메커니즘에 닿기 전에 거부되고, 잠금은 정상으로 풀려 뒤
+    /// 요청이 그대로 돈다.
+    @Test func exclusionRefusesBeforeAnyMechanismCall() async throws {
+        let rebind = FakeMutationMechanism()
+        let borrow = makeBorrowFakeMechanism()
+        let store = InMemoryBorrowRecordStore(.valid(BorrowRecordTests.record(.borrowed(.steady))))
+        let coord = try makeBorrowCoordinator(rebind: rebind, borrow: try wiring(borrow, store: store))
+        let expectRebind = MutationRequest(intent: .rebind(lane: .cc, targetSlug: "b"),
+                                           precondition: .expect(slug: "a", generation: 1),
+                                           actor: .scheduler, coalescingKey: .rebind(.cc))
+        #expect(await coord.runBlocking(expectRebind) == .fault(.laneHeldByBorrow(.borrowed(.steady))))
+        #expect(await coord.runBlocking(self.rebind("b")) == .fault(.laneHeldByBorrow(.borrowed(.steady))))
+        #expect(rebind.read { $0.observeCount } == 0 && rebind.read { $0.applyCount } == 0)
+        // 차용 의도는 배제를 지난다.
+        guard case .borrowTransitioned = await coord.runBlocking(reconcileRequest()) else {
+            Issue.record("차용 의도는 배제를 지나야 한다"); return
+        }
+        #expect(store.writeAttempts == 0)
+    }
+
+    /// 대기 중인 같은 진행 둘은 큐에서 하나로 병합되고, 같은 차용 둘은 병합되지 않는다. 디바운스 창을
+    /// 0 으로 두어 디바운스와 떼어 본다.
+    @Test func pendingReconcilesCoalesceButBorrowsDoNot() async throws {
+        for (request, expectedApplies) in [(reconcileRequest(), 1), (borrowRequest(), 2)] {
+            let rebind = FakeMutationMechanism()
+            rebind.configure { $0.applyDelay = .milliseconds(400) }
+            let borrow = makeBorrowFakeMechanism()
+            let coord = try makeBorrowCoordinator(rebind: rebind, borrow: try wiring(borrow),
+                                                  config: CoordinatorConfig(debounceWindow: .zero))
+            let holder = coord.submit(self.rebind("b"))
+            await OffPool.pause(.milliseconds(60))     // 앞 변형이 게이트를 쥘 시간
+            let first = coord.submit(request)
+            await OffPool.pause(.milliseconds(60))     // 첫 요청이 대기열에 들어갈 시간
+            let second = coord.submit(request)
+            let firstOutcome = await first.outcome
+            let secondOutcome = await second.outcome
+            _ = await holder.outcome
+            #expect(firstOutcome == secondOutcome)
+            #expect(borrow.read { $0.applyCount } == expectedApplies, "\(request.intent)")
+        }
+    }
 }

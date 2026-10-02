@@ -277,4 +277,15 @@ package enum MutationApplyResult: Sendable, Equatable {
     /// migrate → .applied(LaneBinding)로 매핑. rebind와 같은 결과 케이스를 쓰는 이유는 결과 형상이
     /// 실제로 같기 때문이다 — 무엇이 일어났는지는 감사 로그와 사이드카의 intent가 나른다.
     case migrated(LaneBinding)
+    /// 차용 의도 셋 → .borrowTransitioned 로 매핑. 할 일이 없었으면 `before == after` 다.
+    case borrowTransitioned(BorrowTransition)
+}
+
+/// 반환 마지막 단계가 부르는 사용량 발행. 발행이 cc 행의 계정을 홈으로 되돌려 써야 라우터가 기증자를
+/// 다시 고를 수 있으므로, 차용 메커니즘은 발행기를 직접 만들지 않고 이 자리로 받는다.
+///
+/// 던지는 오류는 메커니즘이 `BorrowStepFailure.publishFailed` 로 접는다 — 단계를 유지하고 다음 진행이
+/// 다시 발행한다.
+package protocol BorrowPublishing: Sendable {
+    func publishOnce(now: Date) throws
 }

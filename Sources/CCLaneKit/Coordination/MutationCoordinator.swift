@@ -74,6 +74,8 @@ package actor MutationCoordinator {
     private let config: CoordinatorConfig
     private let now: @Sendable () -> Date
     private let vaultDirectory: URL
+    /// 차용 배선. 없으면 차용 의도는 적용 전에 거부되고 배제 검사도 돌지 않는다.
+    private let borrow: BorrowWiring?
     private let _clock = MutationClock()
 
     private let queue = DispatchSerialQueue(label: "cc-lane.coordinator")
@@ -190,8 +192,10 @@ package actor MutationCoordinator {
                  audit: any AuditLogWriting,
                  sidecarWriter: any AtomicFileWriting,
                  config: CoordinatorConfig = .init(),
-                 now: @escaping @Sendable () -> Date = Date.init) {
+                 now: @escaping @Sendable () -> Date = Date.init,
+                 borrow: BorrowWiring? = nil) {
         self.vaultDirectory = vaultDirectory
+        self.borrow = borrow
         self.laneLock = laneLock
         self.mechanism = mechanism
         let tracker = ChildProcessTracker()
@@ -326,14 +330,36 @@ package actor MutationCoordinator {
         let lockedAt = now()
         writeSidecar(request, startedAt: lockedAt)
 
+        // 차용 중 배제. 잠금 아래에서 기록을 읽어야 판독과 변형 사이에 차용이 끼지 않는다. `observe` 와
+        // 같은 이유로 데드라인 밖에서 돌므로 크기 상한을 둔 파일 판독 둘만 하고 spawn·flock·발행은 하지
+        // 않는다. 거부는 아무것도 쓰지 않은 정상 종단이라 잠금 해제와 hand-off 를 그대로 거친다.
+        if let borrow, let refusal = borrow.exclusion.check(request.intent, record: borrow.recordStore.read()) {
+            return terminate(Step(.fault(refusal)), owner: id)
+        }
+
         let step: Step
         switch request.intent {
         case .rollback(let lane):
             step = await userRollbackPath(lane: lane, request: request, startedAt: lockedAt, deadline: mutationDeadline)
         case .rebind, .refresh, .migrate:
             step = await forwardPath(request: request, startedAt: lockedAt, deadline: mutationDeadline)
+        case .borrow, .unborrow, .reconcileBorrow:
+            step = await forwardPath(request: request, startedAt: lockedAt, deadline: mutationDeadline)
         }
         return terminate(step, owner: id)
+    }
+
+    /// 의도별 메커니즘. 차용 의도 셋은 차용 배선의 것이고, 배선이 없으면 `nil` 이다.
+    ///
+    /// 적용·검증·자동 롤백만 이것으로 고른다. 사용자 롤백과 그 검증, 정방향 CAS 의 `observe` 는 리바인드
+    /// 계열에만 있으므로 기존 메커니즘을 그대로 쓴다.
+    private func mechanism(for intent: MutationIntent) -> (any MutationMechanism)? {
+        switch intent {
+        case .rebind, .rollback, .refresh, .migrate:
+            return mechanism
+        case .borrow, .unborrow, .reconcileBorrow:
+            return borrow?.mechanism
+        }
     }
 
     private func forwardPath(request: MutationRequest, startedAt: Date, deadline: Date) async -> Step {
@@ -357,6 +383,11 @@ package actor MutationCoordinator {
 
         // S3 apply(각 spawn은 mechanism이 securitySpawnTimeout으로 감쌈).
         let intent = request.intent
+        // 배선 없는 차용 의도는 어떤 메커니즘도 부르지 않고 거부한다 — 리바인드 메커니즘으로 떨어지면
+        // 그 메커니즘이 모르는 의도를 받아 타입 없는 오류가 되고, 레인 롤백까지 이어진다.
+        guard let mechanism = mechanism(for: intent) else {
+            return Step(.fault(.borrowRefused(.wiringAbsent)))
+        }
         let applyStep = await withDeadline(until: deadline) { [mechanism, boundSpawner] in
             do { return .value(try await mechanism.apply(intent, spawn: boundSpawner)) }
             catch let fault as MutationFault { return .fault(fault) }
@@ -368,8 +399,8 @@ package actor MutationCoordinator {
         case .fault(let fault):
             return Step(.fault(fault))
         case .failed(let cause):
-            return await forwardFailure(cause: cause, request: request, startedAt: startedAt,
-                                        deadline: deadline, trigger: .applyThrew)
+            return await forwardFailure(cause: cause, request: request, mechanism: mechanism,
+                                        startedAt: startedAt, deadline: deadline, trigger: .applyThrew)
         case .value(let applied):
             // S4 verify.
             let verifyStep = await withDeadline(until: deadline) { [mechanism, boundSpawner] in
@@ -383,31 +414,42 @@ package actor MutationCoordinator {
             case .fault(let fault):
                 return Step(.fault(fault))
             case .failed(let cause):
-                return await forwardFailure(cause: cause, request: request, startedAt: startedAt,
-                                            deadline: deadline, trigger: .verifyFailed)
+                return await forwardFailure(cause: cause, request: request, mechanism: mechanism,
+                                            startedAt: startedAt, deadline: deadline, trigger: .verifyFailed)
             case .value:
                 switch applied {
                 case .rebound(let binding):  return Step(.applied(binding))
                 case .refreshed(let slug):   return Step(.refreshed(slug: slug))
                 case .migrated(let binding): return Step(.applied(binding))
+                case .borrowTransitioned(let transition): return Step(.borrowTransitioned(transition))
                 }
             }
         }
     }
 
-    /// forward apply/verify 실패 복구. rebind·migrate → auto-rollback(S5), refresh → .refreshFailed(S5′, laneless).
-    private func forwardFailure(cause: StepFailure, request: MutationRequest, startedAt: Date,
-                                deadline: Date, trigger: RollbackTrigger) async -> Step {
+    /// forward apply/verify 실패 복구. rebind·migrate·borrow → auto-rollback(S5), refresh → .refreshFailed(S5′, laneless),
+    /// unborrow·reconcileBorrow → .borrowStepFailed(단계 유지).
+    ///
+    /// `mechanism` 은 실패한 적용·검증을 맡았던 메커니즘이다. 자동 롤백은 그것으로 한다 — 차용 적용의
+    /// 실패를 리바인드 메커니즘이 되돌리면 리바인드 백업이 가리키는 엉뚱한 계정으로 레인이 돌아간다.
+    private func forwardFailure(cause: StepFailure, request: MutationRequest, mechanism: any MutationMechanism,
+                                startedAt: Date, deadline: Date, trigger: RollbackTrigger) async -> Step {
         switch request.intent {
         case .refresh(let slug):
             return Step(.fault(.refreshFailed(slug: slug, cause: cause)))
         case .rebind(let lane, _):
-            return await autoRollback(lane: lane, request: request, startedAt: startedAt,
+            return await autoRollback(lane: lane, request: request, mechanism: mechanism, startedAt: startedAt,
                                       deadline: deadline, trigger: trigger, cause: cause)
         case .migrate(let lane):
             // 마이그레이션도 레인을 건드리므로 되돌릴 스냅샷이 있다 — rebind와 같은 복구 경로다.
-            return await autoRollback(lane: lane, request: request, startedAt: startedAt,
+            return await autoRollback(lane: lane, request: request, mechanism: mechanism, startedAt: startedAt,
                                       deadline: deadline, trigger: trigger, cause: cause)
+        case .borrow(let lane, _):
+            return await autoRollback(lane: lane, request: request, mechanism: mechanism, startedAt: startedAt,
+                                      deadline: deadline, trigger: trigger, cause: cause)
+        case .unborrow, .reconcileBorrow:
+            // 반환·진행은 되돌리지 않는다. 기록이 그 단계에 남아 있고 다음 진행이 거기서 이어 간다.
+            return Step(.fault(.borrowStepFailed(.step(cause))))
         case .rollback(let lane):
             return Step(.fault(.rollbackFailedStateUnknown(
                 RollbackFailure(lane: lane, stage: "forward", cause: cause))))
@@ -420,8 +462,9 @@ package actor MutationCoordinator {
     /// 그대로 물려받은 롤백은 대기 0으로 유기되어, 깨끗하게 되돌릴 수 있었던 실패가 락 유지 종단이
     /// 된다. 그래서 롤백에는 `rollbackBudget`만큼의 잔여를 보장하되, 전진 데드라인 + 그 예산을
     /// 절대 상한으로 둔다 — 상한이 없으면 스텝마다 전액을 새로 주는 형태로 되돌아간다.
-    private func autoRollback(lane: LaneID, request: MutationRequest, startedAt: Date,
-                              deadline: Date, trigger: RollbackTrigger, cause: StepFailure) async -> Step {
+    private func autoRollback(lane: LaneID, request: MutationRequest, mechanism: any MutationMechanism,
+                              startedAt: Date, deadline: Date, trigger: RollbackTrigger,
+                              cause: StepFailure) async -> Step {
         let budget = config.rollbackBudget.asTimeInterval
         let rollbackDeadline = min(max(deadline, now().addingTimeInterval(budget)),
                                    deadline.addingTimeInterval(budget))
@@ -531,15 +574,17 @@ package actor MutationCoordinator {
     /// 축약의 목적이 무너진다.
     private func coalescingTarget(for request: MutationRequest) -> OutcomeBox? {
         switch request.intent {
-        case .rollback, .migrate:
-            // 병합 술어의 숨은 전제는 intent가 **멱등**이라는 것인데 이 둘은 상태 상대적이고 레인
-            // 외에 구분자가 없어 연속된 두 요청이 항상 동일하게 비교되어 항상 병합된다. 멱등성은
-            // mechanism 소관이라 여기서 정산할 수 없으므로 보수적으로 제외한다.
+        case .rollback, .migrate, .borrow, .unborrow:
+            // 병합 술어의 숨은 전제는 intent가 **멱등**이라는 것인데 이 넷은 상태 상대적이고 레인
+            // 외에 구분자가 없어 연속된 두 요청이 항상 동일하게 비교되어 항상 병합된다(차용과 반환은
+            // 기록 단계에 따라 하는 일이 다르다). 멱등성은 mechanism 소관이라 여기서 정산할 수 없으므로
+            // 보수적으로 제외한다.
             // **이 제외는 큐 축약에만 적용되고 디바운스 창 조회에는 적용하지 않는다** — 제외의
             // 근거가 "병합 창이 무상한 게이트 대기로 넓어졌다"인데 디바운스 창은 더블클릭 규모라
             // 그 근거가 성립하지 않는다.
             return nil
-        case .rebind, .refresh:
+        case .rebind, .refresh, .reconcileBorrow:
+            // 진행은 기록이 정한 다음 단계를 밟을 뿐이라, 대기 중인 둘은 같은 일을 한다.
             break
         }
         // 현재 holder는 병합 대상이 아니다 — 이미 실행 중인 변형이 그 뒤에 제출된 요청까지
@@ -700,6 +745,9 @@ package actor MutationCoordinator {
         case .rollback(let lane): return lane
         case .migrate(let lane): return lane
         case .refresh: return nil
+        case .borrow(let lane, _): return lane
+        case .unborrow(let lane): return lane
+        case .reconcileBorrow(let lane): return lane
         }
     }
 
@@ -709,6 +757,9 @@ package actor MutationCoordinator {
         case .refresh(let slug): return slug
         // 마이그레이션은 이미 그 레인에 묶여 있는 계정을 옮기므로 대상 slug가 없다. 롤백도 같다.
         case .rollback, .migrate: return nil
+        case .borrow(_, let donor): return donor.id
+        // 반환과 진행의 기증자는 기록에 있고 의도에는 없다. 지어내지 않는다.
+        case .unborrow, .reconcileBorrow: return nil
         }
     }
 
