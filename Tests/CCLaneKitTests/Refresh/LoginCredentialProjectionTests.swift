@@ -71,6 +71,50 @@ import Testing
         #expect(!credential.bearer.isSameCredential(as: LoginFixtures.bearer(2)))
     }
 
+    // MARK: - 같은 grant 비교용 투영
+
+    @Test func grantProjectionAcceptsStringTokensIncludingEmpty() {
+        #expect(LoginCredentialProjection.projectGrant(LoginFixtures.liveBlob(access: "a", refresh: "r", expiresAt: 42)) != nil)
+        #expect(LoginCredentialProjection.projectGrant(LoginFixtures.deadBlob) != nil)
+        let blank = Data(oauth("\"accessToken\":\"\",\"refreshToken\":\"\"").utf8)
+        let copy = LoginCredentialProjection.projectGrant(blank)
+        #expect(copy?.bearer.isEmpty == true)
+        #expect(copy?.refresh.isEmpty == true)
+    }
+
+    @Test(arguments: [
+        "{}",
+        "{\"mcpOAuth\":{\"srv\":{\"x\":1}}}",
+        "not json",
+        "[]",
+        "{\"claudeAiOauth\":null}",
+        "{\"claudeAiOauth\":\"x\"}",
+        "{\"claudeAiOauth\":{\"refreshToken\":\"r\"}}",
+        "{\"claudeAiOauth\":{\"accessToken\":\"a\"}}",
+        "{\"claudeAiOauth\":{\"accessToken\":7,\"refreshToken\":\"r\"}}",
+        "{\"claudeAiOauth\":{\"accessToken\":\"a\",\"refreshToken\":null}}",
+        "{\"claudeAiOauth\":{\"accessToken\":\"a\",\"refreshToken\":\"r\",\"idpRefreshToken\":{\"x\":1}}}",
+    ])
+    func grantProjectionRefusesEmptyEnvelopeMistypesAndIdp(json: String) {
+        #expect(LoginCredentialProjection.projectGrant(Data(json.utf8)) == nil)
+    }
+
+    /// 회전 없는 갱신은 액세스 토큰과 만료만 바꾸고 리프레시 토큰을 둔다. 같은 grant 로 읽힌다.
+    @Test func unrotatedRefreshKeepsTheSameGrant() throws {
+        let before = LoginFixtures.liveBlob(access: LoginFixtures.accessCanary(1), refresh: LoginFixtures.refreshCanary(1),
+                                            expiresAt: 42)
+        let refreshed = LoginFixtures.liveBlob(access: LoginFixtures.accessCanary(2), refresh: LoginFixtures.refreshCanary(1),
+                                               expiresAt: 99)
+        let rotated = LoginFixtures.liveBlob(access: LoginFixtures.accessCanary(2), refresh: LoginFixtures.refreshCanary(2),
+                                             expiresAt: 99)
+        let a = try #require(LoginCredentialProjection.projectGrant(before))
+        let b = try #require(LoginCredentialProjection.projectGrant(refreshed))
+        let c = try #require(LoginCredentialProjection.projectGrant(rotated))
+        #expect(GrantMatch.matches(a, b))
+        #expect(GrantMatch.matches(blob: before, blob: refreshed))
+        #expect(!GrantMatch.matches(a, c))
+    }
+
     @Test func missingHorizonIsNotPassed() {
         let blob = LoginFixtures.liveBlob(access: "a", refresh: "r", expiresAt: 42)
         guard case .live(let credential) = LoginCredentialProjection.project(blob) else {

@@ -242,6 +242,87 @@ import Testing
         }
     }
 
+    /// 같은 grant 비교용 사본과 리프레시 핸들도 두 토큰 카나리를 어떤 렌더로도 내보내지 않는다.
+    @Test func grantCopiesAndRefreshHandlesRenderNoCanary() throws {
+        let scenario = Self.scenario()
+        var projected = 0
+        for data in scenario.blobs {
+            guard let copy = LoginCredentialProjection.projectGrant(data) else { continue }
+            projected += 1
+            Self.expectClean(copy, "grant 사본")
+            Self.expectClean(copy.refresh, "리프레시 핸들")
+            Self.expectClean(copy.bearer, "grant 사본의 토큰")
+            Self.expectClean("\(copy) \(copy.refresh) \(copy.bearer)", "문자열 보간")
+            Self.expectClean([copy], "grant 사본 배열")
+            Self.expectClean(Optional(copy) as Any, "선택형 grant 사본")
+        }
+        // 대조: 카나리를 담은 살아 있는 블롭이 실제로 투영됐다.
+        #expect(projected >= Outcome.allCases.count - 2)
+        let handle = LoginRefreshHandle(F.refreshCanary(7))
+        Self.expectClean(handle, "직접 만든 핸들")
+        #expect(handle.isSameHandle(as: LoginRefreshHandle(F.refreshCanary(7))))
+        #expect(!handle.isSameHandle(as: LoginRefreshHandle(F.refreshCanary(8))))
+    }
+
+    /// 심은 토큰으로 차용 경로를 돈다 — 정방향 차용, 반환, 회전된 grant 의 분쟁, 쓰기 실패와 자동 롤백.
+    /// 전이·결과·오류·기록과 픽스처 루트 아래 모든 파일(볼트·홈 채택 파일·레인 문서) 어디에도 토큰
+    /// 카나리나 그 조각이 없다.
+    @Test func borrowPathHoldsNoCanary() async throws {
+        let trash = FixtureTrash()
+        let later = (BorrowFixture.epoch + 3_600) * 1000
+        func grant(_ index: Int) -> Data {
+            Data(BorrowFixture.credential(access: F.accessCanary(index), refresh: F.refreshCanary(index),
+                                          expiresAt: later).utf8)
+        }
+        let tokens = [40, 41, 42].flatMap { [F.accessCanary($0), F.refreshCanary($0)] }
+        func planted() async throws -> BorrowFixture {
+            let fx = try BorrowFixture(trash: trash, homeBlob: String(decoding: grant(40), as: UTF8.self))
+            await fx.keychain.plant(grant(41), in: fx.donorSlot)
+            return fx
+        }
+
+        var seen: [Any] = []
+        let cycle = try await planted()
+        seen.append(try await cycle.borrow())
+        #expect(await cycle.keychain.peek(cycle.liveSlot) == grant(41))
+        seen.append(try await cycle.run(.unborrow(lane: .cc)))
+        await cycle.keychain.plant(grant(42), in: cycle.liveSlot)
+        cycle.clock.advance(BorrowRecovery.settleSeconds)
+        do {
+            _ = try await cycle.run(.reconcileBorrow(lane: .cc))
+            Issue.record("회전된 grant 는 분쟁이어야 한다")
+        } catch {
+            seen.append(error)
+        }
+
+        let broken = try await planted()
+        await broken.keychain.failWrite(attempt: 3)
+        let mechanism = broken.mechanism()
+        do {
+            _ = try await mechanism.apply(.borrow(lane: .cc, donor: broken.donor), spawn: broken.spawn)
+            Issue.record("쓰기 실패가 전파되어야 한다")
+        } catch {
+            seen.append(error)
+        }
+        seen.append(try await mechanism.rollback(.cc, spawn: broken.spawn))
+        seen.append(cycle.records.writes)
+        seen.append(broken.records.writes)
+
+        for value in seen {
+            var texts = Self.renderings(value)
+            loginCollectStrings(value, into: &texts)
+            for text in texts {
+                #expect(!loginContainsCanary(text, tokens), "차용 경로에 카나리가 남았다: \(text.prefix(80))")
+            }
+        }
+        let files = cycle.fileTexts() + broken.fileTexts()
+        for text in files {
+            #expect(!loginContainsCanary(text, tokens), "파일에 카나리가 남았다: \(text.prefix(80))")
+        }
+        // 대조: 볼트와 레인 문서가 실제로 읽혔다.
+        #expect(files.count >= 6)
+    }
+
     @Test func deadlineAndWedgePathsHoldNoCanary() async {
         let clock = LoginTestClock()
         let later = clock.milliseconds + 2 * 3600 * 1000

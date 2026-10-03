@@ -1,0 +1,615 @@
+import Foundation
+
+/// 차용 메커니즘의 타입 없는 실패. 첫 키체인 쓰기 뒤의 실패는 모두 이것으로 나간다. 자격 증명 바이트를
+/// 싣지 않는다 — 슬롯과 경로만 싣는다.
+enum BorrowMechanismError: Error, Equatable, Sendable {
+    case unsupportedIntent
+    case rebind(RebindMechanismError)
+    case vault(VaultError)
+    case keychain(KeychainError)
+    case recordWriteFailed
+    case recordUnreadable
+    /// 차용 중인 기록에 기증자나 홈이 없다.
+    case recordIncomplete
+    case credentialNotAnObject(slot: KeychainSlot)
+    /// 기증자 슬롯에 옮길 grant 가 없다.
+    case donorCredentialUnusable(slot: KeychainSlot)
+    /// 기증자 슬롯을 비우기 전 재판독이 주입한 사본과 어긋났다.
+    case injectionRecheckMismatch
+    case verifyMismatch(String)
+}
+
+/// 레인 cc 의 차용·반환·진행. 조정자가 레인 락 안에서 부른다.
+///
+/// 차용은 한 변형 안에서 `intent/admit` → `park` → `inject` → `empty` → `borrowed/settle` 로 간다. 각
+/// 단계의 이름은 그 단계의 첫 키체인 쓰기 직전에 기록에 다시 쓴다 — 크래시 뒤 진행이 기록을 일지로 삼아
+/// 어디까지 갔는지를 슬롯과 함께 판정한다.
+///
+/// 첫 키체인 쓰기(홈 사본 파킹) 전에는 타입 있는 거부만, 그 뒤에는 타입 없는 오류만 던진다. 조정자는
+/// 차용의 타입 없는 오류를 같은 변형 안의 자동 롤백으로 보내고, 롤백은 기록의 단계로 중단 표를 돈다.
+///
+/// 토큰 값은 블롭 그대로 슬롯 사이를 옮길 뿐 해석하지 않는다. 만료 확인과 같은 grant 비교만 로그인
+/// 투영의 가린 형으로 한다.
+final class KeychainBorrowMechanism: MutationMechanism {
+    private let env: EngineEnv
+    private let keychain: any KeychainStore
+    private let liveSlots: [LaneID: KeychainSlot]
+    private let slotOfDonor: @Sendable (String) -> KeychainSlot
+    private let records: any BorrowRecordStoring
+    private let admission: BorrowAdmission
+    private let usageFile: URL
+    private let inventory: @Sendable () -> [InventoryAccount]
+    private let identity: @Sendable (String) -> OrgHash?
+    private let publisher: any BorrowPublishing
+    private let now: @Sendable () -> Int64
+    private let nonce: @Sendable () -> String
+
+    /// - Parameters:
+    ///   - liveSlots: 레인별 라이브 자격 증명 슬롯. 조립 지점이 계산해 넘긴다.
+    ///   - donorSlot: 기증자 설정 디렉터리(축자)에서 그 자격 증명 슬롯을 계산한다. 조립 지점이 넘긴다.
+    ///   - now: 벽시계 epoch 초.
+    init(env: EngineEnv, keychain: any KeychainStore, liveSlots: [LaneID: KeychainSlot],
+         donorSlot: @escaping @Sendable (String) -> KeychainSlot, records: any BorrowRecordStoring,
+         leases: RouterLeaseTable, usageFile: URL, inventory: @escaping @Sendable () -> [InventoryAccount],
+         identity: @escaping @Sendable (String) -> OrgHash? = { AccountIdentity.read(configDir: $0).orgHash },
+         publisher: any BorrowPublishing, now: @escaping @Sendable () -> Int64,
+         nonce: @escaping @Sendable () -> String) {
+        self.env = env
+        self.keychain = keychain
+        self.liveSlots = liveSlots
+        self.slotOfDonor = donorSlot
+        self.records = records
+        self.admission = BorrowAdmission(store: records, leases: leases, usageFile: usageFile, now: now,
+                                         nonce: nonce, identity: identity)
+        self.usageFile = usageFile
+        self.inventory = inventory
+        self.identity = identity
+        self.publisher = publisher
+        self.now = now
+        self.nonce = nonce
+    }
+
+    private var store: AccountSnapshotStore { AccountSnapshotStore(layout: env.vault) }
+    private var adoption: HomeAdoption { HomeAdoption(layout: env.vault) }
+
+    // MARK: - MutationMechanism
+
+    /// 리바인드 계열의 CAS 이음매라 차용은 쓰지 않는다.
+    func observe(_ lane: LaneID) throws -> LaneObservation {
+        throw BorrowMechanismError.unsupportedIntent
+    }
+
+    func apply(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws -> MutationApplyResult {
+        switch intent {
+        case .borrow(let lane, let donor):
+            return .borrowTransitioned(try await borrow(lane, donor: donor))
+        case .unborrow(let lane):
+            return .borrowTransitioned(try await unborrow(lane))
+        case .reconcileBorrow(let lane):
+            return .borrowTransitioned(try await reconcile(lane))
+        case .rebind, .rollback, .refresh, .migrate:
+            throw BorrowMechanismError.unsupportedIntent
+        }
+    }
+
+    /// 같은 변형 안의 자동 롤백. 기록을 일지로 삼아 중단 표를 돈다 — 같은 프로세스가 띄운 자식은 이미
+    /// 거둬졌으므로 정숙 판정을 하지 않는다.
+    func rollback(_ lane: LaneID, spawn: BoundChildSpawner) async throws -> RollbackEffect {
+        let target = try laneTarget(lane)
+        switch records.read() {
+        case .corrupt:
+            throw BorrowMechanismError.recordUnreadable
+        case .absent:
+            break
+        case .valid(let record):
+            if case .intent(let stage) = record.phase {
+                _ = try await runAbort(record, stage: stage, target: target)
+            }
+        }
+        return RollbackEffect(restoredGeneration: Int(try generation(target)))
+    }
+
+    /// 파일만 본다.
+    func verify(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws {
+        switch intent {
+        case .borrow(let lane, _):
+            let record = try heldRecord()
+            guard record.phase == .borrowed(.settle) else {
+                throw BorrowMechanismError.verifyMismatch("차용 뒤 기록이 정착 단계가 아니다")
+            }
+            try verifyBinding(lane, slug: try donorSlug(record))
+        case .unborrow(let lane):
+            let record = try heldRecord()
+            if record.phase == .returning(.settle) {
+                try verifyBinding(lane, slug: try homeSlug(record))
+            }
+        case .reconcileBorrow:
+            if case .corrupt = records.read() { throw BorrowMechanismError.recordUnreadable }
+        case .rebind, .rollback, .refresh, .migrate:
+            throw BorrowMechanismError.unsupportedIntent
+        }
+    }
+
+    // MARK: - 차용
+
+    private func borrow(_ lane: LaneID, donor: BorrowDonor) async throws -> BorrowTransition {
+        // 첫 키체인 쓰기 전 — 타입 있는 거부만 던진다.
+        guard let target = try? laneTarget(lane),
+              let pool = try? store.loadPool(),
+              let bound = pool.bindings.first(where: { $0.lane == lane.rawValue }),
+              pool.accounts.contains(where: { $0.slug == bound.slug }),
+              let home = AccountSlug(bound.slug)
+        else { throw MutationFault.borrowRefused(.laneUnbound) }
+        // 기증자 id 는 볼트 사본 이름과 풀 바인딩 슬러그가 된다. 풀 계정과 겹치면 그 계정의 사본을 덮고,
+        // 고아 차용 바인딩을 풀 계정 바인딩과 가를 수 없게 된다.
+        guard let donorSlug = AccountSlug(donor.id), donorSlug != home,
+              !pool.accounts.contains(where: { $0.slug == donor.id }),
+              donor.configDir != target.configDir
+        else { throw MutationFault.borrowRefused(.donorIneligible) }
+        let donorSlot = slotOfDonor(donor.configDir)
+        let parking = VaultSlotNaming.accountSlot(slug: home, account: target.liveSlot.account)
+        for slot in [target.liveSlot, donorSlot, parking] {
+            guard (try? await keychain.entryExists(slot)) == true else {
+                throw MutationFault.borrowRefused(.keychainAccessDenied)
+            }
+        }
+
+        // intent/admit.
+        var record: BorrowRecord
+        switch admission.admit(laneConfigDir: target.configDir, home: home.rawValue, donor: donor,
+                               inventory: inventory()) {
+        case .failure(let refusal): throw MutationFault.borrowRefused(refusal)
+        case .success(let admitted): record = admitted
+        }
+
+        // intent/park — 읽기와 확인은 아직 쓰기 전이다. 거부하면 기록을 `none` 으로 철회한다.
+        let ccBlob: Data
+        do { ccBlob = try await keychain.read(target.liveSlot) } catch {
+            throw withdraw(record, .keychainAccessDenied)
+        }
+        guard case .live(let credential) = LoginCredentialProjection.project(ccBlob),
+              credential.expiresAt >= (now() + BorrowRecovery.outgoingMarginSeconds) * 1000
+        else { throw withdraw(record, .outgoingTokenExpiring) }
+        guard case .object(let ccObject)? = try? CanonJSON.parse(ccBlob) else {
+            throw withdraw(record, .keychainAccessDenied)
+        }
+        guard let donorDocument = try? LaneDocumentIO.read(Self.documentFile(donor.configDir)) else {
+            throw withdraw(record, .donorIneligible)
+        }
+        guard let laneDocument = try? LaneDocumentIO.read(target.documentURL) else {
+            throw withdraw(record, .laneUnbound)
+        }
+        record = advanced(record, to: .intent(.park))
+        do { try records.write(record) } catch { throw MutationFault.borrowRefused(.recordWriteFailed) }
+
+        // 여기부터 타입 없는 오류만 던진다.
+        try await write(ccBlob, to: parking)
+        try vault { () throws(VaultError) in
+            try store.captureAndSave(from: donorDocument, slug: donorSlug)
+            try store.captureAndSave(from: laneDocument, slug: home)
+            try adoption.adopt(home: home)
+        }
+
+        // intent/inject.
+        let donorBlob = try await read(donorSlot)
+        let donorObject = try object(donorBlob, slot: donorSlot)
+        guard LoginCredentialProjection.projectGrant(donorBlob) != nil else {
+            throw BorrowMechanismError.donorCredentialUnusable(slot: donorSlot)
+        }
+        record = advanced(record, to: .intent(.inject))
+        try writeRecord(record)
+        let injected = Self.encode(KeychainRebindMechanism.injectingOAuth(from: donorObject, into: ccObject))
+        try await write(injected, to: target.liveSlot)
+        try rebindDocument(target, to: donorSlug)
+
+        // intent/empty — 비우기 전에 기증자 슬롯이 아직 주입한 사본을 들고 있는지 다시 본다.
+        var recheck = try await read(donorSlot)
+        if !BorrowRecovery.sameOAuth(recheck, injected) {
+            recheck = try await read(donorSlot)
+            guard BorrowRecovery.sameOAuth(recheck, injected) else {
+                throw BorrowMechanismError.injectionRecheckMismatch
+            }
+        }
+        var emptied = try object(recheck, slot: donorSlot)
+        _ = emptied.remove(KeychainRebindMechanism.oauthKey)
+        record = advanced(record, to: .intent(.empty))
+        try writeRecord(record)
+        try await write(Self.encode(emptied), to: donorSlot)
+
+        // borrowed/settle.
+        record = settling(record, to: .borrowed(.settle))
+        try writeRecord(record)
+        return transition(lane, before: .none, after: record)
+    }
+
+    /// 쓰기 전 거부의 철회. 철회 쓰기가 실패하면 그 실패로 거부한다 — `intent/*` 가 남으면 다음 진행이
+    /// 그 단계를 보고 `none` 으로 되돌린다.
+    private func withdraw(_ record: BorrowRecord, _ refusal: BorrowRefusal) -> MutationFault {
+        do { try records.write(record.revertedToNone(at: now())) } catch {
+            return .borrowRefused(.recordWriteFailed)
+        }
+        return .borrowRefused(refusal)
+    }
+
+    // MARK: - 반환
+
+    private func unborrow(_ lane: LaneID) async throws -> BorrowTransition {
+        let target = try laneTarget(lane)
+        switch BorrowRecovery.unborrowStep(records.read(), now: now()) {
+        case .refuse(let refusal):
+            throw MutationFault.borrowRefused(refusal)
+        case .idle(let phase):
+            return BorrowTransition(lane: lane, before: phase, after: phase, donorID: nil, notBeforeEpoch: nil)
+        case .startReturn(let record):
+            return try await returnFromWriteback(record, target: target)
+        case .continueReturn(let record, let stage):
+            return try await continueReturn(record, stage: stage, target: target)
+        case .pairing, .abort, .settleBorrowed, .settleReturning, .publish:
+            // 반환 갈래는 이 다섯을 만들지 않는다.
+            throw BorrowMechanismError.unsupportedIntent
+        }
+    }
+
+    private func continueReturn(_ record: BorrowRecord, stage: BorrowPhase.Returning,
+                                target: LaneTarget) async throws -> BorrowTransition {
+        switch stage {
+        case .writeback:
+            return try await returnFromWriteback(record, target: target)
+        case .reinject:
+            return try await resumeReinject(record, target: target)
+        case .settle, .publish:
+            throw BorrowMechanismError.unsupportedIntent
+        }
+    }
+
+    /// `returning/writeback` → `reinject` → `settle`.
+    private func returnFromWriteback(_ start: BorrowRecord, target: LaneTarget) async throws -> BorrowTransition {
+        var record = start
+        let donorSlot = slotOfDonor(try donorDirectory(record))
+        var written = try await writeBack(&record, target: target, donorSlot: donorSlot)
+        // 덮기 전 재판독 — 그사이 cc 가 갱신됐으면 그 사본을 한 번 더 되쓴다.
+        var current = try await read(target.liveSlot)
+        if !BorrowRecovery.sameOAuth(current, written) {
+            written = try await writeBack(&record, target: target, donorSlot: donorSlot)
+            current = try await read(target.liveSlot)
+            guard BorrowRecovery.sameOAuth(current, written) else {
+                throw MutationFault.borrowStepFailed(.recheckMismatch)
+            }
+        }
+        let homeSlug = try homeSlug(record)
+        let parking = VaultSlotNaming.accountSlot(slug: homeSlug, account: target.liveSlot.account)
+        let parked = try await read(parking)
+        record = advanced(record, to: .returning(.reinject))
+        try writeRecord(record)
+        try await reinject(parked, parking: parking, into: current, target: target, home: homeSlug)
+        record = settling(record, to: .returning(.settle))
+        try writeRecord(record)
+        return transition(target.lane, before: start.phase, after: record)
+    }
+
+    /// cc 의 `claudeAiOauth` 를 기증자 슬롯에 되쓰고 쓴 블롭을 돌려준다.
+    private func writeBack(_ record: inout BorrowRecord, target: LaneTarget,
+                           donorSlot: KeychainSlot) async throws -> Data {
+        let current = try await read(target.liveSlot)
+        let donorBlob = try await read(donorSlot)
+        guard LoginCredentialProjection.projectGrant(current) != nil else {
+            throw MutationFault.borrowSlotDisputed(BorrowDisputeReport(lane: target.lane, phase: record.phase,
+                                                                       slot: .lane))
+        }
+        let written = Self.encode(KeychainRebindMechanism.injectingOAuth(
+            from: try object(current, slot: target.liveSlot), into: try object(donorBlob, slot: donorSlot)))
+        record = advanced(record, to: .returning(.writeback))
+        try writeRecord(record)
+        try await write(written, to: donorSlot)
+        return written
+    }
+
+    /// 크래시가 `returning/reinject` 에 남긴 반환을 이어 간다. cc 가 아직 기증자 grant 면 다시 넣고,
+    /// 이미 홈이면 문서·바인딩만 마저 하고, 둘 다 아니면 쓰지 않고 분쟁이다.
+    private func resumeReinject(_ start: BorrowRecord, target: LaneTarget) async throws -> BorrowTransition {
+        var record = start
+        let donorSlot = slotOfDonor(try donorDirectory(record))
+        let homeSlug = try homeSlug(record)
+        let parking = VaultSlotNaming.accountSlot(slug: homeSlug, account: target.liveSlot.account)
+        let current = try await read(target.liveSlot)
+        let donorBlob = try await read(donorSlot)
+        let parked = try await read(parking)
+        if BorrowRecovery.sameOrMatch(current, parked) {
+            try rebindDocument(target, to: homeSlug)
+        } else if BorrowRecovery.sameOrMatch(current, donorBlob) {
+            record = advanced(record, to: .returning(.reinject))
+            try writeRecord(record)
+            try await reinject(parked, parking: parking, into: current, target: target, home: homeSlug)
+        } else {
+            throw MutationFault.borrowSlotDisputed(BorrowDisputeReport(lane: target.lane, phase: start.phase,
+                                                                       slot: .lane))
+        }
+        record = settling(record, to: .returning(.settle))
+        try writeRecord(record)
+        return transition(target.lane, before: start.phase, after: record)
+    }
+
+    /// 홈 사본의 `claudeAiOauth` 를 cc 에 넣고 레인 문서·바인딩을 홈으로 돌린다.
+    private func reinject(_ parked: Data, parking: KeychainSlot, into current: Data, target: LaneTarget,
+                          home: AccountSlug) async throws {
+        let restored = KeychainRebindMechanism.injectingOAuth(from: try object(parked, slot: parking),
+                                                              into: try object(current, slot: target.liveSlot))
+        try await write(Self.encode(restored), to: target.liveSlot)
+        try rebindDocument(target, to: home)
+    }
+
+    // MARK: - 진행
+
+    private func reconcile(_ lane: LaneID) async throws -> BorrowTransition {
+        let target = try laneTarget(lane)
+        let at = now()
+        switch BorrowRecovery.reconcileStep(records.read(), now: at) {
+        case .refuse(let refusal):
+            throw MutationFault.borrowRefused(refusal)
+        case .idle(let phase):
+            return BorrowTransition(lane: lane, before: phase, after: phase, donorID: nil, notBeforeEpoch: nil)
+        case .pairing:
+            return try reconcilePairing(target, at: at)
+        case .abort(let record, let stage):
+            return try await runAbort(record, stage: stage, target: target)
+        case .settleBorrowed(let record):
+            let homeSlug = try homeSlug(record)
+            let current = try await read(target.liveSlot)
+            let parked = try await read(VaultSlotNaming.accountSlot(slug: homeSlug, account: target.liveSlot.account))
+            switch BorrowRecovery.borrowedSettle(c: current, p: parked) {
+            case .dispute(let slot):
+                throw MutationFault.borrowSlotDisputed(BorrowDisputeReport(lane: lane, phase: record.phase, slot: slot))
+            case .steady:
+                var next = advanced(record, to: .borrowed(.steady))
+                next.notBeforeEpoch = nil
+                try writeRecord(next)
+                return transition(lane, before: record.phase, after: next)
+            }
+        case .settleReturning(let record):
+            let homeSlug = try homeSlug(record)
+            let current = try await read(target.liveSlot)
+            let parked = try await read(VaultSlotNaming.accountSlot(slug: homeSlug, account: target.liveSlot.account))
+            let donorBlob = try await read(slotOfDonor(try donorDirectory(record)))
+            var next: BorrowRecord
+            switch BorrowRecovery.returningSettle(c: current, p: parked, s: donorBlob, attempt: record.attempt) {
+            case .dispute(let slot):
+                throw MutationFault.borrowSlotDisputed(BorrowDisputeReport(lane: lane, phase: record.phase, slot: slot))
+            case .publish:
+                next = advanced(record, to: .returning(.publish))
+            case .writeback(let attempt):
+                next = advanced(record, to: .returning(.writeback))
+                next.attempt = attempt
+            }
+            next.notBeforeEpoch = nil
+            try writeRecord(next)
+            return transition(lane, before: record.phase, after: next)
+        case .publish(let record):
+            do { try publisher.publishOnce(now: Date(timeIntervalSince1970: TimeInterval(at))) } catch {
+                throw MutationFault.borrowStepFailed(.publishFailed)
+            }
+            try writeRecord(record.revertedToNone(at: now()))
+            return BorrowTransition(lane: lane, before: record.phase, after: .none, donorID: record.donor?.id,
+                                    notBeforeEpoch: nil)
+        case .startReturn(let record):
+            return try await returnFromWriteback(record, target: target)
+        case .continueReturn(let record, let stage):
+            return try await continueReturn(record, stage: stage, target: target)
+        }
+    }
+
+    /// 기록이 없거나 `none` 인데 레인이 풀 밖 슬러그에 묶여 있으면 차용 기록을 다시 만든다.
+    private func reconcilePairing(_ target: LaneTarget, at: Int64) throws -> BorrowTransition {
+        let read = records.read()
+        let before: BorrowPhase
+        switch read {
+        case .valid(let record): before = record.phase
+        case .absent, .corrupt: before = .none
+        }
+        let pool = try vault { () throws(VaultError) in try store.loadPool() }
+        switch HomeAdoption.pairing(record: read, pool: pool, lane: target.lane) {
+        case .corrupt:
+            throw MutationFault.borrowRefused(.recordCorrupt)
+        case .consistent:
+            return BorrowTransition(lane: target.lane, before: before, after: before, donorID: nil, notBeforeEpoch: nil)
+        case .orphanBorrowBinding(let slug):
+            switch HomeAdoption.reconstruct(lane: target.lane, donorSlug: slug, laneConfigDir: target.configDir,
+                                            adoption: adoption.read(), inventory: inventory(),
+                                            usage: QuotaGroupMap.readUsage(at: usageFile), identity: identity,
+                                            now: at, nonce: nonce()) {
+            case .dispute(let report):
+                throw MutationFault.borrowSlotDisputed(report)
+            case .record(let record):
+                try writeRecord(record)
+                return transition(target.lane, before: before, after: record)
+            }
+        }
+    }
+
+    // MARK: - 중단 표 실행
+
+    /// 기록의 `intent/*` 단계로 중단 표를 실행한다. 판독은 홈 사본부터 한다.
+    private func runAbort(_ record: BorrowRecord, stage: BorrowPhase.Intent,
+                          target: LaneTarget) async throws -> BorrowTransition {
+        guard BorrowRecovery.abortNeedsReads(stage) else {
+            try writeRecord(record.revertedToNone(at: now()))
+            return BorrowTransition(lane: target.lane, before: record.phase, after: .none,
+                                    donorID: record.donor?.id, notBeforeEpoch: nil)
+        }
+        let homeSlug = try homeSlug(record)
+        let donorSlug = try donorSlug(record)
+        let donorSlot = slotOfDonor(try donorDirectory(record))
+        let parking = VaultSlotNaming.accountSlot(slug: homeSlug, account: target.liveSlot.account)
+        let readsDocuments = stage == .empty
+        let parked = try await read(parking)
+        let firstUuid = readsDocuments ? LaneDocumentIO.accountUuid(of: try document(target)) : nil
+        let current = try await read(target.liveSlot)
+        let donorBlob = try await read(donorSlot)
+        let secondUuid = readsDocuments ? LaneDocumentIO.accountUuid(of: try document(target)) : nil
+        let snapshotUuid: String?
+        if readsDocuments, BorrowRecovery.isEmptyEnvelope(donorBlob) {
+            snapshotUuid = Self.accountUuid(of: try vault { () throws(VaultError) in try store.load(slug: donorSlug) })
+        } else {
+            snapshotUuid = nil
+        }
+        let reading = BorrowRecovery.AbortReading(stage: stage, c: current, s: donorBlob, p: parked,
+                                                  laneDoc1Uuid: firstUuid, laneDoc2Uuid: secondUuid,
+                                                  donorSnapshotUuid: snapshotUuid)
+        switch BorrowRecovery.abortRow(reading) {
+        case .revertToNone:
+            try writeRecord(record.revertedToNone(at: now()))
+            return BorrowTransition(lane: target.lane, before: record.phase, after: .none,
+                                    donorID: record.donor?.id, notBeforeEpoch: nil)
+        case .reinjectHome:
+            try await reinject(parked, parking: parking, into: current, target: target, home: homeSlug)
+        case .writeBackThenReinject:
+            let restoredDonor = KeychainRebindMechanism.injectingOAuth(
+                from: try object(current, slot: target.liveSlot), into: try object(donorBlob, slot: donorSlot))
+            try await write(Self.encode(restoredDonor), to: donorSlot)
+            try await reinject(parked, parking: parking, into: current, target: target, home: homeSlug)
+        case .dispute(let slot):
+            throw MutationFault.borrowSlotDisputed(BorrowDisputeReport(lane: target.lane, phase: record.phase,
+                                                                       slot: slot))
+        }
+        let next = settling(record, to: .returning(.settle))
+        try writeRecord(next)
+        return transition(target.lane, before: record.phase, after: next)
+    }
+
+    // MARK: - 문서와 바인딩
+
+    /// 볼트 사본을 레인 문서에 되살리며 세대를 올리고(한 번의 쓰기), 풀 바인딩을 그 슬러그와 새 세대로 옮긴다.
+    private func rebindDocument(_ target: LaneTarget, to slug: AccountSlug) throws(BorrowMechanismError) {
+        let document = try document(target)
+        let snapshot = try vault { () throws(VaultError) in try store.load(slug: slug) }
+        let next = LaneGenerationWriter.laneGeneration(of: document) + 1
+        do {
+            try LaneDocumentIO.write(LaneGenerationWriter.write(next, into: snapshot.restore(into: document)),
+                                     to: target.documentURL)
+        } catch { throw .rebind(error) }
+        var pool = try vault { () throws(VaultError) in try store.loadPool() }
+        let binding = PoolFile.Binding(lane: target.lane.rawValue, slug: slug.rawValue, generation: next)
+        if let index = pool.bindings.firstIndex(where: { $0.lane == target.lane.rawValue }) {
+            pool.bindings[index] = binding
+        } else {
+            pool.bindings.append(binding)
+        }
+        try vault { () throws(VaultError) in try store.savePool(pool) }
+    }
+
+    private func verifyBinding(_ lane: LaneID, slug: AccountSlug) throws {
+        let target = try laneTarget(lane)
+        let document = try document(target)
+        let snapshot = try vault { () throws(VaultError) in try store.load(slug: slug) }
+        guard LaneDocumentIO.accountUuid(of: document) == Self.accountUuid(of: snapshot) else {
+            throw BorrowMechanismError.verifyMismatch("레인 문서의 계정이 기대한 사본의 것이 아니다")
+        }
+        let pool = try vault { () throws(VaultError) in try store.loadPool() }
+        let binding = pool.bindings.first { $0.lane == lane.rawValue }
+        guard binding?.slug == slug.rawValue,
+              binding?.generation == LaneGenerationWriter.laneGeneration(of: document)
+        else { throw BorrowMechanismError.verifyMismatch("풀 바인딩이 레인 문서와 다르다") }
+    }
+
+    private func generation(_ target: LaneTarget) throws -> Int64 {
+        LaneGenerationWriter.laneGeneration(of: try document(target))
+    }
+
+    // MARK: - 기록
+
+    private func heldRecord() throws -> BorrowRecord {
+        guard case .valid(let record) = records.read() else { throw BorrowMechanismError.recordUnreadable }
+        return record
+    }
+
+    private func advanced(_ record: BorrowRecord, to phase: BorrowPhase) -> BorrowRecord {
+        var next = record
+        next.phase = phase
+        next.writtenAtEpoch = now()
+        return next
+    }
+
+    private func settling(_ record: BorrowRecord, to phase: BorrowPhase) -> BorrowRecord {
+        var next = advanced(record, to: phase)
+        next.notBeforeEpoch = next.writtenAtEpoch + BorrowRecovery.settleSeconds
+        return next
+    }
+
+    private func writeRecord(_ record: BorrowRecord) throws(BorrowMechanismError) {
+        do { try records.write(record) } catch { throw .recordWriteFailed }
+    }
+
+    private func transition(_ lane: LaneID, before: BorrowPhase, after record: BorrowRecord) -> BorrowTransition {
+        BorrowTransition(lane: lane, before: before, after: record.phase, donorID: record.donor?.id,
+                         notBeforeEpoch: record.notBeforeEpoch)
+    }
+
+    private func homeSlug(_ record: BorrowRecord) throws(BorrowMechanismError) -> AccountSlug {
+        guard let raw = record.home, let slug = AccountSlug(raw) else { throw .recordIncomplete }
+        return slug
+    }
+
+    private func donorSlug(_ record: BorrowRecord) throws(BorrowMechanismError) -> AccountSlug {
+        guard let raw = record.donor?.id, let slug = AccountSlug(raw) else { throw .recordIncomplete }
+        return slug
+    }
+
+    private func donorDirectory(_ record: BorrowRecord) throws(BorrowMechanismError) -> String {
+        guard let directory = record.donor?.configDir else { throw .recordIncomplete }
+        return directory
+    }
+
+    // MARK: - 레인
+
+    private struct LaneTarget {
+        let lane: LaneID
+        let liveSlot: KeychainSlot
+        let documentURL: URL
+        /// 기록의 `lane_config_dir` 로 쓰는 축자 경로.
+        let configDir: String
+    }
+
+    private func laneTarget(_ lane: LaneID) throws(BorrowMechanismError) -> LaneTarget {
+        guard let slot = liveSlots[lane] else { throw .rebind(.noLiveSlot(lane: lane.rawValue)) }
+        let root: URL
+        do { root = try env.laneConfigRoot(lane.rawValue) } catch { throw .rebind(.unknownLane(lane.rawValue)) }
+        return LaneTarget(lane: lane, liveSlot: slot, documentURL: LaneConfigLayout(root: root).documentFile,
+                          configDir: root.path)
+    }
+
+    private func document(_ target: LaneTarget) throws(BorrowMechanismError) -> JSONObject {
+        do { return try LaneDocumentIO.read(target.documentURL) } catch { throw .rebind(error) }
+    }
+
+    private static func documentFile(_ configDir: String) -> URL {
+        LaneConfigLayout(root: URL(fileURLWithPath: configDir, isDirectory: true)).documentFile
+    }
+
+    private static func accountUuid(of snapshot: AccountSnapshot) -> String {
+        LaneDocumentIO.accountUuid(of: snapshot.restore(into: JSONObject()))
+    }
+
+    // MARK: - 키체인
+
+    private static func encode(_ object: JSONObject) -> Data {
+        CanonJSON.encodeToData(.object(object), .compact)
+    }
+
+    private func object(_ blob: Data, slot: KeychainSlot) throws(BorrowMechanismError) -> JSONObject {
+        guard case .object(let object)? = try? CanonJSON.parse(blob) else {
+            throw .credentialNotAnObject(slot: slot)
+        }
+        return object
+    }
+
+    private func read(_ slot: KeychainSlot) async throws(BorrowMechanismError) -> Data {
+        do { return try await keychain.read(slot) } catch { throw .keychain(error) }
+    }
+
+    private func write(_ blob: Data, to slot: KeychainSlot) async throws(BorrowMechanismError) {
+        do { try await keychain.write(blob, to: slot) } catch { throw .keychain(error) }
+    }
+
+    private func vault<T>(_ body: () throws(VaultError) -> T) throws(BorrowMechanismError) -> T {
+        do { return try body() } catch { throw .vault(error) }
+    }
+}

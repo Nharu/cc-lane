@@ -1,7 +1,7 @@
 import Darwin
 import Dispatch
 import Foundation
-import CCLaneKit
+@testable import CCLaneKit
 
 /// 현재 코드가 도는 디스패치 큐의 레이블. 실행자 정체를 재는 테스트가 쓴다.
 func currentQueueLabel() -> String {
@@ -313,6 +313,115 @@ final class FakeBorrowPublisher: BorrowPublishing, @unchecked Sendable {
     }
 
     var publishCount: Int { lock.lock(); defer { lock.unlock() }; return count }
+}
+
+extension FakeBorrowPublisher {
+    /// 발행이 던질 수 있는 모든 사례. 반환 마지막 단계가 어느 것이든 같은 재시도로 접는지를 잰다.
+    static let allPublishErrors: [UsagePublishError] = [
+        .inventoryUnreadable(path: "/fixture/inventory.json", reason: "unreadable"),
+        .inventoryInvalid(path: "/fixture/inventory.json", violations: []),
+        .invalidInterval(0),
+        .lockTimedOut(path: "/fixture/usage.lock"),
+        .lockFailed(path: "/fixture/usage.lock", errno: 1),
+        .directoryUnavailable(path: "/fixture", reason: "absent"),
+        .store(path: "/fixture/usage.json", StoreError.writeFailed(errno: 1)),
+    ]
+}
+
+/// 주입 벽시계(epoch 초). 시험이 정숙·정착 기한을 넘나들며 시각을 옮긴다.
+final class TestEpochClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Int64
+
+    init(_ start: Int64) { current = start }
+
+    var now: Int64 { lock.lock(); defer { lock.unlock() }; return current }
+    func set(_ epoch: Int64) { lock.lock(); current = epoch; lock.unlock() }
+    func advance(_ seconds: Int64) { lock.lock(); current += seconds; lock.unlock() }
+}
+
+/// spawn 을 세고 실패·늦은 쓰기를 주입하는 키체인 가짜. 차용 메커니즘 시험이 쓴다.
+///
+/// 계수는 프로덕션이 `security` 를 띄웠을 횟수다 — 읽기 1, 쓰기 2(저장과 되읽기). 주입한 쓰기 실패도
+/// 2 로 센다. 상한을 재는 시험이라 실패한 쓰기를 적게 세면 예산이 낮게 보인다.
+///
+/// 판독 훅은 「그 슬롯의 n 번째 판독 직전」에 걸린다. 훅은 다른 슬롯에 값을 심거나(늦게 쓰는 고아
+/// 자식), 문서를 바꾸는 부수 효과를 돌리거나, 그 판독 한 번만 다른 값을 돌려준다.
+actor ScriptedBorrowKeychain: KeychainStore {
+    struct ReadHook: Sendable {
+        var plant: [KeychainSlot: Data] = [:]
+        var returning: Data?
+        var run: (@Sendable () -> Void)?
+    }
+
+    private var store: [KeychainSlot: Data]
+    private(set) var spawnCount = 0
+    private var writeAttempts = 0
+    private var failingWrites: Set<Int> = []
+    private var readCounts: [KeychainSlot: Int] = [:]
+    private var hooks: [KeychainSlot: [Int: ReadHook]] = [:]
+    /// 쓰기가 일어난 슬롯의 순서. 실패한 쓰기는 남지 않는다.
+    private(set) var writtenSlots: [KeychainSlot] = []
+
+    init(seed: [KeychainSlot: Data]) { store = seed }
+
+    /// 이 가짜에 들어온 k 번째 쓰기 시도(1부터)를 실패시킨다. 슬롯은 바뀌지 않는다.
+    func failWrite(attempt: Int) { failingWrites.insert(attempt) }
+
+    func onRead(_ slot: KeychainSlot, occurrence: Int, _ hook: ReadHook) {
+        hooks[slot, default: [:]][occurrence] = hook
+    }
+
+    /// 계수 없이 들여다본다.
+    func peek(_ slot: KeychainSlot) -> Data? { store[slot] }
+
+    func plant(_ data: Data, in slot: KeychainSlot) { store[slot] = data }
+
+    func resetSpawnCount() { spawnCount = 0 }
+
+    var totalWriteAttempts: Int { writeAttempts }
+
+    func reads(of slot: KeychainSlot) -> Int { readCounts[slot, default: 0] }
+
+    // MARK: KeychainStore
+
+    func read(_ slot: KeychainSlot) async throws(KeychainError) -> Data {
+        let occurrence = readCounts[slot, default: 0] + 1
+        readCounts[slot] = occurrence
+        let hook = hooks[slot]?[occurrence]
+        if let hook {
+            for (target, data) in hook.plant { store[target] = data }
+            hook.run?()
+        }
+        guard let data = store[slot] else { throw .entryMissing(slot: slot) }
+        spawnCount += 1
+        return hook?.returning ?? data
+    }
+
+    func write(_ blob: Data, to slot: KeychainSlot) async throws(KeychainError) {
+        guard SecurityCLIKeychain.isValidService(slot.service) else { throw .serviceNameRejected(service: slot.service) }
+        guard SecurityCLIKeychain.roundTrips(blob) else { throw .blobRejected(slot: slot) }
+        guard store[slot] != nil else { throw .entryMissing(slot: slot) }
+        writeAttempts += 1
+        spawnCount += 2
+        if failingWrites.contains(writeAttempts) {
+            throw .securityCommandFailed(op: .write, exitCode: 1, stderr: "")
+        }
+        store[slot] = blob
+        writtenSlots.append(slot)
+    }
+
+    func entryExists(_ slot: KeychainSlot) async throws(KeychainError) -> Bool { store[slot] != nil }
+
+    func probeLockStatus(_ slot: KeychainSlot) async throws(KeychainError) -> KeychainLockStatus {
+        guard store[slot] != nil else { throw .entryMissing(slot: slot) }
+        return .unlocked
+    }
+
+    func containingKeychain(_ slot: KeychainSlot) async throws(KeychainError) -> KeychainRef {
+        guard store[slot] != nil else { throw .entryMissing(slot: slot) }
+        return KeychainRef(path: "/inmemory/login.keychain-db")
+    }
 }
 
 /// 시험용 차용 배선. 경로는 모두 `root` 아래이고 실제 상태 디렉터리에 닿지 않는다.

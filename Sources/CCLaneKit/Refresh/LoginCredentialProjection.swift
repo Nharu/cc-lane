@@ -1,8 +1,9 @@
 import Foundation
 
 // 자격 블롭을 판정에 필요한 모양으로만 줄인다. 필요한 필드만 가진 private Decodable 로 디코드하고
-// 오류는 이 파일 안에서 버린다. 리프레시 토큰은 「비어 있지 않음」 또는 죽은 3중으로 줄어들고,
-// 액세스 토큰은 `LoginBearerToken` 으로만 나간다.
+// 오류는 이 파일 안에서 버린다. 판정 투영에서 리프레시 토큰은 「비어 있지 않음」 또는 죽은 3중으로
+// 줄어들고, 액세스 토큰은 `LoginBearerToken` 으로만 나간다. 같은 grant 비교용 투영(`projectGrant`)은
+// 두 토큰을 가린 형 `GrantCopy` 로만 내보내며, 값 비교는 이 파일 안의 메서드가 한다.
 
 /// 투영된 블롭의 세 모양.
 enum LoginProjection: Sendable {
@@ -28,7 +29,7 @@ struct LoginLiveCredential: Sendable {
 }
 
 /// 액세스 토큰을 담는 유일한 값. 문자열 변환·반사·dump 어디로도 값이 나가지 않는다.
-/// 값을 읽는 자리는 요청 헤더 생성과 `isSameCredential(as:)` 둘뿐이다.
+/// 값을 읽는 자리는 요청 헤더 생성, `isSameCredential(as:)`, `isEmpty` 셋뿐이다.
 struct LoginBearerToken: Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     private let raw: String
 
@@ -45,7 +46,41 @@ struct LoginBearerToken: Sendable, CustomStringConvertible, CustomDebugStringCon
         raw == other.raw
     }
 
+    /// 빈 문자열인지. 빈 토큰끼리의 같음은 같은 grant 의 근거가 아니므로 비교 쪽이 먼저 본다.
+    var isEmpty: Bool { raw.isEmpty }
+
     var authorizationHeaderValue: String { "Bearer " + raw }
+}
+
+/// 리프레시 토큰을 담는 유일한 값. 액세스 토큰과 같이 문자열 변환·반사·dump 어디로도 값이 나가지 않는다.
+/// 값을 읽는 자리는 `isSameHandle(as:)` 와 `isEmpty` 둘뿐이다.
+struct LoginRefreshHandle: Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    private let raw: String
+
+    init(_ raw: String) {
+        self.raw = raw
+    }
+
+    var description: String { "LoginRefreshHandle(<redacted>)" }
+    var debugDescription: String { "LoginRefreshHandle(<redacted>)" }
+    var customMirror: Mirror { Mirror(self, children: [:]) }
+
+    /// 메모리 안의 두 핸들이 같은지만 돌려준다. 다이제스트를 만들지 않는다.
+    func isSameHandle(as other: LoginRefreshHandle) -> Bool {
+        raw == other.raw
+    }
+
+    var isEmpty: Bool { raw.isEmpty }
+}
+
+/// 블롭 하나의 grant 를 가린 두 토큰으로 담는다. 같은 grant 비교의 재료이고 그 밖의 쓰임은 없다.
+struct GrantCopy: Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    let bearer: LoginBearerToken
+    let refresh: LoginRefreshHandle
+
+    var description: String { "GrantCopy(<redacted>)" }
+    var debugDescription: String { "GrantCopy(<redacted>)" }
+    var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
 enum LoginCredentialProjection {
@@ -62,6 +97,18 @@ enum LoginCredentialProjection {
         return .live(LoginLiveCredential(bearer: LoginBearerToken(access), expiresAt: expiresAt,
                                          scopes: oauth.scopes ?? [],
                                          refreshTokenExpiresAt: oauth.refreshTokenExpiresAt))
+    }
+
+    /// 같은 grant 비교용 투영. `claudeAiOauth` 가 객체이고 두 토큰 필드가 문자열이면(빈 문자열도 받는다)
+    /// 가린 사본을 내고, 키가 없는 빈 봉투·형 불일치·idp 토큰을 든 블롭은 `nil` 이다.
+    static func projectGrant(_ blob: Data) -> GrantCopy? {
+        guard let envelope = try? JSONDecoder().decode(Envelope.self, from: blob),
+              let oauth = envelope.claudeAiOauth,
+              !oauth.carriesIdentityProviderToken,
+              let access = oauth.accessToken, let refresh = oauth.refreshToken else {
+            return nil
+        }
+        return GrantCopy(bearer: LoginBearerToken(access), refresh: LoginRefreshHandle(refresh))
     }
 
     private struct Envelope: Decodable {
