@@ -34,6 +34,8 @@ package struct VaultLayout: Sendable, Equatable {
     var daemonLockFile: URL { root.appendingPathComponent("daemon.lock") }
     /// 감사 로그.
     var logFile: URL { root.appendingPathComponent("cc-lane.log.jsonl") }
+    /// 차용의 홈 슬러그 파일. 차용 바인딩만 남고 기록이 사라졌을 때 복구가 홈을 여기서 찾는다.
+    var homeAdoptionFile: URL { root.appendingPathComponent("borrow-home.json") }
     /// 표현 계층이 읽는 상태 봉투. `0600`.
     ///
     /// 이 타입에서 유일하게 `package` 인 멤버다 — 이 파일의 writer(앱)와 reader(최소 CLI, 사람)가

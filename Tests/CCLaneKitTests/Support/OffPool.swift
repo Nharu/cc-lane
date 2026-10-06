@@ -67,6 +67,22 @@ enum OffPool {
     }
 
     private static let pauseQueue = DispatchQueue(label: "cc-lane.test.off-pool.pause")
+
+    /// 결과 관찰 태스크를 협력 풀 밖의 전용 실행기에서 띄운다.
+    ///
+    /// 태스크 실행기 선호는 구조적 자식에게만 물려지고 비구조 태스크(`Task {}`·`Task.detached {}`)에는
+    /// 물려지지 않는다 — `.offPool` 아래에서 띄워도 관찰자는 협력 풀에서 재개하므로, 풀이 다른 시험에
+    /// 포화되면 유계 대기가 변형의 종단이 아니라 풀 대기를 재게 된다. 구조적 자식은 범위가 끝날 때
+    /// 암묵적으로 기다려 종단하지 않는 결과에서 실패 대신 hang이 되므로 쓰지 않고, 선호를 명시해 띄운다.
+    /// 관찰자마다 새 실행기라 두 관찰자가 서로 줄 서지 않는다. 태스크 실행기 선호가 macOS 15부터라
+    /// 그 아래에서는 `Task.detached`로 띄운다.
+    static func observe(_ body: @escaping @Sendable () async -> Void) {
+        if #available(macOS 15, *) {
+            Task(executorPreference: ObserverExecutor()) { await body() }
+        } else {
+            Task.detached { await body() }
+        }
+    }
 }
 
 /// 시험 본문을 협력 스레드풀 밖의 전용 직렬 큐에서 돌리는 트레이트.

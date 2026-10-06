@@ -84,7 +84,7 @@ import CCLaneKit
         #expect(mech.read { $0.applyCount } == 0, "전제 불성립: 락을 이미 취득해 대기 구간이 없었다")
 
         let sink = OutcomeSink()
-        Task.detached { sink.set(await handle.outcome) }
+        OffPool.observe { sink.set(await handle.outcome) }
         let outcome = await sink.wait(upTo: 8)
         #expect(outcome != nil, "홀더가 물러난 뒤에도 변형이 종단하지 않았다")
     }
@@ -176,8 +176,8 @@ import CCLaneKit
 
         let firstSink = OutcomeSink()
         let secondSink = OutcomeSink()
-        Task.detached { firstSink.set(await first.outcome) }
-        Task.detached { secondSink.set(await second.outcome) }
+        OffPool.observe { firstSink.set(await first.outcome) }
+        OffPool.observe { secondSink.set(await second.outcome) }
 
         guard let firstOutcome = await firstSink.wait(upTo: 5) else {
             Issue.record("첫 변형이 종단하지 않았다"); return
