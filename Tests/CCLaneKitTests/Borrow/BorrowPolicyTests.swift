@@ -348,9 +348,27 @@ import Testing
                                      since: since)
             #expect(BorrowPolicy.returnConditions(record: record, live: live, now: t).isMet == expected)
         }
+    }
+
+    /// 기록된 트리거 창의 리셋을 모르면 수동 갈래와 같이 두 실시간 창으로 판단한다 — 체류는 그대로 요구한다.
+    @Test func unknownTriggerResetNeedsBothLiveWindowsBelow() {
+        let t = F.now
         let unknownReset = Self.record(.borrowed(.steady), home: Self.homeWindows(five: 9500, fiveResets: nil,
-                                                                                    seven: 3000, sevenResets: nil))
-        #expect(!BorrowPolicy.returnConditions(record: unknownReset, live: below, now: t).resetPassed)
+                                                                                    seven: 3000, sevenResets: nil),
+                                       since: t - 1800)
+        let met = BorrowPolicy.returnConditions(record: unknownReset, live: BorrowHomeLive(fiveHour: 0.2, sevenDay: 0.5),
+                                                now: t)
+        #expect(met.resetPassed && met.isMet)
+        #expect(!BorrowPolicy.returnConditions(record: unknownReset, live: BorrowHomeLive(fiveHour: 0.2, sevenDay: nil),
+                                               now: t).isMet)
+        #expect(!BorrowPolicy.returnConditions(record: unknownReset, live: .unknown, now: t).isMet)
+        #expect(!BorrowPolicy.returnConditions(record: unknownReset, live: BorrowHomeLive(fiveHour: 0.75, sevenDay: 0.5),
+                                               now: t).isMet)
+        let early = Self.record(.borrowed(.steady), home: Self.homeWindows(five: 9500, fiveResets: nil,
+                                                                             seven: 3000, sevenResets: nil),
+                                since: t - 1799)
+        #expect(!BorrowPolicy.returnConditions(record: early, live: BorrowHomeLive(fiveHour: 0.2, sevenDay: 0.5),
+                                               now: t).isMet)
     }
 
     @Test(arguments: [BorrowTriggerWindow.manual, .rejected])

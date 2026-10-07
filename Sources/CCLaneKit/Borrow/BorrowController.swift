@@ -104,7 +104,7 @@ struct BorrowControllerWiring: Sendable {
 
 /// 차용 컨트롤러. 주기마다 잠금 없이 읽고, 차용 기록의 단계와 사용량을 보고 많아야 하나를 제출한다.
 ///
-/// 트리거 이력과 체인 표지는 메모리에만 있고 재시작에 사라진다. 플래그가 꺼지거나 인터록이 닫히면 새
+/// 트리거 이력과 체인 표지, 거절된 기증자는 메모리에만 있고 재시작에 사라진다. 플래그가 꺼지거나 인터록이 닫히면 새
 /// 차용과 체인만 멈추고, 단계 복구·반환·발행 확인 뒤의 완료는 계속한다.
 package actor BorrowController {
     package enum State: Sendable, Equatable {
@@ -145,6 +145,8 @@ package actor BorrowController {
     /// 이력이 지켜보는 행. 바뀌면 이력을 지운다.
     private var watchedKey: String?
     private(set) var chainMarker: ChainMarker?
+    /// 차용을 거절당한 기증자와 그 시각. 재차용 체류 동안 후보에서 빼 다음 순위가 평가되게 한다.
+    private var refusedDonors: [String: Int64] = [:]
     private var lastBlocked: BlockReason?
     /// 대기 감사를 이미 쓴 기록 nonce.
     private var waitingPublishAudited: Set<String> = []
@@ -279,14 +281,16 @@ package actor BorrowController {
         let ccRow = reading.usage?.ccRow(laneConfigDir: reading.laneConfigDir)
         let trigger = observeWatched((key: "cc", row: ccRow), reading: reading)
         let basis: BorrowDwellBasis = record.map { .none(writtenAtEpoch: $0.writtenAtEpoch) } ?? .noRecord
+        // 표지는 그것을 세운 기록이 반환으로 `none` 에 닿았을 때만 따른다 — 반환은 nonce 를 유지한다.
+        if let marker = chainMarker, marker.nonce != record?.nonce { chainMarker = nil }
         guard BorrowPolicy.wantsBorrow(gateOpen: reading.gateOpen, chainMarker: chainMarker != nil,
                                        trigger: trigger, basis: basis, now: reading.now)
         else { return }
         // 잠금에 막힌 틱은 차용 판단으로 세지 않는다 — 후보를 보기 전에 탐침한다.
         guard lockFree(wiring) else { return }
         guard let usage = reading.usage,
-              let candidate = firstCandidate(usage: usage, reading: reading, homeOrg: nil, excludedIDs: [],
-                                             wiring: wiring)
+              let candidate = firstCandidate(usage: usage, reading: reading, homeOrg: nil,
+                                             excludedIDs: refusedDonorIDs(now: reading.now), wiring: wiring)
         else {
             chainMarker = nil
             return
@@ -295,7 +299,14 @@ package actor BorrowController {
         let donor = BorrowPolicy.donor(candidate, triggerWindow: window, snapshot: usage,
                                        laneConfigDir: reading.laneConfigDir, now: reading.now)
         chainMarker = nil
-        await submit(.borrow(lane: .cc, donor: donor), key: .borrow(.cc), wiring: wiring)
+        let outcome = await submit(.borrow(lane: .cc, donor: donor), key: .borrow(.cc), wiring: wiring)
+        if case .fault(.borrowRefused) = outcome { refusedDonors[donor.id] = reading.now }
+    }
+
+    /// 거절이 아직 살아 있는 기증자. 재차용 체류가 지난 거절은 잊는다.
+    private func refusedDonorIDs(now: Int64) -> Set<String> {
+        refusedDonors = refusedDonors.filter { now - $0.value < BorrowPolicyConfig.dwellSeconds }
+        return Set(refusedDonors.keys)
     }
 
     /// 순위대로 하나씩 임대 표와 센서스를 보고 처음 통과한 후보.
@@ -344,20 +355,32 @@ package actor BorrowController {
                                            dwellMet: conditions.dwellMet)
         let decision = BorrowPolicy.steadyDecision(conditions: conditions, forcing: forcing) {
             guard reading.gateOpen, let usage = reading.usage else { return false }
-            return firstCandidate(usage: usage, reading: reading, homeOrg: homeOrg, excludedIDs: [donor.id],
+            let excluded = refusedDonorIDs(now: reading.now).union([donor.id])
+            return firstCandidate(usage: usage, reading: reading, homeOrg: homeOrg, excludedIDs: excluded,
                                   wiring: wiring) != nil
         }
         switch decision {
         case .hold:
-            return
+            clearChainMarker(of: record)
         case .unborrow:
+            clearChainMarker(of: record)
             guard lockFree(wiring) else { return }
             await submit(.unborrow(lane: .cc), key: .unborrow(.cc), wiring: wiring)
         case .chainUnborrow:
             guard lockFree(wiring) else { return }
-            chainMarker = ChainMarker(nonce: record.nonce, triggerWindow: record.triggerWindow ?? .manual)
-            await submit(.unborrow(lane: .cc), key: .unborrow(.cc), wiring: wiring)
+            let outcome = await submit(.unborrow(lane: .cc), key: .unborrow(.cc), wiring: wiring)
+            // 표지는 반환이 실제로 시작됐을 때만 남긴다. 체인 조건이 여전히 서면 다음 틱이 다시 판단한다.
+            if case .borrowTransitioned(let transition) = outcome, case .returning = transition.after {
+                chainMarker = ChainMarker(nonce: record.nonce, triggerWindow: record.triggerWindow ?? .manual)
+            } else {
+                chainMarker = nil
+            }
         }
+    }
+
+    /// 차용 중인 기록이 보이면 그 기록의 체인 반환은 진행 중이 아니다 — 체인이 아닌 판단에서 표지를 지운다.
+    private func clearChainMarker(of record: BorrowRecord) {
+        if chainMarker?.nonce == record.nonce { chainMarker = nil }
     }
 
     private func homeOrgHash(_ record: BorrowRecord, wiring: BorrowControllerWiring) -> String? {
@@ -403,8 +426,10 @@ package actor BorrowController {
         }
     }
 
-    /// 호출자가 먼저 `lockFree` 로 탐침한다.
-    private func submit(_ intent: MutationIntent, key: CoalescingKey, wiring: BorrowControllerWiring) async {
+    /// 호출자가 먼저 `lockFree` 로 탐침한다. 감사 행을 쓴 뒤 결과를 돌려준다.
+    @discardableResult
+    private func submit(_ intent: MutationIntent, key: CoalescingKey,
+                        wiring: BorrowControllerWiring) async -> MutationOutcome {
         let request = MutationRequest(intent: intent, precondition: .none, actor: .scheduler, coalescingKey: key)
         let outcome = await wiring.submitter.submit(request)
         var fields: [String: AuditValue] = [
@@ -413,6 +438,7 @@ package actor BorrowController {
         ]
         if case .borrow(_, let donor) = intent { fields["donor"] = .string(donor.id) }
         audit.append(event: Event.submitted, actor: .scheduler, fields: fields)
+        return outcome
     }
 
     private func noteBlocked(_ reason: BlockReason?) {

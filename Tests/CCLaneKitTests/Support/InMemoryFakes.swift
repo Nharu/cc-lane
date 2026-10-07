@@ -705,6 +705,8 @@ final class BorrowControllerRig: @unchecked Sendable {
     private var requests: [MutationRequest] = []
     private var outcomeValue: MutationOutcome = .borrowTransitioned(
         BorrowTransition(lane: .cc, before: .none, after: .intent(.admit), donorID: nil, notBeforeEpoch: nil))
+    /// 제출마다 앞에서부터 하나씩 꺼내 돌려줄 결과. 비면 ``setOutcome(_:)`` 의 결과다.
+    private var queuedOutcomes: [MutationOutcome] = []
     private var blockSubmissions = false
     private var parked: [CheckedContinuation<Void, Never>] = []
 
@@ -730,6 +732,8 @@ final class BorrowControllerRig: @unchecked Sendable {
     func setHomeOrg(_ org: String?) { with { homeOrgValue = org } }
     func setLockHeld(_ held: Bool) { with { lockHeldValue = held } }
     func setOutcome(_ outcome: MutationOutcome) { with { outcomeValue = outcome } }
+    /// 다음 제출들의 결과를 차례로 정한다.
+    func queueOutcomes(_ outcomes: [MutationOutcome]) { with { queuedOutcomes.append(contentsOf: outcomes) } }
     func setRecord(_ read: BorrowRecordRead) { records.set(read) }
 
     /// 제출을 붙잡아 둔다. ``releaseSubmissions()`` 가 풀 때까지 결과를 돌려주지 않는다.
@@ -819,7 +823,7 @@ final class BorrowControllerRig: @unchecked Sendable {
                     if !parkedNow { continuation.resume() }
                 }
             }
-            return rig.with { rig.outcomeValue }
+            return rig.with { rig.queuedOutcomes.isEmpty ? rig.outcomeValue : rig.queuedOutcomes.removeFirst() }
         }
     }
 }

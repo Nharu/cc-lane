@@ -169,10 +169,10 @@ struct BorrowHomeLive: Sendable, Equatable {
     }
 }
 
-/// I7 의 세 조건.
+/// 반환의 세 조건.
 struct BorrowReturnConditions: Sendable, Equatable {
-    /// (1) 기록된 트리거 창의 리셋이 지났다. 리셋을 따질 창이 없는 트리거(`manual`·`rejected`)에서는
-    /// 참이고, 그 대신 (2) 가 두 실시간 창을 모두 요구한다.
+    /// (1) 기록된 트리거 창의 리셋이 지났다. 리셋을 따질 창이 없는 트리거(`manual`·`rejected`)이거나
+    /// 기록된 트리거 창의 리셋을 모르면 참이고, 그 대신 (2) 가 두 실시간 창을 모두 요구한다.
     let resetPassed: Bool
     /// (2) 홈이 하한 아래다.
     let homeBelow: Bool
@@ -352,25 +352,29 @@ enum BorrowPolicy {
                               sevenDay: live(row.weeklyPercentRaw, row.weeklyResetCocoa))
     }
 
-    /// I7 의 세 조건.
+    /// 반환의 세 조건 — 기록된 트리거 창의 리셋이 지남, 홈이 하한 미만, 체류 충족.
     ///
-    /// (2) 는 창마다 본다. 실시간 창을 알면 그 값이 하한 미만이어야 하고, 모르면 기록된 그 창이
-    /// 하한 미만이었거나 그 창의 리셋이 지났을 때 선다. 트리거 창이 `manual`·`rejected` 이거나 없으면
-    /// 두 실시간 창을 모두 알고 둘 다 하한 미만이어야 한다.
+    /// 홈 하한은 창마다 본다. 실시간 창을 알면 그 값이 하한 미만이어야 하고, 모르면 기록된 그 창이
+    /// 하한 미만이었거나 그 창의 리셋이 지났을 때 선다. 트리거 창이 `manual`·`rejected` 이거나 없거나,
+    /// 기록된 트리거 창의 리셋을 모르면 따질 리셋이 없으므로 리셋 조건은 선 것으로 보고, 두 실시간 창을
+    /// 모두 알고 둘 다 하한 미만이어야 한다.
     static func returnConditions(record: BorrowRecord, live: BorrowHomeLive, now: Int64) -> BorrowReturnConditions {
         let dwellMet = now - record.sinceEpoch >= BorrowPolicyConfig.dwellSeconds
-        let kind: BorrowWindowKind
+        let kind: BorrowWindowKind?
         if record.triggerWindow == .fiveHour {
             kind = .fiveHour
         } else if record.triggerWindow == .sevenDay {
             kind = .sevenDay
         } else {
+            kind = nil
+        }
+        guard let kind, let resets = reading(record.homeWindows, kind).resetsAtEpoch else {
             let below = BorrowWindowKind.allCases.allSatisfy { kind in
                 live.utilization(kind).map { $0 < kind.floor } ?? false
             }
             return BorrowReturnConditions(resetPassed: true, homeBelow: below, dwellMet: dwellMet)
         }
-        let resetPassed = reading(record.homeWindows, kind).resetsAtEpoch.map { $0 <= now } ?? false
+        let resetPassed = resets <= now
         let homeBelow = BorrowWindowKind.allCases.allSatisfy { kind in
             if let utilization = live.utilization(kind) { return utilization < kind.floor }
             let recorded = reading(record.homeWindows, kind)

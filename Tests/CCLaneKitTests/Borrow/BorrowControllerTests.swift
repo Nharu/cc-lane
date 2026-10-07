@@ -137,6 +137,40 @@ import Testing
         #expect(donor.id == "d3")
     }
 
+    private static let borrowRefused = MutationOutcome.fault(.borrowRefused(.donorIneligible))
+
+    private static func borrowDonors(_ rig: BorrowControllerRig) -> [String] {
+        rig.intents.compactMap { intent in
+            guard case .borrow(_, let donor) = intent else { return nil }
+            return donor.id
+        }
+    }
+
+    /// 거절된 기증자는 재차용 체류 동안 빠지고, 포화로 체류를 건너뛰어도 다음 순위가 평가된다.
+    @Test func refusedDonorIsSkippedForNextCandidate() async {
+        let rig = Self.rig(accounts: [F.ccAccount, F.account("d1"), F.account("d2")])
+        rig.setUsage(Self.usage([("cc", Self.ccOrg, 1.0, 0.3), ("d1", "o1", 0.1, 0.1), ("d2", "o2", 0.2, 0.2)]))
+        rig.queueOutcomes([Self.borrowRefused])
+        let controller = rig.controller()
+        await controller.tick(now: F.now)
+        await controller.tick(now: F.now + 30)
+        #expect(Self.borrowDonors(rig) == ["d1", "d2"])
+    }
+
+    @Test func refusedSoleDonorIsRetriedOnlyAfterDwell() async {
+        let rig = Self.rig()
+        rig.setUsage(Self.usage([("cc", Self.ccOrg, 1.0, 0.3), ("d1", Self.donorOrg, 0.2, 0.2)]))
+        rig.setOutcome(Self.borrowRefused)
+        let controller = rig.controller()
+        await controller.tick(now: F.now)
+        await controller.tick(now: F.now + 30)
+        #expect(Self.borrowDonors(rig) == ["d1"])
+        let later = F.now + BorrowPolicyConfig.dwellSeconds
+        rig.setUsage(Self.usage(writtenAt: later - 5, [("cc", Self.ccOrg, 1.0, 0.3), ("d1", Self.donorOrg, 0.2, 0.2)]))
+        await controller.tick(now: later)
+        #expect(Self.borrowDonors(rig) == ["d1", "d1"])
+    }
+
     @Test func undecidableLeaseTableLeavesNoCandidate() async {
         let rig = Self.rig()
         rig.setWaits(nil)
@@ -236,18 +270,46 @@ import Testing
         #expect(await controller.chainMarker == nil)
     }
 
+    /// 미상 홈 창으로 기록된 차용도 홈이 실시간으로 회복되면 반환한다.
+    @Test func steadyWithUnknownHomeReturnsWhenHomeRecovers() async {
+        let rig = Self.steadyRig(home: .unknown)
+        await rig.controller().tick(now: F.now)
+        #expect(rig.intents == [.unborrow(lane: .cc)])
+    }
+
     // MARK: 체인
 
-    /// 표지 → 반환 → `none` → 차용. 반환 제출로는 표지가 남고, 차용 제출에 지워진다.
+    /// 반환을 기록의 반환 단계로 옮긴 제출 결과.
+    private static let returnStarted = MutationOutcome.borrowTransitioned(
+        BorrowTransition(lane: .cc, before: .borrowed(.steady), after: .returning(.writeback), donorID: "d1",
+                         notBeforeEpoch: nil))
+
+    /// 기록을 옮기지 못한 반환 제출의 결과.
+    private static let returnFailed = MutationOutcome.fault(.borrowStepFailed(.publishFailed))
+
+    /// 반환이 `none` 에 닿은 기록과 그 뒤의 판독. cc 트리거는 없고 d2 만 후보다.
+    private static func reachNone(_ rig: BorrowControllerRig, nonce: String = "n1") {
+        rig.setRecord(.valid(Self.record(.borrowed(.steady), nonce: nonce).revertedToNone(at: F.now + 60)))
+        rig.setUsage(Self.usage(writtenAt: F.now + 55, [("cc", Self.homeOrg, 0.3, 0.3),
+                                                        ("d1", Self.donorOrg, 1.0, 0.3), ("d2", "other-org", 0.1, 0.1)]))
+    }
+
+    /// 표지 → 반환 → `none` → 차용. 반환이 시작된 제출로 표지가 서고, 차용 제출에 지워진다.
     @Test func chainLifecycleBorrowsAfterReturnReachesNone() async throws {
         let rig = Self.steadyRig(home: Self.pendingFive, donorFive: 1.0)
+        rig.setOutcome(Self.returnStarted)
         let controller = rig.controller()
         await controller.tick(now: F.now)
         #expect(rig.intents == [.unborrow(lane: .cc)])
         #expect(await controller.chainMarker == BorrowController.ChainMarker(nonce: "n1", triggerWindow: .fiveHour))
 
-        // 반환 제출이 기록을 아직 옮기지 않은 틱에도 표지는 남는다.
+        // 기록을 옮기지 못한 체인 반환은 표지를 남기지 않고, 다음 틱이 다시 판단한다.
+        rig.queueOutcomes([Self.returnFailed])
         await controller.tick(now: F.now + 30)
+        #expect(rig.intents.count == 2)
+        #expect(await controller.chainMarker == nil)
+        await controller.tick(now: F.now + 40)
+        #expect(rig.intents.count == 3)
         #expect(await controller.chainMarker != nil)
 
         // 반환이 `none` 에 닿았다. 재차용 체류 안이고 cc 트리거도 없지만 표지 아래라 차용한다.
@@ -264,6 +326,7 @@ import Testing
     @Test(arguments: ["flag", "interlock"])
     func chainMarkerClearsWhenGateCloses(cause: String) async {
         let rig = Self.steadyRig(home: Self.pendingFive, donorFive: 1.0)
+        rig.setOutcome(Self.returnStarted)
         let controller = rig.controller()
         await controller.tick(now: F.now)
         #expect(await controller.chainMarker != nil)
@@ -274,11 +337,56 @@ import Testing
 
     @Test func chainMarkerClearsWhenFirstDecisionAfterNoneHasNoCandidate() async {
         let rig = Self.steadyRig(home: Self.pendingFive, donorFive: 1.0)
+        rig.setOutcome(Self.returnStarted)
         let controller = rig.controller()
         await controller.tick(now: F.now)
         #expect(await controller.chainMarker != nil)
         rig.setRecord(.valid(Self.record(.borrowed(.steady)).revertedToNone(at: F.now + 60)))
         rig.refuseAdmit("d2")
+        await controller.tick(now: F.now + 61)
+        #expect(rig.intents == [.unborrow(lane: .cc)])
+        #expect(await controller.chainMarker == nil)
+    }
+
+    /// 실패한 체인 반환 뒤 일반 반환이 `none` 에 닿아도 트리거 없이는 차용하지 않는다.
+    @Test func failedChainReturnLeavesNoMarker() async {
+        let rig = Self.steadyRig(home: Self.pendingFive, donorFive: 1.0)
+        rig.setOutcome(Self.returnFailed)
+        let controller = rig.controller()
+        await controller.tick(now: F.now)
+        #expect(rig.intents == [.unborrow(lane: .cc)])
+        #expect(await controller.chainMarker == nil)
+
+        rig.setOutcome(Self.returnStarted)
+        Self.reachNone(rig)
+        await controller.tick(now: F.now + 61)
+        #expect(rig.intents == [.unborrow(lane: .cc)])
+        #expect(await controller.chainMarker == nil)
+    }
+
+    /// 차용 중인 기록에서 체인이 아닌 판단이 나오면 그 기록의 표지를 지운다.
+    @Test func steadyHoldClearsChainMarkerOfSameRecord() async {
+        let rig = Self.steadyRig(home: Self.pendingFive, donorFive: 1.0)
+        rig.setOutcome(Self.returnStarted)
+        let controller = rig.controller()
+        await controller.tick(now: F.now)
+        #expect(await controller.chainMarker != nil)
+        // 기증자가 리셋되어 강제가 풀렸다.
+        rig.setUsage(Self.usage(writtenAt: F.now + 25, [("cc", Self.donorOrg, 0.3, 0.3), ("d1", Self.donorOrg, 0.2, 0.3),
+                                                        ("d2", "other-org", 0.1, 0.1)]))
+        await controller.tick(now: F.now + 30)
+        #expect(rig.intents == [.unborrow(lane: .cc)])
+        #expect(await controller.chainMarker == nil)
+    }
+
+    /// 표지는 그것을 세운 기록의 nonce 가 `none` 에 닿았을 때만 따른다.
+    @Test func chainMarkerOfOtherNonceIsNotFollowed() async {
+        let rig = Self.steadyRig(home: Self.pendingFive, donorFive: 1.0)
+        rig.setOutcome(Self.returnStarted)
+        let controller = rig.controller()
+        await controller.tick(now: F.now)
+        #expect(await controller.chainMarker != nil)
+        Self.reachNone(rig, nonce: "n2")
         await controller.tick(now: F.now + 61)
         #expect(rig.intents == [.unborrow(lane: .cc)])
         #expect(await controller.chainMarker == nil)
