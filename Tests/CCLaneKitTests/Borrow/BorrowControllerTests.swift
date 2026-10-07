@@ -597,7 +597,9 @@ import Testing
         return LatencyTrial(latency: submittedAt.map { $0 - crossing }, echo: echo, unknownSample: unknown)
     }
 
-    @Test(arguments: [(0.95, 240.0, UInt64(0x0B0B_0B0B)), (1.0, 180.0, UInt64(0x1A1A_1A1A))])
+    // 수천 번 틱을 도는 CPU 중심 시험이라, 폭 1 협력 풀(STRICT)을 오래 붙잡아 같은 풀에서 재개를
+    // 기다리는 다른 시험을 굶긴다. 그래서 풀 밖에서 돈다.
+    @Test(.offPool, arguments: [(0.95, 240.0, UInt64(0x0B0B_0B0B)), (1.0, 180.0, UInt64(0x1A1A_1A1A))])
     func detectionLatencyStaysUnderTargetAcrossPhases(high: Double, target: Double, seed: UInt64) async {
         var rng = SplitMix64(state: seed)
         var trials: [LatencyTrial] = []
