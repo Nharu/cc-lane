@@ -6,6 +6,8 @@ import Testing
 @Suite struct BorrowControllerTests {
     private typealias F = BorrowPolicyFixture
 
+    private let trash = FixtureTrash()
+
     private static let ccOrg = "cc-org"
     private static let donorOrg = "donor-org"
     private static let homeUUID = "home-uuid"
@@ -309,10 +311,10 @@ import Testing
 
     /// 잠금을 잡은 기술자와 다른 기술자로 탐침하므로, 같은 프로세스가 쥔 잠금도 잡혀 있다고 본다.
     @Test func sameProcessLaneLockIsSeenThroughControllerProbe() async throws {
-        let vault = FileManager.default.temporaryDirectory
-            .appendingPathComponent("borrow-lock-\(UUID().uuidString)", isDirectory: true)
+        let vault = testTemporaryRoot
+            .appendingPathComponent("cc-lane-borrow-lock-\(UUID().uuidString)", isDirectory: true)
+        trash.track(vault)
         try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: vault) }
         let lock = try LaneLock(vaultDirectory: vault)
         let probe = BorrowLaneLockProbe(lock)
 

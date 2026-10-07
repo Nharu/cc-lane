@@ -4,14 +4,17 @@ import Testing
 
 /// 차용 스위치. 명시적 `true` 만 켜짐이고, 쓰기는 다른 키를 보존한다.
 @Suite struct BorrowSwitchTests {
-    private static func directory() throws -> URL {
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("borrow-switch-\(UUID().uuidString)", isDirectory: true)
+    private let trash = FixtureTrash()
+
+    private func directory() throws -> URL {
+        let url = testTemporaryRoot
+            .appendingPathComponent("cc-lane-borrow-switch-\(UUID().uuidString)", isDirectory: true)
+        trash.track(url)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
     }
 
-    private static func switchFile(_ text: String?) throws -> (BorrowSwitch, URL) {
+    private func switchFile(_ text: String?) throws -> (BorrowSwitch, URL) {
         let dir = try directory()
         let file = dir.appendingPathComponent("cc-swap.config.json")
         if let text { try Data(text.utf8).write(to: file) }
@@ -31,19 +34,19 @@ import Testing
         ("{ \"borrow\": ", false),
     ])
     func onlyExplicitTrueIsOn(text: String, enabled: Bool) throws {
-        let (subject, dir) = try Self.switchFile(text)
+        let (subject, dir) = try switchFile(text)
         defer { try? FileManager.default.removeItem(at: dir) }
         #expect(subject.isEnabled() == enabled)
     }
 
     @Test func missingFileIsOff() throws {
-        let (subject, dir) = try Self.switchFile(nil)
+        let (subject, dir) = try switchFile(nil)
         defer { try? FileManager.default.removeItem(at: dir) }
         #expect(!subject.isEnabled())
     }
 
     @Test func unreadableFileIsOff() throws {
-        let dir = try Self.directory()
+        let dir = try directory()
         defer { try? FileManager.default.removeItem(at: dir) }
         // 디렉터리는 파일로 읽을 수 없다.
         #expect(!BorrowSwitch(file: dir).isEnabled())
@@ -54,7 +57,7 @@ import Testing
         {"interactiveReserve": 1, "lanes": {"cc": {"pool": [{"slug": "a", "priority": 1}]}},
          "accounts": {"a": {"showInMenuBar": false}}, "borrow": {"note": "keep"}}
         """
-        let (subject, dir) = try Self.switchFile(original)
+        let (subject, dir) = try switchFile(original)
         defer { try? FileManager.default.removeItem(at: dir) }
         try subject.setEnabled(true)
         #expect(subject.isEnabled())
@@ -72,7 +75,7 @@ import Testing
     }
 
     @Test func writeCreatesMissingFile() throws {
-        let (subject, dir) = try Self.switchFile(nil)
+        let (subject, dir) = try switchFile(nil)
         defer { try? FileManager.default.removeItem(at: dir) }
         try subject.setEnabled(true)
         #expect(subject.isEnabled())
@@ -80,7 +83,7 @@ import Testing
 
     @Test func brokenDocumentIsNotOverwritten() throws {
         let broken = "{ \"lanes\": "
-        let (subject, dir) = try Self.switchFile(broken)
+        let (subject, dir) = try switchFile(broken)
         defer { try? FileManager.default.removeItem(at: dir) }
         #expect(throws: BorrowSwitchError.notAJSONObject) { try subject.setEnabled(true) }
         #expect(try String(contentsOf: subject.file, encoding: .utf8) == broken)
