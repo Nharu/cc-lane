@@ -145,7 +145,7 @@ package actor BorrowController {
     /// 이력이 지켜보는 행. 바뀌면 이력을 지운다.
     private var watchedKey: String?
     private(set) var chainMarker: ChainMarker?
-    /// 차용을 거절당한 기증자와 그 시각. 재차용 체류 동안 후보에서 빼 다음 순위가 평가되게 한다.
+    /// 차용이 성공하지 않은 기증자와 그 시각. 재차용 체류 동안 후보에서 빼 다음 순위가 평가되게 한다.
     private var refusedDonors: [String: Int64] = [:]
     private var lastBlocked: BlockReason?
     /// 대기 감사를 이미 쓴 기록 nonce.
@@ -300,7 +300,10 @@ package actor BorrowController {
                                        laneConfigDir: reading.laneConfigDir, now: reading.now)
         chainMarker = nil
         let outcome = await submit(.borrow(lane: .cc, donor: donor), key: .borrow(.cc), wiring: wiring)
-        if case .fault(.borrowRefused) = outcome { refusedDonors[donor.id] = reading.now }
+        // 차용 단계로 넘어간 결과만 성공이다. 거절·롤백·단계 실패는 모두 이 기증자를 빼 다음 순위가 평가되게
+        // 한다 — 원인이 기증자 쪽이 아니어도 과다 제외는 차용을 늦출 뿐이다.
+        if case .borrowTransitioned(let transition) = outcome, case .borrowed = transition.after { return }
+        refusedDonors[donor.id] = reading.now
     }
 
     /// 거절이 아직 살아 있는 기증자. 재차용 체류가 지난 거절은 잊는다.

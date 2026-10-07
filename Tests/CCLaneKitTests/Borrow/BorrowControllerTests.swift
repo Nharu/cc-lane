@@ -121,7 +121,7 @@ import Testing
         let submitted = try #require(rig.events(BorrowController.Event.submitted).first)
         #expect(submitted.actor == .scheduler)
         #expect(submitted.fields["intent"] == .string("borrow"))
-        #expect(submitted.fields["outcome"] == .string("none->intent/admit"))
+        #expect(submitted.fields["outcome"] == .string("none->borrowed/settle"))
         #expect(submitted.fields["donor"] == .string("d1"))
     }
 
@@ -151,6 +151,22 @@ import Testing
         let rig = Self.rig(accounts: [F.ccAccount, F.account("d1"), F.account("d2")])
         rig.setUsage(Self.usage([("cc", Self.ccOrg, 1.0, 0.3), ("d1", "o1", 0.1, 0.1), ("d2", "o2", 0.2, 0.2)]))
         rig.queueOutcomes([Self.borrowRefused])
+        let controller = rig.controller()
+        await controller.tick(now: F.now)
+        await controller.tick(now: F.now + 30)
+        #expect(Self.borrowDonors(rig) == ["d1", "d2"])
+    }
+
+    /// 첫 쓰기 뒤 실패해 롤백되거나 단계가 실패한 차용도 거절처럼 그 기증자를 빼고 다음 순위로 넘어간다.
+    @Test(arguments: [
+        MutationOutcome.autoRolledBack(RollbackReport(lane: .cc, restoredGeneration: 1, reason: .verifyFailed,
+                                                      cause: .other("donorCredentialUnusable"))),
+        .fault(.borrowStepFailed(.recheckMismatch)),
+    ])
+    func failedBorrowSkipsDonorForNextCandidate(failure: MutationOutcome) async {
+        let rig = Self.rig(accounts: [F.ccAccount, F.account("d1"), F.account("d2")])
+        rig.setUsage(Self.usage([("cc", Self.ccOrg, 1.0, 0.3), ("d1", "o1", 0.1, 0.1), ("d2", "o2", 0.2, 0.2)]))
+        rig.queueOutcomes([failure])
         let controller = rig.controller()
         await controller.tick(now: F.now)
         await controller.tick(now: F.now + 30)

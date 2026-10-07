@@ -703,8 +703,9 @@ final class BorrowControllerRig: @unchecked Sendable {
     private var homeOrgValue: String? = "home-org"
     private var lockHeldValue = false
     private var requests: [MutationRequest] = []
+    /// 기본은 실제 메커니즘이 차용에 성공했을 때의 모양이다.
     private var outcomeValue: MutationOutcome = .borrowTransitioned(
-        BorrowTransition(lane: .cc, before: .none, after: .intent(.admit), donorID: nil, notBeforeEpoch: nil))
+        BorrowTransition(lane: .cc, before: .none, after: .borrowed(.settle), donorID: "d1", notBeforeEpoch: nil))
     /// 제출마다 앞에서부터 하나씩 꺼내 돌려줄 결과. 비면 ``setOutcome(_:)`` 의 결과다.
     private var queuedOutcomes: [MutationOutcome] = []
     private var blockSubmissions = false
