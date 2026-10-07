@@ -1,0 +1,471 @@
+import Foundation
+
+/// 차용 정책의 상수. 주기와 지평은 발행 주기에서 유도하고 정수로 따로 적지 않는다.
+package enum BorrowPolicyConfig {
+    /// 컨트롤러 주기(초). 발행 주기의 절반이라, 60–61초로 흔들리는 발행과 맥놀이를 일으키지 않는다.
+    package static let tickPeriodSeconds: Int64 = PublishSchedule.intervalSeconds / 2
+
+    /// 파일 신선도와 창 앎의 지평은 파일이 적은 발행 주기의 이 배수다.
+    static let horizonIntervals: Int64 = 3
+
+    /// 차용 중 홈 실시간 창의 생존 한계. 트래커 판독의 생존 규칙과 같은 값이다.
+    static let homeLiveSeconds: Double = TrackerIngest.staleSeconds
+
+    /// 반환 체류와 재차용 체류(초).
+    static let dwellSeconds: Int64 = 1800
+
+    /// 두 발행 확인의 문턱.
+    static let confirmThreshold = 0.9
+    /// 단발 트리거의 문턱.
+    static let saturationThreshold = 1.0
+
+    /// 파일이 적은 발행 주기 `I` 에서 지평 `3 × I`. `I` 가 없거나 0 이하면 모른다.
+    static func horizon(interval: Int64?) -> Int64? {
+        guard let interval, interval > 0 else { return nil }
+        return horizonIntervals * interval
+    }
+}
+
+/// 사용량 창의 종류.
+enum BorrowWindowKind: CaseIterable, Sendable, Hashable {
+    case fiveHour
+    case sevenDay
+
+    var triggerWindow: BorrowTriggerWindow {
+        switch self {
+        case .fiveHour: return .fiveHour
+        case .sevenDay: return .sevenDay
+        }
+    }
+
+    /// 후보와 반환의 하한. 이 값 미만이어야 여유가 있다.
+    var floor: Double {
+        switch self {
+        case .fiveHour: return 0.7
+        case .sevenDay: return 0.9
+        }
+    }
+}
+
+/// 지평 안에서 아는 창. 세 값이 모두 있다.
+struct BorrowKnownWindow: Sendable, Equatable {
+    let utilization: Double
+    let observedAtEpoch: Double
+    let resetsAtEpoch: Double
+}
+
+/// 지켜보는 행을 한 번 읽은 표본. 아는 창만 담는다.
+struct BorrowSample: Sendable, Equatable {
+    let writtenAtEpoch: Int64
+    let orgHash: String?
+    let windows: [BorrowWindowKind: BorrowKnownWindow]
+}
+
+/// 한 발행에서 선 트리거. 창마다 그 창의 리셋 시각을 담는다.
+struct BorrowTriggerOutcome: Sendable, Equatable {
+    /// 아는 창이 단발 문턱 이상인 창.
+    var saturated: [BorrowWindowKind: Double] = [:]
+    /// 두 발행 확인이 선 창.
+    var confirmed: [BorrowWindowKind: Double] = [:]
+
+    static let none = BorrowTriggerOutcome()
+
+    var isTriggered: Bool { !saturated.isEmpty || !confirmed.isEmpty }
+
+    /// 트리거를 세운 창. 두 창이 함께 서면 리셋이 늦은 창이다. 리셋이 같으면 7일 창이다.
+    var triggerWindow: BorrowTriggerWindow? {
+        let resets = saturated.merging(confirmed) { max($0, $1) }
+        var best: (kind: BorrowWindowKind, resets: Double)?
+        for kind in BorrowWindowKind.allCases {
+            guard let reset = resets[kind] else { continue }
+            if let current = best, current.resets > reset { continue }
+            best = (kind, reset)
+        }
+        return best?.kind.triggerWindow
+    }
+}
+
+/// 지켜보는 행 하나의 트리거 이력. 메모리에만 있고 재시작에 사라진다.
+///
+/// 발행은 `written_at_epoch` 로만 식별한다. 한 발행은 한 번만 평가하고, 같은 발행을 다시 보면 그때의
+/// 결과를 그대로 돌려준다 — 재평가가 아니라 기억이라, 잠금에 막혀 건너뛴 틱 뒤에도 같은 발행의
+/// 트리거가 살아 있다.
+struct BorrowTriggerHistory: Sendable, Equatable {
+    /// 쥔 표본 A.
+    private(set) var held: BorrowSample?
+    /// 마지막으로 처리한 발행과 그 결과.
+    private var processedWrittenAt: Int64?
+    private var processedOutcome: BorrowTriggerOutcome = .none
+
+    init() {}
+
+    /// 이력을 지운다. 깨어남과 낡은 파일이 부른다.
+    mutating func reset() {
+        self = BorrowTriggerHistory()
+    }
+
+    /// 판독 하나를 이력에 먹이고 그 발행의 트리거를 돌려준다.
+    ///
+    /// - 파일을 못 읽었거나 낡았거나 `I` 를 모르면 이력을 지우고 트리거하지 않는다.
+    /// - 이미 처리한 발행이면 그때의 결과다. 발행이 뒤로 가면 쥔 표본을 버리고 지금 표본을 새로 본다.
+    /// - 지켜보는 행에 아는 창이 하나도 없으면 확인도 리셋도 하지 않는다.
+    /// - 조직이 바뀌면 쥔 표본을 버린다.
+    /// - 아는 표본은 트리거 여부와 무관하게 다음 A 가 된다.
+    mutating func observe(_ snapshot: BorrowUsageSnapshot?, row: BorrowUsageRow?, now: Int64) -> BorrowTriggerOutcome {
+        guard let snapshot, let horizon = BorrowPolicy.freshHorizon(snapshot, now: now),
+              let writtenAt = snapshot.writtenAtEpoch
+        else {
+            reset()
+            return .none
+        }
+        if let processed = processedWrittenAt {
+            if writtenAt == processed { return processedOutcome }
+            if writtenAt < processed { held = nil }
+        }
+        processedWrittenAt = writtenAt
+        processedOutcome = .none
+
+        guard let row, let sample = BorrowPolicy.sample(row, writtenAt: writtenAt, now: now, horizon: horizon) else {
+            return .none
+        }
+        if let previous = held, previous.orgHash != sample.orgHash { held = nil }
+
+        var outcome = BorrowTriggerOutcome()
+        for (kind, window) in sample.windows where window.utilization >= BorrowPolicyConfig.saturationThreshold {
+            outcome.saturated[kind] = window.resetsAtEpoch
+        }
+        if let previous = held {
+            for kind in BorrowWindowKind.allCases {
+                guard let a = previous.windows[kind], let b = sample.windows[kind],
+                      BorrowPolicy.confirms(a: a, b: b, previous: previous, current: sample, horizon: horizon)
+                else { continue }
+                outcome.confirmed[kind] = b.resetsAtEpoch
+            }
+        }
+        held = sample
+        processedOutcome = outcome
+        return outcome
+    }
+}
+
+/// 살아 있는 대기 예약 하나가 겨냥하는 계정. 둘 다 없을 수 있다.
+struct BorrowLiveWait: Sendable, Equatable {
+    let account: String?
+    let configDir: String?
+}
+
+/// 차용 중 홈의 실시간 창. 모르면 `nil`.
+struct BorrowHomeLive: Sendable, Equatable {
+    let fiveHour: Double?
+    let sevenDay: Double?
+
+    static let unknown = BorrowHomeLive(fiveHour: nil, sevenDay: nil)
+
+    func utilization(_ kind: BorrowWindowKind) -> Double? {
+        switch kind {
+        case .fiveHour: return fiveHour
+        case .sevenDay: return sevenDay
+        }
+    }
+}
+
+/// I7 의 세 조건.
+struct BorrowReturnConditions: Sendable, Equatable {
+    /// (1) 기록된 트리거 창의 리셋이 지났다. 리셋을 따질 창이 없는 트리거(`manual`·`rejected`)에서는
+    /// 참이고, 그 대신 (2) 가 두 실시간 창을 모두 요구한다.
+    let resetPassed: Bool
+    /// (2) 홈이 하한 아래다.
+    let homeBelow: Bool
+    /// (3) 차용 뒤 체류가 지났다.
+    let dwellMet: Bool
+
+    var isMet: Bool { resetPassed && homeBelow && dwellMet }
+    /// 체류를 뺀 (1)·(2).
+    var resetAndHome: Bool { resetPassed && homeBelow }
+}
+
+/// `borrowed/steady` 한 틱의 판단.
+enum BorrowSteadyDecision: Sendable, Equatable {
+    case hold
+    case unborrow
+    /// 체인 표지를 세우고 반환한다.
+    case chainUnborrow
+}
+
+/// 새 차용의 체류 기준점.
+enum BorrowDwellBasis: Sendable, Equatable {
+    /// 기록이 없다. 기준점이 없으므로 기다리지 않는다.
+    case noRecord
+    /// `none` 기록이 이 시각에 쓰였다.
+    case none(writtenAtEpoch: Int64)
+}
+
+/// 차용 정책. 해석된 판독 위의 순수 계산이고 I/O 가 없다.
+enum BorrowPolicy {
+    // MARK: - 신선도와 앎
+
+    /// 파일이 신선하면 그 지평 `3 × I`. 낡았거나 `I`·`W` 를 모르면 `nil`.
+    static func freshHorizon(_ snapshot: BorrowUsageSnapshot, now: Int64) -> Int64? {
+        guard let writtenAt = snapshot.writtenAtEpoch,
+              let horizon = BorrowPolicyConfig.horizon(interval: snapshot.publishIntervalSeconds),
+              now - writtenAt <= horizon
+        else { return nil }
+        return horizon
+    }
+
+    /// 사용률이 있고, 관측이 지평 안이고, 리셋이 아직 오지 않은 창만 안다. 리셋이 지난 창은 0 이
+    /// 아니라 모름이다.
+    static func known(_ window: BorrowUsageWindow?, now: Int64, horizon: Int64) -> BorrowKnownWindow? {
+        guard let window, let utilization = window.utilization, let observed = window.observedAtEpoch,
+              let resets = window.resetsAtEpoch,
+              Double(now) - observed <= Double(horizon), resets > Double(now)
+        else { return nil }
+        return BorrowKnownWindow(utilization: utilization, observedAtEpoch: observed, resetsAtEpoch: resets)
+    }
+
+    /// 아는 창이 하나라도 있으면 표본이다.
+    static func sample(_ row: BorrowUsageRow, writtenAt: Int64, now: Int64, horizon: Int64) -> BorrowSample? {
+        var windows: [BorrowWindowKind: BorrowKnownWindow] = [:]
+        for kind in BorrowWindowKind.allCases {
+            if let window = known(row.window(kind), now: now, horizon: horizon) { windows[kind] = window }
+        }
+        guard !windows.isEmpty else { return nil }
+        return BorrowSample(writtenAtEpoch: writtenAt, orgHash: row.orgHash, windows: windows)
+    }
+
+    /// 두 발행 확인의 여섯 조건.
+    static func confirms(a: BorrowKnownWindow, b: BorrowKnownWindow, previous: BorrowSample, current: BorrowSample,
+                         horizon: Int64) -> Bool {
+        guard a.utilization >= BorrowPolicyConfig.confirmThreshold,
+              b.utilization >= BorrowPolicyConfig.confirmThreshold,
+              current.writtenAtEpoch > previous.writtenAtEpoch,
+              b.observedAtEpoch > a.observedAtEpoch,
+              let orgA = previous.orgHash, let orgB = current.orgHash, orgA == orgB,
+              a.resetsAtEpoch == b.resetsAtEpoch,
+              current.writtenAtEpoch - previous.writtenAtEpoch <= horizon
+        else { return false }
+        return true
+    }
+
+    // MARK: - 후보
+
+    /// 라우터의 그룹 키 — 조직 해시가 있으면 `org:<hash>`, 없으면 `acct:<id>`.
+    static func groupKey(orgHash: String?, id: String) -> String {
+        if let orgHash { return "org:" + orgHash }
+        return "acct:" + id
+    }
+
+    /// 후보에서 뺄 그룹: cc 의 현재 조직 그룹, 홈 조직 그룹, 살아 있는 대기가 지명한 그룹.
+    ///
+    /// 대기가 지명한 그룹은 대기가 겨냥한 인벤토리 계정의 그룹이다. 그 계정의 행이 없으면 계정 단위다.
+    static func excludedGroups(snapshot: BorrowUsageSnapshot, laneConfigDir: String?, homeOrg: String?,
+                               waits: [BorrowLiveWait], inventory: [InventoryAccount]) -> Set<String> {
+        var groups: Set<String> = []
+        if let cc = snapshot.ccRow(laneConfigDir: laneConfigDir) {
+            groups.insert(groupKey(orgHash: cc.orgHash, id: cc.id ?? LaneID.cc.rawValue))
+        }
+        if let homeOrg { groups.insert(groupKey(orgHash: homeOrg, id: LaneID.cc.rawValue)) }
+        for account in inventory where waits.contains(where: { targets($0, id: account.id, configDir: account.configDir) }) {
+            groups.insert(groupKey(orgHash: snapshot.row(id: account.id)?.orgHash, id: account.id))
+        }
+        return groups
+    }
+
+    /// 대기가 이 계정을 겨냥하는가 — 계정 id 나 디렉터리가 같다.
+    static func targets(_ wait: BorrowLiveWait, id: String, configDir: String) -> Bool {
+        wait.account == id || wait.configDir == configDir
+    }
+
+    /// 대기가 기증자 그룹의 구성원을 겨냥하는가.
+    static func waitNamesGroup(_ waits: [BorrowLiveWait], group: [BorrowGroupMember]) -> Bool {
+        waits.contains { wait in group.contains { targets(wait, id: $0.id, configDir: $0.configDir) } }
+    }
+
+    /// 후보를 순위대로. 잠금 아래 판정(`admit`)과 센서스는 비싸므로 여기서 하지 않는다 — 호출자가 이
+    /// 순서대로 하나씩 평가해 처음 통과한 행을 쓴다.
+    ///
+    /// 무인 켜짐·예약 아님, 두 창을 지평 안에서 앎, 두 창이 하한 미만, 제외 그룹·제외 id 가 아님.
+    /// 순위는 `min(1 − u5, 1 − u7)` 이 큰 순, 같으면 id 순이다.
+    static func rankedCandidates(inventory: [InventoryAccount], snapshot: BorrowUsageSnapshot, now: Int64,
+                                 excludedGroups: Set<String>, excludedIDs: Set<String>) -> [InventoryAccount] {
+        guard let horizon = freshHorizon(snapshot, now: now) else { return [] }
+        var ranked: [(account: InventoryAccount, headroom: Double)] = []
+        for account in inventory {
+            guard account.unattended == .enabled, !account.interactiveReserved, !excludedIDs.contains(account.id),
+                  let row = snapshot.row(id: account.id),
+                  let five = known(row.fiveHour, now: now, horizon: horizon),
+                  let seven = known(row.sevenDay, now: now, horizon: horizon),
+                  five.utilization < BorrowWindowKind.fiveHour.floor,
+                  seven.utilization < BorrowWindowKind.sevenDay.floor,
+                  !excludedGroups.contains(groupKey(orgHash: row.orgHash, id: account.id))
+            else { continue }
+            ranked.append((account, min(1 - five.utilization, 1 - seven.utilization)))
+        }
+        ranked.sort { lhs, rhs in
+            if lhs.headroom != rhs.headroom { return lhs.headroom > rhs.headroom }
+            return lhs.account.id < rhs.account.id
+        }
+        return ranked.map(\.account)
+    }
+
+    /// 순위 목록에서 처음으로 잠금 아래 판정과 센서스를 함께 통과한 후보. 센서스는 `.idle` 만
+    /// 통과한다 — `.live` 와 `.undeterminable` 은 뺀다. 판정은 순서대로 하나씩 하고 통과하면 멈춘다.
+    static func firstPassing(_ ranked: [InventoryAccount], admits: (InventoryAccount) -> Bool,
+                             census: (InventoryAccount) -> DirLiveness) -> InventoryAccount? {
+        ranked.first { admits($0) && census($0).isProvenIdle }
+    }
+
+    /// 지켜보는 행. 기록이 없거나 `none` 이면 cc 행, `borrowed` 면 인벤토리 id 로 찾은 기증자 행이다.
+    /// 차용 중 cc 행은 경보 입력이 아니다. 그 밖의 단계에서는 지켜보는 행이 없다.
+    static func watchedRow(_ snapshot: BorrowUsageSnapshot, record: BorrowRecord?,
+                           laneConfigDir: String?) -> BorrowUsageRow? {
+        guard let record else { return snapshot.ccRow(laneConfigDir: laneConfigDir) }
+        switch record.phase {
+        case .none: return snapshot.ccRow(laneConfigDir: laneConfigDir)
+        case .borrowed: return record.donor.flatMap { snapshot.row(id: $0.id) }
+        case .intent, .returning: return nil
+        }
+    }
+
+    // MARK: - 반환
+
+    /// 홈 실시간 창. 조직이 홈과 같고 생존 한계 안에서 갱신된 트래커 행 가운데 가장 최근 것을 쓴다.
+    /// 홈 조직을 모르거나 그런 행이 없으면 모른다. 리셋이 지난 창도 모른다.
+    static func homeLive(rows: [TrackerRow], homeOrg: String?, now: Int64) -> BorrowHomeLive {
+        guard let homeOrg else { return .unknown }
+        let offset = TrackerIngest.cocoaEpochOffset
+        var best: (row: TrackerRow, updated: Double)?
+        for row in rows where row.orgHash?.value == homeOrg {
+            guard let lastUpdated = row.lastUpdatedCocoa else { continue }
+            let updated = lastUpdated + offset
+            guard Double(now) - updated <= BorrowPolicyConfig.homeLiveSeconds else { continue }
+            if let current = best, current.updated >= updated { continue }
+            best = (row, updated)
+        }
+        guard let row = best?.row else { return .unknown }
+        func live(_ percent: Double?, _ reset: Double?) -> Double? {
+            guard let percent, percent.isFinite else { return nil }
+            if let reset, reset + offset <= Double(now) { return nil }
+            return percent / 100
+        }
+        return BorrowHomeLive(fiveHour: live(row.sessionPercentRaw, row.sessionResetCocoa),
+                              sevenDay: live(row.weeklyPercentRaw, row.weeklyResetCocoa))
+    }
+
+    /// I7 의 세 조건.
+    ///
+    /// (2) 는 창마다 본다. 실시간 창을 알면 그 값이 하한 미만이어야 하고, 모르면 기록된 그 창이
+    /// 하한 미만이었거나 그 창의 리셋이 지났을 때 선다. 트리거 창이 `manual`·`rejected` 이거나 없으면
+    /// 두 실시간 창을 모두 알고 둘 다 하한 미만이어야 한다.
+    static func returnConditions(record: BorrowRecord, live: BorrowHomeLive, now: Int64) -> BorrowReturnConditions {
+        let dwellMet = now - record.sinceEpoch >= BorrowPolicyConfig.dwellSeconds
+        let kind: BorrowWindowKind
+        if record.triggerWindow == .fiveHour {
+            kind = .fiveHour
+        } else if record.triggerWindow == .sevenDay {
+            kind = .sevenDay
+        } else {
+            let below = BorrowWindowKind.allCases.allSatisfy { kind in
+                live.utilization(kind).map { $0 < kind.floor } ?? false
+            }
+            return BorrowReturnConditions(resetPassed: true, homeBelow: below, dwellMet: dwellMet)
+        }
+        let resetPassed = reading(record.homeWindows, kind).resetsAtEpoch.map { $0 <= now } ?? false
+        let homeBelow = BorrowWindowKind.allCases.allSatisfy { kind in
+            if let utilization = live.utilization(kind) { return utilization < kind.floor }
+            let recorded = reading(record.homeWindows, kind)
+            if let bp = recorded.utilizationBP, Double(bp) / 10_000 < kind.floor { return true }
+            if let resets = recorded.resetsAtEpoch, resets <= now { return true }
+            return false
+        }
+        return BorrowReturnConditions(resetPassed: resetPassed, homeBelow: homeBelow, dwellMet: dwellMet)
+    }
+
+    private static func reading(_ windows: BorrowHomeWindows, _ kind: BorrowWindowKind) -> BorrowWindowReading {
+        switch kind {
+        case .fiveHour: return windows.fiveHour
+        case .sevenDay: return windows.sevenDay
+        }
+    }
+
+    /// 강제 조건 — 기증자의 두 발행 확인과 체류, 기증자 단발(체류를 건너뛴다), 기증자 그룹을 지명한
+    /// 살아 있는 대기와 체류.
+    static func forcing(alarm: BorrowTriggerOutcome, waitNamesDonorGroup: Bool, dwellMet: Bool) -> Bool {
+        if !alarm.saturated.isEmpty { return true }
+        return dwellMet && (!alarm.confirmed.isEmpty || waitNamesDonorGroup)
+    }
+
+    /// `borrowed/steady` 의 판단 순서. `chainAvailable` 은 플래그·인터록이 열리고 후보가 있는지이며,
+    /// 후보 평가가 비싸므로 필요할 때만 부른다.
+    static func steadyDecision(conditions: BorrowReturnConditions, forcing: Bool,
+                               chainAvailable: () -> Bool) -> BorrowSteadyDecision {
+        if conditions.isMet { return .unborrow }
+        guard forcing else { return .hold }
+        if conditions.resetAndHome { return .unborrow }
+        return chainAvailable() ? .chainUnborrow : .hold
+    }
+
+    // MARK: - 차용
+
+    /// 새 차용을 원하는가. 후보가 있는지는 호출자가 따로 본다.
+    ///
+    /// 플래그·인터록이 열리고, 살아 있는 체인 표지가 있거나 cc 트리거가 서고 재차용 체류가 지났을 때다.
+    /// cc 의 아는 창이 단발 문턱 이상이면 체류를 건너뛴다. 체인 표지 아래에는 체류를 적용하지 않는다.
+    static func wantsBorrow(gateOpen: Bool, chainMarker: Bool, trigger: BorrowTriggerOutcome,
+                            basis: BorrowDwellBasis, now: Int64) -> Bool {
+        guard gateOpen else { return false }
+        if chainMarker { return true }
+        guard trigger.isTriggered else { return false }
+        if !trigger.saturated.isEmpty { return true }
+        switch basis {
+        case .noRecord: return true
+        case .none(let writtenAt): return now - writtenAt >= BorrowPolicyConfig.dwellSeconds
+        }
+    }
+
+    /// 판독의 창을 기록의 창 하나로. 모르는 창은 `.unknown` 이다.
+    static func reading(_ window: BorrowUsageWindow?, now: Int64, horizon: Int64?) -> BorrowWindowReading {
+        guard let horizon, let known = known(window, now: now, horizon: horizon) else { return .unknown }
+        return BorrowWindowReading(utilizationBP: Int64((known.utilization * 10_000).rounded()),
+                                   resetsAtEpoch: Int64(known.resetsAtEpoch.rounded(.down)))
+    }
+
+    /// `.borrow` 의 기증자 인자. `homeWindows` 는 같은 판독의 cc 행 두 창이다.
+    static func donor(_ account: InventoryAccount, triggerWindow: BorrowTriggerWindow, snapshot: BorrowUsageSnapshot,
+                      laneConfigDir: String?, now: Int64) -> BorrowDonor {
+        let horizon = freshHorizon(snapshot, now: now)
+        let cc = snapshot.ccRow(laneConfigDir: laneConfigDir)
+        let home = BorrowHomeWindows(fiveHour: reading(cc?.fiveHour, now: now, horizon: horizon),
+                                     sevenDay: reading(cc?.sevenDay, now: now, horizon: horizon))
+        return BorrowDonor(id: account.id, configDir: account.configDir, triggerWindow: triggerWindow,
+                           homeWindows: home)
+    }
+
+    // MARK: - 증인
+
+    /// 반환의 마지막 단계를 끝내도 되는가 — 파일이 신선하고, 그 발행이 단계 도장보다 엄격히 나중이고,
+    /// cc 행의 조직이 홈 조직이다. 홈 조직을 모르면 거짓이다.
+    ///
+    /// cc 행은 레인 디렉터리로 먼저, 인벤토리 id `cc` 로 다음에 찾는다. 조정자의 증인과 컨트롤러의
+    /// 사전 거름이 이 함수 하나를 부른다 — 둘이 어긋나면 매 틱이 발행 실패가 된다.
+    static func publishWitnessed(usage: BorrowUsageSnapshot?, recordWrittenAt: Int64, homeOrg: String?, now: Int64,
+                                 laneConfigDir: String?) -> Bool {
+        guard let usage, let homeOrg, freshHorizon(usage, now: now) != nil,
+              let writtenAt = usage.writtenAtEpoch, writtenAt > recordWrittenAt,
+              let cc = usage.ccRow(laneConfigDir: laneConfigDir), cc.orgHash == homeOrg
+        else { return false }
+        return true
+    }
+}
+
+/// 새 차용과 체인을 허락하는 조건.
+enum BorrowInterlock {
+    /// 플래그가 켜지고, 인벤토리에 id `cc` 행이 정확히 하나이고, 그 행이 예약이며 무인 꺼짐일 때 열린다.
+    /// 인벤토리를 읽지 못했으면(`nil`) 닫힌다.
+    static func evaluate(enabled: Bool, inventory: [InventoryAccount]?) -> Bool {
+        guard enabled, let inventory else { return false }
+        let rows = inventory.filter { $0.id == LaneID.cc.rawValue }
+        guard rows.count == 1, let cc = rows.first else { return false }
+        return cc.interactiveReserved && cc.unattended == .disabled
+    }
+}

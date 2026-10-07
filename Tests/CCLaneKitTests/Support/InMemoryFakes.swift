@@ -613,3 +613,39 @@ func packageRootDirectory(from filePath: String = #filePath) -> URL {
         .deletingLastPathComponent()        // .../Tests
         .deletingLastPathComponent()        // 패키지 루트
 }
+
+/// 차용 정책·컨트롤러 시험의 판독 고정물. 사용량 행과 인벤토리 계정을 짧게 만든다.
+enum BorrowPolicyFixture {
+    /// 고정 기준 시각.
+    static let now: Int64 = 1_800_000_000
+    /// 기준 시각 한 시간 뒤의 리셋.
+    static let reset = Double(now + 3600)
+
+    static func window(_ utilization: Double?, observed: Double, resets: Double? = reset) -> BorrowUsageWindow {
+        BorrowUsageWindow(utilization: utilization, observedAtEpoch: observed, resetsAtEpoch: resets)
+    }
+
+    static func row(_ id: String, org: String?, five: BorrowUsageWindow?, seven: BorrowUsageWindow?,
+                    configDir: String? = nil) -> BorrowUsageRow {
+        BorrowUsageRow(id: id, configDir: configDir ?? "/acct/\(id)", orgHash: org, fiveHour: five, sevenDay: seven)
+    }
+
+    static func snapshot(writtenAt: Int64, interval: Int64? = 60, _ rows: [BorrowUsageRow]) -> BorrowUsageSnapshot {
+        BorrowUsageSnapshot(writtenAtEpoch: writtenAt, publishIntervalSeconds: interval, rows: rows)
+    }
+
+    static func account(_ id: String, reserved: Bool = false, unattended: UnattendedState = .enabled,
+                        configDir: String? = nil) -> InventoryAccount {
+        var object = JSONObject()
+        object.set(AccountField.id, .mint(id))
+        object.set(AccountField.configDir, .mint(configDir ?? "/acct/\(id)"))
+        object.set(AccountField.label, .mint(id))
+        object.set(AccountField.interactiveReserved, .mint(reserved))
+        object.set(AccountField.unattended, .mint(unattended.rawValue))
+        object.set(AccountField.addedAt, .mint("2026-10-01T00:00:00Z"))
+        return InventoryAccount(object)!
+    }
+
+    /// 예약된 cc 행.
+    static var ccAccount: InventoryAccount { account("cc", reserved: true, unattended: .disabled) }
+}
