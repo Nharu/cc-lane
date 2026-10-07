@@ -84,6 +84,23 @@ import Foundation
         #expect(after.priorityByLane["cc"] == ["b", "a"])
     }
 
+    /// 차용 스위치가 켜진 문서에서 토글을 한 번 해도 `borrow` 객체가 그대로 남는다.
+    @Test func toggleKeepsBorrowSwitch() throws {
+        let (doc, dir) = try document()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var edited = try object(at: doc.url)
+        edited["borrow"] = ["enabled": true]
+        try JSONSerialization.data(withJSONObject: edited).write(to: doc.url)
+        #expect(BorrowSwitch(file: doc.url).isEnabled())
+
+        try doc.setShowInMenuBar(false, slug: "a")
+        let written = try object(at: doc.url)
+        let borrow = try #require(written["borrow"] as? [String: Any])
+        #expect(borrow.count == 1)
+        #expect(borrow["enabled"] as? Bool == true)
+        #expect(BorrowSwitch(file: doc.url).isEnabled())
+    }
+
     /// 깨진 문서는 되쓰지 않는다 — 반쯤 고친 사용자 문서를 한 키짜리 문서로 덮으면 안 된다.
     @Test func brokenDocumentIsNotOverwritten() throws {
         let (doc, dir) = try document()
