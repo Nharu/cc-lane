@@ -2,6 +2,7 @@ import Foundation
 
 // 판정 사이의 기억. 호출자가 id 마다 메모리에 들고 다음 요청의 `previous` 로 돌려준다.
 // 판정기는 직렬화하지 않고, 토큰에서 유도한 값을 담지 않는다.
+// 아래 기록 형식은 조립 쪽이 carry 를 디스크에 남기고 되돌리는 입구이고, 부호화는 조립 쪽이 한다.
 
 /// 프롬프트·쐐기·거부가 되풀이될 슬롯의 읽기를 `.presence` 로 낮추는 억제.
 /// 해제 시계는 `LoginCarry.readFailingSince` 가 든다.
@@ -172,6 +173,72 @@ package struct LoginCarry: Sendable, Equatable {
     }
 }
 
+/// carry 의 디스크 형식. 시각은 모두 정수 밀리초(내림)이고, 슬롯 이름과 판정 근거는 담지 않는다 —
+/// 슬롯은 기록 자신의 `configDir` 에서 다시 유도한다.
+struct LoginCarryRecord: Codable, Sendable, Equatable {
+    /// `LoginToken` 의 원시값 철자.
+    let token: String
+    let revokedGeneration: Int64?
+    let revokedByRemote: Bool
+    let readSuspensionUntil: Int64?
+    let readFailingSince: Int64?
+    let remoteHeldUntil: Int64?
+    let lastRemoteAttemptAt: Int64?
+    /// 이 carry 를 낸 판정의 축자 `config_dir`.
+    let configDir: String
+
+    enum CodingKeys: String, CodingKey {
+        case token
+        case revokedGeneration = "revoked_generation"
+        case revokedByRemote = "revoked_by_remote"
+        case readSuspensionUntil = "read_suspension_until"
+        case readFailingSince = "read_failing_since"
+        case remoteHeldUntil = "remote_held_until"
+        case lastRemoteAttemptAt = "last_remote_attempt_at"
+        case configDir = "config_dir"
+    }
+}
+
+extension LoginJudgment {
+    /// 이 판정의 carry 를 기록으로. `configDir` 은 판정 주체의 것을 그대로 쓴다.
+    var record: LoginCarryRecord {
+        LoginCarryRecord(token: carry.token.rawValue,
+                         revokedGeneration: carry.revokedGeneration,
+                         revokedByRemote: carry.revokedByRemote,
+                         readSuspensionUntil: carry.readSuspension.map { loginMilliseconds($0.until) },
+                         readFailingSince: carry.readFailingSince.map(loginMilliseconds),
+                         remoteHeldUntil: carry.remoteHeldUntil.map(loginMilliseconds),
+                         lastRemoteAttemptAt: carry.lastRemoteAttemptAt.map(loginMilliseconds),
+                         configDir: subject.configDir)
+    }
+}
+
+extension LoginCarry {
+    /// 기록에서 carry 를 되돌린다. 모르는 토큰 철자면 nil 이다. 읽기 억제의 슬롯은 기록 자신의
+    /// `configDir` 로 다시 유도하고, 유도가 무효면 억제를 두지 않는다. 미래 시각은 여기서 한 번만
+    /// 깎는다 — 간격 하한 기준과 실패 시작은 지금 이하로, 보류와 억제의 끝은 정책 최대치 이하로.
+    static func restored(_ record: LoginCarryRecord, now: Date, policy: LoginJudgePolicy) -> LoginCarry? {
+        guard let token = LoginToken(rawValue: record.token) else { return nil }
+        let holdLimit = now.addingTimeInterval(loginInterval(policy.maxRetryAfterHold))
+        let suspensionLimit = now.addingTimeInterval(loginInterval(policy.readSuspensionPeriod))
+
+        var suspension: LoginReadSuspension?
+        if let until = record.readSuspensionUntil,
+           case .service(let slot) = LoginSlotNaming.service(forConfigDir: record.configDir) {
+            suspension = LoginReadSuspension(slot: slot, until: min(loginDate(milliseconds: until), suspensionLimit))
+        }
+        return LoginCarry(token: token,
+                          revokedGeneration: record.revokedGeneration,
+                          revokedByRemote: record.revokedByRemote,
+                          readSuspension: suspension,
+                          readFailingSince: record.readFailingSince.map { min(loginDate(milliseconds: $0), now) },
+                          remoteHeldUntil: record.remoteHeldUntil.map { min(loginDate(milliseconds: $0), holdLimit) },
+                          lastRemoteAttemptAt: record.lastRemoteAttemptAt.map {
+                              min(loginDate(milliseconds: $0), now)
+                          })
+    }
+}
+
 extension ReadFailure {
     /// 되풀이할 때 비용이 드는 셋 — spawn 의 시간 초과, exit 36, ACL 거부 — 만 깊이를 낮춘다.
     var suspendsReads: Bool {
@@ -191,4 +258,14 @@ func loginInterval(_ duration: Duration) -> TimeInterval {
 
 func loginMilliseconds(_ date: Date) -> Int64 {
     Int64((date.timeIntervalSince1970 * 1000).rounded(.down))
+}
+
+/// `loginMilliseconds` 의 역. `Date` 는 2001년 기준 초를 담으므로 1970년 기준 값이 그 변환에서 한 칸
+/// 아래로 떨어질 수 있다 — 만든 `Date` 가 같은 밀리초로 읽힐 때까지 가장 가까운 위 값으로 올린다.
+func loginDate(milliseconds: Int64) -> Date {
+    var date = Date(timeIntervalSince1970: TimeInterval(milliseconds) / 1000)
+    while loginMilliseconds(date) < milliseconds {
+        date = Date(timeIntervalSinceReferenceDate: date.timeIntervalSinceReferenceDate.nextUp)
+    }
+    return date
 }
