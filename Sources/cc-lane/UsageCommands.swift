@@ -51,7 +51,7 @@ enum UsageCommands {
         let report: UsagePublishReport
         do throws(UsagePublishError) {
             report = try UsagePublisher(environment: resolved, publishIntervalSeconds: publishIntervalSeconds)
-                .publishOnce(now: Date())
+                .publishOnce(now: Date(), login: .claudeJSON)
         } catch {
             for line in render(error) { Console.err(line) }
             return .refused
