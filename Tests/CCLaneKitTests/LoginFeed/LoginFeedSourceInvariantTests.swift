@@ -35,7 +35,7 @@ import Testing
     private static let scheduleFile = "LoginFeedSchedule.swift"
 
     /// `.claudeJSON` 을 쓰는 파일. 이 규칙만 Kit 과 실행 타깃 전체를 잰다.
-    private static let claudeJSONFiles: Set<String> = ["UsageLogin.swift", "UsageCommands.swift"]
+    private static let claudeJSONFiles: Set<String> = ["UsageLogin.swift"]
 
     private static func sources() throws -> [SourceFile] {
         let directory = root.appendingPathComponent(feedDirectory, isDirectory: true)

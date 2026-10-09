@@ -6,6 +6,9 @@ import Foundation
 /// 발행은 `.claude.json` 과 트래커 plist 만 읽는다. 판정은 비동기이고 발행 경로 밖에서 돌아야 하므로
 /// 판정 결과는 스냅숏 값으로만 들어오고, 환경은 조립 지점이 읽어 주입한다. 이름이 소스에 나타나는 순간
 /// 그 경계가 깨진 것이다.
+///
+/// 두 CLI 기록자의 `login` 은 상주 발행의 같은 스냅숏 함수에서 나온다 — 수동 발행은 원장 읽기 입구를,
+/// 상주 동사는 루프 입구를 부르고, 그 스냅숏 함수를 부르는 곳은 그 두 입구뿐이다.
 @Suite struct UsageSourceInvariantTests {
     private struct SourceFile {
         let name: String
@@ -15,6 +18,32 @@ import Foundation
     private static let root = packageRootDirectory()
     private static let usageDirectory = "Sources/CCLaneKit/Usage"
     private static let commandFile = "Sources/cc-lane/UsageCommands.swift"
+    private static let agentFile = "Sources/cc-lane/PublishAgentCommands.swift"
+    private static let kitDirectory = "Sources/CCLaneKit"
+
+    /// 조각으로 조립한다 — 이 파일 자신이 걸리지 않게.
+    private static let claudeJSONSource = ".claude" + "JSON"
+    private static let snapshotEntry = "LoginFeed" + ".snapshot("
+    private static let loopEntry = "LoginFeed" + ".start("
+    private static let snapshotFunction = "LoginFeedSnapshot" + ".source("
+    private static let snapshotCallers: Set<String> = ["LoginFeed.swift", "LoginFeedLoop.swift"]
+
+    private static func text(_ relative: String) throws -> String {
+        try String(contentsOf: root.appendingPathComponent(relative), encoding: .utf8)
+    }
+
+    /// Kit 의 모든 소스를 하위 디렉터리까지.
+    private static func kitSources() throws -> [SourceFile] {
+        let directory = root.appendingPathComponent(kitDirectory, isDirectory: true)
+        let enumerator = try #require(FileManager.default.enumerator(atPath: directory.path))
+        var found: [SourceFile] = []
+        while let relative = enumerator.nextObject() as? String {
+            guard relative.hasSuffix(".swift") else { continue }
+            let url = directory.appendingPathComponent(relative)
+            found.append(SourceFile(name: url.lastPathComponent, text: try String(contentsOf: url, encoding: .utf8)))
+        }
+        return found
+    }
 
     /// 스캔이 반드시 읽어야 하는 파일. 하나라도 없으면 스캔 배선이 끊긴 것이다.
     private static let requiredUsageFiles: Set<String> = [
@@ -87,5 +116,23 @@ import Foundation
             #expect(!Self.offenses(file).isEmpty, "\(word)")
         }
         #expect(Self.offenses(SourceFile(name: "probe", text: "LoginJudgment LoginJudged")).isEmpty)
+    }
+
+    // MARK: - 같은 스냅숏 함수
+
+    @Test func manualPublishWritesInJudgedMode() throws {
+        #expect(!(try Self.text(Self.commandFile)).contains(Self.claudeJSONSource))
+    }
+
+    @Test func bothCLIWritersReachTheSameSnapshotFunction() throws {
+        #expect(try Self.text(Self.commandFile).contains(Self.snapshotEntry))
+        #expect(try Self.text(Self.agentFile).contains(Self.loopEntry))
+        let kit = try Self.kitSources()
+        #expect(kit.count > 100, "Kit 소스를 다 찾지 못했다: \(kit.count)")
+        let callers = Set(kit.filter { $0.text.contains(Self.snapshotFunction) }.map(\.name))
+        #expect(callers == Self.snapshotCallers)
+        // 두 입구가 실제로 그 함수를 부른다 — 입구 이름만 맞고 다른 출처를 고르는 배선을 가른다.
+        let feed = try #require(kit.first { $0.name == "LoginFeed.swift" })
+        #expect(feed.text.contains("static func snapshot(") && feed.text.contains("static func start("))
     }
 }
