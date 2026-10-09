@@ -53,7 +53,8 @@ import Testing
         // 대상이 실제로 읽혔는지 — 경로가 어긋나면 아무것도 읽지 않은 통과가 된다.
         #expect(scanned.count >= 8)
         for name in ["BorrowRecovery.swift", "HomeAdoption.swift", "GrantMatch.swift", "BorrowAdmission.swift",
-                     "KeychainBorrowMechanism.swift"] {
+                     "KeychainBorrowMechanism.swift", "BorrowPolicy.swift", "BorrowController.swift",
+                     "BorrowSwitch.swift", "BorrowUsageSnapshot.swift", "BorrowAssembly.swift"] {
             #expect(scanned.contains(name), "\(name) 이 스캔되어야 한다")
         }
     }

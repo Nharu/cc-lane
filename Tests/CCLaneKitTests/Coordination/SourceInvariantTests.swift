@@ -185,4 +185,28 @@ import CCLaneKit
         let text = try source("MutationCoordinator.swift")
         #expect(!text.contains("Task.sleep"), "코디네이터에 Task.sleep 잔재가 남아 있다")
     }
+
+    /// 운영 조정자를 만드는 자리는 차용 조립 파일 하나다.
+    ///
+    /// 조정자를 다른 자리에서도 만들면 레인 잠금과 차용 배선이 그 자리마다 다시 맞춰져야 하고, 배선 없이 만든
+    /// 조정자는 차용 의도를 모두 거부한 채 조용히 돈다. 주석 줄은 건너뛴다.
+    @Test func coordinatorIsConstructedOnlyInBorrowAssembly() throws {
+        let sources = packageRootDirectory().appendingPathComponent("Sources", isDirectory: true)
+        let walker = FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil)
+        var scanned = 0
+        var sites: [String] = []
+        while let url = walker?.nextObject() as? URL {
+            guard url.pathExtension == "swift" else { continue }
+            scanned += 1
+            let text = try String(contentsOf: url, encoding: .utf8)
+            for (number, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                guard !trimmed.hasPrefix("//"), line.contains("MutationCoordinator(") else { continue }
+                sites.append("\(url.lastPathComponent):\(number + 1)")
+            }
+        }
+        #expect(scanned >= 100, "소스를 찾지 못했다 — 경로 유도가 빗나갔다: \(sources.path)")
+        #expect(!sites.isEmpty, "조정자 생성 지점을 찾지 못했다")
+        #expect(sites.allSatisfy { $0.hasPrefix("BorrowAssembly.swift:") }, "조정자 생성 지점이 조립 파일 밖에 있다: \(sites)")
+    }
 }

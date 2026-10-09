@@ -33,7 +33,7 @@ MIN_SCANNED=3
 
 # 델리게이트만 만들 수 있는 타입. 이 목록에 더하는 것은 소유 경계를 넓히는 결정이므로 여기
 # 한 곳에만 적는다.
-OWNED_TYPES='StateStore|AuditLog|MutationCoordinator|LaneLock|DaemonLock|EngineState|NotificationGate|ConfigDirectoryWatcher|TickWork|DispatchSourceTimer|Timer|NSTimer'
+OWNED_TYPES='StateStore|AuditLog|MutationCoordinator|BorrowController|LaneLock|DaemonLock|EngineState|NotificationGate|ConfigDirectoryWatcher|TickWork|DispatchSourceTimer|Timer|NSTimer'
 
 B='(^|[^A-Za-z0-9_])'
 E='([^A-Za-z0-9_]|$)'
@@ -45,6 +45,7 @@ CONSTRUCT_RE="${CONSTRUCT_RE}|${B}DaemonLock[[:space:]]*\\.[[:space:]]*acquireHe
 CONSTRUCT_RE="${CONSTRUCT_RE}|${B}makeTimerSource${E}"
 CONSTRUCT_RE="${CONSTRUCT_RE}|${B}(NS)?Timer[[:space:]]*\\.[[:space:]]*(scheduledTimer|publish)${E}"
 CONSTRUCT_RE="${CONSTRUCT_RE}|${B}KeychainStores[[:space:]]*\\.[[:space:]]*production${E}"
+CONSTRUCT_RE="${CONSTRUCT_RE}|${B}(BorrowController|MutationCoordinator)[[:space:]]*\\.[[:space:]]*production[[:space:]]*\\("
 
 # 델리게이트의 직접 생성. 어댑터는 타입(`AppDelegate.self`)만 받으므로 여기 걸리지 않는다.
 DELEGATE_CONSTRUCT_RE="${B}AppDelegate[[:space:]]*(\\(|\\.[[:space:]]*init[[:space:]]*\\()"
@@ -118,6 +119,8 @@ expect hit construct 'let l = try DaemonLock.acquireHeld(vaultDirectory: v)'
 expect hit construct 'Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in }'
 expect hit construct 'let k = KeychainStores.production(keychainPath: p)'
 expect hit construct 'let c = MutationCoordinator.init(vaultDirectory: v)'
+expect hit construct 'let b = BorrowController.production()'
+expect hit construct 'let c = MutationCoordinator.production()'
 expect miss construct 'private var tickTimer: DispatchSourceTimer?'
 expect miss construct 'let state: EngineState'
 expect miss construct 'final class EngineState {'
@@ -125,6 +128,9 @@ expect miss construct 'protocol AuditLogWriting: Sendable {'
 expect miss construct '// let s = EngineState(notifications: g)'
 expect miss construct 'let s = "EngineState(x)"'
 expect miss construct 'Text(NotificationGate.deniedBannerText)'
+expect miss construct '// let b = BorrowController.production()'
+expect miss construct 'let s = "BorrowController.production()"'
+expect miss construct 'let s = BorrowControllerState.production(x)'
 expect hit delegate_construct 'let d = AppDelegate()'
 expect hit delegate_construct 'let d = AppDelegate.init()'
 expect hit delegate_construct 'let d: AppDelegate = .init()'

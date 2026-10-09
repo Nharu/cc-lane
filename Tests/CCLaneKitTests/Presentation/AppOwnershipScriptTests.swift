@@ -119,6 +119,19 @@ import Foundation
         #expect(outcome.stderr.contains("MenuContentView.swift"))
     }
 
+    /// 차용 컨트롤러와 조정자의 팩토리도 델리게이트 밖에서 부르면 실패한다.
+    @Test func borrowFactoriesCalledOutsideTheDelegateFail() async throws {
+        for call in ["let b = BorrowController.production(env: e)",
+                     "let c = MutationCoordinator.production(env: e)"] {
+            var files = goodTree
+            files["MenuContentView.swift"] = Self.menu.replacingOccurrences(
+                of: "@State private var expanded = false", with: call)
+            let outcome = try await run(files: files)
+            #expect(outcome.status == 1, "\(call)")
+            #expect(outcome.stderr.contains("MenuContentView.swift"), "\(call)")
+        }
+    }
+
     @Test func engineStateConstructedInTheSceneFails() async throws {
         var files = goodTree
         files["CCLaneApp.swift"] = Self.app.replacingOccurrences(

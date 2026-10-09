@@ -10,7 +10,8 @@ import CCLaneKit
 // 이 판본이 읽고 쓰는 형태:
 //   lanes.<레인>.pool[]            — 원소는 `{"slug": …, "priority": …}` (우선순위 목록)
 //   accounts.<slug>.showInMenuBar  — 계정별 「상단바 표시」 토글, 없으면 표시
-// 이 밖의 키는 해석하지 않고 전부 보존한다.
+// 이 밖의 키는 해석하지 않고 전부 보존한다. 최상위 `borrow`(`{"enabled": true}` 만 켜짐)는 차용
+// 스위치의 자리이고, 그 판독과 쓰기는 Kit 의 `BorrowSwitch` 가 한다 — 토글은 이 키도 그대로 둔다.
 
 /// 판독된 정책 중 표현 계층이 쓰는 부분.
 struct PolicyConfig: Equatable, Sendable {

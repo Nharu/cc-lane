@@ -25,6 +25,16 @@ import Foundation
         }
     }
 
+    /// 차용 타이머를 쥐지 않은 델리게이트도 실패한다 — 차용 틱은 메뉴 표시와 무관하게 돌아야 한다.
+    @Test func missingBorrowTimerFails() {
+        let report = OwnershipReport(ownerType: "AppDelegate", ownerIsApplicationDelegate: true,
+                                     held: Self.everything.subtracting([.borrowTimer]))
+        #expect(throws: OwnershipViolation(ownerType: "AppDelegate", ownerIsApplicationDelegate: true,
+                                           missing: [.borrowTimer])) {
+            try OwnershipAssertion.check(report)
+        }
+    }
+
     @Test func everyMissingComponentIsReported() {
         let report = OwnershipReport(ownerType: "AppDelegate", ownerIsApplicationDelegate: true,
                                      held: [.engineState])
