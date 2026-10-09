@@ -44,7 +44,7 @@ enum InteractiveSwapPolicy {
             return .hold(.noCandidate, notice: .noCandidate, window: trigger.window)
         }
 
-        guard case .present(let poolSlugs) = facts.pool else {
+        guard case .present(let poolSlugs, let laneBindings) = facts.pool else {
             return .hold(.poolUnreadable, notice: nil, window: trigger.window)
         }
         let bound: LaneBound
@@ -70,7 +70,9 @@ enum InteractiveSwapPolicy {
             return .hold(.dwell, notice: nil, window: trigger.window)
         }
 
-        let otherBindings = Set([facts.cc.boundSlug, facts.cci.boundSlug].compactMap { $0 })
+        // 배제는 풀의 바인딩 행에서 만든다. `cci` 문서를 읽지 못해도 풀이 `cci` 에 묶었다고 적은 계정은
+        // 후보가 되지 않는다.
+        let otherBindings = laneBindings.union([facts.cc.boundSlug, facts.cci.boundSlug].compactMap { $0 })
         let admitted = usable.filter { poolSlugs.contains($0.id) && !otherBindings.contains($0.id) }
         if admitted.isEmpty {
             return .hold(.noCandidate, notice: .noCandidate, window: trigger.window)

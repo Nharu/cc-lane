@@ -39,8 +39,8 @@ import Foundation
         return Rig(fixture: fixture, env: env, inventory: inventory, usage: usage, home: home, daemonDir: daemonDir)
     }
 
-    private func assemble(_ rig: Rig, env: EngineEnv? = nil, legacyField: String = legacyName,
-                          config: CoordinatorConfig = .init()) throws(RuntimeAssemblyError) -> InteractiveLaneRuntime {
+    private func assemble(_ rig: Rig, env: EngineEnv? = nil,
+                          legacyField: String = legacyName) throws(RuntimeAssemblyError) -> InteractiveLaneRuntime {
         let daemonLock: DaemonLock
         do {
             daemonLock = try DaemonLock.acquireHeld(vaultDirectory: rig.daemonDir)
@@ -51,7 +51,7 @@ import Foundation
             env: env ?? rig.env, inventory: rig.inventory, usage: rig.usage, keychainAccount: "tester",
             borrowRecordFile: rig.borrowRecordFile, borrowPoolFile: rig.fixture.env.vault.poolFile,
             accountHome: rig.home.path, legacyGenerationField: legacyField, daemonLock: daemonLock,
-            audit: rig.audit, notices: RecordingNoticeSink(), config: config, clocks: SteppedSchedulerClocks(),
+            audit: rig.audit, notices: RecordingNoticeSink(), clocks: SteppedSchedulerClocks(),
             keychain: ScriptedBorrowKeychain(seed: [:]), publisher: FakeBorrowPublisher())
     }
 
@@ -151,13 +151,27 @@ import Foundation
         }
     }
 
-    @Test func watchdogDerivesFromTheSameConfig() throws {
+    /// 운영 팩토리는 설정을 받지 않아 조정자는 기본 설정으로 돈다. watchdog 임계도 같은 기본값에서 나온다.
+    @Test func watchdogDerivesFromTheDefaultConfig() throws {
         let rig = try makeRig()
-        let config = CoordinatorConfig(stuckDeadline: .seconds(90))
-        let runtime = try assemble(rig, config: config)
-        #expect(runtime.config.stuckDeadline == .seconds(90))
+        let runtime = try assemble(rig)
+        let config = CoordinatorConfig()
+        #expect(runtime.config.stuckDeadline == config.stuckDeadline)
+        #expect(runtime.config.rollbackBudget == config.rollbackBudget)
         #expect(runtime.thresholds == WatchdogThresholds(config: config, schedulerPeriod: InteractiveScheduler.period))
         #expect(runtime.thresholds.mutation == config.stuckDeadline + config.rollbackBudget + .seconds(30))
+    }
+
+    /// 운영 발행자는 `usage.json` 을 쓰지 않는 증인이다. 차용 기록이 없으면 대기 오류를 던지고 사용량 파일을
+    /// 만들지 않는다.
+    @Test func productionPublisherIsTheNonWritingWitness() throws {
+        let rig = try makeRig()
+        let witness = InteractiveLaneRuntime.productionPublisher(env: rig.env, usage: rig.usage,
+                                                                 borrowRecordFile: rig.borrowRecordFile)
+        #expect(throws: PublishedHomeWitness.Waiting.recordUnavailable) {
+            try witness.publishOnce(now: Date())
+        }
+        #expect(!FileManager.default.fileExists(atPath: rig.usage.usageFile.path))
     }
 
     // MARK: - 배선

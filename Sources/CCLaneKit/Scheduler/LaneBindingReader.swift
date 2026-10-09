@@ -45,7 +45,9 @@ struct LaneBindingReader: Sendable {
             return LaneBindingPass(pool: .unreadable, cc: .unreadable(reason), cci: .unreadable(reason),
                                    legacy: legacy, ccDocumentFile: ccDocument)
         }
-        return LaneBindingPass(pool: .present(slugs: Set(pool.accounts.map(\.slug))),
+        let lanes: Set<String> = [LaneID.cc.rawValue, LaneID.cci.rawValue]
+        let laneBindings = Set(pool.bindings.filter { lanes.contains($0.lane) }.map(\.slug))
+        return LaneBindingPass(pool: .present(slugs: Set(pool.accounts.map(\.slug)), laneBindings: laneBindings),
                                cc: lane(.cc, in: pool), cci: lane(.cci, in: pool),
                                legacy: legacy, ccDocumentFile: ccDocument)
     }

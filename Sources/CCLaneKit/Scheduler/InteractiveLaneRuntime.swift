@@ -14,9 +14,14 @@ package enum RuntimeAssemblyError: Error, Equatable {
 
 /// 대화형 레인의 하나뿐인 조립.
 ///
-/// 키체인 저장소, 리바인드·차용 메커니즘, 차용 배선, 조정자, 래치, watchdog, 스케줄러를 여기서
-/// 만든다. 합성 루트는 배선할지 정하고 바깥 입력(경로·환경·락·감사·알림 싱크)을 모두 대며, 앱
-/// 프로세스마다 이것을 정확히 하나 만든다. 같은 프로세스의 모든 정문은 `coordinator` 를 쓴다.
+/// 키체인 저장소, 리바인드·차용 메커니즘, 차용 배선, 래치, watchdog, 스케줄러를 여기서 만든다.
+/// 조정자는 직접 만들지 않고 운영 팩토리 `MutationCoordinator.production` 으로 만든다 — `Sources/` 에서
+/// 조정자를 만드는 자리는 `BorrowAssembly.swift` 하나다. 합성 루트는 배선할지 정하고 바깥 입력(경로·
+/// 환경·락·감사·알림 싱크)을 모두 대며, 앱 프로세스마다 이것을 정확히 하나 만든다. 같은 프로세스의
+/// 모든 정문은 `coordinator` 를 쓴다.
+///
+/// 앱에 배선되면 차용 컨트롤러 팩토리가 만드는 차용 전용 조정자와 한 프로세스에 조정자가 둘이 된다.
+/// 둘을 하나로 합치는 일은 이 조립이 정하지 않는다.
 ///
 /// 키체인 저장소와 생성기를 만드는 파일은 이 하나뿐이다. 나머지 스케줄러 파일은 파일·sysctl·
 /// `kill(pid, 0)` 만 읽는다.
@@ -25,7 +30,7 @@ package final class InteractiveLaneRuntime: Sendable {
     package let coordinator: MutationCoordinator
     /// 스케줄러보다 먼저 load 한 래치.
     package let gate: SafeIdleGate
-    /// 조정자와 watchdog 이 함께 쓰는 설정.
+    /// watchdog 과 스케줄러가 쓰는 설정. 운영 팩토리는 설정을 받지 않아 조정자도 같은 기본값으로 돈다.
     let config: CoordinatorConfig
     /// watchdog 임계. `config` 에서 유도한다.
     let thresholds: WatchdogThresholds
@@ -41,16 +46,14 @@ package final class InteractiveLaneRuntime: Sendable {
                              accountHome: String, legacyGenerationField: String,
                              daemonLock: DaemonLock, audit: any AuditLogWriting,
                              notices: any InteractiveNoticeSink,
-                             config: CoordinatorConfig = .init(),
                              clocks: any SchedulerClocks = SystemSchedulerClocks()) throws(RuntimeAssemblyError) {
         let keychain = SecurityCLIKeychain(environment: RuntimeKeychainPath(keychainPath: keychainPath),
                                            runner: SecuritySpawn())
-        let publisher = UsagePublishingAdapter(
-            publisher: UsagePublisher(environment: usage, publishIntervalSeconds: PublishSchedule.intervalSeconds))
+        let publisher = Self.productionPublisher(env: env, usage: usage, borrowRecordFile: borrowRecordFile)
         try self.init(env: env, inventory: inventory, usage: usage, keychainAccount: keychainAccount,
                       borrowRecordFile: borrowRecordFile, borrowPoolFile: borrowPoolFile,
                       accountHome: accountHome, legacyGenerationField: legacyGenerationField,
-                      daemonLock: daemonLock, audit: audit, notices: notices, config: config, clocks: clocks,
+                      daemonLock: daemonLock, audit: audit, notices: notices, clocks: clocks,
                       keychain: keychain, publisher: publisher)
     }
 
@@ -58,8 +61,9 @@ package final class InteractiveLaneRuntime: Sendable {
     init(env: EngineEnv, inventory: InventoryEnvironment, usage: UsageEnvironment, keychainAccount: String,
          borrowRecordFile: URL, borrowPoolFile: URL, accountHome: String, legacyGenerationField: String,
          daemonLock: DaemonLock, audit: any AuditLogWriting, notices: any InteractiveNoticeSink,
-         config: CoordinatorConfig = .init(), clocks: any SchedulerClocks = SystemSchedulerClocks(),
+         clocks: any SchedulerClocks = SystemSchedulerClocks(),
          keychain: any KeychainStore, publisher: any BorrowPublishing) throws(RuntimeAssemblyError) {
+        let config = CoordinatorConfig()
         let liveSlots = try Self.liveSlots(env: env, account: keychainAccount)
         guard let field = LegacyGenerationField(legacyGenerationField) else { throw .legacyFieldRejected }
         let paths = SchedulerPaths(vaultRoot: env.vaultRoot)
@@ -91,11 +95,10 @@ package final class InteractiveLaneRuntime: Sendable {
                                   exclusion: BorrowExclusion(poolFile: borrowPoolFile),
                                   recordFile: borrowRecordFile, usageFile: usage.usageFile,
                                   leasesDirectory: inventory.leasesDirectory, publisher: publisher)
-        let coordinator = MutationCoordinator(
-            vaultDirectory: env.vaultRoot, laneLock: laneLock,
+        let coordinator = MutationCoordinator.production(
+            env: env, laneLock: laneLock,
             mechanism: KeychainRebindMechanism(env: env, keychain: keychain, liveSlots: liveSlots),
-            childSpawner: ProcessGroupSpawner(), audit: audit, sidecarWriter: FileSystemAtomicWriter(),
-            config: config, borrow: wiring)
+            audit: audit, borrow: wiring)
 
         // 래치를 스케줄러보다 먼저 load 한다. 첫 틱이 래치를 모른 채 제출하지 않게 하기 위해서다.
         let noticeGate = NoticeGate(sink: notices)
@@ -188,6 +191,15 @@ package final class InteractiveLaneRuntime: Sendable {
 
     // MARK: - 재료
 
+    /// 차용 반환의 마지막 단계가 부르는 운영 발행자. `usage.json` 을 쓰지 않는 증인이다 — LaunchAgent 가
+    /// 그 파일의 유일한 기록자이므로 앱은 발행하지 않고, 발행이 반환 단계보다 나중에 났는지만 확인한다.
+    static func productionPublisher(env: EngineEnv, usage: UsageEnvironment,
+                                    borrowRecordFile: URL) -> PublishedHomeWitness {
+        PublishedHomeWitness(usage: BorrowUsageFile(url: usage.usageFile),
+                             records: BorrowRecordFile(url: borrowRecordFile),
+                             homeOrg: BorrowVaultHomeOrg(layout: env.vault))
+    }
+
     /// 레인마다 라이브 슬롯 하나. 하나뿐인 조정자가 두 레인의 변형을 모두 받으므로 둘 다 싣는다.
     static func liveSlots(env: EngineEnv, account: String) throws(RuntimeAssemblyError) -> [LaneID: KeychainSlot] {
         var slots: [LaneID: KeychainSlot] = [:]
@@ -233,13 +245,4 @@ package final class InteractiveLaneRuntime: Sendable {
 /// 주입받은 키체인 파일 경로.
 private struct RuntimeKeychainPath: KeychainEnvironment {
     let keychainPath: String
-}
-
-/// 차용 반환의 마지막 단계가 부르는 발행자. 사용량 발행자 위의 얇은 어댑터다.
-private struct UsagePublishingAdapter: BorrowPublishing {
-    let publisher: UsagePublisher
-
-    func publishOnce(now: Date) throws {
-        try publisher.publishOnce(now: now)
-    }
 }

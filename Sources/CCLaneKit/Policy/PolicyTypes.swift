@@ -249,7 +249,9 @@ struct LaneBound: Sendable, Equatable {
 /// 볼트 풀의 계정 집합.
 enum PoolFacts: Sendable, Equatable {
     case unreadable
-    case present(slugs: Set<String>)
+    /// `laneBindings` 는 풀의 바인딩 행이 레인 `cc`·`cci` 에 묶었다고 적은 슬러그다. 레인 문서를 읽지
+    /// 못해도 풀에서 오므로, 다른 레인이 쥔 계정을 후보에서 빼는 배제가 문서 판독에 기대지 않는다.
+    case present(slugs: Set<String>, laneBindings: Set<String> = [])
 }
 
 /// 정책이 한 틱에 받는 사실 묶음(A단계).

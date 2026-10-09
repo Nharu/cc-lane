@@ -4,7 +4,7 @@ import Foundation
 /// 정책·스케줄러·watchdog 소스는 프로세스를 띄우지 않고, 네트워크와 키체인에 닿지 않는다.
 ///
 /// 유휴 경로의 비용이 파일 읽기와 센서스뿐이라는 것은 이 세 디렉터리에 그런 API 가 없다는 데 기댄다.
-/// 조립 파일 하나만 예외다 — 조정자와 차용 메커니즘을 만들려면 스포너와 키체인 타입을 이름으로 불러야 한다.
+/// 조립 파일 하나만 예외다 — 키체인 저장소와 차용 메커니즘을 만들려면 스포너와 키체인 타입을 이름으로 불러야 한다.
 @Suite struct SchedulerSourceInvariantTests {
     private struct SourceFile {
         let path: String
@@ -103,6 +103,29 @@ import Foundation
             }
         }
         #expect(found.isEmpty, "발행 주기 숫자 리터럴: \(found.joined(separator: ", "))")
+    }
+
+    /// 조립 파일의 주석 아닌 줄들.
+    private static func assemblyCodeLines() throws -> [String] {
+        let path = "Sources/CCLaneKit/Scheduler/InteractiveLaneRuntime.swift"
+        let file = try #require(try sources().first { $0.path == path })
+        return file.text.components(separatedBy: "\n").filter {
+            !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//")
+        }
+    }
+
+    /// 조립은 조정자를 직접 만들지 않고 운영 팩토리를 부른다. `Sources/` 에서 조정자를 만드는 자리는
+    /// `BorrowAssembly.swift` 하나다.
+    @Test func assemblyBuildsTheCoordinatorThroughTheProductionFactory() throws {
+        let lines = try Self.assemblyCodeLines()
+        #expect(!lines.contains { $0.contains("MutationCoordinator(") })
+        #expect(lines.contains { $0.contains("MutationCoordinator.production(") })
+    }
+
+    /// 조립은 사용량 발행자를 만들지 않는다. LaunchAgent 가 `usage.json` 의 유일한 기록자다.
+    @Test func assemblyDoesNotBuildAUsagePublisher() throws {
+        let lines = try Self.assemblyCodeLines()
+        #expect(!lines.contains { $0.contains("UsagePublisher(") })
     }
 
     /// 검사기 자신. 허용 표본은 0건, 금지 표본은 모두 적중한다.

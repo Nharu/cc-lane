@@ -30,7 +30,7 @@ import Foundation
         #expect(lane.documentAccountUuid == observed.boundAccountUuid)
         #expect(lane.snapshotAccountUuid == "uuid-a")
         #expect(lane.identityMatches)
-        #expect(pass.pool == .present(slugs: ["a", "b"]))
+        #expect(pass.pool == .present(slugs: ["a", "b"], laneBindings: ["a"]))
         #expect(pass.cci == .unbound)
         #expect(pass.ccDocumentFile == fixture.documentURL)
     }
@@ -128,6 +128,28 @@ import Foundation
             bindings: []))
         #expect(reader(fixture).read().cc == .unbound)
         #expect(throws: (any Error).self) { try fixture.mechanism().observe(.cc) }
+    }
+
+    /// 레인 `cci` 의 문서가 없으면 그 레인은 읽을 수 없지만, 풀이 `cci` 에 묶었다고 적은 슬러그는 같은
+    /// 패스의 풀 사실에 실린다.
+    @Test func missingCciDocumentStillCarriesItsPoolBinding() throws {
+        let fixture = try RebindFixture(trash: trash)
+        let cciRoot = fixture.root.appendingPathComponent("lane-cci", isDirectory: true)
+        try FileManager.default.createDirectory(at: cciRoot, withIntermediateDirectories: true)
+        let env = EngineEnv(vaultRoot: fixture.env.vaultRoot, runStateRoot: fixture.env.runStateRoot,
+                            laneConfigRoots: ["cc": fixture.env.laneConfigRoots["cc"]!, "cci": cciRoot])
+        var pool = try fixture.store.loadPool()
+        pool.bindings.append(PoolFile.Binding(lane: "cci", slug: "b", generation: 1))
+        try fixture.store.savePool(pool)
+
+        let pass = LaneBindingReader(env: env,
+                                     interlock: LegacyCoexistenceInterlock(field: LegacyGenerationField(Self.legacyName)!))
+            .read()
+        guard case .unreadable = pass.cci else {
+            Issue.record("문서가 없는 레인은 읽을 수 없다: \(pass.cci)")
+            return
+        }
+        #expect(pass.pool == .present(slugs: ["a", "b"], laneBindings: ["a", "b"]))
     }
 
     @Test func unreadableDocumentIsUnreadableLane() throws {
