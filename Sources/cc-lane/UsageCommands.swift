@@ -33,12 +33,18 @@ enum UsageCommands {
             Console.err(AccountCommands.usage)
             return .usage
         }
-        return publish(trackerPlist: trackerPlist, environment: environment)
+        return publish(trackerPlist: trackerPlist,
+                       login: { resolved, now in LoginFeed.snapshot(environment: resolved, now: now) },
+                       environment: environment)
     }
 
     /// 인자 해석 뒤의 1회 발행. 환경 해석, 발행, 요약 줄·경고 줄·거부 줄, 종료 코드까지다.
-    /// `publish-agent run` 이 같은 프로세스에서 이 함수를 부른다.
+    /// `publish-agent run` 이 틱마다 같은 프로세스에서 이 함수를 부른다.
+    ///
+    /// `login` 은 해석된 환경과 발행 시각으로 계정마다의 판정 출처를 낸다. 두 호출자 모두 상주 발행의 같은
+    /// 스냅숏 함수에서 나온 판정 모드를 넘긴다 — 수동 발행은 원장을 읽고, 상주 루프는 그 틱의 스냅숏을 넘긴다.
     static func publish(trackerPlist: String?,
+                        login: (_ environment: UsageEnvironment, _ now: Date) -> UsageLoginSource,
                         environment: (_ trackerPlist: String?) throws(UsageEnvironmentError) -> UsageEnvironment)
         -> ExitCode {
         let resolved: UsageEnvironment
@@ -48,10 +54,11 @@ enum UsageCommands {
             Console.err("cc-lane: 환경 오류: \(render(error))")
             return .refused
         }
+        let now = Date()
         let report: UsagePublishReport
         do throws(UsagePublishError) {
             report = try UsagePublisher(environment: resolved, publishIntervalSeconds: publishIntervalSeconds)
-                .publishOnce(now: Date(), login: .claudeJSON)
+                .publishOnce(now: now, login: login(resolved, now))
         } catch {
             for line in render(error) { Console.err(line) }
             return .refused
