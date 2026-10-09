@@ -16,7 +16,7 @@ import Testing
     // MARK: - L1 형식
 
     @Test func writesOwnerOnlySortedIntegerMilliseconds() throws {
-        let directory = try LoginFeedFixture.temporaryDirectory(trash)
+        let directory = try LoginFeedFixture.scratchDirectory(trash)
         let file = LoginFeedLedger.file(in: directory)
         let data = try B.data([B.entry("a", token: .ok, observedAt: Self.t0Ms, lastRemote: Self.t0Ms - 1)],
                               startedAt: Self.t0Ms - 5, finishedAt: Self.t0Ms - 2)
@@ -56,7 +56,7 @@ import Testing
         }
 
         // io: 원장 자리에 디렉터리.
-        let directory = try LoginFeedFixture.temporaryDirectory(trash)
+        let directory = try LoginFeedFixture.scratchDirectory(trash)
         try FileManager.default.createDirectory(at: LoginFeedLedger.file(in: directory), withIntermediateDirectories: true)
         let io = LoginFeedLedger.load(from: LoginFeedLedger.file(in: directory), loadedAt: Self.t0)
         #expect(io.tokens == ["ledger=unreadable reason=io"])

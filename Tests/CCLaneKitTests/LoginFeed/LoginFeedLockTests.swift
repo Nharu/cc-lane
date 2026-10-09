@@ -11,7 +11,7 @@ import Testing
     private let trash = FixtureTrash()
 
     private func lockFile() throws -> URL {
-        try LoginFeedFixture.temporaryDirectory(trash).appendingPathComponent(LoginFeed.lockFileName)
+        try LoginFeedFixture.scratchDirectory(trash).appendingPathComponent(LoginFeed.lockFileName)
     }
 
     /// 잠자기를 기록하고 그만큼 시계를 앞당기는 가짜 시계.

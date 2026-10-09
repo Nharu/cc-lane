@@ -300,7 +300,7 @@ enum LoginFeedFixture {
         return LoginJudgeRig(clock: clock, credentials: liveCredentials(names, clock: clock), remote: remote)
     }
 
-    static func temporaryDirectory(_ trash: FixtureTrash) throws -> URL {
+    static func scratchDirectory(_ trash: FixtureTrash) throws -> URL {
         let url = testTemporaryRoot.appendingPathComponent("cc-lane-login-feed-\(UUID().uuidString)",
                                                            isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
@@ -331,7 +331,7 @@ struct LoginFeedHarness {
          o7Fallback: Bool = false,
          ledger: Data? = nil,
          directory: URL? = nil) throws {
-        let directory = try directory ?? LoginFeedFixture.temporaryDirectory(trash)
+        let directory = try directory ?? LoginFeedFixture.scratchDirectory(trash)
         if let ledger { try LoginFeedLedger.durableWrite(ledger, LoginFeedLedger.file(in: directory)) }
         self.directory = directory
         self.clocks = clocks

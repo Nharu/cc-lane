@@ -66,7 +66,7 @@ import Testing
         let judge = LoginFeedTestJudge(rig.judge)
         let recorder = LoginFeedRecorder()
         let assembler = LoginFeedAssembler([.assembled], judge: judge, recorder: recorder)
-        let log = LogFile(url: try LoginFeedFixture.temporaryDirectory(trash).appendingPathComponent("feed.log"))
+        let log = LogFile(url: try LoginFeedFixture.scratchDirectory(trash).appendingPathComponent("feed.log"))
         let clocks = LoginFeedTestClocks(wall: clock)
         let publisher = fixture.publisher()
 
