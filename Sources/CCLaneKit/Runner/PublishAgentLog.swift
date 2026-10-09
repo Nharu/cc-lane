@@ -2,8 +2,9 @@ import Foundation
 
 /// 주기 발행 잡의 로그 `<상태 루트>/cc-lane/log/usage-publisher.log`.
 ///
-/// 한 실행은 LF 의 줄을 먼저 쓰고 실행 줄 하나를 마지막에 쓴다. LF 의 줄에는 시각도 토큰도 없으므로
-/// 실행을 가리는 것은 실행 줄뿐이다. 회전은 `AuditLog.rotateIfNeeded()` 의 절차를 따르되 일반 파일만
+/// 상주하는 한 수명은 틱마다 그 틱 발행의 LF 의 줄을 쓴 뒤 실행 줄 하나를 쓰고, 그 사이에 닫힌 토큰만
+/// 담은 수명 줄과 배치 뒤 발행의 요약 줄이 끼인다. 이 줄들에는 시각도 토큰도 없으므로 실행을 가리는 것은
+/// 실행 줄뿐이다. 회전은 `AuditLog.rotateIfNeeded()` 의 절차를 따르되 일반 파일만
 /// 돌리고 세대는 하나다 — 줄 찾기가 `.log` 와 `.log.1` 만 보기 때문이다.
 package struct PublishAgentLog: Sendable {
     package static let fileName = "usage-publisher.log"
