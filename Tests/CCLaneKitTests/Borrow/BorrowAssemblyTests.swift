@@ -1,0 +1,356 @@
+import Foundation
+import Testing
+@testable import CCLaneKit
+
+/// 차용 조립. 발행 증인의 술어, 볼트의 홈 조직 해시, 팩토리의 강등 사유, 증인을 거친 반환의 시간.
+@Suite struct BorrowAssemblyTests {
+    private typealias F = BorrowPolicyFixture
+
+    private let trash = FixtureTrash()
+
+    private static let homeUUID = "org-home-uuid"
+    private static var homeOrg: String { OrgHash(organizationUUID: homeUUID).value }
+    private static let donorOrg = OrgHash(organizationUUID: "org-donor-uuid").value
+
+    // MARK: 반환 발행 단계까지
+
+    /// 메커니즘 시험 픽스처의 조각으로 만든 메커니즘. 발행 자리에 시험이 고른 증인을 넣는다.
+    private static func mechanism(_ fx: BorrowFixture, publisher: any BorrowPublishing) -> KeychainBorrowMechanism {
+        let donorSlot = fx.donorSlot
+        let donorDirectory = fx.donorDirectory
+        let laneDirectory = fx.laneDirectory
+        let inventory = fx.inventory
+        let clock = fx.clock
+        return KeychainBorrowMechanism(
+            env: fx.env, keychain: fx.keychain, liveSlots: [.cc: fx.liveSlot],
+            donorSlot: { _ in donorSlot }, records: fx.records,
+            leases: RouterLeaseTable(leasesDirectory: fx.root.appendingPathComponent("leases", isDirectory: true),
+                                     probe: FakeProcessProbe(alive: [], starts: [:]), bootEpoch: { nil }),
+            usageFile: usageFile(fx), inventory: { inventory },
+            identity: { dir in
+                dir == donorDirectory ? QuotaGroupMapTests.orgA
+                    : dir == laneDirectory ? QuotaGroupMapTests.orgHome : nil
+            },
+            publisher: publisher, now: { clock.now }, nonce: { "0123456789abcdef0123456789abcdef" })
+    }
+
+    private static func usageFile(_ fx: BorrowFixture) -> URL { fx.root.appendingPathComponent("usage.json") }
+
+    private static func witness(_ fx: BorrowFixture) -> PublishedHomeWitness {
+        PublishedHomeWitness(usage: BorrowUsageFile(url: usageFile(fx)), records: fx.records,
+                             homeOrg: BorrowVaultHomeOrg(layout: fx.env.vault))
+    }
+
+    /// cc 행 하나를 실은 발행을 쓴다.
+    private static func publish(_ fx: BorrowFixture, writtenAt: Int64, org: String) throws {
+        let snapshot = F.snapshot(writtenAt: writtenAt, [
+            F.row("cc", org: org, five: nil, seven: nil, configDir: fx.laneDirectory),
+        ])
+        try F.encode(snapshot).write(to: usageFile(fx), options: .atomic)
+    }
+
+    /// 차용 → 반환 → 정착 기한 뒤 진행으로 `returning/publish` 에 닿는다. 홈 스냅숏에는 조직 uuid 를 싣는다.
+    private static func publishStage(_ fx: BorrowFixture) async throws -> BorrowRecord {
+        try await fx.borrow()
+        _ = try await fx.run(.unborrow(lane: .cc))
+        fx.clock.advance(BorrowRecovery.settleSeconds + 7)
+        let stamp = fx.clock.now
+        _ = try await fx.run(.reconcileBorrow(lane: .cc))
+        guard case .valid(let record) = fx.records.read() else { throw RebindFixture.FixtureError.notAnObject }
+        #expect(record.phase == .returning(.publish))
+        // 단계 쓰기의 도장은 메커니즘 시계다.
+        #expect(record.writtenAtEpoch == stamp)
+        try fx.store.captureAndSave(from: RebindFixture.object(
+            #"{"oauthAccount":{"accountUuid":"uuid-home","emailAddress":"h@example.test","organizationUuid":"\#(homeUUID)"},"userID":"user-h"}"#),
+            slug: RebindFixture.slug("work"))
+        return record
+    }
+
+    private static func date(_ epoch: Int64) -> Date { Date(timeIntervalSince1970: TimeInterval(epoch)) }
+
+    // MARK: 증인
+
+    @Test func witnessSplitsOnStampAndOrganization() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        let record = try await Self.publishStage(fx)
+        let stamp = record.writtenAtEpoch
+        let witness = Self.witness(fx)
+
+        try Self.publish(fx, writtenAt: stamp - 1, org: Self.homeOrg)
+        #expect(throws: PublishedHomeWitness.Waiting.notYetPublished) { try witness.publishOnce(now: Self.date(stamp + 5)) }
+        try Self.publish(fx, writtenAt: stamp + 1, org: Self.donorOrg)
+        #expect(throws: PublishedHomeWitness.Waiting.notYetPublished) { try witness.publishOnce(now: Self.date(stamp + 5)) }
+        try Self.publish(fx, writtenAt: stamp + 1, org: Self.homeOrg)
+        try witness.publishOnce(now: Self.date(stamp + 5))
+        // 같은 발행도 지평을 넘기면 낡았다.
+        #expect(throws: PublishedHomeWitness.Waiting.notYetPublished) { try witness.publishOnce(now: Self.date(stamp + 182)) }
+
+        fx.records.set(.corrupt)
+        #expect(throws: PublishedHomeWitness.Waiting.recordUnavailable) { try witness.publishOnce(now: Self.date(stamp + 5)) }
+    }
+
+    @Test func vaultHomeOrgReadsTheSnapshotOrganization() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        let source = BorrowVaultHomeOrg(layout: fx.env.vault)
+        // 픽스처의 홈 스냅숏에는 조직 uuid 가 없다.
+        #expect(source.orgHash(homeSlug: "work") == nil)
+        _ = try await Self.publishStage(fx)
+        #expect(source.orgHash(homeSlug: "work") == Self.homeOrg)
+        #expect(source.orgHash(homeSlug: "missing") == nil)
+        #expect(source.orgHash(homeSlug: "../work") == nil)
+    }
+
+    // MARK: 증인을 거친 반환
+
+    /// 메커니즘에 그대로 제출한다. 시험 시계가 실시간과 무관하게 흐르므로 조정자의 데드라인을 거치지 않는다.
+    private final class MechanismSubmitter: BorrowSubmitting, @unchecked Sendable {
+        private let mechanism: KeychainBorrowMechanism
+        private let spawn: BoundChildSpawner
+        private let lock = NSLock()
+        private var count = 0
+
+        init(_ mechanism: KeychainBorrowMechanism, spawn: BoundChildSpawner) {
+            self.mechanism = mechanism
+            self.spawn = spawn
+        }
+
+        var submissions: Int { lock.withLock { count } }
+
+        func submit(_ request: MutationRequest) async -> MutationOutcome {
+            lock.withLock { count += 1 }
+            do {
+                guard case .borrowTransitioned(let transition) = try await mechanism.apply(request.intent, spawn: spawn)
+                else {
+                    Issue.record("차용 결과가 아니다")
+                    return .fault(.borrowStepFailed(.publishFailed))
+                }
+                return .borrowTransitioned(transition)
+            } catch let fault as MutationFault {
+                return .fault(fault)
+            } catch {
+                Issue.record("타입 없는 오류: \(error)")
+                return .fault(.borrowStepFailed(.publishFailed))
+            }
+        }
+    }
+
+    private struct ReturnRig {
+        let controller: BorrowController
+        let submitter: MechanismSubmitter
+        let audit: InMemoryAuditLog
+    }
+
+    private static func returnRig(_ fx: BorrowFixture) -> ReturnRig {
+        let rig = BorrowControllerRig()
+        let base = rig.wiring()
+        let submitter = MechanismSubmitter(mechanism(fx, publisher: witness(fx)), spawn: fx.spawn)
+        let clock = fx.clock
+        let wiring = BorrowControllerWiring(
+            usage: BorrowUsageFile(url: usageFile(fx)), inventory: base.inventory, flag: base.flag, records: fx.records,
+            pool: base.pool, tracker: base.tracker, census: base.census, leases: base.leases,
+            homeOrg: BorrowVaultHomeOrg(layout: fx.env.vault), lock: base.lock, submitter: submitter,
+            audit: rig.audit, clock: { clock.now })
+        return ReturnRig(controller: BorrowController(wiring: wiring), submitter: submitter, audit: rig.audit)
+    }
+
+    private var phase: (BorrowFixture) -> BorrowPhase? {
+        { fx in
+            guard case .valid(let record) = fx.records.read() else { return nil }
+            return record.phase
+        }
+    }
+
+    /// 단계 도장 `T` 뒤 `T + offset + 주기·k` 마다 발행하고, `T + tickPhase` 부터 컨트롤러 주기마다 틱한다.
+    /// 단계 → `none` 까지의 초를 돌려준다. 닿지 못하면 `nil`.
+    private func returnLatency(_ fx: BorrowFixture, record: BorrowRecord, offset: Int64, tickPhase: Int64) async throws
+        -> Int64? {
+        fx.records.set(.valid(record))
+        let stamp = record.writtenAtEpoch
+        let interval = PublishSchedule.intervalSeconds
+        let rig = Self.returnRig(fx)
+        var published: Int64?
+        var tick = stamp + tickPhase
+        while tick <= stamp + 5 * interval {
+            // 틱 시각까지의 마지막 발행. 첫 발행 앞의 발행은 도장보다 이르다.
+            let k = (tick - stamp - offset).floorDivided(by: interval)
+            let latest = stamp + offset + interval * k
+            if latest != published {
+                try Self.publish(fx, writtenAt: latest, org: Self.homeOrg)
+                published = latest
+            }
+            fx.clock.set(tick)
+            await rig.controller.tick(now: tick)
+            if phase(fx) == BorrowPhase.none { return tick - stamp }
+            tick += BorrowPolicyConfig.tickPeriodSeconds
+        }
+        return nil
+    }
+
+    @Test func witnessedReturnReachesNoneWithinOnePublishAndOneTick() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        let record = try await Self.publishStage(fx)
+        let interval = PublishSchedule.intervalSeconds
+        let bound = interval + 1 + BorrowPolicyConfig.tickPeriodSeconds
+        var worst: Int64 = 0
+        for offset in stride(from: Int64(0), to: interval, by: 7) {
+            for tickPhase in stride(from: Int64(0), to: BorrowPolicyConfig.tickPeriodSeconds, by: 6) {
+                let latency = try #require(try await returnLatency(fx, record: record, offset: offset,
+                                                                   tickPhase: tickPhase))
+                worst = max(worst, latency)
+            }
+        }
+        #expect(worst <= bound, "단계 → none 최악 \(worst)초")
+    }
+
+    /// 단계 도장과 같은 초의 발행은 엄격 비교로 버려지고, 다음 발행이 한 주기 안에 든다.
+    @Test func sameSecondPublishIsSkippedButTheNextOneLands() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        let record = try await Self.publishStage(fx)
+        let bound = PublishSchedule.intervalSeconds + 1 + BorrowPolicyConfig.tickPeriodSeconds
+        let latency = try #require(try await returnLatency(fx, record: record, offset: 0, tickPhase: 0))
+        #expect(latency > 0 && latency <= bound, "같은 초 발행 경우 \(latency)초")
+    }
+
+    /// 발행이 멈추면 사전 거름이 제출을 막고, 대기 감사는 단계 나이가 지평을 넘은 뒤 한 번만 쓰인다.
+    @Test func stalledPublisherSubmitsNothingAndAuditsOnceAfterHorizon() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        let record = try await Self.publishStage(fx)
+        let stamp = record.writtenAtEpoch
+        try Self.publish(fx, writtenAt: stamp - 20, org: Self.homeOrg)
+        let rig = Self.returnRig(fx)
+        let horizon = try #require(BorrowPolicyConfig.horizon(interval: PublishSchedule.intervalSeconds))
+        var tick = stamp + 5
+        while tick <= stamp + 2 * horizon {
+            fx.clock.set(tick)
+            await rig.controller.tick(now: tick)
+            let audited = rig.audit.recorded().filter { $0.event == BorrowController.Event.returnWaitingPublish }
+            #expect(audited.count == (tick - stamp > horizon ? 1 : 0), "단계 나이 \(tick - stamp)초")
+            tick += BorrowPolicyConfig.tickPeriodSeconds
+        }
+        #expect(rig.submitter.submissions == 0)
+        #expect(phase(fx) == .returning(.publish))
+    }
+
+    /// 거름을 우회해 진행을 내면 증인이 던지고 메커니즘은 발행 실패로 접어 단계를 그대로 둔다. 되풀이해도 같다.
+    @Test func bypassingThePrefilterRepeatsPublishFailed() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        let record = try await Self.publishStage(fx)
+        try Self.publish(fx, writtenAt: record.writtenAtEpoch - 20, org: Self.homeOrg)
+        let mechanism = Self.mechanism(fx, publisher: Self.witness(fx))
+        for _ in 0..<2 {
+            fx.clock.advance(BorrowPolicyConfig.tickPeriodSeconds)
+            await #expect(throws: MutationFault.borrowStepFailed(.publishFailed)) {
+                _ = try await mechanism.apply(.reconcileBorrow(lane: .cc), spawn: fx.spawn)
+            }
+            #expect(fx.records.read() == .valid(record))
+        }
+    }
+
+    // MARK: 팩토리
+
+    private struct Inputs {
+        let env: EngineEnv
+        let home: URL
+        let usage: UsageEnvironment
+        let vault: URL
+        let policy: URL
+    }
+
+    private func inputs() throws -> Inputs {
+        let root = testTemporaryRoot.appendingPathComponent("cc-lane-assembly-\(UUID().uuidString)", isDirectory: true)
+        trash.track(root)
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let vault = root.appendingPathComponent("lane-cc/vault", isDirectory: true)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
+        let env = EngineEnv(vaultRoot: vault, runStateRoot: root.appendingPathComponent("run", isDirectory: true),
+                            laneConfigRoots: ["cc": root.appendingPathComponent("lane-cc", isDirectory: true)])
+        let usage = try UsageEnvironment.resolve(home: home.path, xdgConfigHome: nil, xdgStateHome: nil)
+        return Inputs(env: env, home: home, usage: usage, vault: vault,
+                      policy: home.appendingPathComponent(".config/cc-lane/policy.json"))
+    }
+
+    private struct ProbeOnly: KeychainLockProbe {
+        func probeLockStatus(_ slot: KeychainSlot) async throws(KeychainError) -> KeychainLockStatus { .unlocked }
+    }
+
+    private enum Unresolved: Error { case failed }
+
+    private func build(_ inputs: Inputs, audit: InMemoryAuditLog,
+                       usage: Result<UsageEnvironment, any Error>? = nil, lockFails: Bool = false,
+                       keychain: any KeychainLockProbe = InMemoryKeychain(), accountHome: String? = nil,
+                       menubar: URL?? = nil) -> BorrowController {
+        let lock: Result<LaneLock, any Error> = lockFails
+            ? .failure(Unresolved.failed)
+            : Result { try LaneLock(vaultDirectory: inputs.vault) }
+        return BorrowController.production(
+            env: inputs.env, usageEnvironment: usage ?? .success(inputs.usage), laneLock: lock, audit: audit,
+            keychain: keychain, accountHome: accountHome ?? inputs.home.path,
+            menubarUsageFile: menubar ?? inputs.usage.usageFile, policyConfigFile: inputs.policy)
+    }
+
+    @Test func factoryBuildsWithInMemoryKeychain() async throws {
+        let inputs = try inputs()
+        let audit = InMemoryAuditLog()
+        let controller = build(inputs, audit: audit)
+        #expect(await controller.state == .ready)
+        #expect(audit.recorded().isEmpty)
+        // 운영 판독기로 한 틱 — 스위치 파일이 없어 꺼짐이고 아무것도 제출하지 않는다.
+        await controller.tick()
+        #expect(audit.recorded().allSatisfy { $0.event != BorrowController.Event.submitted })
+    }
+
+    @Test func factoryDegradesOnEachUnusableInput() async throws {
+        let inputs = try inputs()
+        typealias Reason = BorrowController.WiringFailure
+        let cases: [(Reason, (InMemoryAuditLog) -> BorrowController)] = [
+            (.usageEnvironmentUnresolved, { build(inputs, audit: $0, usage: .failure(Unresolved.failed)) }),
+            (.laneLockUnavailable, { build(inputs, audit: $0, lockFails: true) }),
+            (.menubarUsagePathMissing, { build(inputs, audit: $0, menubar: .some(nil)) }),
+            (.usagePathMismatch, {
+                build(inputs, audit: $0, menubar: inputs.home.appendingPathComponent("elsewhere/usage.json"))
+            }),
+            (.keychainNotAStore, { build(inputs, audit: $0, keychain: ProbeOnly()) }),
+            (.accountHomeInvalid, { build(inputs, audit: $0, accountHome: "") }),
+            (.accountHomeInvalid, { build(inputs, audit: $0, accountHome: "relative/home") }),
+        ]
+        for (reason, make) in cases {
+            let audit = InMemoryAuditLog()
+            let controller = make(audit)
+            #expect(await controller.state == .wiringUnavailable(reason: reason.rawValue))
+            await controller.tick()
+            let events = audit.recorded()
+            #expect(events.count == 1, "\(reason.rawValue)")
+            #expect(events.first?.event == BorrowController.Event.wiringUnavailable)
+            #expect(events.first?.fields["reason"] == .string(reason.rawValue))
+        }
+    }
+
+    @Test func factoryDegradesWithoutTheLaneDirectory() async throws {
+        let inputs = try inputs()
+        let env = EngineEnv(vaultRoot: inputs.env.vaultRoot, runStateRoot: inputs.env.runStateRoot, laneConfigRoots: [:])
+        let audit = InMemoryAuditLog()
+        let controller = BorrowController.production(
+            env: env, usageEnvironment: .success(inputs.usage),
+            laneLock: Result { try LaneLock(vaultDirectory: inputs.vault) }, audit: audit,
+            keychain: InMemoryKeychain(), accountHome: inputs.home.path, menubarUsageFile: inputs.usage.usageFile,
+            policyConfigFile: inputs.policy)
+        #expect(await controller.state == .wiringUnavailable(reason: BorrowController.WiringFailure.laneSlotUnavailable.rawValue))
+        #expect(audit.recorded().count == 1)
+    }
+
+    @Test func samePathComparesStandardizedPaths() {
+        let a = URL(fileURLWithPath: "/tmp/x/../state/cc-lane/usage.json")
+        let b = URL(fileURLWithPath: "/tmp/state/cc-lane/usage.json")
+        #expect(BorrowAssembly.samePath(a, b))
+        #expect(!BorrowAssembly.samePath(b, URL(fileURLWithPath: "/tmp/state/cc-lane/other.json")))
+    }
+}
+
+private extension Int64 {
+    /// 음수 쪽으로 내리는 나눗셈.
+    func floorDivided(by divisor: Int64) -> Int64 {
+        let quotient = self / divisor
+        return (self % divisor != 0 && (self < 0) != (divisor < 0)) ? quotient - 1 : quotient
+    }
+}

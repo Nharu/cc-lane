@@ -613,3 +613,218 @@ func packageRootDirectory(from filePath: String = #filePath) -> URL {
         .deletingLastPathComponent()        // .../Tests
         .deletingLastPathComponent()        // 패키지 루트
 }
+
+/// 차용 정책·컨트롤러 시험의 판독 고정물. 사용량 행과 인벤토리 계정을 짧게 만든다.
+enum BorrowPolicyFixture {
+    /// 고정 기준 시각.
+    static let now: Int64 = 1_800_000_000
+    /// 기준 시각 한 시간 뒤의 리셋.
+    static let reset = Double(now + 3600)
+
+    static func window(_ utilization: Double?, observed: Double, resets: Double? = reset) -> BorrowUsageWindow {
+        BorrowUsageWindow(utilization: utilization, observedAtEpoch: observed, resetsAtEpoch: resets)
+    }
+
+    static func row(_ id: String, org: String?, five: BorrowUsageWindow?, seven: BorrowUsageWindow?,
+                    configDir: String? = nil) -> BorrowUsageRow {
+        BorrowUsageRow(id: id, configDir: configDir ?? "/acct/\(id)", orgHash: org, fiveHour: five, sevenDay: seven)
+    }
+
+    static func snapshot(writtenAt: Int64, interval: Int64? = 60, _ rows: [BorrowUsageRow]) -> BorrowUsageSnapshot {
+        BorrowUsageSnapshot(writtenAtEpoch: writtenAt, publishIntervalSeconds: interval, rows: rows)
+    }
+
+    static func account(_ id: String, reserved: Bool = false, unattended: UnattendedState = .enabled,
+                        configDir: String? = nil) -> InventoryAccount {
+        var object = JSONObject()
+        object.set(AccountField.id, .mint(id))
+        object.set(AccountField.configDir, .mint(configDir ?? "/acct/\(id)"))
+        object.set(AccountField.label, .mint(id))
+        object.set(AccountField.interactiveReserved, .mint(reserved))
+        object.set(AccountField.unattended, .mint(unattended.rawValue))
+        object.set(AccountField.addedAt, .mint("2026-10-01T00:00:00Z"))
+        return InventoryAccount(object)!
+    }
+
+    /// 예약된 cc 행.
+    static var ccAccount: InventoryAccount { account("cc", reserved: true, unattended: .disabled) }
+
+    /// 판독을 `usage.json` 바이트로 되돌린다. 없는 값은 키를 빼서 쓴다.
+    static func encode(_ snapshot: BorrowUsageSnapshot) -> Data {
+        func window(_ value: BorrowUsageWindow?) -> Any {
+            guard let value else { return NSNull() }
+            var object: [String: Any] = [:]
+            if let u = value.utilization { object["utilization"] = u }
+            if let o = value.observedAtEpoch { object["observed_at_epoch"] = o }
+            if let r = value.resetsAtEpoch { object["resets_at_epoch"] = r }
+            return object
+        }
+        var root: [String: Any] = ["schema": BorrowUsageSnapshot.schema]
+        if let w = snapshot.writtenAtEpoch { root["written_at_epoch"] = w }
+        if let i = snapshot.publishIntervalSeconds { root["publish_interval_s"] = i }
+        root["accounts"] = snapshot.rows.map { row -> [String: Any] in
+            var object: [String: Any] = [
+                "windows": ["five_hour": window(row.fiveHour), "seven_day": window(row.sevenDay)],
+                "org_hash": row.orgHash ?? NSNull(),
+            ]
+            if let id = row.id { object["id"] = id }
+            if let dir = row.configDir { object["config_dir"] = dir }
+            return object
+        }
+        return try! JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])
+    }
+
+    /// 홈 조직의 트래커 행. 퍼센트는 0–100, 시각은 유닉스 epoch 로 받아 트래커 시각으로 옮긴다.
+    static func trackerRow(org: String, session: Double?, weekly: Double?, updated: Int64,
+                           sessionReset: Int64? = nil, weeklyReset: Int64? = nil) -> TrackerRow {
+        let offset = TrackerIngest.cocoaEpochOffset
+        return TrackerRow(orgHash: OrgHash(organizationUUID: org), weeklyPercentRaw: weekly,
+                          sessionPercentRaw: session,
+                          weeklyResetCocoa: weeklyReset.map { Double($0) - offset },
+                          sessionResetCocoa: sessionReset.map { Double($0) - offset },
+                          lastUpdatedCocoa: Double(updated) - offset)
+    }
+}
+
+/// 차용 컨트롤러 시험의 판독·제출 가짜 한 벌. 값은 시험이 직접 놓고, 제출은 기록하며 각본 결과를 돌려준다.
+///
+/// 기본값은 「차용이 열린 깨끗한 상태」다 — 스위치 켜짐, 인벤토리는 예약 cc 행 하나, 빈 풀, 모든 디렉터리
+/// 유휴, 임대 없음, 잠금 풀림.
+final class BorrowControllerRig: @unchecked Sendable {
+    private let lock = NSLock()
+    private var usageData: Data?
+    private var inventoryValue: [InventoryAccount]? = [BorrowPolicyFixture.ccAccount]
+    private var enabledValue = true
+    private var poolValue: PoolFile? = PoolFile()
+    private var trackerValue: [TrackerRow] = []
+    private var censusValue: [String: DirLiveness] = [:]
+    private var refusedValue: Set<String> = []
+    private var waitsValue: [BorrowLiveWait]? = []
+    private var homeOrgValue: String? = "home-org"
+    private var lockHeldValue = false
+    private var requests: [MutationRequest] = []
+    /// 기본은 실제 메커니즘이 차용에 성공했을 때의 모양이다.
+    private var outcomeValue: MutationOutcome = .borrowTransitioned(
+        BorrowTransition(lane: .cc, before: .none, after: .borrowed(.settle), donorID: "d1", notBeforeEpoch: nil))
+    /// 제출마다 앞에서부터 하나씩 꺼내 돌려줄 결과. 비면 ``setOutcome(_:)`` 의 결과다.
+    private var queuedOutcomes: [MutationOutcome] = []
+    private var blockSubmissions = false
+    private var parked: [CheckedContinuation<Void, Never>] = []
+
+    let records: InMemoryBorrowRecordStore
+    let audit = InMemoryAuditLog()
+    let clock = TestEpochClock(BorrowPolicyFixture.now)
+
+    init(record: BorrowRecordRead = .absent) {
+        records = InMemoryBorrowRecordStore(record)
+    }
+
+    private func with<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
+
+    func setUsage(_ snapshot: BorrowUsageSnapshot?) { with { usageData = snapshot.map(BorrowPolicyFixture.encode) } }
+    func setUsageData(_ data: Data?) { with { usageData = data } }
+    func setInventory(_ accounts: [InventoryAccount]?) { with { inventoryValue = accounts } }
+    func setEnabled(_ enabled: Bool) { with { enabledValue = enabled } }
+    func setPool(_ pool: PoolFile?) { with { poolValue = pool } }
+    func setTracker(_ rows: [TrackerRow]) { with { trackerValue = rows } }
+    func setCensus(_ configDir: String, _ liveness: DirLiveness) { with { censusValue[configDir] = liveness } }
+    func refuseAdmit(_ id: String) { with { _ = refusedValue.insert(id) } }
+    func setWaits(_ waits: [BorrowLiveWait]?) { with { waitsValue = waits } }
+    func setHomeOrg(_ org: String?) { with { homeOrgValue = org } }
+    func setLockHeld(_ held: Bool) { with { lockHeldValue = held } }
+    func setOutcome(_ outcome: MutationOutcome) { with { outcomeValue = outcome } }
+    /// 다음 제출들의 결과를 차례로 정한다.
+    func queueOutcomes(_ outcomes: [MutationOutcome]) { with { queuedOutcomes.append(contentsOf: outcomes) } }
+    func setRecord(_ read: BorrowRecordRead) { records.set(read) }
+
+    /// 제출을 붙잡아 둔다. ``releaseSubmissions()`` 가 풀 때까지 결과를 돌려주지 않는다.
+    func holdSubmissions() { with { blockSubmissions = true } }
+    func releaseSubmissions() {
+        let waiting: [CheckedContinuation<Void, Never>] = with {
+            blockSubmissions = false
+            defer { parked = [] }
+            return parked
+        }
+        for continuation in waiting { continuation.resume() }
+    }
+
+    var submitted: [MutationRequest] { with { requests } }
+    var intents: [MutationIntent] { submitted.map(\.intent) }
+
+    func events(_ name: String) -> [AuditEvent] { audit.recorded().filter { $0.event == name } }
+
+    /// 이 가짜 한 벌로 배선. 잠금 탐침을 바꾸면 그것을 쓴다.
+    func wiring(lock probe: (any BorrowLockProbing)? = nil) -> BorrowControllerWiring {
+        BorrowControllerWiring(usage: Usage(rig: self), inventory: Inventory(rig: self), flag: Flag(rig: self),
+                               records: records, pool: Pool(rig: self), tracker: Tracker(rig: self),
+                               census: Census(rig: self), leases: Leases(rig: self), homeOrg: HomeOrg(rig: self),
+                               lock: probe ?? Lock(rig: self), submitter: Submitter(rig: self), audit: audit,
+                               clock: { [clock] in clock.now })
+    }
+
+    func controller(lock probe: (any BorrowLockProbing)? = nil) -> BorrowController {
+        BorrowController(wiring: wiring(lock: probe))
+    }
+
+    private struct Usage: BorrowUsageSource {
+        let rig: BorrowControllerRig
+        func read() -> Data? { rig.with { rig.usageData } }
+    }
+    private struct Inventory: BorrowInventorySource {
+        let rig: BorrowControllerRig
+        func accounts() -> [InventoryAccount]? { rig.with { rig.inventoryValue } }
+    }
+    private struct Flag: BorrowSwitchSource {
+        let rig: BorrowControllerRig
+        func isEnabled() -> Bool { rig.with { rig.enabledValue } }
+    }
+    private struct Pool: BorrowPoolSource {
+        let rig: BorrowControllerRig
+        func read() -> PoolFile? { rig.with { rig.poolValue } }
+    }
+    private struct Tracker: BorrowTrackerSource {
+        let rig: BorrowControllerRig
+        func rows(now: Int64) -> [TrackerRow] { rig.with { rig.trackerValue } }
+    }
+    private struct Census: BorrowCensusSource {
+        let rig: BorrowControllerRig
+        func liveness(of configDir: String) -> DirLiveness {
+            rig.with { rig.censusValue[configDir] ?? .idle(resolvedPath: configDir) }
+        }
+    }
+    private struct Leases: BorrowLeaseSource {
+        let rig: BorrowControllerRig
+        func admits(group: [BorrowGroupMember]) -> Bool {
+            rig.with { group.allSatisfy { !rig.refusedValue.contains($0.id) } }
+        }
+        func liveWaits() -> [BorrowLiveWait]? { rig.with { rig.waitsValue } }
+    }
+    private struct HomeOrg: BorrowHomeOrgSource {
+        let rig: BorrowControllerRig
+        func orgHash(homeSlug: String) -> String? { rig.with { rig.homeOrgValue } }
+    }
+    private struct Lock: BorrowLockProbing {
+        let rig: BorrowControllerRig
+        func probe() -> LaneLockProbe { rig.with { rig.lockHeldValue ? .heldByOther : .free } }
+    }
+    private struct Submitter: BorrowSubmitting {
+        let rig: BorrowControllerRig
+        func submit(_ request: MutationRequest) async -> MutationOutcome {
+            let hold = rig.with { () -> Bool in
+                rig.requests.append(request)
+                return rig.blockSubmissions
+            }
+            if hold {
+                await withCheckedContinuation { continuation in
+                    let parkedNow = rig.with { () -> Bool in
+                        guard rig.blockSubmissions else { return false }
+                        rig.parked.append(continuation)
+                        return true
+                    }
+                    if !parkedNow { continuation.resume() }
+                }
+            }
+            return rig.with { rig.queuedOutcomes.isEmpty ? rig.outcomeValue : rig.queuedOutcomes.removeFirst() }
+        }
+    }
+}

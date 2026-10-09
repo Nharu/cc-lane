@@ -53,9 +53,10 @@ package struct UsagePublisher: Sendable {
     ///
     /// 인벤토리가 없으면 라우팅이 꺼진 정상 상태이므로 `accounts: []` 인 봉투를 쓴다. 인벤토리를 읽을 수
     /// 없거나 불변식을 어기면 쓰지 않고 던지며, 기존 파일은 그대로다. 판정기를 부르지 않는다 — `login` 은
-    /// 호출자가 넘긴 스냅숏에서 읽는다.
+    /// 호출자가 넘긴 스냅숏에서 읽는다. `login` 에는 기본값이 없다 — 한 파일은 한 모드로만 쓰여야 하므로
+    /// 모든 기록자가 출처를 스스로 고른다.
     @discardableResult
-    package func publishOnce(now: Date, login: UsageLoginSource = .claudeJSON)
+    package func publishOnce(now: Date, login: UsageLoginSource)
         throws(UsagePublishError) -> UsagePublishReport {
         guard publishIntervalSeconds > 0 else { throw .invalidInterval(publishIntervalSeconds) }
         // 시각은 한 번만 초로 내린다. 생존 판정·mtime 나이·`written_at_epoch` 가 같은 정수 시계를 쓴다.
@@ -102,7 +103,7 @@ package struct UsagePublisher: Sendable {
             accounts: usage)
     }
 
-    private func inventoryAccounts() throws(UsagePublishError) -> [InventoryAccount] {
+    func inventoryAccounts() throws(UsagePublishError) -> [InventoryAccount] {
         let inventory = environment.inventory
         let store = InventoryStore(file: inventory.inventoryFile, prefix: inventory.configDirPrefix)
         let path = inventory.inventoryFile.path

@@ -11,6 +11,7 @@ enum OwnedComponent: String, CaseIterable, Sendable {
     case auditLog
     case daemonLock
     case tickTimer
+    case borrowTimer
     case configWatcher
 }
 

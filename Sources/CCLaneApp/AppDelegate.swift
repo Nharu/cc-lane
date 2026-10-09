@@ -29,14 +29,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
 
     private let paths: AppPaths
     private let configDocument: PolicyConfigDocument
+    /// 틱 판독과 차용 팩토리가 같은 값을 받는다.
+    private let keychain: any KeychainLockProbe
     private let tickWork: TickWork
     private let tickQueue = DispatchQueue(label: "cc-lane.app.tick")
+    private let borrowQueue = DispatchQueue(label: "cc-lane.app.borrow")
     private let configQueue = DispatchQueue(label: "cc-lane.app.config-watch")
 
     private var daemonLock: DaemonLock?
     private var auditLog: AuditLog?
     private var stateStore: StateStore<AppDurableState, AppDerivedState>?
     private var tickTimer: DispatchSourceTimer?
+    private var borrowController: BorrowController?
+    private var borrowTimer: DispatchSourceTimer?
+    private var borrowTickInFlight = false
     private var configWatcher: ConfigDirectoryWatcher?
     private var durable: AppDurableState = .initial
     /// durable 을 되읽지 못했으면 상태 파일을 쓰지 않는다 — 판본이 다른 파일을 이 판본의
@@ -52,9 +58,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
         let paths = AppPaths.resolve(environment: ProcessInfo.processInfo.environment)
         self.paths = paths
         self.configDocument = PolicyConfigDocument(url: paths.configFile)
+        let keychain = KeychainStores.production(keychainPath: paths.keychainPath)
+        self.keychain = keychain
         self.tickWork = TickWork(
             reader: UsageSnapshotReader(path: paths.usageFile),
-            keychain: KeychainStores.production(keychainPath: paths.keychainPath),
+            keychain: keychain,
             keychainAccount: paths.keychainAccount)
         self.engineState = EngineState(
             notifications: NotificationGate(authorizer: UserNotificationAuthorizer()))
@@ -103,6 +111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
         }
 
         startTickTimer()
+        startBorrow()
         observeWorkspace()
         assertOwnership()
 
@@ -110,11 +119,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
             await engineState.notifications.checkAtLaunch()
             await tick()
         }
+        Task { await borrowTick() }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         tickTimer?.cancel()
         tickTimer = nil
+        borrowTimer?.cancel()
+        borrowTimer = nil
         configWatcher?.cancel()
         exportState()
     }
@@ -127,6 +139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
         if auditLog != nil { held.insert(.auditLog) }
         if daemonLock != nil { held.insert(.daemonLock) }
         if tickTimer != nil { held.insert(.tickTimer) }
+        if borrowTimer != nil { held.insert(.borrowTimer) }
         if configWatcher?.isWatching == true { held.insert(.configWatcher) }
         let report = OwnershipReport(
             ownerType: String(describing: Self.self),
@@ -214,6 +227,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
         exportState()
     }
 
+    // MARK: - 차용
+
+    /// 차용 컨트롤러를 한 번 만들고 그 타이머를 늘 켠다. 입력을 쓸 수 없으면 팩토리가 강등 컨트롤러를
+    /// 돌려주므로 여기에는 앱을 멈추는 경로가 없다 — 차용을 끄는 것은 정책 스위치다.
+    private func startBorrow() {
+        guard let auditLog else { return }
+        let environment = ProcessInfo.processInfo.environment
+        let usageEnvironment: Result<UsageEnvironment, any Error> = Result {
+            try UsageEnvironment.resolve(home: environment["HOME"], xdgConfigHome: environment["XDG_CONFIG_HOME"],
+                                         xdgStateHome: environment["XDG_STATE_HOME"])
+        }
+        borrowController = BorrowController.production(
+            env: paths.env, usageEnvironment: usageEnvironment,
+            laneLock: Self.openLaneLock(vaultDirectory: paths.env.vaultRoot), audit: auditLog,
+            keychain: keychain, accountHome: Self.accountHome(), menubarUsageFile: paths.usageFile,
+            policyConfigFile: paths.configFile)
+
+        let period = DispatchTimeInterval.seconds(Int(BorrowPolicyConfig.tickPeriodSeconds))
+        let timer = DispatchSource.makeTimerSource(queue: borrowQueue)
+        timer.schedule(deadline: .now() + period, repeating: period, leeway: .seconds(2))
+        timer.setEventHandler(handler: TickEventHandler.hoppingToMainActor { [weak self] in
+            await self?.borrowTick()
+        })
+        timer.resume()
+        borrowTimer = timer
+    }
+
+    /// 레인 잠금을 연다. 비격리 함수가 연 잠금은 어느 격리 영역에도 묶이지 않아 팩토리에 넘길 수 있다.
+    nonisolated private static func openLaneLock(vaultDirectory: URL) -> Result<LaneLock, any Error> {
+        Result { try LaneLock(vaultDirectory: vaultDirectory) }
+    }
+
+    /// 계정 데이터베이스의 홈. `$HOME` 이 아니다. 얻지 못하면 빈 문자열이고 팩토리가 강등한다.
+    private static func accountHome() -> String {
+        guard let entry = getpwuid(getuid()), let directory = entry.pointee.pw_dir else { return "" }
+        return String(cString: directory)
+    }
+
+    private func borrowTick() async {
+        guard !borrowTickInFlight, let borrowController else { return }
+        borrowTickInFlight = true
+        defer { borrowTickInFlight = false }
+        await borrowController.tick()
+    }
+
     private func exportState() {
         guard stateWritable, let stateStore else { return }
         do {
@@ -236,6 +294,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
                 // 다른 기기의 사용량은 잠든 동안에도 는다. 캐시를 버리고 곧바로 다시 읽는다.
                 self.engineState.invalidateUsageOnWake()
                 Task { await self.tick() }
+                Task {
+                    await self.borrowController?.noteWake()
+                    await self.borrowTick()
+                }
             }
         })
         workspaceObservers.append(center.addObserver(

@@ -1,0 +1,470 @@
+import Foundation
+import os
+import Testing
+@testable import CCLaneKit
+
+// 상주 발행 루프. 수명 상한, 첫 실행 줄, 수명 줄, 기동 전 검사 대체, 막힌 조립과 막힌 배치, 판정기 마감
+// 의존, previous 연속성, 실패 격리, 던진 조립의 재시도, 감시견, 가지치기, 완료 직후 재발행, 스레드 예산을
+// 잰다.
+
+@Suite struct LoginFeedLoopTests {
+    private let trash = FixtureTrash()
+    private typealias F = LoginFixtures
+    private typealias B = LoginFeedLedgerBytes
+
+    private static let t0 = Date(timeIntervalSince1970: 1_900_000_000)
+    private static var t0Ms: Int64 { loginMilliseconds(t0) }
+    private static let lifeLine = " user_env=set o7=absent"
+
+    private func clocks() -> LoginFeedTestClocks {
+        LoginFeedTestClocks(wall: LoginTestClock(Self.t0))
+    }
+
+    /// 원격 기한이 이미 지난 원장.
+    private func dueLedger(_ entries: [(String, LoginFeedEntry)] = []) throws -> Data {
+        try B.data(entries, finishedAt: Self.t0Ms - 3_600_000)
+    }
+
+    private func depths(_ harness: LoginFeedHarness) -> [LoginProbeDepth] {
+        harness.judge.batches.compactMap { $0.first?.depth }
+    }
+
+    /// 원격 대역이 요청을 받을 때까지 기다린다. 그 전에 마감을 당기면 앞 배치의 해제된 무장을 당긴다.
+    private func waitUntilProbing(_ remote: LoginScriptedRemote) async {
+        for _ in 0..<4000 {
+            if await remote.inFlight > 0 { return }
+            await OffPool.pause(.milliseconds(5))
+        }
+        Issue.record("원격 호출이 시작되지 않았다")
+    }
+
+    // MARK: - 수명 상한
+
+    @Test func onlyAnAtDeadlineBatchCompletingPastTheCapEndsTheLifetime() async throws {
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(), ledger: try dueLedger())
+        await harness.start()
+        harness.clocks.advance(1)
+        // 원격은 61·661·…·3061 초에, 그 사이는 presence.
+        for _ in 0..<60 {
+            await harness.tick()
+            await harness.drain()
+        }
+        // 3601 초의 presence 완료로는 끝나지 않는다.
+        #expect(depths(harness).last == .presence)
+        #expect(harness.recorder.exits.isEmpty)
+        // 3661 초의 원격 기한 배치 완료에서 0 으로 끝난다. 배치 중간에는 끝나지 않는다.
+        harness.judge.hold()
+        await harness.tick()
+        #expect(harness.recorder.exits.isEmpty)
+        harness.judge.release()
+        await harness.drain()
+        #expect(depths(harness).last == .remote)
+        #expect(harness.recorder.exits == [0])
+        // 완료의 원장 쓰기와 발행·실행 줄이 종료보다 앞선다.
+        let events = harness.recorder.events
+        #expect(Array(events.suffix(3)) == [.publish, .runLine(0), .exit(0)])
+        // 끝난 수명은 더 폴하지 않는다.
+        let published = harness.recorder.publishCount
+        await harness.tick()
+        #expect(harness.recorder.publishCount == published)
+    }
+
+    @Test func markerFailureDemotedDeadlineBatchStillEndsTheLifetime() async throws {
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(), ledger: try dueLedger())
+        await harness.start()
+        harness.clocks.advance(1)
+        for _ in 0..<60 {
+            await harness.tick()
+            await harness.drain()
+        }
+        #expect(harness.recorder.exits.isEmpty)
+        harness.sink.setFailing(true)
+        await harness.tick()
+        await harness.drain()
+        #expect(depths(harness).last == .presence)
+        #expect(harness.recorder.exits == [0])
+    }
+
+    @Test func unassembledLifetimeEndsOnTheFirstTickPastTheCap() async throws {
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(),
+                                           steps: [.failed(.keychainPathOutsideHome)])
+        await harness.start()
+        for _ in 0..<59 { await harness.tick() }   // 3540 초
+        harness.clocks.advance(59)
+        await harness.poll()                       // 3599 초 — 틱이 아니다.
+        #expect(harness.recorder.exits.isEmpty)
+        await harness.tick(1)                      // 3600 초
+        #expect(harness.recorder.exits == [0])
+        #expect(harness.judge.batches.isEmpty)
+    }
+
+    @Test func assembledLifetimeDoesNotEndOnTicksOrPresenceCompletions() async throws {
+        // 원장이 없으면 첫 원격 기한은 720 초 뒤다. 60 초의 presence 배치를 붙든 채 수명 상한을 넘긴다.
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks())
+        await harness.start()
+        harness.judge.hold()
+        for _ in 0..<61 { await harness.tick() }
+        await harness.judge.entered(1)
+        #expect(harness.judge.batches.count == 1)
+        #expect(harness.recorder.exits.isEmpty)
+        harness.judge.release()
+        await harness.drain()
+        #expect(harness.recorder.exits.isEmpty, "presence 배치의 완료로는 끝나지 않는다")
+    }
+
+    // MARK: - 첫 실행 줄과 수명 줄
+
+    @Test func firstPublishAndRunLinePrecedeTheFirstAssemblyAttempt() async throws {
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks())
+        await harness.start()
+        let publish = try #require(harness.recorder.firstIndex(of: .publish))
+        let runLine = try #require(harness.recorder.firstIndex(of: .runLine(0)))
+        let assemble = try #require(harness.recorder.firstIndex(of: .assemble))
+        #expect(publish < runLine)
+        #expect(runLine < assemble)
+        #expect(harness.recorder.firstIndex(of: .log("assembled=no" + Self.lifeLine)) ?? .max < publish)
+    }
+
+    @Test func lifetimeLinesAreClosedTokens() async throws {
+        let cases: [([LoginFeedAssembler.Step], [String])] = [
+            ([.assembled], ["assembled=no", "assembled=yes"]),
+            ([.failed(.keychainPathOutsideHome)],
+             ["assembled=no", "assembled=failed assembly_reason=keychain_path_outside_home"]),
+            ([.failed(.policyNil)], ["assembled=no", "assembled=failed assembly_reason=policy_nil"]),
+            ([.throwing, .assembled], ["assembled=no", "assembled=no assembly_reason=throw", "assembled=yes"]),
+        ]
+        for (steps, expected) in cases {
+            let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(), steps: steps)
+            await harness.start()
+            await harness.tick()
+            await harness.loop.assemblySettled()
+            await harness.loop.settle()
+            #expect(harness.recorder.logs == expected.map { $0 + Self.lifeLine }, "\(expected)")
+        }
+        // 정책이 없으면 조립을 시도하지 않는다.
+        let noPolicy = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(), policy: nil)
+        await noPolicy.start()
+        #expect(noPolicy.recorder.logs == ["assembled=no", "assembled=failed assembly_reason=policy_nil"]
+                .map { $0 + Self.lifeLine })
+        #expect(noPolicy.assembler.attemptCount == 0)
+
+        let allowed = #/^(assembled=(no|yes|failed)( assembly_reason=(throw|o7|policy_nil|keychain_path_outside_home))? user_env=(set|unset) o7=(absent|fallback)|ledger=(unreadable reason=(io|json|schema|version)|entry_dropped reason=config_dir_mismatch))$/#
+        for line in noPolicy.recorder.logs {
+            #expect(line.wholeMatch(of: allowed) != nil, "\(line)")
+        }
+    }
+
+    // MARK: - 기동 전 검사 대체(파사드)
+
+    @Test(.offPool) func o7FallbackNeverAssemblesAndNullsEveryAccount() async throws {
+        let fixture = try UsageFixture(trash: trash)
+        let work = try fixture.account("work", org: nil)
+        try fixture.writeInventory([("work", work)])
+        let directory = fixture.environment.usageDirectory
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try LoginFeedLedger.durableWrite(
+            try B.data([B.entry("work", token: .revoked, observedAt: Self.t0Ms, configDir: work)]),
+            LoginFeedLedger.file(in: directory))
+
+        let clocks = clocks()
+        let recorder = LoginFeedRecorder()
+        let judge = LoginFeedTestJudge(LoginFeedFixture.rig([], clock: clocks.wall).judge)
+        let assembler = LoginFeedAssembler([.assembled], judge: judge, recorder: recorder)
+        let lifetime = try #require(await OffPool.runNonThrowing {
+            LoginFeed.start(environment: fixture.environment, assemble: { try assembler.assemble() },
+                            policy: LoginFeedFixture.policy, o7: .fallback, userEnvironmentSet: false,
+                            publish: { recorder.publish($0) }, runLine: { recorder.record(.runLine($0)) },
+                            log: { recorder.record(.log($0)) }, exit: { recorder.record(.exit($0)) },
+                            clocks: clocks.clocks, write: LoginFeedLedger.durableWrite, pacing: .manual,
+                            lockBudget: .seconds(1))
+        })
+        defer { lifetime.lock.release() }
+        await lifetime.loop.settle()
+        clocks.advance(60)
+        lifetime.loop.pollNow()
+        await lifetime.loop.settle()
+
+        #expect(assembler.attemptCount == 0)
+        #expect(recorder.logs == ["assembled=no user_env=unset o7=fallback",
+                                  "assembled=failed assembly_reason=o7 user_env=unset o7=fallback"])
+        #expect(recorder.lastSource == .judged([]))
+        #expect(recorder.publishCount == 2)
+        #expect(judge.batches.isEmpty)
+    }
+
+    // MARK: - 막힌 조립
+
+    @Test func hungAssemblyDoesNotStopPublishing() async throws {
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(), steps: [.hang])
+        harness.loop.start()
+        await harness.loop.settle()
+        let before = harness.recorder.publishCount
+        for _ in 0..<3 { await harness.tick() }
+        #expect(harness.recorder.publishCount - before == 3)
+        #expect(harness.recorder.runLines.count == before + 3)
+        #expect(harness.assembler.attemptCount == 1)
+        harness.assembler.releaseHang()
+        await harness.loop.assemblySettled()
+        #expect(harness.assembler.attemptCount == 1)
+    }
+
+    // MARK: - 막힌 판정 배치
+
+    @Test(.offPool) func hungBatchKeepsTheEnvelopeFresh() async throws {
+        let clocks = clocks()
+        let rig = LoginFeedFixture.rig(["a", "b"], clock: clocks.wall)
+        await rig.remote.hangAll()
+        let harness = try LoginFeedHarness(trash: trash, names: ["a", "b"], inner: rig.judge, clocks: clocks,
+                                           ledger: try dueLedger())
+        await harness.start()
+        await harness.tick()
+        await waitUntilProbing(rig.remote)
+        #expect(harness.judge.batches.count == 1)
+        var published = harness.recorder.publishCount
+        for _ in 0..<4 {
+            await harness.tick()
+            #expect(harness.recorder.publishCount == published + 1, "막힌 배치 동안에도 틱마다 발행한다")
+            published = harness.recorder.publishCount
+        }
+        #expect(await harness.loop.hasBatch())
+        #expect(harness.judge.batches.count == 1)
+        // 판정기 마감이 배치를 끝낸다.
+        rig.arming.pullLatest()
+        await harness.drain()
+        #expect(!(await harness.loop.hasBatch()))
+    }
+
+    /// 루프는 배치에 따로 상한을 두지 않고 판정기 마감에 기댄다 — 마감이 울리면 원장 쓰기와 발행 뒤
+    /// 수명이 끝난다.
+    @Test(.offPool) func pastTheCapTheJudgeDeadlineEndsTheLifetime() async throws {
+        let clocks = clocks()
+        let rig = LoginFeedFixture.rig(["a"], clock: clocks.wall)
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], inner: rig.judge, clocks: clocks,
+                                           ledger: try dueLedger())
+        await harness.start()
+        harness.clocks.advance(1)
+        for _ in 0..<60 {
+            await harness.tick()
+            await harness.drain()
+        }
+        await rig.remote.hangAll()
+        let writes = harness.sink.writeCount
+        await harness.tick()   // 3661 초, 원격 기한
+        await waitUntilProbing(rig.remote)
+        #expect(depths(harness).last == .remote)
+        #expect(harness.recorder.exits.isEmpty)
+        #expect(rig.arming.armedDurations.last == LoginFeedFixture.policy.batchDeadline)
+        rig.arming.pullLatest()
+        await harness.drain()
+        #expect(harness.recorder.exits == [0])
+        #expect(harness.sink.writeCount == writes + 2, "앞쓰기 표지와 완료 원장")
+        #expect(Array(harness.recorder.events.suffix(3)) == [.publish, .runLine(0), .exit(0)])
+    }
+
+    // MARK: - previous 연속성
+
+    @Test func previousIsTheLastCarryEvenAfterAnUnobservedVerdict() async throws {
+        let clocks = clocks()
+        let expiry = clocks.wall.milliseconds + 6 * 3600 * 1000
+        let credentials = LoginScriptedCredentials(exists: [F.service("a"): [.present, .failed, .present]],
+                                                   reads: [F.service("a"): [F.live(0, expiresAt: expiry)]])
+        let remote = LoginScriptedRemote(clock: clocks.wall, answers: [(F.bearer(0), [.confirmed])])
+        let rig = LoginJudgeRig(clock: clocks.wall, credentials: credentials, remote: remote)
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], inner: rig.judge, clocks: clocks,
+                                           ledger: try dueLedger())
+        await harness.begin()
+        for _ in 0..<2 {
+            await harness.tick()
+            await harness.drain()
+        }
+        let batches = harness.judge.batches
+        let results = harness.judge.results
+        #expect(batches.count == 3)
+        #expect(batches[0].first?.previous == nil)
+        for index in 1..<batches.count {
+            #expect(batches[index].first?.previous == results[index - 1].first?.carry, "\(index)")
+        }
+        // 관측하지 못한 판정이 끼어도 토큰은 이어진다.
+        let unobserved = results.contains { batch in
+            if case .unobserved = batch.first?.verdict { true } else { false }
+        }
+        #expect(unobserved)
+        #expect(results.allSatisfy { $0.first?.carry.token == .ok })
+        #expect(harness.lastTokens() == ["a": .ok])
+    }
+
+    @Test func restoredCarryIsThePreviousOfTheFirstRequest() async throws {
+        let ledger = try dueLedger([B.entry("a", token: .revoked, observedAt: Self.t0Ms - 1000)])
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(), ledger: ledger)
+        await harness.begin()
+        #expect(harness.judge.batches.first?.first?.previous == .seeded(from: .revoked))
+    }
+
+    // MARK: - 실패 격리
+
+    @Test func publishFailureDoesNotStopBatches() async throws {
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(), ledger: try dueLedger())
+        harness.recorder.setPublishCode(3)
+        await harness.begin()
+        await harness.tick()
+        await harness.drain()
+        #expect(harness.judge.results.count == 2)
+        #expect(harness.recorder.runLines.allSatisfy { $0 == 3 })
+        #expect(try harness.ledger().entries["a"] != nil)
+    }
+
+    @Test func failedJudgmentsAndUnreadableInventoryDoNotStopPublishing() async throws {
+        let clocks = clocks()
+        let credentials = LoginScriptedCredentials(exists: [F.service("a"): [.failed]])
+        let rig = LoginJudgeRig(clock: clocks.wall, credentials: credentials)
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], inner: rig.judge, clocks: clocks)
+        await harness.begin()
+        #expect(harness.judge.results.count == 1)
+        let published = harness.recorder.publishCount
+        harness.inventory.set(nil)
+        await harness.tick()
+        await harness.drain()
+        #expect(harness.recorder.publishCount == published + 1)
+        #expect(harness.recorder.lastSource == .judged([]))
+        #expect(harness.judge.batches.count == 1, "읽을 수 없는 인벤토리로는 배치를 시작하지 않는다")
+    }
+
+    // MARK: - 던진 조립
+
+    @Test func thrownAssemblyIsRetriedOnceOnTheNextTick() async throws {
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(),
+                                           steps: [.throwing, .assembled])
+        await harness.start()
+        #expect(harness.assembler.attemptCount == 1)
+        await harness.tick()
+        await harness.loop.assemblySettled()
+        #expect(harness.assembler.attemptCount == 2)
+        await harness.tick()
+        await harness.drain()
+        #expect(harness.assembler.attemptCount == 2)
+        #expect(harness.judge.batches.count == 1)
+    }
+
+    @Test func confirmedFailureIsNeverRetried() async throws {
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(),
+                                           steps: [.failed(.keychainPathOutsideHome), .assembled])
+        await harness.start()
+        for _ in 0..<3 { await harness.tick() }
+        await harness.loop.assemblySettled()
+        #expect(harness.assembler.attemptCount == 1)
+    }
+
+    // MARK: - 감시견
+
+    @Test func watchdogFiresOnlyAfter180SecondsWithoutAFinishedPublish() async throws {
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks())
+        await harness.start()
+        let gate = DispatchSemaphore(value: 0)
+        harness.recorder.setPublishHook { gate.wait() }
+        harness.clocks.advance(60)
+        harness.loop.pollNow()   // 발행 안에서 막힌다.
+
+        harness.clocks.advance(wall: 0, continuous: 0, uptime: 119)
+        harness.loop.checkWatchdog()
+        #expect(harness.recorder.exits.isEmpty)   // 마지막 발행 완료에서 179 초
+        harness.clocks.advance(wall: 0, continuous: 0, uptime: 2)
+        harness.loop.checkWatchdog()
+        #expect(harness.recorder.exits == [1])    // 181 초
+        harness.loop.checkWatchdog()
+        #expect(harness.recorder.exits == [1], "한 번만 끝낸다")
+
+        harness.recorder.setPublishHook(nil)
+        gate.signal()
+        await harness.loop.settle()
+    }
+
+    @Test func watchdogIgnoresTimeSpentAsleep() async throws {
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks())
+        await harness.start()
+        harness.clocks.advance(wall: 3600, continuous: 3600, uptime: 0)
+        harness.loop.checkWatchdog()
+        #expect(harness.recorder.exits.isEmpty)
+    }
+
+    // MARK: - 가지치기
+
+    @Test func droppedIdsStayOnlyWhileAHoldOrSuspensionLasts() async throws {
+        let future = Self.t0Ms + 3_600_000
+        let ledger = try dueLedger([
+            B.entry("held", token: .ok, observedAt: Self.t0Ms - 1000, heldUntil: future),
+            B.entry("suspended", token: .ok, observedAt: Self.t0Ms - 1000, suspensionUntil: future),
+            B.entry("plain", token: .revoked, observedAt: Self.t0Ms - 1000, lastRemote: Self.t0Ms - 1000),
+            B.entry("expired", token: .ok, observedAt: Self.t0Ms - 1000, heldUntil: Self.t0Ms - 1),
+        ])
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(), ledger: ledger)
+        await harness.begin()
+        #expect(Set(try harness.ledger().entries.keys) == ["a", "held", "suspended"])
+
+        // 보류가 끝나면 지워진다.
+        harness.clocks.advance(3600)
+        await harness.tick()
+        await harness.drain()
+        #expect(Set(try harness.ledger().entries.keys) == ["a"])
+    }
+
+    @Test func returningIdKeepsItsHeldSpacing() async throws {
+        let future = Self.t0Ms + 3_600_000
+        let ledger = try dueLedger([B.entry("b", token: .ok, observedAt: Self.t0Ms - 1000, heldUntil: future)])
+        let harness = try LoginFeedHarness(trash: trash, names: ["a", "b"], clocks: clocks(), ledger: ledger)
+        harness.inventory.set([F.subject("a")])
+        await harness.begin()
+        harness.inventory.set([F.subject("a"), F.subject("b")])
+        await harness.tick()
+        await harness.drain()
+        let request = try #require(harness.judge.batches.last?.first { $0.subject.id == "b" })
+        #expect(request.previous?.remoteHeldUntil == loginDate(milliseconds: future))
+    }
+
+    // MARK: - 완료 직후 재발행
+
+    @Test func completionRepublishesWithoutWaitingForATick() async throws {
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(), ledger: try dueLedger())
+        await harness.start()
+        harness.judge.hold()
+        await harness.tick()
+        let published = harness.recorder.publishCount
+        #expect(harness.lastTokens().isEmpty)
+        harness.judge.release()
+        await harness.drain()
+        #expect(harness.recorder.publishCount == published + 1)
+        #expect(harness.lastTokens() == ["a": .ok])
+        #expect(Array(harness.recorder.events.suffix(2)) == [.publish, .runLine(0)])
+    }
+
+    // MARK: - 스레드 예산
+
+    /// 막힌 조립과 막힌 키체인 읽기가 있어도 루프는 시도를 하나씩만 들고 있는다 — 틱이 거듭돼도 조립
+    /// 시도와 릴레이 호출이 늘지 않는다.
+    @Test(.offPool) func blockedCallsDoNotMultiplyAcrossTicks() async throws {
+        let hung = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(), steps: [.hang])
+        hung.loop.start()
+        await hung.loop.settle()
+        for _ in 0..<20 { await hung.tick() }
+        #expect(hung.assembler.attemptCount == 1)
+        #expect(hung.recorder.publishCount == 21)
+
+        let clocks = clocks()
+        let rig = LoginFeedFixture.rig(["a"], clock: clocks.wall)
+        await rig.credentials.holdNextRead(of: F.service("a"))
+        let wedged = try LoginFeedHarness(trash: trash, names: ["a"], inner: rig.judge, clocks: clocks,
+                                          ledger: try dueLedger())
+        await wedged.start()
+        await wedged.tick()
+        await rig.credentials.waitUntilHeld()
+        for _ in 0..<20 { await wedged.tick() }
+        #expect(await rig.credentials.readCalls.count == 1)
+        #expect(wedged.judge.batches.count == 1)
+        #expect(wedged.recorder.publishCount == 22)
+
+        await rig.credentials.release(with: .entryMissing)
+        rig.arming.pullLatest()
+        await wedged.drain()
+        hung.assembler.releaseHang()
+        await hung.loop.assemblySettled()
+    }
+}
