@@ -110,6 +110,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
             engineState.applyConfigProblem("설정 디렉터리를 감시하지 못합니다: \(error)")
         }
 
+#if DEBUG
+        // 디버그 빌드만 — `-ccLaneMenuFixture <장면>` 으로 띄우면 그 장면을 걸고 틱이 보이는 것을 바꾸지 않는다.
+        if let fixture = MenuFixture.parse(CommandLine.arguments) {
+            engineState.applyFixture(fixture, now: Date())
+        }
+#endif
+
         startTickTimer()
         startBorrow()
         observeWorkspace()

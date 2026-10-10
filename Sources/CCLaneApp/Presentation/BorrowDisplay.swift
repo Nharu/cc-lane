@@ -1,0 +1,284 @@
+import Foundation
+
+// 코어와 UI 가 만나는 이음매.
+//
+// 코어(차용 컨트롤러의 틱 보고를 사상하는 쪽)는 이 두 값만 만들어 `EngineState` 의 설정자에
+// 넘기고, 퍼센트·시각·화살표·문구 같은 글자 서식은 전부 UI 가 소유한다. 그래서 UI 는 코어가 없어도
+// 이 파일의 디버그 픽스처만으로 모든 상태를 그려 볼 수 있고, 코어는 UI 의 서식을 몰라도 된다.
+// 이 디렉터리는 시험 타깃에도 컴파일되므로 Foundation 과 CCLaneKit 밖의 모듈은 가져오지 않는다.
+
+/// 차용의 표시 상태. `nil` 이면 차용이 없다.
+struct BorrowDisplay: Equatable, Sendable {
+    enum Stage: Equatable, Sendable {
+        /// 차용 의도가 제출됐고 기증 계정으로 옮기는 중이다.
+        case borrowing
+        /// 레인이 기증 계정으로 동작하고 있다.
+        case borrowed
+        /// 홈 계정으로 되돌리는 중이다.
+        case returning
+    }
+
+    /// 홈 리셋 시각이 어느 창의 것인가.
+    enum ResetWindow: Equatable, Sendable {
+        case fiveHour
+        case sevenDay
+    }
+
+    var stage: Stage
+    /// 기증 계정 id(`u3` 같은 slug).
+    var donorID: String
+    /// 기증 계정의 5시간 판독. 차용 중 제목이 보이는 사용률이다.
+    var donorFiveHour: WindowReading
+    /// 홈 계정의 리셋 시각. 모르면 `nil`.
+    var homeResetsAt: Date?
+    var homeResetWindow: ResetWindow?
+    /// 차용이 시작된 시각. 모르면 `nil`.
+    var since: Date?
+    /// 더 빌릴 계정이 없어 이 차용을 유지하고 있다.
+    var exhausted: Bool
+    /// 반환 뒤 사용량 발행이 확인되지 않은 채 지평을 넘었다.
+    var publishOverdue: Bool
+}
+
+/// 드롭다운의 「최근 알림」 한 항목. 목록의 한도·만료는 코어가 걸러서 넘기고 UI 는 받은 것을 보인다.
+struct MenuNotice: Identifiable, Equatable, Sendable {
+    enum Kind: Equatable, Sendable {
+        case borrowed
+        case returned
+        case chained
+        case exhausted
+        case safeIdle
+        case refused
+        case slotDisposition
+        case publishOverdue
+        case recordCorrupt
+        case wiringUnavailable
+    }
+
+    let id: String
+    let kind: Kind
+    let title: String
+    let body: String?
+    let postedAt: Date
+}
+
+#if DEBUG
+/// 디버그 빌드의 메뉴 픽스처. 실제 차용 없이 제목과 드롭다운의 모든 상태를 그려 보기 위한 장면들이다.
+///
+/// 진입은 실행 인자 `-ccLaneMenuFixture <장면>` 이고, 설치되는 앱은 릴리스 빌드라 이 블록이 실리지
+/// 않는다. 인자 둘은 로그인 항목 명령(플래그 하나만 받는다)으로 읽히지 않는다.
+enum MenuFixture: String, CaseIterable, Equatable, Sendable {
+    case normal
+    case elevated
+    case critical
+    case unknown
+    case stale
+    case empty
+    case borrowing
+    case borrowed
+    case borrowedWeek
+    case borrowedResetUnknown
+    case borrowedResetPast
+    case borrowedCritical
+    case returning
+    case returningOverdue
+    case exhausted
+    case notices
+    /// 계정 여덟(대화형 하나 + 무인 여섯 + 모니터 전용 하나)이 모두 보이는 평소 장면.
+    case crowded
+    /// `crowded` 의 계정 여덟에 차용 카드·알림까지 얹은, 드롭다운이 가장 길어지는 장면.
+    case crowdedBorrowed
+
+    static let argumentFlag = "-ccLaneMenuFixture"
+
+    /// `arguments[0]` 은 실행 파일 경로다. 플래그 바로 뒤의 인자가 아는 장면일 때만 값이다 —
+    /// 플래그만 있거나 모르는 장면이면 `nil` 이고 앱은 평소대로 뜬다.
+    static func parse(_ arguments: [String]) -> MenuFixture? {
+        let rest = Array(arguments.dropFirst())
+        guard let index = rest.firstIndex(of: argumentFlag), index + 1 < rest.count else { return nil }
+        return MenuFixture(rawValue: rest[index + 1])
+    }
+
+    /// 장면이 `EngineState` 에 거는 값 전부.
+    struct Scene: Equatable, Sendable {
+        let usage: UsageSnapshot
+        let config: PolicyConfig
+        let borrow: BorrowDisplay?
+        let notices: [MenuNotice]
+        let interactiveAccountID: String
+        let lastTickAt: Date?
+    }
+
+    /// `now` 를 기준으로 리셋·시작 시각을 상대로 둔 장면. 픽스처가 걸린 동안 틱이 멈추므로 시각은
+    /// 띄운 순간에 한 번 정해진다.
+    func scene(now: Date) -> Scene {
+        let interactive = Self.interactiveAccountID
+        let donor = Self.donorAccountID
+        let config = Self.config
+        let hour: TimeInterval = 3600
+        let day: TimeInterval = 86_400
+        let knownUsage = Self.usage(now: now, interactiveUtilization: 0.42)
+        let tickedAt = now.addingTimeInterval(-40)
+
+        func borrow(_ stage: BorrowDisplay.Stage, donorUtilization: Double? = 0.15,
+                    homeResetsAt: Date? = now.addingTimeInterval(2 * hour + 17 * 60),
+                    homeResetWindow: BorrowDisplay.ResetWindow? = .fiveHour,
+                    exhausted: Bool = false, publishOverdue: Bool = false) -> BorrowDisplay {
+            let reading: WindowReading = donorUtilization.map {
+                .known(utilization: $0, resetsAtEpoch: now.addingTimeInterval(3 * hour).timeIntervalSince1970)
+            } ?? .unknown(.windowAbsent)
+            return BorrowDisplay(stage: stage, donorID: donor, donorFiveHour: reading,
+                                 homeResetsAt: homeResetsAt, homeResetWindow: homeResetWindow,
+                                 since: now.addingTimeInterval(-55 * 60), exhausted: exhausted,
+                                 publishOverdue: publishOverdue)
+        }
+
+        func borrowedUsage(donorUtilization: Double) -> UsageSnapshot {
+            Self.usage(now: now, interactiveUtilization: donorUtilization, donorUtilization: donorUtilization)
+        }
+
+        switch self {
+        case .normal:
+            return Scene(usage: knownUsage, config: config, borrow: nil, notices: [],
+                         interactiveAccountID: interactive, lastTickAt: tickedAt)
+        case .elevated:
+            return Scene(usage: Self.usage(now: now, interactiveUtilization: 0.78), config: config, borrow: nil,
+                         notices: [], interactiveAccountID: interactive, lastTickAt: tickedAt)
+        case .critical:
+            return Scene(usage: Self.usage(now: now, interactiveUtilization: 0.93), config: config, borrow: nil,
+                         notices: [], interactiveAccountID: interactive, lastTickAt: tickedAt)
+        case .unknown:
+            return Scene(usage: Self.usage(now: now, interactiveUtilization: nil), config: config, borrow: nil,
+                         notices: [], interactiveAccountID: interactive, lastTickAt: tickedAt)
+        case .stale:
+            return Scene(usage: .unusable(.fileStale), config: config, borrow: nil, notices: [],
+                         interactiveAccountID: interactive, lastTickAt: now.addingTimeInterval(-9 * 60))
+        case .empty:
+            return Scene(usage: UsageSnapshot(fileFailure: nil, accounts: [:]), config: .empty, borrow: nil,
+                         notices: [], interactiveAccountID: interactive, lastTickAt: tickedAt)
+        case .borrowing:
+            return Scene(usage: knownUsage, config: config, borrow: borrow(.borrowing), notices: [],
+                         interactiveAccountID: interactive, lastTickAt: tickedAt)
+        case .borrowed:
+            return Scene(usage: borrowedUsage(donorUtilization: 0.15), config: config, borrow: borrow(.borrowed),
+                         notices: [Self.notice(.borrowed, at: now.addingTimeInterval(-55 * 60))],
+                         interactiveAccountID: interactive, lastTickAt: tickedAt)
+        case .borrowedWeek:
+            return Scene(usage: borrowedUsage(donorUtilization: 0.15), config: config,
+                         borrow: borrow(.borrowed, homeResetsAt: now.addingTimeInterval(2 * day + 3 * hour),
+                                        homeResetWindow: .sevenDay),
+                         notices: [], interactiveAccountID: interactive, lastTickAt: tickedAt)
+        case .borrowedResetUnknown:
+            return Scene(usage: borrowedUsage(donorUtilization: 0.15), config: config,
+                         borrow: borrow(.borrowed, homeResetsAt: nil, homeResetWindow: nil),
+                         notices: [], interactiveAccountID: interactive, lastTickAt: tickedAt)
+        case .borrowedResetPast:
+            return Scene(usage: borrowedUsage(donorUtilization: 0.15), config: config,
+                         borrow: borrow(.borrowed, homeResetsAt: now.addingTimeInterval(-12 * 60)),
+                         notices: [], interactiveAccountID: interactive, lastTickAt: tickedAt)
+        case .borrowedCritical:
+            return Scene(usage: borrowedUsage(donorUtilization: 0.93), config: config,
+                         borrow: borrow(.borrowed, donorUtilization: 0.93),
+                         notices: [], interactiveAccountID: interactive, lastTickAt: tickedAt)
+        case .returning:
+            return Scene(usage: knownUsage, config: config, borrow: borrow(.returning), notices: [],
+                         interactiveAccountID: interactive, lastTickAt: tickedAt)
+        case .returningOverdue:
+            return Scene(usage: knownUsage, config: config, borrow: borrow(.returning, publishOverdue: true),
+                         notices: [Self.notice(.publishOverdue, at: now.addingTimeInterval(-3 * 60))],
+                         interactiveAccountID: interactive, lastTickAt: tickedAt)
+        case .exhausted:
+            return Scene(usage: borrowedUsage(donorUtilization: 0.96), config: config,
+                         borrow: borrow(.borrowed, donorUtilization: 0.96, exhausted: true),
+                         notices: [Self.notice(.exhausted, at: now.addingTimeInterval(-2 * 60))],
+                         interactiveAccountID: interactive, lastTickAt: tickedAt)
+        case .notices:
+            return Scene(usage: knownUsage, config: config, borrow: nil,
+                         notices: [
+                             Self.notice(.refused, at: now.addingTimeInterval(-90)),
+                             Self.notice(.returned, at: now.addingTimeInterval(-6 * 60)),
+                             Self.notice(.recordCorrupt, at: now.addingTimeInterval(-14 * 60)),
+                             Self.notice(.safeIdle, at: now.addingTimeInterval(-31 * 60)),
+                             Self.notice(.chained, at: now.addingTimeInterval(-48 * 60)),
+                         ],
+                         interactiveAccountID: interactive, lastTickAt: tickedAt)
+        case .crowded:
+            return Scene(usage: Self.usage(now: now, interactiveUtilization: 0.42, crowded: true),
+                         config: Self.crowdedConfig, borrow: nil, notices: [],
+                         interactiveAccountID: interactive, lastTickAt: tickedAt)
+        case .crowdedBorrowed:
+            return Scene(usage: Self.usage(now: now, interactiveUtilization: 0.15, crowded: true),
+                         config: Self.crowdedConfig, borrow: borrow(.borrowed),
+                         notices: [Self.notice(.borrowed, at: now.addingTimeInterval(-55 * 60))],
+                         interactiveAccountID: interactive, lastTickAt: tickedAt)
+        }
+    }
+
+    private static let interactiveAccountID = AccountPresentation.defaultInteractiveAccountID
+    private static let donorAccountID = "u3"
+
+    /// 대화형 `cc`, 무인 `u1`·`u2`·`u3`, 모니터 전용 `m1`. `u2` 는 「메뉴에 표시」가 꺼져 있다.
+    private static let config = PolicyConfig(
+        priorityByLane: [interactiveAccountID: [interactiveAccountID], "cci": ["u1", "u2", "u3"]],
+        menuBarToggles: ["u2": false])
+
+    /// 계정 여덟 — 무인 `u1`–`u6` 과 모니터 전용 `m1`, 숨긴 계정 없음.
+    private static let crowdedConfig = PolicyConfig(
+        priorityByLane: [interactiveAccountID: [interactiveAccountID],
+                         "cci": ["u1", "u2", "u3", "u4", "u5", "u6"]],
+        menuBarToggles: [:])
+
+    /// 대화형 행과 기증자 행의 5시간 사용률을 바꿔 가며 쓰는 사용량. `nil` 이면 그 행의 창을 모른다.
+    /// `crowded` 면 `u4`–`u6` 을 더해 계정이 여덟이 된다.
+    private static func usage(now: Date, interactiveUtilization: Double?, donorUtilization: Double = 0.15,
+                              crowded: Bool = false) -> UsageSnapshot
+    {
+        let epoch = now.timeIntervalSince1970
+        func account(_ id: String, fiveHour: Double?, sevenDay: Double?, fiveHourResetIn: TimeInterval = 72 * 60,
+                     sevenDayResetIn: TimeInterval = 3 * 86_400 + 4 * 3600, exhaustedUntil: TimeInterval? = nil)
+            -> AccountUsage
+        {
+            AccountUsage(
+                id: id,
+                fiveHour: fiveHour.map { .known(utilization: $0, resetsAtEpoch: epoch + fiveHourResetIn) }
+                    ?? .unknown(.windowStale),
+                sevenDay: sevenDay.map { .known(utilization: $0, resetsAtEpoch: epoch + sevenDayResetIn) }
+                    ?? .unknown(.windowStale),
+                exhaustedUntilEpoch: exhaustedUntil.map { epoch + $0 },
+                status: "allowed")
+        }
+        let extra: [AccountUsage] = crowded ? [
+            account("u4", fiveHour: 0.33, sevenDay: 0.58),
+            account("u5", fiveHour: 0.81, sevenDay: 0.64, fiveHourResetIn: 41 * 60),
+            account("u6", fiveHour: 0.02, sevenDay: 0.12),
+        ] : []
+        let accounts: [AccountUsage] = extra + [
+            account(interactiveAccountID, fiveHour: interactiveUtilization, sevenDay: interactiveUtilization.map { $0 * 0.6 }),
+            account("u1", fiveHour: 1.0, sevenDay: 0.71, fiveHourResetIn: 25 * 60, exhaustedUntil: 25 * 60),
+            account("u2", fiveHour: 0.08, sevenDay: 0.22),
+            account(donorAccountID, fiveHour: donorUtilization, sevenDay: 0.31, fiveHourResetIn: 3 * 3600),
+            account("m1", fiveHour: 0.55, sevenDay: 0.47),
+        ]
+        return UsageSnapshot(fileFailure: nil, accounts: Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) }))
+    }
+
+    private static func notice(_ kind: MenuNotice.Kind, at postedAt: Date) -> MenuNotice {
+        let donor = donorAccountID
+        let text: (title: String, body: String?)
+        switch kind {
+        case .borrowed: text = ("차용 시작", "cc 가 \(donor) 를 빌려 씁니다")
+        case .returned: text = ("반환 완료", "cc 가 홈 계정으로 돌아왔습니다")
+        case .chained: text = ("차용 연쇄", "\(donor) 가 소진되어 u1 로 옮겼습니다")
+        case .exhausted: text = ("더 빌릴 계정 없음", "이 차용을 유지합니다")
+        case .safeIdle: text = ("차용 중단", "롤백에 실패해 상태를 알 수 없습니다. 자격증명 작업을 멈췄습니다")
+        case .refused: text = ("차용 거부", "\(donor) 키체인 접근이 거부되었습니다")
+        case .slotDisposition: text = ("슬롯 대조", "기증 슬롯이 바깥에서 바뀌어 처분했습니다")
+        case .publishOverdue: text = ("반환이 확인되지 않음", "사용량 발행기(LaunchAgent)가 도는지 확인하세요")
+        case .recordCorrupt: text = ("차용 기록 손상", "기록을 읽지 못해 차용을 판단하지 않습니다")
+        case .wiringUnavailable: text = ("차용 배선 불가", "입력을 쓸 수 없어 차용이 꺼져 있습니다")
+        }
+        return MenuNotice(id: "fixture.\(kind).\(Int(postedAt.timeIntervalSince1970))", kind: kind,
+                          title: text.title, body: text.body, postedAt: postedAt)
+    }
+}
+#endif

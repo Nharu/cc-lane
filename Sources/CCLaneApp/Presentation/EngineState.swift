@@ -17,8 +17,18 @@ final class EngineState {
         case degraded
     }
 
-    /// 첫 의미 있는 순간으로 보는 사용률 — 서버 경고 단과 같은 값이다.
-    static let warningUtilization = 0.9
+    /// 첫 의미 있는 순간으로 보는 사용률 — 서버 경고 단과 같은 값이다. 제목과 게이지의 위험 문턱이
+    /// 같은 값을 참조하므로 격리 밖에서도 읽힌다.
+    nonisolated static let warningUtilization = 0.9
+
+    /// 사용량 파일 전체가 쓸 수 없는 이유 가운데 「발행기를 확인하라」는 안내를 세우는 것.
+    /// 첫 틱 전(`notYetRead`)과 잠자기 복귀 직후(`invalidatedOnWake`)는 발행기의 문제가 아니라 뺀다.
+    static let staleUsageReasons: Set<UsageUnknownReason> = [
+        .pathUnresolved, .fileStale, .fileMissing, .readFailed, .parseFailed, .schemaMismatch, .envelopeMalformed,
+    ]
+    static let staleUsageNoticeText = "사용량 판독이 낡았습니다 \u{2014} 발행기를 확인하세요"
+    /// 드롭다운의 최근 알림은 받은 목록 가운데 최신 이만큼만 보인다.
+    static let visibleNoticeLimit = 3
 
     private(set) var usage: UsageSnapshot = .unusable(.notYetRead)
     private(set) var config: PolicyConfig = .empty
@@ -28,6 +38,14 @@ final class EngineState {
     private(set) var stateProblem: String?
     private(set) var keychain: KeychainLockDisplay = .unknown
     private(set) var lastTickAt: Date?
+    /// 차용의 표시 상태. 코어가 틱 보고를 사상해 넘기고, 기본값은 차용 없음이다.
+    private(set) var borrow: BorrowDisplay?
+    /// 코어가 이미 한도·만료를 걸러 넘긴 최근 알림. 최신이 앞이 아니어도 된다 — 보일 때 정렬한다.
+    private(set) var menuNotices: [MenuNotice] = []
+    /// 인벤토리의 대화형 예약 행 id. 코어가 넘기기 전에는 기본값이다.
+    private(set) var interactiveAccountID = AccountPresentation.defaultInteractiveAccountID
+    /// 디버그 픽스처가 걸려 있다. 걸린 동안 틱과 설정자는 보이는 것을 바꾸지 않는다. 릴리스에서는 늘 거짓이다.
+    private var displayPinned = false
     let notifications: NotificationGate
 
     init(notifications: NotificationGate) {
@@ -36,7 +54,50 @@ final class EngineState {
 
     var rows: [AccountRow] { AccountPresentation.rows(usage: usage, config: config) }
 
-    var menuBarTitle: String { AccountPresentation.menuBarTitle(rows: rows) }
+    /// 폭 판정과 접근성 설정 없이 만든 제목. 상태 내보내기와 시험이 쓴다 — 그리는 쪽은 아래 메서드로
+    /// 자기가 잰 값을 넘긴다.
+    var menuBarTitle: MenuBarTitle {
+        menuBarTitle(now: Date(), differentiateWithoutColor: false, fits: { _ in true })
+    }
+
+    func menuBarTitle(now: Date, differentiateWithoutColor: Bool, fits: (String) -> Bool,
+                      calendar: Calendar = .autoupdatingCurrent) -> MenuBarTitle {
+        AccountPresentation.menuBarTitle(rows: rows, interactiveID: interactiveAccountID, borrow: borrow, now: now,
+                                         differentiateWithoutColor: differentiateWithoutColor, fits: fits,
+                                         calendar: calendar)
+    }
+
+    /// 사용량 파일 전체가 쓸 수 없는 이유. 낡음 안내가 유일한 독자다.
+    var usageFileFailure: UsageUnknownReason? { usage.fileFailure }
+
+    var showsStaleUsageNotice: Bool {
+        guard let usageFileFailure else { return false }
+        return Self.staleUsageReasons.contains(usageFileFailure)
+    }
+
+    /// 드롭다운에 보이는 최근 알림 — 최신순으로 셋까지.
+    var visibleMenuNotices: [MenuNotice] {
+        Array(menuNotices.sorted { $0.postedAt > $1.postedAt }.prefix(Self.visibleNoticeLimit))
+    }
+
+    /// `외 n건` 의 n.
+    var hiddenMenuNoticeCount: Int { max(menuNotices.count - Self.visibleNoticeLimit, 0) }
+
+    var interactiveCardMode: InteractiveCardMode { AccountPresentation.interactiveCardMode(borrow: borrow) }
+
+    var interactiveRow: AccountRow? {
+        AccountPresentation.interactiveRow(rows: rows, interactiveID: interactiveAccountID)
+    }
+
+    var donorRow: AccountRow? { AccountPresentation.donorRow(rows: rows, borrow: borrow) }
+
+    var orderedAccountRows: [AccountRow] {
+        AccountPresentation.orderedAccountRows(rows: rows, interactiveID: interactiveAccountID, borrow: borrow)
+    }
+
+    var hiddenAccountCount: Int {
+        AccountPresentation.hiddenCount(rows: rows, interactiveID: interactiveAccountID, borrow: borrow)
+    }
 
     var health: Health {
         if configProblem != nil || stateProblem != nil || keychain == .locked { return .degraded }
@@ -49,6 +110,7 @@ final class EngineState {
     var knownSlugs: Set<String> { config.pooledSlugs }
 
     func applyTick(_ result: TickResult, at now: Date) {
+        guard !displayPinned else { return }
         usage = result.usage
         keychain = result.keychain
         lastTickAt = now
@@ -61,9 +123,47 @@ final class EngineState {
     }
 
     func applyConfig(_ config: PolicyConfig) {
+        guard !displayPinned else { return }
         self.config = config
         configProblem = nil
     }
+
+    /// 코어가 틱 보고를 사상한 차용 표시. `nil` 은 차용 없음이다.
+    func applyBorrowDisplay(_ display: BorrowDisplay?) {
+        guard !displayPinned else { return }
+        borrow = display
+    }
+
+    /// 코어가 걸러 낸 최근 알림 목록 전체. 더하는 것이 아니라 바꿔 끼운다.
+    func applyMenuNotices(_ notices: [MenuNotice]) {
+        guard !displayPinned else { return }
+        menuNotices = notices
+    }
+
+    /// 인벤토리의 대화형 예약 행 id. `nil` 이나 빈 문자열이면 기본값으로 돌아간다.
+    func applyInteractiveAccountID(_ id: String?) {
+        guard !displayPinned else { return }
+        if let id, !id.isEmpty {
+            interactiveAccountID = id
+        } else {
+            interactiveAccountID = AccountPresentation.defaultInteractiveAccountID
+        }
+    }
+
+#if DEBUG
+    /// 디버그 픽스처의 장면을 걸고, 이후의 틱과 설정자가 보이는 것을 바꾸지 못하게 고정한다.
+    func applyFixture(_ fixture: MenuFixture, now: Date) {
+        let scene = fixture.scene(now: now)
+        usage = scene.usage
+        config = scene.config
+        borrow = scene.borrow
+        menuNotices = scene.notices
+        interactiveAccountID = scene.interactiveAccountID
+        lastTickAt = scene.lastTickAt
+        configProblem = nil
+        displayPinned = true
+    }
+#endif
 
     func applyConfigProblem(_ problem: String) {
         configProblem = problem
@@ -76,6 +176,7 @@ final class EngineState {
     /// 잠자기에서 깨어났다. 다른 기기의 사용량은 잠든 동안에도 늘 수 있으므로 캐시된 사용량을
     /// 전부 버리고 다음 판독까지 unknown 으로 둔다.
     func invalidateUsageOnWake() {
+        guard !displayPinned else { return }
         usage = .unusable(.invalidatedOnWake)
     }
 
