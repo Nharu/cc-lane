@@ -65,7 +65,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
             keychain: keychain,
             keychainAccount: paths.keychainAccount)
         self.engineState = EngineState(
-            notifications: NotificationGate(authorizer: UserNotificationAuthorizer()))
+            notifications: NotificationGate(authorizer: UserNotificationAuthorizer(),
+                                            poster: UserNotificationPoster()))
         super.init()
         ApplicationDelegateRegistry.shared.register(self)
     }
@@ -277,6 +278,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
         borrowTickInFlight = true
         defer { borrowTickInFlight = false }
         await borrowController.tick()
+        // 틱이 겹치지 않으므로 그 사이에 다른 틱이 보고를 바꾸지 않는다. `nil` 이면 직전 표시를 그대로 둔다.
+        if let report = await borrowController.takeTickReport() {
+            await engineState.applyBorrow(report, now: Date())
+        } else if case .wiringUnavailable = await borrowController.state {
+            engineState.applyBorrowWiringUnavailable(now: Date())
+        }
     }
 
     private func exportState() {

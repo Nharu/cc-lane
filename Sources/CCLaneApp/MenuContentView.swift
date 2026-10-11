@@ -345,7 +345,7 @@ struct MenuContentView: View {
             }
         }
         if state.notifications.phase == .priming {
-            NoticeBanner(text: NotificationGate.primingText, buttonTitle: "알림 허용") {
+            NoticeBanner(text: state.notifications.primingMessage, buttonTitle: "알림 허용") {
                 actions.acceptNotificationPriming()
             }
         }

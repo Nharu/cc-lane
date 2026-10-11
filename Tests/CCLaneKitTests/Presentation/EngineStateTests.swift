@@ -8,6 +8,15 @@ private struct FixedAuthorizer: NotificationAuthorizing {
     func requestAuthorization() async -> Bool { false }
 }
 
+/// 게시한 배너를 모으는 게시기 페이크.
+private actor CollectingPoster: NotificationPosting {
+    private(set) var posted: [NotificationContent] = []
+
+    func post(_ content: NotificationContent) async {
+        posted.append(content)
+    }
+}
+
 // 표현 계층의 상태 파일 역할 반전 — 앱이 유일한 writer 이고, durable 만 되읽으며 derived 는
 // export 전용이다. 그리고 잠자기 복귀의 사용량 무효화.
 @MainActor
@@ -130,7 +139,78 @@ private struct FixedAuthorizer: NotificationAuthorizing {
         #expect(!s.showsStaleUsageNotice)
     }
 
+    private static func borrowReport(_ read: BorrowRecordRead, interactive: String? = "main") -> BorrowTickReport {
+        BorrowTickReport(recordAtEnd: read, blocked: nil, newBorrowTriggerStood: false, steadyHold: nil,
+                         donorFiveHour: BorrowWindowReading(utilizationBP: 1_500, resetsAtEpoch: nil), submitted: nil,
+                         publishOverdue: false, lockBusySkipped: false, homeResetsAtEpoch: nil, homeResetWindow: nil,
+                         interactiveAccountID: interactive)
+    }
+
+    private static let borrowedRecord = BorrowRecordRead.valid(BorrowRecord(
+        phase: .borrowed(.steady), laneConfigDir: "/acct/cc",
+        donor: BorrowRecordDonor(id: "u3", configDir: "/acct/u3", group: []), triggerWindow: .fiveHour,
+        homeWindows: .unknown, home: "cc", sinceEpoch: 1_799_999_400, nonce: "n1", writtenAtEpoch: 1_799_999_400,
+        notBeforeEpoch: nil, attempt: 0))
+
+    /// `applyBorrow` 는 설정자 셋으로 표시를 바꾸고 배너 묶음을 게이트에 넘긴다. 게시된 배너는 최근 알림에 없다.
+    @Test func applyBorrowGoesThroughTheSettersAndTheGate() async {
+        let poster = CollectingPoster()
+        let s = EngineState(notifications: NotificationGate(authorizer: FixedAuthorizer(status: .authorized),
+                                                            poster: poster))
+        await s.notifications.checkAtLaunch()
+        await s.applyBorrow(Self.borrowReport(Self.borrowedRecord), now: Self.now)
+        #expect(s.borrow?.stage == .borrowed)
+        #expect(s.borrow?.donorID == "u3")
+        #expect(s.borrow?.donorFiveHour == .known(utilization: 0.15, resetsAtEpoch: nil))
+        #expect(s.interactiveAccountID == "main")
+        #expect(await poster.posted.map(\.identifier) == ["borrow.borrowed.n1"])
+        #expect(s.menuNotices.isEmpty)
+
+        // 보고가 없으면 메뉴 상태는 그대로다.
+        await s.applyBorrow(nil, now: Self.now.addingTimeInterval(30))
+        #expect(s.borrow?.stage == .borrowed)
+        #expect(s.interactiveAccountID == "main")
+        #expect(await poster.posted.count == 1)
+
+        await s.applyBorrow(Self.borrowReport(.absent, interactive: nil), now: Self.now.addingTimeInterval(60))
+        #expect(s.borrow == nil)
+        #expect(s.interactiveAccountID == "cc")
+    }
+
+    /// 권한 전의 사건은 게시되지 않고 최근 알림에 가며, 그 묶음이 차용 계기의 안내를 연다.
+    @Test func applyBorrowBeforePermissionListsTheEvents() async {
+        let poster = CollectingPoster()
+        let s = EngineState(notifications: NotificationGate(authorizer: FixedAuthorizer(status: .notDetermined),
+                                                            poster: poster))
+        await s.notifications.checkAtLaunch()
+        await s.applyBorrow(Self.borrowReport(Self.borrowedRecord), now: Self.now)
+        #expect(s.menuNotices.map(\.id) == ["borrowed.n1"])
+        #expect(s.notifications.phase == .priming)
+        #expect(s.notifications.primingMoment == .borrowEvent)
+        #expect(await poster.posted.isEmpty)
+    }
+
+    /// 배선 불가는 배너 없는 최근 알림 하나다.
+    @Test func wiringUnavailableSetsOneNotice() {
+        let s = state()
+        s.applyBorrowWiringUnavailable(now: Self.now)
+        s.applyBorrowWiringUnavailable(now: Self.now.addingTimeInterval(30))
+        #expect(s.menuNotices.map(\.kind) == [.wiringUnavailable])
+    }
+
 #if DEBUG
+    /// 픽스처가 걸려 있으면 차용 보고도 보이는 것을 바꾸지 않는다.
+    @Test func fixturePinsTheSceneAgainstBorrowReports() async {
+        let s = state()
+        s.applyFixture(.notices, now: Self.now)
+        let pinnedNotices = s.menuNotices
+        await s.applyBorrow(Self.borrowReport(Self.borrowedRecord), now: Self.now)
+        s.applyBorrowWiringUnavailable(now: Self.now)
+        #expect(s.borrow == nil)
+        #expect(s.menuNotices == pinnedNotices)
+        #expect(s.interactiveAccountID == "cc")
+    }
+
     /// 픽스처가 걸리면 그 장면이 보이고, 이후의 틱·설정·이음매 설정자는 보이는 것을 바꾸지 않는다.
     @Test func fixturePinsTheSceneAgainstTicksAndSetters() {
         let s = state()
