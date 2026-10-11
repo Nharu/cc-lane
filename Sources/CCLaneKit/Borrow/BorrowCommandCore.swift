@@ -367,6 +367,49 @@ package struct BorrowCommandCore: Sendable {
         }
     }
 
+    /// 셸의 두 XDG 값이 앱과 같은 차용 기록을 가리키는지 본다. 통과하면 `nil`, 아니면 환경 오류 줄과 처방.
+    ///
+    /// launchd 대조만으로는 모자란다. launchd 쪽 값을 바꾸면 앞으로 띄울 프로세스의 환경만 바뀌므로, 이미 떠 있는
+    /// 앱은 시작할 때의 값을 그대로 갖는다. 그래서 launchd 값과 함께, 앱이 시작할 때 자기 환경에서 읽어 볼트에
+    /// 남긴 값과도 대조한다. 앞의 것은 다음에 뜰 앱을, 뒤의 것은 지금 떠 있는 앱을 지킨다. 기록이 없거나 읽지
+    /// 못하면 지금 앱이 어느 기록을 보는지 모르므로 거부한다.
+    package static func environmentPreflight(stateHome: String?, configHome: String?,
+                                             launchd: (String) -> LaunchdValue,
+                                             app: BorrowAppEnvironmentRead) -> [String]? {
+        let shell = [("XDG_STATE_HOME", stateHome), ("XDG_CONFIG_HOME", configHome)]
+        for (name, value) in shell {
+            if let lines = launchdMismatch(name: name, shell: value, launchd: launchd(name)) {
+                return lines + [launchdPrescription]
+            }
+        }
+        let recorded: BorrowAppEnvironment
+        switch app {
+        case .absent:
+            return ["cc-lane: 환경 오류: 메뉴바 앱이 시작할 때 남긴 환경 기록이 없다 — 앱이 보는 차용 기록을 알 수 없다",
+                    appPrescription]
+        case .corrupt:
+            return ["cc-lane: 환경 오류: 메뉴바 앱이 시작할 때 남긴 환경 기록을 읽지 못했다 — 앱이 보는 차용 기록을 알 수 없다",
+                    appPrescription]
+        case .valid(let value):
+            recorded = value
+        }
+        for (name, value) in shell {
+            let shellValue = nonEmpty(value)
+            let appValue = name == "XDG_STATE_HOME" ? recorded.xdgStateHome : recorded.xdgConfigHome
+            guard shellValue != appValue else { continue }
+            return ["cc-lane: 환경 오류: 셸의 \(name) 이 메뉴바 앱이 시작할 때 받은 값과 다르다 — 앱과 다른 차용 기록을 보게 된다",
+                    "셸: \(shellValue ?? "없음")", "앱: \(appValue ?? "없음")", appPrescription]
+        }
+        return nil
+    }
+
+    static let launchdPrescription =
+        "셸에서 그 변수를 지우거나 launchd 쪽 값과 같게 둔 셸에서 다시 부른다. launchd 쪽 값을 바꾸면 이미 떠 있는 "
+        + "메뉴바 앱은 시작할 때의 환경을 그대로 가지므로, 앱을 다시 띄우거나 다시 로그인해야 새 값을 본다."
+
+    static let appPrescription =
+        "메뉴바 앱을 다시 띄워 지금의 launchd 값으로 시작하게 한 뒤, 같은 값을 둔 셸에서 다시 부른다."
+
     private static func nonEmpty(_ value: String?) -> String? {
         guard let value, !value.isEmpty else { return nil }
         return value
@@ -382,4 +425,81 @@ package struct BorrowCommandCore: Sendable {
         formatter.timeZone = TimeZone(identifier: "UTC")
         return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(epoch)))
     }
+}
+
+/// 메뉴바 앱이 시작할 때 자기 프로세스 환경에서 읽은 XDG 두 값.
+///
+/// 앱은 이 값으로 차용 기록·`usage.json`·인벤토리 경로를 한 번 정하고 끝날 때까지 바꾸지 않는다. 볼트는 계정
+/// 홈에서 나와 XDG 와 무관하므로, 앱이 여기에 남긴 값을 CLI 가 자기 셸 값과 대조한다. 빈 값은 없음으로 둔다.
+package struct BorrowAppEnvironment: Equatable, Sendable {
+    package let xdgStateHome: String?
+    package let xdgConfigHome: String?
+
+    static let schema: Int64 = 1
+    static let fileName = "borrow-app-environment.json"
+    /// 판독 상한. 경로 두 개라 이보다 크면 손상이다.
+    static let readLimit = 64 * 1024
+
+    private enum Key {
+        static let schema = "schema"
+        static let xdgStateHome = "xdg_state_home"
+        static let xdgConfigHome = "xdg_config_home"
+    }
+
+    package init(xdgStateHome: String?, xdgConfigHome: String?) {
+        self.xdgStateHome = xdgStateHome.flatMap { $0.isEmpty ? nil : $0 }
+        self.xdgConfigHome = xdgConfigHome.flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    /// 볼트 루트 아래의 기록 파일.
+    package static func file(vaultRoot: URL) -> URL {
+        vaultRoot.appendingPathComponent(fileName)
+    }
+
+    /// 같은 디렉터리 임시 파일 → fsync → 권한 600 → rename.
+    package func write(to url: URL) throws {
+        var object = JSONObject()
+        object.set(Key.schema, .mint(Self.schema))
+        object.set(Key.xdgStateHome, xdgStateHome.map { .mint($0) } ?? .null)
+        object.set(Key.xdgConfigHome, xdgConfigHome.map { .mint($0) } ?? .null)
+        try StoreIO.writeAtomic(CanonJSON.encodeToData(.object(object), .pretty), to: url,
+                                permissions: .ownerReadWrite, durability: .standard)
+    }
+
+    /// 없음·유효·손상의 셋으로 읽는다. 있는데 열지 못한 파일은 손상이다.
+    package static func read(_ url: URL) -> BorrowAppEnvironmentRead {
+        switch BoundedFileRead.read(url, limit: readLimit) {
+        case .contents(let data):
+            return decode(data)
+        case .oversize:
+            return .corrupt
+        case .unavailable:
+            return FileManager.default.fileExists(atPath: url.path) ? .corrupt : .absent
+        }
+    }
+
+    static func decode(_ data: Data) -> BorrowAppEnvironmentRead {
+        guard let parsed = try? CanonJSON.parse(data), case .object(let object) = parsed,
+              case .present(.number(let schema)) = object.get(Key.schema), schema.int64Value == Self.schema,
+              let stateHome = nullableString(object, Key.xdgStateHome),
+              let configHome = nullableString(object, Key.xdgConfigHome)
+        else { return .corrupt }
+        return .valid(BorrowAppEnvironment(xdgStateHome: stateHome, xdgConfigHome: configHome))
+    }
+
+    /// 있어야 하고 `null` 이 허용되는 문자열 키. 바깥 `nil` 은 결손이나 형 불일치, 안쪽 `nil` 은 `null` 이다.
+    private static func nullableString(_ object: JSONObject, _ key: String) -> String?? {
+        guard case .present(let value) = object.get(key) else { return nil }
+        if case .null = value { return .some(nil) }
+        guard case .string(let text) = value else { return nil }
+        return .some(text.value)
+    }
+}
+
+/// 앱 환경 기록 판독의 결과. 셋이며 둘로 접지 않는다 — 손상을 없음으로 읽어도, 없음을 손상으로 읽어도 처방이
+/// 틀린다.
+package enum BorrowAppEnvironmentRead: Equatable, Sendable {
+    case absent
+    case valid(BorrowAppEnvironment)
+    case corrupt
 }

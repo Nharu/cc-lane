@@ -594,15 +594,130 @@ import Testing
         #expect(lines.last == "셸: 없음")
     }
 
-    /// CLI 합성 루트는 두 XDG 값을 모두 launchd 문맥과 대조하고, 그 대조를 경로 조립보다 먼저 한다.
+    /// CLI 합성 루트는 두 XDG 값을 사전 검사에 넘기고, 그 검사를 경로 조립보다 먼저 하며, 걸리면 멈춘다.
     @Test func compositionRootChecksBothXDGValuesBeforeResolving() throws {
         let url = packageRootDirectory().appendingPathComponent("Sources/cc-lane/BorrowCommands.swift")
         let text = try String(contentsOf: url, encoding: .utf8)
-        let check = try #require(text.range(of: "BorrowCommandCore.launchdMismatch("))
-        #expect(text.contains("(\"XDG_STATE_HOME\", inputs.xdgStateHome)"))
-        #expect(text.contains("(\"XDG_CONFIG_HOME\", inputs.xdgConfigHome)"))
+        let check = try #require(text.range(of: "BorrowCommandCore.environmentPreflight("))
+        let call = text[check.lowerBound...].prefix(400)
+        #expect(call.contains("stateHome: inputs.xdgStateHome, configHome: inputs.xdgConfigHome, launchd: launchdValue"))
+        #expect(call.contains("app: BorrowAppEnvironment.read(BorrowAppEnvironment.file(vaultRoot: vaultRoot))"))
+        #expect(call.contains("return nil"))
         let resolve = try #require(text.range(of: "UsageEnvironment.resolve("))
         let engine = try #require(text.range(of: "EngineEnv("))
         #expect(check.lowerBound < resolve.lowerBound && check.lowerBound < engine.lowerBound)
+        #expect(text.contains("vaultRoot: vaultRoot,"))
+    }
+
+    // MARK: 사전 검사
+
+    private static func launchd(_ values: [String: String]) -> (String) -> BorrowCommandCore.LaunchdValue {
+        { name in .value(values[name] ?? "") }
+    }
+
+    /// launchd 와 앱 기록이 모두 셸과 같으면 통과한다. 빈 값과 없음은 같다.
+    @Test func preflightPassesWhenLaunchdAndAppAgree() {
+        let app = BorrowAppEnvironmentRead.valid(BorrowAppEnvironment(xdgStateHome: "/s", xdgConfigHome: ""))
+        #expect(BorrowCommandCore.environmentPreflight(
+            stateHome: "/s", configHome: nil, launchd: Self.launchd(["XDG_STATE_HOME": "/s\n"]), app: app) == nil)
+    }
+
+    /// 두 이름을 모두 launchd 에 묻는다.
+    @Test func preflightAsksLaunchdForBothNames() {
+        var names: [String] = []
+        let app = BorrowAppEnvironmentRead.valid(BorrowAppEnvironment(xdgStateHome: nil, xdgConfigHome: nil))
+        _ = BorrowCommandCore.environmentPreflight(stateHome: nil, configHome: nil, launchd: { name in
+            names.append(name)
+            return .value("")
+        }, app: app)
+        #expect(names == ["XDG_STATE_HOME", "XDG_CONFIG_HOME"])
+    }
+
+    /// launchd 와 어긋나거나 launchd 를 읽지 못하면, 앱 기록이 맞아도 거부하고 launchd 처방을 낸다.
+    @Test func preflightRefusesOnLaunchdMismatchOrFailure() throws {
+        let app = BorrowAppEnvironmentRead.valid(BorrowAppEnvironment(xdgStateHome: nil, xdgConfigHome: "/c"))
+        let differ = try #require(BorrowCommandCore.environmentPreflight(
+            stateHome: nil, configHome: "/c", launchd: Self.launchd([:]), app: app))
+        #expect(differ.first?.contains("셸의 XDG_CONFIG_HOME 이 launchd 사용자 문맥의 값과 다르다") == true)
+        #expect(differ.last == BorrowCommandCore.launchdPrescription)
+        let failed = try #require(BorrowCommandCore.environmentPreflight(
+            stateHome: nil, configHome: nil, launchd: { _ in .failed("exit 113") },
+            app: .valid(BorrowAppEnvironment(xdgStateHome: nil, xdgConfigHome: nil))))
+        #expect(failed.first?.contains("읽지 못했다 — exit 113") == true)
+    }
+
+    /// launchd 는 맞지만 떠 있는 앱이 시작할 때 받은 값과 다르면 거부한다 — `launchctl setenv` 뒤 앱을 다시 띄우지
+    /// 않은 상태다.
+    @Test func preflightRefusesWhenRunningAppStartedWithOtherValue() throws {
+        let launchd = Self.launchd(["XDG_STATE_HOME": "/new"])
+        let stale = BorrowAppEnvironmentRead.valid(BorrowAppEnvironment(xdgStateHome: "/old", xdgConfigHome: nil))
+        let lines = try #require(BorrowCommandCore.environmentPreflight(
+            stateHome: "/new", configHome: nil, launchd: launchd, app: stale))
+        #expect(lines.first?.contains("셸의 XDG_STATE_HOME 이 메뉴바 앱이 시작할 때 받은 값과 다르다") == true)
+        #expect(Array(lines.dropFirst()) == ["셸: /new", "앱: /old", BorrowCommandCore.appPrescription])
+        let unset = BorrowAppEnvironmentRead.valid(BorrowAppEnvironment(xdgStateHome: nil, xdgConfigHome: "/c"))
+        let config = try #require(BorrowCommandCore.environmentPreflight(
+            stateHome: nil, configHome: nil, launchd: Self.launchd([:]), app: unset))
+        #expect(Array(config.dropFirst()) == ["셸: 없음", "앱: /c", BorrowCommandCore.appPrescription])
+    }
+
+    /// 앱 기록이 없거나 손상이면 같다고 가정하지 않고 거부한다.
+    @Test(arguments: [BorrowAppEnvironmentRead.absent, .corrupt])
+    func preflightRefusesWithoutAppRecord(_ app: BorrowAppEnvironmentRead) throws {
+        let lines = try #require(BorrowCommandCore.environmentPreflight(
+            stateHome: nil, configHome: nil, launchd: Self.launchd([:]), app: app))
+        #expect(lines.first?.contains("메뉴바 앱이 시작할 때 남긴 환경 기록") == true)
+        #expect(lines.last == BorrowCommandCore.appPrescription)
+    }
+
+    // MARK: 앱 환경 기록
+
+    private let trash = FixtureTrash()
+
+    private func directory() throws -> URL {
+        let url = testTemporaryRoot
+            .appendingPathComponent("cc-lane-borrow-app-env-\(UUID().uuidString)", isDirectory: true)
+        trash.track(url)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    /// 쓴 값을 그대로 읽고, 빈 값은 없음으로 남는다. 파일은 볼트 루트 바로 아래 권한 600 이다.
+    @Test func appEnvironmentRoundTrips() throws {
+        let vault = try directory()
+        let file = BorrowAppEnvironment.file(vaultRoot: vault)
+        #expect(file.deletingLastPathComponent().standardizedFileURL == vault.standardizedFileURL)
+        #expect(BorrowAppEnvironment.read(file) == .absent)
+        try BorrowAppEnvironment(xdgStateHome: "/s", xdgConfigHome: "").write(to: file)
+        #expect(BorrowAppEnvironment.read(file) == .valid(BorrowAppEnvironment(xdgStateHome: "/s", xdgConfigHome: nil)))
+        let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber
+        #expect(mode?.int16Value == 0o600)
+    }
+
+    /// 계약에 맞지 않는 기록은 없음이 아니라 손상이다.
+    @Test(arguments: [
+        "not json",
+        #"{"xdg_state_home":null,"xdg_config_home":null}"#,
+        #"{"schema":2,"xdg_state_home":null,"xdg_config_home":null}"#,
+        #"{"schema":1,"xdg_state_home":null}"#,
+        #"{"schema":1,"xdg_state_home":3,"xdg_config_home":null}"#,
+    ])
+    func malformedAppEnvironmentIsCorrupt(_ text: String) throws {
+        let file = try directory().appendingPathComponent("borrow-app-environment.json")
+        try Data(text.utf8).write(to: file)
+        #expect(BorrowAppEnvironment.read(file) == .corrupt)
+    }
+
+    /// 앱은 잠금을 얻은 뒤, 차용 컨트롤러를 만들기 전에 자기 환경의 두 값을 기록한다.
+    @Test func appRecordsItsEnvironmentAfterTheLockBeforeBorrowing() throws {
+        let url = packageRootDirectory().appendingPathComponent("Sources/CCLaneApp/AppDelegate.swift")
+        let text = try String(contentsOf: url, encoding: .utf8)
+        let lock = try #require(text.range(of: "DaemonLock.acquireHeld("))
+        let record = try #require(text.range(of: "        recordBorrowEnvironment()\n"))
+        let borrow = try #require(text.range(of: "        startBorrow()\n"))
+        #expect(lock.lowerBound < record.lowerBound && record.lowerBound < borrow.lowerBound)
+        #expect(text.contains("BorrowAppEnvironment(xdgStateHome: environment[\"XDG_STATE_HOME\"],"))
+        #expect(text.contains("xdgConfigHome: environment[\"XDG_CONFIG_HOME\"])"))
+        #expect(text.contains("try? FileManager.default.removeItem(at: file)"))
     }
 }
