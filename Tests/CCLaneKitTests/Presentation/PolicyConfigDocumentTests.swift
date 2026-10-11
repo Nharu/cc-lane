@@ -47,12 +47,16 @@ import Foundation
         #expect(try doc.load() == off)
         let rowsOff = AccountPresentation.rows(usage: usage, config: off)
         #expect(rowsOff.first { $0.id == "a" }?.showsInMenuBar == false)
-        #expect(!AccountPresentation.menuBarTitle(rows: rowsOff).contains("a "))
+        let orderedOff = AccountPresentation.orderedAccountRows(rows: rowsOff, interactiveID: "cc", borrow: nil)
+        #expect(!orderedOff.contains { $0.id == "a" })
+        #expect(AccountPresentation.hiddenCount(rows: rowsOff, interactiveID: "cc", borrow: nil) == 1)
 
         let on = try doc.setShowInMenuBar(true, slug: "a")
         #expect(on.showsInMenuBar("a"))
-        #expect(AccountPresentation.menuBarTitle(rows: AccountPresentation.rows(usage: usage, config: on))
-            .hasPrefix("a "))
+        let rowsOn = AccountPresentation.rows(usage: usage, config: on)
+        let orderedOn = AccountPresentation.orderedAccountRows(rows: rowsOn, interactiveID: "cc", borrow: nil)
+        #expect(orderedOn.first?.id == "a")
+        #expect(AccountPresentation.hiddenCount(rows: rowsOn, interactiveID: "cc", borrow: nil) == 0)
     }
 
     /// 앱이 메모리에 든 사본이 아니라 디스크에서 새로 읽은 문서에 키 하나만 바꾼다 — 그 사이

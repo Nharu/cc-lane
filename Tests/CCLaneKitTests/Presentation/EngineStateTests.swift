@@ -53,6 +53,109 @@ private struct FixedAuthorizer: NotificationAuthorizing {
         #expect(s.health == .ok)
     }
 
+    private func notice(_ id: String, kind: MenuNotice.Kind = .borrowed, ago: TimeInterval) -> MenuNotice {
+        MenuNotice(id: id, kind: kind, title: id, body: nil, postedAt: Self.now.addingTimeInterval(-ago))
+    }
+
+    private static let borrow = BorrowDisplay(
+        stage: .borrowed, donorID: "u3", donorFiveHour: .known(utilization: 0.15, resetsAtEpoch: nil),
+        homeResetsAt: now.addingTimeInterval(3600), homeResetWindow: .fiveHour, since: now.addingTimeInterval(-600),
+        exhausted: false, publishOverdue: false)
+
+    /// 이음매의 기본값은 전부 「차용 없음」이고, 설정자가 그대로 반영된다.
+    @Test func seamDefaultsAreNoBorrowAndSettersApply() {
+        let s = state()
+        #expect(s.borrow == nil)
+        #expect(s.menuNotices.isEmpty)
+        #expect(s.interactiveAccountID == "cc")
+        #expect(s.interactiveCardMode == .gauges)
+
+        s.applyBorrowDisplay(Self.borrow)
+        #expect(s.borrow == Self.borrow)
+        #expect(s.interactiveCardMode == .borrowed(donorID: "u3"))
+        s.applyBorrowDisplay(nil)
+        #expect(s.borrow == nil)
+
+        s.applyInteractiveAccountID("main")
+        #expect(s.interactiveAccountID == "main")
+        s.applyInteractiveAccountID("")
+        #expect(s.interactiveAccountID == "cc")
+        s.applyInteractiveAccountID("main")
+        s.applyInteractiveAccountID(nil)
+        #expect(s.interactiveAccountID == "cc")
+    }
+
+    /// 받은 목록 가운데 최신 셋만 보이고 나머지는 `외 n건` 으로 센다. 목록은 더해지지 않고 바뀐다.
+    @Test func visibleNoticesAreTheNewestThree() {
+        let s = state()
+        s.applyMenuNotices([notice("c", ago: 300), notice("a", ago: 10), notice("e", ago: 3000),
+                            notice("b", ago: 60), notice("d", ago: 900)])
+        #expect(s.visibleMenuNotices.map(\.id) == ["a", "b", "c"])
+        #expect(s.hiddenMenuNoticeCount == 2)
+        s.applyMenuNotices([notice("z", ago: 1)])
+        #expect(s.visibleMenuNotices.map(\.id) == ["z"])
+        #expect(s.hiddenMenuNoticeCount == 0)
+    }
+
+    /// 제목은 대화형 계정의 5시간 창 하나이고, 차용이 걸리면 기증자 표지로 바뀐다.
+    @Test func menuBarTitleFollowsInteractiveAccountThenBorrow() {
+        let s = state()
+        s.applyConfig(PolicyConfig(priorityByLane: ["cc": ["a"]], menuBarToggles: [:]))
+        s.applyTick(knownTick(), at: Self.now)
+        #expect(s.menuBarTitle.text == "?")
+        s.applyInteractiveAccountID("a")
+        #expect(s.menuBarTitle.text == "40%")
+        #expect(s.menuBarTitle.ring == .utilization(0.4))
+        #expect(s.menuBarTitle.tone == .normal)
+        s.applyBorrowDisplay(Self.borrow)
+        #expect(s.menuBarTitle(now: Self.now, differentiateWithoutColor: false, fits: { _ in true }).text
+            .hasPrefix("cc\u{2192}u3 15% \u{00B7} "))
+    }
+
+    /// 파일 전체가 쓸 수 없는 이유 가운데 발행기 쪽 원인만 낡음 안내를 세운다.
+    @Test func staleUsageNoticeFollowsFileFailureReason() {
+        let s = state()
+        #expect(s.usageFileFailure == .notYetRead)
+        #expect(!s.showsStaleUsageNotice)
+        for reason in EngineState.staleUsageReasons {
+            s.applyTick(TickResult(usage: .unusable(reason), keychain: .unlocked), at: Self.now)
+            #expect(s.usageFileFailure == reason)
+            #expect(s.showsStaleUsageNotice, "\(reason)")
+        }
+        s.applyTick(knownTick(), at: Self.now)
+        #expect(s.usageFileFailure == nil)
+        #expect(!s.showsStaleUsageNotice)
+        s.invalidateUsageOnWake()
+        #expect(s.usageFileFailure == .invalidatedOnWake)
+        #expect(!s.showsStaleUsageNotice)
+    }
+
+#if DEBUG
+    /// 픽스처가 걸리면 그 장면이 보이고, 이후의 틱·설정·이음매 설정자는 보이는 것을 바꾸지 않는다.
+    @Test func fixturePinsTheSceneAgainstTicksAndSetters() {
+        let s = state()
+        s.applyFixture(.borrowed, now: Self.now)
+        let pinned = s.menuBarTitle(now: Self.now, differentiateWithoutColor: false, fits: { _ in true })
+        #expect(pinned.text.hasPrefix("cc\u{2192}u3 "))
+        #expect(s.borrow?.stage == .borrowed)
+        #expect(s.lastTickAt != nil)
+        let pinnedNotices = s.menuNotices
+
+        s.applyTick(knownTick(), at: Self.now.addingTimeInterval(30))
+        s.applyConfig(.empty)
+        s.applyBorrowDisplay(nil)
+        s.applyMenuNotices([notice("x", ago: 1)])
+        s.applyInteractiveAccountID("other")
+        s.invalidateUsageOnWake()
+        #expect(s.menuBarTitle(now: Self.now, differentiateWithoutColor: false, fits: { _ in true }) == pinned)
+        #expect(s.borrow?.stage == .borrowed)
+        #expect(s.menuNotices == pinnedNotices)
+        #expect(!s.menuNotices.contains { $0.id == "x" })
+        #expect(s.interactiveAccountID == "cc")
+        #expect(s.rows.contains { $0.id == "u3" })
+    }
+#endif
+
     /// derived 는 세 상태를 섞지 않고 내보내며, unknown 창에는 수치를 싣지 않는다.
     @Test func derivedExportSeparatesKnownResetAndUnknown() async throws {
         let s = state(.denied)
