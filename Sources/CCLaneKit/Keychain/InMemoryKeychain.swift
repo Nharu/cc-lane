@@ -4,16 +4,16 @@ import Foundation
 // find -w의 hex-or-raw 와이어 동작과 stdin 라인 절단을 모델링해, write read-back-verify
 // postcondition(프로토콜 계약)을 실-security 없이 검증할 수 있게 한다.
 // 프로덕션 디코더·인코더·가드를 재사용해 관측 계약을 프로덕션 어댑터와 동형으로 유지한다.
-internal actor InMemoryKeychain: KeychainStore {
+internal actor InMemoryKeychain: KeychainStore, KeychainItemCreating {
     private var store: [KeychainSlot: [UInt8]]   // slot → find -w가 낼 와이어 바이트
     /// head-pop: 잠금 점검 1회가 원소 1개를 소비한다. 끝까지 진행한 경우의 연산별 소비량은
-    /// `read` 1개, `write` 2개(자체 점검 + 내부 read-back), `probeLockStatus` 1개이며,
+    /// `read` 1개, `write`·`createItem` 2개(자체 점검 + 내부 read-back), `probeLockStatus` 1개이며,
     /// 중간에 던지면 그 뒤의 소비는 일어나지 않는다.
     private var lockScript: [Bool]
     private let stdinCliff: Int?                  // 무장 시 이 길이를 넘는 -i 라인은 절단된다
     private let keychainPath: String
     /// 프로덕션이 `security`를 spawn했을 지점의 횟수. 끝까지 진행한 경우 연산별로
-    /// `read` 1회, `write` 2회(store + read-back), `probeLockStatus` 0회이며,
+    /// `read` 1회, `write`·`createItem` 2회(store + read-back), `probeLockStatus` 0회이며,
     /// 중간에 던지면 그 지점까지만 센다(예: read-back에서 잠기면 write는 1회).
     private(set) var spawnCount = 0
 
@@ -51,6 +51,34 @@ internal actor InMemoryKeychain: KeychainStore {
         store[slot] = transmit(blob, slot: slot)
         // read-back verify(postcondition) — 프로덕션과 동형으로 자신의 read()를 다시 태우고,
         // 그 실패는 같은 재태깅 규칙으로 write 쪽 에러가 되게 한다.
+        let readBack: Data
+        do {
+            readBack = try await read(slot)
+        } catch {
+            throw SecurityCLIKeychain.retagReadBackError(error)
+        }
+        guard readBack == blob else { throw .writeVerifyMismatch(slot: slot) }
+    }
+
+    func createItem(_ blob: Data, at slot: KeychainSlot) async throws(KeychainError) {
+        guard SecurityCLIKeychain.isValidService(slot.service) else {
+            throw .serviceNameRejected(service: slot.service)
+        }
+        // 프로덕션과 같이 vault 값역 밖은 어떤 상태 변화보다 먼저 거부한다 — 라이브 슬롯 생성 금지.
+        guard VaultSlotNaming.isVaultManaged(service: slot.service) else {
+            throw .serviceNameRejected(service: slot.service)
+        }
+        guard SecurityCLIKeychain.roundTrips(blob) else {
+            throw .blobRejected(slot: slot)
+        }
+        if popLocked() { throw .keychainLocked(keychain: KeychainRef(path: keychainPath)) }
+        spawnCount += 1
+        // 있는 항목은 덮어쓰지 않는다 — `-U` 없는 security 의 중복 실패를 그대로 미러링한다.
+        guard store[slot] == nil else {
+            throw .securityCommandFailed(op: .write, exitCode: SecurityCLIKeychain.itemDuplicateExit,
+                                         stderr: "The specified item already exists in the keychain.")
+        }
+        store[slot] = transmit(blob, slot: slot)
         let readBack: Data
         do {
             readBack = try await read(slot)

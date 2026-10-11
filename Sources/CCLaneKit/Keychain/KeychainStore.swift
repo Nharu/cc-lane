@@ -112,6 +112,19 @@ internal protocol KeychainStore: KeychainLockProbe {
     func containingKeychain(_ slot: KeychainSlot) async throws(KeychainError) -> KeychainRef
 }
 
+/// 없는 vault 항목을 새로 만드는 능력. `KeychainStore.write` 가 없는 슬롯을 만들지 않는 것과 짝을 이루며,
+/// 만들기만 하고 덮어쓰지 않는다 — 그래서 쓰기 경로를 느슨하게 하지 않고 따로 둔다.
+///
+/// 사전조건: 서비스명이 이름 가드를 통과하고 vault 슬롯 대수의 값역(``VaultSlotNaming/isVaultManaged(service:)``)
+/// 안에 있어야 한다. 값역 밖 — 라이브 레인 슬롯 포함 — 은 어떤 I/O 보다 먼저 `.serviceNameRejected` 로 끝나므로
+/// 이 능력으로 라이브 슬롯을 만들 수 없다. blob 은 `write` 와 같은 왕복 가드를 지난다.
+///
+/// 항목이 이미 있으면 덮어쓰지 않고 `security` 의 중복 종료 코드를 실은 `.securityCommandFailed(op: .write, …)`
+/// 로 끝난다. 정상 반환 시 `read(slot)` 이 blob 과 바이트 동일하다 — `write` 와 같은 read-back 으로 보장한다.
+internal protocol KeychainItemCreating: Sendable {
+    func createItem(_ blob: Data, at slot: KeychainSlot) async throws(KeychainError)
+}
+
 /// 모든 실패가 상류 에러 택소노미로 라우팅 가능함을 타입 레벨에서 강제한다.
 /// 원 Foundation/Security 에러는 어댑터 경계를 넘지 못한다.
 ///
