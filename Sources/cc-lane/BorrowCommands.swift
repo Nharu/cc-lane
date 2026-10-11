@@ -67,7 +67,9 @@ enum BorrowCommands {
     // MARK: 주입
 
     /// 계정 홈에서 앱과 같은 규칙으로 경로를 만든다. `HOME` 이 비어 있지 않은데 계정 홈과 다르면 CLI 가 앱과
-    /// 다른 볼트·잠금·플래그를 보게 되므로, 아무것도 읽거나 쓰지 않고 환경 오류로 끝낸다.
+    /// 다른 볼트·잠금·플래그를 보게 되므로, 아무것도 읽거나 쓰지 않고 환경 오류로 끝낸다. 셸의 `XDG_STATE_HOME`·
+    /// `XDG_CONFIG_HOME` 이 launchd 사용자 문맥의 값과 다르거나 그 값을 읽지 못해도 같다 — 앱과 다른 차용 기록을
+    /// 보게 된다.
     private static func core(_ inputs: BorrowInputs) -> BorrowCommandCore? {
         guard let accountHome = accountHome() else {
             Console.err("cc-lane: 환경 오류: 계정 홈을 조회하지 못했다")
@@ -78,6 +80,13 @@ enum BorrowCommands {
            URL(fileURLWithPath: given, isDirectory: true).standardizedFileURL.path != home.standardizedFileURL.path {
             Console.err("cc-lane: 환경 오류: HOME 이 계정 홈과 다르다 — 앱과 다른 볼트·잠금·플래그를 보게 된다")
             return nil
+        }
+        for (name, shell) in [("XDG_STATE_HOME", inputs.xdgStateHome), ("XDG_CONFIG_HOME", inputs.xdgConfigHome)] {
+            if let lines = BorrowCommandCore.launchdMismatch(name: name, shell: shell, launchd: launchdValue(name)) {
+                for line in lines { Console.err(line) }
+                Console.err(launchdPrescription)
+                return nil
+            }
         }
         let ccLane = home.appendingPathComponent(".claude-cc", isDirectory: true)
         let stateHome: URL
@@ -122,6 +131,21 @@ enum BorrowCommands {
             return home.isEmpty ? nil : home
         }
     }
+
+    /// launchd 가 이 사용자 문맥에서 띄우는 프로세스 — 메뉴바 앱 — 에 줄 환경 값. 표준 출력 원문을 돌려주고,
+    /// 끝 줄바꿈은 대조가 뗀다.
+    private static func launchdValue(_ name: String) -> BorrowCommandCore.LaunchdValue {
+        let result = LaunchctlRunner().run(["getenv", name])
+        guard result.exitCode == 0 else {
+            return .failed("launchctl getenv \(name) exit \(result.exitCode)"
+                           + (result.firstStderrLine.map { ": \($0)" } ?? ""))
+        }
+        return .value(String(decoding: result.stdout, as: UTF8.self))
+    }
+
+    private static let launchdPrescription =
+        "셸에서 그 변수를 지우거나 launchd 쪽 값과 같게 둔 셸에서 다시 부른다. launchd 쪽 값을 바꾸면 이미 떠 있는 "
+        + "메뉴바 앱은 시작할 때의 환경을 그대로 가지므로, 앱을 다시 띄우거나 다시 로그인해야 새 값을 본다."
 
     /// 비동기 동사가 끝날 때까지 기다린다.
     private static func wait(_ work: @escaping @Sendable () async -> BorrowCommandReport) -> BorrowCommandReport {

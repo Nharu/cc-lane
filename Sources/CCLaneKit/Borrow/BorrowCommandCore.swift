@@ -336,6 +336,42 @@ package struct BorrowCommandCore: Sendable {
 
     static func refusalLine(_ token: String) -> String { "cc-lane: 거부: \(token)" }
 
+    // MARK: 환경 대조
+
+    /// launchd 사용자 문맥에서 읽은 환경 값 하나. 읽은 원문이거나, 읽지 못한 사유다.
+    package enum LaunchdValue: Equatable, Sendable {
+        case value(String)
+        case failed(String)
+    }
+
+    /// 셸의 환경 값이 launchd 사용자 문맥의 값과 같은지 본다. 같으면 `nil`, 다르거나 읽지 못했으면 환경 오류 줄.
+    ///
+    /// 앱은 launchd 가 띄우므로 그 문맥의 `XDG_STATE_HOME`·`XDG_CONFIG_HOME` 으로 차용 기록·`usage.json`·인벤토리
+    /// 경로를 만든다. 볼트·레인 잠금·풀·키체인은 계정 홈에서 나와 양쪽이 함께 쓴다. 셸 값이 다르면 CLI 와 앱이
+    /// 한 차용에 대해 서로 다른 기록을 갖게 되고, 나중에 반환하는 쪽이 이미 홈으로 돌아온 라이브 grant 를 기증자
+    /// 슬롯에 써 넣는다. 그래서 CLI 는 이 대조가 통과해야만 무엇이든 읽거나 쓴다. 빈 값과 없음은 같은 것으로
+    /// 보고, launchd 원문의 끝 줄바꿈은 뗀다.
+    package static func launchdMismatch(name: String, shell: String?, launchd: LaunchdValue) -> [String]? {
+        let shellValue = nonEmpty(shell)
+        switch launchd {
+        case .failed(let reason):
+            return ["cc-lane: 환경 오류: launchd 사용자 문맥의 \(name) 을 읽지 못했다 — \(reason)",
+                    "셸: \(shellValue ?? "없음")"]
+        case .value(let raw):
+            var trimmed = Substring(raw)
+            while trimmed.hasSuffix("\n") { trimmed = trimmed.dropLast() }
+            let launchdValue = nonEmpty(String(trimmed))
+            guard launchdValue != shellValue else { return nil }
+            return ["cc-lane: 환경 오류: 셸의 \(name) 이 launchd 사용자 문맥의 값과 다르다 — 앱과 다른 차용 기록을 보게 된다",
+                    "셸: \(shellValue ?? "없음")", "launchd: \(launchdValue ?? "없음")"]
+        }
+    }
+
+    private static func nonEmpty(_ value: String?) -> String? {
+        guard let value, !value.isEmpty else { return nil }
+        return value
+    }
+
     private static func usageError(_ reason: String) -> BorrowCommandReport {
         BorrowCommandReport(exit: Code.usage, out: [], err: ["cc-lane: borrow start: \(reason)"])
     }

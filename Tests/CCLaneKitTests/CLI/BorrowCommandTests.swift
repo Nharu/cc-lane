@@ -562,4 +562,47 @@ import Testing
         let publish = try #require(text.range(of: "case \"publish-agent\":"))
         #expect(borrow.lowerBound < publish.lowerBound)
     }
+
+    // MARK: launchd 문맥 대조
+
+    /// 같은 값, 둘 다 비었거나 없음, 끝 줄바꿈만 다른 값은 통과한다.
+    @Test func launchdMatchPasses() {
+        typealias C = BorrowCommandCore
+        #expect(C.launchdMismatch(name: "XDG_STATE_HOME", shell: "/s", launchd: .value("/s\n")) == nil)
+        #expect(C.launchdMismatch(name: "XDG_STATE_HOME", shell: nil, launchd: .value("")) == nil)
+        #expect(C.launchdMismatch(name: "XDG_STATE_HOME", shell: "", launchd: .value("\n")) == nil)
+        #expect(C.launchdMismatch(name: "XDG_CONFIG_HOME", shell: "/c", launchd: .value("/c")) == nil)
+    }
+
+    /// 한쪽만 있거나 값이 다르면 셸과 launchd 의 값을 함께 낸다.
+    @Test func launchdMismatchRefuses() throws {
+        typealias C = BorrowCommandCore
+        let differ = try #require(C.launchdMismatch(name: "XDG_STATE_HOME", shell: "/shell", launchd: .value("/agent\n")))
+        #expect(differ.first?.contains("셸의 XDG_STATE_HOME 이 launchd 사용자 문맥의 값과 다르다") == true)
+        #expect(Array(differ.dropFirst()) == ["셸: /shell", "launchd: /agent"])
+        let shellOnly = try #require(C.launchdMismatch(name: "XDG_CONFIG_HOME", shell: "/shell", launchd: .value("")))
+        #expect(Array(shellOnly.dropFirst()) == ["셸: /shell", "launchd: 없음"])
+        let launchdOnly = try #require(C.launchdMismatch(name: "XDG_STATE_HOME", shell: nil, launchd: .value("/agent")))
+        #expect(Array(launchdOnly.dropFirst()) == ["셸: 없음", "launchd: /agent"])
+    }
+
+    /// launchd 값을 읽지 못하면 같다고 가정하지 않고 거부한다.
+    @Test func launchdLookupFailureRefuses() throws {
+        let lines = try #require(BorrowCommandCore.launchdMismatch(name: "XDG_STATE_HOME", shell: nil,
+                                                                  launchd: .failed("exit 113")))
+        #expect(lines.first?.contains("읽지 못했다 — exit 113") == true)
+        #expect(lines.last == "셸: 없음")
+    }
+
+    /// CLI 합성 루트는 두 XDG 값을 모두 launchd 문맥과 대조하고, 그 대조를 경로 조립보다 먼저 한다.
+    @Test func compositionRootChecksBothXDGValuesBeforeResolving() throws {
+        let url = packageRootDirectory().appendingPathComponent("Sources/cc-lane/BorrowCommands.swift")
+        let text = try String(contentsOf: url, encoding: .utf8)
+        let check = try #require(text.range(of: "BorrowCommandCore.launchdMismatch("))
+        #expect(text.contains("(\"XDG_STATE_HOME\", inputs.xdgStateHome)"))
+        #expect(text.contains("(\"XDG_CONFIG_HOME\", inputs.xdgConfigHome)"))
+        let resolve = try #require(text.range(of: "UsageEnvironment.resolve("))
+        let engine = try #require(text.range(of: "EngineEnv("))
+        #expect(check.lowerBound < resolve.lowerBound && check.lowerBound < engine.lowerBound)
+    }
 }
