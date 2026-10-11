@@ -339,6 +339,64 @@ import Testing
         #expect(audit.recorded().count == 1)
     }
 
+    // MARK: CLI 팩토리
+
+    private func cliCore(_ inputs: Inputs, audit: InMemoryAuditLog) -> BorrowCommandCore {
+        BorrowCommandCore.production(env: inputs.env, usageEnvironment: inputs.usage, audit: audit,
+                                     accountHome: inputs.home.path, policyConfigFile: inputs.policy)
+    }
+
+    /// CLI 조정자의 주 슬롯은 `.migrate` 를 홈 결합 기구로 보낸다 — 예약 행이 없는 인벤토리에서 그 기구의 0단계
+    /// 거부가 나오고, 플래그는 켜지지 않는다.
+    @Test func cliFactoryMainSlotTakesMigrate() async throws {
+        let inputs = try inputs()
+        let report = await cliCore(inputs, audit: InMemoryAuditLog()).enable()
+        #expect(report.err == ["cc-lane: 거부: home_not_reserved"])
+        #expect(report.exit == 1)
+        #expect(!FileManager.default.fileExists(atPath: inputs.policy.path))
+    }
+
+    /// 앱 팩토리의 조정자는 그대로 재결속을 못 하는 기구를 주 슬롯에 둔다.
+    @Test func appFactoryMainSlotStillRefusesMigrate() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        await #expect(throws: BorrowOnlyMechanism.Refusal.notWired) {
+            _ = try await BorrowOnlyMechanism().apply(.migrate(lane: .cc), spawn: fx.spawn)
+        }
+        let text = try String(contentsOf: packageRootDirectory()
+            .appendingPathComponent("Sources/CCLaneKit/Borrow/BorrowAssembly.swift"), encoding: .utf8)
+        let app = try #require(text.range(of: "extension BorrowController {"))
+        let cli = try #require(text.range(of: "extension BorrowCommandCore {"))
+        let appFactory = text[app.upperBound..<cli.lowerBound]
+        #expect(appFactory.contains("mechanism: BorrowOnlyMechanism()"))
+        #expect(!appFactory.contains("HomeBindingMechanism"))
+        #expect(text[cli.upperBound...].contains("HomeBindingMechanism("))
+    }
+
+    /// `status` 는 잠금 파일도 열지 않고, 조정자를 만들지 않는다.
+    @Test func cliStatusOpensNoLock() throws {
+        let inputs = try inputs()
+        let audit = InMemoryAuditLog()
+        let report = cliCore(inputs, audit: audit).status()
+        #expect(report.exit == 0)
+        #expect(report.out.first == "단계: none")
+        #expect(!FileManager.default.fileExists(atPath: inputs.vault.appendingPathComponent("cc-lane.lock").path))
+        #expect(audit.recorded().isEmpty)
+    }
+
+    /// 앱이 결합 능력이 있는 조정자를 만들 길을 막는다 — 앱의 어느 파일도 CLI 코어나 홈 결합 기구를 쓰지 않는다.
+    @Test func appSourcesNeverUseTheCLICoreOrHomeBinding() throws {
+        let root = packageRootDirectory().appendingPathComponent("Sources/CCLaneApp", isDirectory: true)
+        let files = try #require(FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil))
+            .compactMap { $0 as? URL }
+            .filter { $0.pathExtension == "swift" }
+        #expect(!files.isEmpty)
+        for file in files {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            #expect(!text.contains("BorrowCommandCore"), "\(file.lastPathComponent)")
+            #expect(!text.contains("HomeBindingMechanism"), "\(file.lastPathComponent)")
+        }
+    }
+
     @Test func samePathComparesStandardizedPaths() {
         let a = URL(fileURLWithPath: "/tmp/x/../state/cc-lane/usage.json")
         let b = URL(fileURLWithPath: "/tmp/state/cc-lane/usage.json")
