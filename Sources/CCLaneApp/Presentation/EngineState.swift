@@ -29,6 +29,8 @@ final class EngineState {
     static let staleUsageNoticeText = "사용량 판독이 낡았습니다 \u{2014} 발행기를 확인하세요"
     /// 드롭다운의 최근 알림은 받은 목록 가운데 최신 이만큼만 보인다.
     static let visibleNoticeLimit = 3
+    /// 대화형 레인 알림 목록이 지니는 최대 수. 넘치면 오래된 것부터 버린다.
+    static let schedulerNoticeLimit = 20
 
     private(set) var usage: UsageSnapshot = .unusable(.notYetRead)
     private(set) var config: PolicyConfig = .empty
@@ -36,6 +38,18 @@ final class EngineState {
     private(set) var configProblem: String?
     /// 상태 파일을 되읽거나 내보내지 못한 이유.
     private(set) var stateProblem: String?
+    /// 스케줄러 틱이 시작되지 않는 구간 안에 있다.
+    private(set) var tickSilent = false
+    /// 대화형 레인 알림. 차용 목록과 따로 두어, 코어가 차용 목록을 바꿔 끼워도 지워지지 않는다.
+    private(set) var schedulerNotices: [MenuNotice] = []
+    /// 걸린 래치. 게이트 상태를 다시 읽어 정하며, 있으면 드롭다운에 해제 항목이 보인다.
+    private(set) var latch: LatchIncident?
+    /// 대화형 레인을 조립하지 못한 이유. 있으면 드롭다운이 보여 준다.
+    private(set) var laneProblem: String?
+    /// 배너 전달의 사슬. 다음 묶음은 앞 묶음의 전달을 기다린 뒤 보낸다.
+    private(set) var bannerChain: Task<Void, Never>?
+    /// 레인 알림 메뉴 항목 id 를 가르는 일련번호.
+    private var schedulerNoticeSequence = 0
     private(set) var keychain: KeychainLockDisplay = .unknown
     private(set) var lastTickAt: Date?
     /// 차용의 표시 상태. 코어가 틱 보고를 사상해 넘기고, 기본값은 차용 없음이다.
@@ -77,13 +91,16 @@ final class EngineState {
         return Self.staleUsageReasons.contains(usageFileFailure)
     }
 
+    /// 차용과 대화형 레인의 최근 알림을 합친 것.
+    var allMenuNotices: [MenuNotice] { menuNotices + schedulerNotices }
+
     /// 드롭다운에 보이는 최근 알림 — 최신순으로 셋까지.
     var visibleMenuNotices: [MenuNotice] {
-        Array(menuNotices.sorted { $0.postedAt > $1.postedAt }.prefix(Self.visibleNoticeLimit))
+        Array(allMenuNotices.sorted { $0.postedAt > $1.postedAt }.prefix(Self.visibleNoticeLimit))
     }
 
     /// `외 n건` 의 n.
-    var hiddenMenuNoticeCount: Int { max(menuNotices.count - Self.visibleNoticeLimit, 0) }
+    var hiddenMenuNoticeCount: Int { max(allMenuNotices.count - Self.visibleNoticeLimit, 0) }
 
     var interactiveCardMode: InteractiveCardMode { AccountPresentation.interactiveCardMode(borrow: borrow) }
 
@@ -102,7 +119,8 @@ final class EngineState {
     }
 
     var health: Health {
-        if configProblem != nil || stateProblem != nil || keychain == .locked { return .degraded }
+        if configProblem != nil || stateProblem != nil || keychain == .locked || tickSilent || latch != nil
+            || laneProblem != nil { return .degraded }
         let rows = rows
         let anyKnown = rows.contains { !$0.usage.fiveHour.isUnknown || !$0.usage.sevenDay.isUnknown }
         return anyKnown ? .ok : .usageUnknown
@@ -124,10 +142,81 @@ final class EngineState {
         if reachedWarning { notifications.meaningfulMomentReached() }
     }
 
+    /// 자동 스왑 스위치. Kit 해석기의 판정이고, 해석할 수 없으면 꺼짐이며 설정 문제로 보인다.
+    var autoSwap: AutoSwapSetting { config.autoSwap }
+
     func applyConfig(_ config: PolicyConfig) {
         guard !displayPinned else { return }
         self.config = config
-        configProblem = nil
+        configProblem = Self.autoSwapProblem(config.autoSwap)
+    }
+
+    /// 자동 스왑 설정이 해석되지 않았을 때의 설정 문제 문구.
+    static func autoSwapProblem(_ setting: AutoSwapSetting) -> String? {
+        guard case .invalid(let problem) = setting else { return nil }
+        return "자동 스왑 설정(autoSwap.enabled)을 해석하지 못해 자동 스왑을 꺼 두었습니다: \(problem.rawValue)"
+    }
+
+    /// 드롭다운의 자동 스왑 상태 줄. 정지·조립 실패가 설정보다 앞선다.
+    var autoSwapStatusText: String {
+        if latch != nil { return "자동 스왑 정지 — 해제가 필요합니다" }
+        if laneProblem != nil { return "자동 스왑 꺼짐 — 대화형 레인을 조립하지 못함" }
+        switch autoSwap {
+        case .enabled: return "자동 스왑 켜짐"
+        case .disabled: return "자동 스왑 꺼짐(설정)"
+        case .invalid: return "자동 스왑 꺼짐(설정 오류)"
+        }
+    }
+
+    /// 배출한 레인 알림 묶음. 메뉴 항목은 곧바로 붙이고, 배너는 앞 전달이 끝난 뒤 보낸다.
+    ///
+    /// 메뉴에 이미 붙었으므로 게시되지 않은 배너를 다시 넘기지 않는다. 버린 수가 있으면 메뉴 줄 하나를 더한다.
+    func applyLaneNotices(_ batch: LaneNoticeBatch, now: Date) {
+        guard !displayPinned else { return }
+        var texts = batch.notices.map { notice in
+            if case .runtimeUnavailable(let reason) = notice {
+                laneProblem = "대화형 레인을 조립하지 못해 자동 스왑이 꺼져 있습니다(\(reason))"
+            }
+            return SchedulerNoticePresentation.text(notice)
+        }
+        if batch.dropped > 0 { texts.append(SchedulerNoticePresentation.dropped(batch.dropped)) }
+        present(texts, now: now)
+    }
+
+    /// 래치 해제의 결과. 해제되지 않았거나 낡은 사건이면 아무것도 보이지 않는다.
+    func applyLatchRelease(_ result: LatchRelease, incident: UUID, now: Date) {
+        guard !displayPinned, let text = SchedulerNoticePresentation.release(result, incident: incident) else { return }
+        present([text], now: now)
+    }
+
+    /// 게이트 상태를 다시 읽은 값. 걸림이면 해제 항목이 보인다. 게이트가 없으면 `nil`.
+    func applyGateState(_ state: GateState?) {
+        guard !displayPinned else { return }
+        if case .engaged(let incident, _, _)? = state {
+            latch = incident
+        } else {
+            latch = nil
+        }
+    }
+
+    private func present(_ texts: [SchedulerNoticeText], now: Date) {
+        guard !texts.isEmpty else { return }
+        for text in texts {
+            schedulerNoticeSequence += 1
+            schedulerNotices.append(MenuNotice(id: "\(text.key).\(schedulerNoticeSequence)", kind: text.kind,
+                                               title: text.title, body: text.body, postedAt: now))
+        }
+        if schedulerNotices.count > Self.schedulerNoticeLimit {
+            schedulerNotices.removeFirst(schedulerNotices.count - Self.schedulerNoticeLimit)
+        }
+        let banners = texts.compactMap(\.banner)
+        guard !banners.isEmpty else { return }
+        let previous = bannerChain
+        let notifications = notifications
+        bannerChain = Task { @MainActor in
+            await previous?.value
+            _ = await notifications.deliver(banners)
+        }
     }
 
     /// 코어가 틱 보고를 사상한 차용 표시. `nil` 은 차용 없음이다.
@@ -180,6 +269,9 @@ final class EngineState {
         config = scene.config
         borrow = scene.borrow
         menuNotices = scene.notices
+        schedulerNotices = []
+        latch = nil
+        laneProblem = nil
         interactiveAccountID = scene.interactiveAccountID
         lastTickAt = scene.lastTickAt
         configProblem = nil
@@ -187,12 +279,22 @@ final class EngineState {
     }
 #endif
 
-    func applyConfigProblem(_ problem: String) {
+    /// 설정을 읽거나 쓰지 못했다. 그 실패가 자동 스왑 판정을 바꾸면 `autoSwap` 으로 함께 넘긴다.
+    func applyConfigProblem(_ problem: String, autoSwap: AutoSwapSetting? = nil) {
         configProblem = problem
+        if let autoSwap, !displayPinned { config.autoSwap = autoSwap }
     }
 
     func applyStateProblem(_ problem: String?) {
         stateProblem = problem
+    }
+
+    /// 틱 침묵 구간이 열리거나 닫혔다.
+    func applyTickSilence(_ event: TickSilenceEpisode.Event) {
+        switch event {
+        case .opened: tickSilent = true
+        case .closed: tickSilent = false
+        }
     }
 
     /// 잠자기에서 깨어났다. 다른 기기의 사용량은 잠든 동안에도 늘 수 있으므로 캐시된 사용량을
@@ -214,10 +316,54 @@ final class EngineState {
     }
 }
 
+/// 틱 침묵 구간. 사용량 틱마다 런타임의 `tickStartOverdue()` 값을 받아 구간을 열고 닫는다.
+///
+/// 문턱은 Kit 의 것 하나뿐이다 — `nil` 이 아닌 값이 오면 침묵이다. 구간마다 열림과 닫힘을 한 번씩만
+/// 사건으로 돌려주고, 감사 기록은 받는 쪽(델리게이트)이 한다.
+struct TickSilenceEpisode: Equatable, Sendable {
+    enum Event: Equatable, Sendable {
+        /// 구간이 열렸다. 경과는 초 단위로 내림한다.
+        case opened(elapsedSeconds: Int)
+        case closed
+
+        static let silentEventName = "scheduler_tick_silent"
+        static let resumedEventName = "scheduler_tick_resumed"
+
+        /// 이 사건이 남길 감사 행.
+        var auditEvent: AuditEvent {
+            switch self {
+            case .opened(let elapsed):
+                return AuditEvent(event: Self.silentEventName, actor: .menubar,
+                                  fields: ["elapsed_seconds": .int(elapsed)])
+            case .closed:
+                return AuditEvent(event: Self.resumedEventName, actor: .menubar, fields: [:])
+            }
+        }
+    }
+
+    private(set) var isOpen = false
+
+    init() {}
+
+    /// 들어온 값 하나. 구간이 열리거나 닫힐 때만 사건을 돌려준다.
+    mutating func observe(_ overdue: Duration?) -> Event? {
+        switch (isOpen, overdue) {
+        case (false, let elapsed?):
+            isOpen = true
+            return .opened(elapsedSeconds: Int(elapsed.components.seconds))
+        case (true, nil):
+            isOpen = false
+            return .closed
+        case (false, nil), (true, .some):
+            return nil
+        }
+    }
+}
+
 /// 상태 파일의 durable 부분 — 시작 시 되읽고 authoritative 다.
 ///
-/// 이 슬라이스가 쥔 durable 사실은 기동 이력뿐이다. 타이밍 봉투·래치 같은 스케줄러 상태는
-/// 스케줄러가 생길 때 이 타입에 더해지며, 그때 스키마 판본을 올린다.
+/// 이 슬라이스가 쥔 durable 사실은 기동 이력뿐이다. 스케줄러 상태(타이밍 봉투·래치)는 Kit 이
+/// `<vault>/scheduler/` 아래에 두며 이 타입의 스키마는 바뀌지 않는다.
 struct AppDurableState: Codable, Sendable, Equatable {
     var launchCount: Int
     var lastLaunchEpoch: Double?

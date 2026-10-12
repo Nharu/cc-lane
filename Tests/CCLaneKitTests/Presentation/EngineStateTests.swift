@@ -62,6 +62,164 @@ private actor CollectingPoster: NotificationPosting {
         #expect(s.health == .ok)
     }
 
+    // MARK: - 틱 침묵 구간
+
+    /// 첫 `nil` 아닌 값이 구간을 열어 사건 하나를 내고, 구간 안에서는 더 내지 않으며, `nil` 이 구간을 닫는다.
+    @Test func tickSilenceEpisodeOpensAndClosesOnce() {
+        var episode = TickSilenceEpisode()
+        #expect(episode.observe(nil) == nil)
+        #expect(episode.observe(nil) == nil)
+        let opened = episode.observe(.milliseconds(120_400))
+        #expect(opened == .opened(elapsedSeconds: 120))
+        #expect(episode.isOpen)
+        #expect(episode.observe(.seconds(150)) == nil)
+        #expect(episode.observe(.seconds(3600)) == nil)
+        #expect(episode.observe(nil) == .closed)
+        #expect(!episode.isOpen)
+        #expect(episode.observe(nil) == nil)
+        #expect(episode.observe(.seconds(120)) == .opened(elapsedSeconds: 120))
+    }
+
+    /// 사건 값이 남길 감사 행의 이름과 필드.
+    @Test func tickSilenceEventsCarryTheirAuditRows() {
+        let silent = TickSilenceEpisode.Event.opened(elapsedSeconds: 125).auditEvent
+        #expect(silent.event == "scheduler_tick_silent")
+        #expect(silent.fields == ["elapsed_seconds": .int(125)])
+        let resumed = TickSilenceEpisode.Event.closed.auditEvent
+        #expect(resumed.event == "scheduler_tick_resumed")
+        #expect(resumed.fields.isEmpty)
+    }
+
+    /// 침묵 구간 동안 건강이 강등되고, 닫히면 돌아온다.
+    @Test func tickSilenceDegradesHealthWhileOpen() {
+        let s = state()
+        s.applyTick(knownTick(), at: Self.now)
+        #expect(s.health == .ok)
+        s.applyTickSilence(.opened(elapsedSeconds: 120))
+        #expect(s.tickSilent)
+        #expect(s.health == .degraded)
+        s.applyTickSilence(.closed)
+        #expect(!s.tickSilent)
+        #expect(s.health == .ok)
+    }
+
+    // MARK: - 대화형 레인 알림
+
+    private static func batch(_ notices: [LaneNotice], dropped: Int = 0) -> LaneNoticeBatch {
+        LaneNoticeBatch(notices: notices, dropped: dropped)
+    }
+
+    private static func incident(_ kind: LatchKind = .rollbackStateUnknown) -> LatchIncident {
+        LatchIncident(id: UUID(), kind: kind, evidenceKey: "e", latchedAt: now)
+    }
+
+    /// 레인 알림은 차용 목록과 따로 쌓여, 코어가 차용 목록을 바꿔 끼워도 남는다. 버린 수는 메뉴 줄 하나다.
+    @Test func laneNoticesKeepTheirOwnList() {
+        let s = state()
+        s.applyMenuNotices([notice("b1", ago: 60)])
+        s.applyLaneNotices(Self.batch([.interactive(.swapApplied(from: "a", to: "b")), .interactive(.noCandidate)],
+                                      dropped: 2), now: Self.now)
+        #expect(s.schedulerNotices.map(\.kind) == [.swapApplied, .swapHeld, .noticesDropped])
+        #expect(s.schedulerNotices.last?.body?.contains("2건") == true)
+        s.applyMenuNotices([])
+        #expect(s.menuNotices.isEmpty)
+        #expect(s.schedulerNotices.count == 3)
+        #expect(s.allMenuNotices.count == 3)
+        #expect(Set(s.schedulerNotices.map(\.id)).count == 3)
+        #expect(s.health == .usageUnknown)
+    }
+
+    /// 레인 알림 목록은 상한을 넘으면 오래된 것부터 버린다.
+    @Test func laneNoticeListIsBounded() {
+        let s = state()
+        let many = (0..<(EngineState.schedulerNoticeLimit + 5)).map { LaneNotice.interactive(.identityMismatch(slug: "s\($0)")) }
+        s.applyLaneNotices(Self.batch(many), now: Self.now)
+        #expect(s.schedulerNotices.count == EngineState.schedulerNoticeLimit)
+        #expect(s.schedulerNotices.first?.body?.contains("s5 ") == true)
+    }
+
+    /// 조립 실패 알림은 레인 문제로 남아 건강을 강등하고 상태 줄이 그 사실을 말한다.
+    @Test func runtimeUnavailableDegradesHealth() {
+        let s = state()
+        s.applyTick(knownTick(), at: Self.now)
+        #expect(s.health == .ok)
+        s.applyLaneNotices(Self.batch([.runtimeUnavailable(reason: "legacy_field_rejected")]), now: Self.now)
+        #expect(s.laneProblem?.contains("legacy_field_rejected") == true)
+        #expect(s.health == .degraded)
+        #expect(s.autoSwapStatusText.contains("조립하지 못함"))
+    }
+
+    /// 래치는 게이트 상태를 다시 읽어 정한다. 걸림 동안 해제 항목이 보이고 건강이 강등된다.
+    @Test func latchFollowsTheGateState() {
+        let s = state()
+        s.applyTick(knownTick(), at: Self.now)
+        #expect(s.autoSwapStatusText == "자동 스왑 켜짐")
+        let incident = Self.incident()
+        s.applyGateState(.engaged(incident, ongoingHere: false, persisted: true))
+        #expect(s.latch == incident)
+        #expect(s.health == .degraded)
+        #expect(s.autoSwapStatusText.contains("정지"))
+        s.applyGateState(.clear)
+        #expect(s.latch == nil)
+        #expect(s.health == .ok)
+        s.applyGateState(.engaged(incident, ongoingHere: true, persisted: false))
+        s.applyGateState(nil)
+        #expect(s.latch == nil)
+    }
+
+    /// 설정이 끄거나 해석되지 않으면 상태 줄이 그렇게 말한다.
+    @Test func autoSwapStatusFollowsTheSetting() {
+        let s = state()
+        var config = PolicyConfig.empty
+        config.autoSwap = .disabled
+        s.applyConfig(config)
+        #expect(s.autoSwapStatusText == "자동 스왑 꺼짐(설정)")
+        config.autoSwap = .invalid(.enabledNotABool)
+        s.applyConfig(config)
+        #expect(s.autoSwapStatusText == "자동 스왑 꺼짐(설정 오류)")
+    }
+
+    /// 해제 결과: 해제됨은 메뉴 항목만, 거부·실패는 메뉴와 배너, 래치 아님·낡은 사건은 아무것도 없다.
+    @Test func latchReleaseResultsFollowTheirSurfaces() async {
+        let poster = CollectingPoster()
+        let s = EngineState(notifications: NotificationGate(authorizer: FixedAuthorizer(status: .authorized),
+                                                            poster: poster))
+        await s.notifications.checkAtLaunch()
+        let id = UUID()
+        s.applyLatchRelease(.notLatched, incident: id, now: Self.now)
+        s.applyLatchRelease(.staleIncident(current: UUID()), incident: id, now: Self.now)
+        #expect(s.schedulerNotices.isEmpty)
+        #expect(s.bannerChain == nil)
+        s.applyLatchRelease(.released, incident: id, now: Self.now)
+        #expect(s.schedulerNotices.map(\.kind) == [.latchReleased])
+        #expect(s.bannerChain == nil)
+        s.applyLatchRelease(.refusedEvidencePersists(.stuckMutation), incident: id, now: Self.now)
+        s.applyLatchRelease(.unreadableLatch, incident: id, now: Self.now)
+        s.applyLatchRelease(.writeFailed, incident: id, now: Self.now)
+        #expect(s.schedulerNotices.count == 4)
+        await s.bannerChain?.value
+        #expect(await poster.posted.map(\.title) == ["해제 거부", "해제 실패", "해제 실패"])
+    }
+
+    /// 메뉴 항목은 배출 즉시 붙고, 배너는 앞 묶음의 전달이 끝난 뒤 보낸다 — 묶음 순서대로 게시된다.
+    @Test func bannersFollowTheChainInBatchOrder() async {
+        let poster = CollectingPoster()
+        let s = EngineState(notifications: NotificationGate(authorizer: FixedAuthorizer(status: .authorized),
+                                                            poster: poster))
+        await s.notifications.checkAtLaunch()
+        let first = Self.incident()
+        s.applyLaneNotices(Self.batch([.interactive(.latched(incident: first.id, kind: first.kind)),
+                                       .interactive(.swapApplied(from: "a", to: "b"))]), now: Self.now)
+        #expect(s.schedulerNotices.count == 2)
+        s.applyLaneNotices(Self.batch([.tickSilent(elapsedSeconds: 130)]), now: Self.now)
+        s.applyLaneNotices(Self.batch([.interactive(.swapRolledBack(target: "b"))]), now: Self.now)
+        #expect(s.schedulerNotices.count == 4)
+        await s.bannerChain?.value
+        #expect(await poster.posted.map(\.identifier) == [
+            "scheduler.latched.\(first.id.uuidString)", "scheduler.tick_silent", "scheduler.swap_rolled_back.b",
+        ])
+    }
+
     private func notice(_ id: String, kind: MenuNotice.Kind = .borrowed, ago: TimeInterval) -> MenuNotice {
         MenuNotice(id: id, kind: kind, title: id, body: nil, postedAt: Self.now.addingTimeInterval(-ago))
     }

@@ -33,7 +33,7 @@ MIN_SCANNED=3
 
 # 델리게이트만 만들 수 있는 타입. 이 목록에 더하는 것은 소유 경계를 넓히는 결정이므로 여기
 # 한 곳에만 적는다.
-OWNED_TYPES='StateStore|AuditLog|MutationCoordinator|BorrowController|LaneLock|DaemonLock|EngineState|NotificationGate|ConfigDirectoryWatcher|TickWork|DispatchSourceTimer|Timer|NSTimer'
+OWNED_TYPES='StateStore|AuditLog|MutationCoordinator|BorrowController|LaneLock|DaemonLock|EngineState|NotificationGate|ConfigDirectoryWatcher|TickWork|DispatchSourceTimer|Timer|NSTimer|InteractiveLaneRuntime|InteractiveLaneCore|InteractiveNoticeQueue'
 
 B='(^|[^A-Za-z0-9_])'
 E='([^A-Za-z0-9_]|$)'
@@ -41,11 +41,13 @@ E='([^A-Za-z0-9_]|$)'
 # 생성의 형태: 직접 초기화(제네릭 인자 포함)·`.init(`, 타입 주석 뒤 `.init`, 그리고 정적 생성자.
 CONSTRUCT_RE="${B}(${OWNED_TYPES})[[:space:]]*(<[^>]*>)?[[:space:]]*(\\(|\\.[[:space:]]*init[[:space:]]*\\()"
 CONSTRUCT_RE="${CONSTRUCT_RE}|:[[:space:]]*(${OWNED_TYPES})${E}[^=]*=[[:space:]]*\\.init[[:space:]]*\\("
+# 후행 클로저만으로 만드는 생성. 선언(`final class X {`)과 가르려고 대입 뒤에서만 센다.
+CONSTRUCT_RE="${CONSTRUCT_RE}|=[[:space:]]*(try[!?]?[[:space:]]+)?(${OWNED_TYPES})[[:space:]]*\\{"
 CONSTRUCT_RE="${CONSTRUCT_RE}|${B}DaemonLock[[:space:]]*\\.[[:space:]]*acquireHeld${E}"
 CONSTRUCT_RE="${CONSTRUCT_RE}|${B}makeTimerSource${E}"
 CONSTRUCT_RE="${CONSTRUCT_RE}|${B}(NS)?Timer[[:space:]]*\\.[[:space:]]*(scheduledTimer|publish)${E}"
 CONSTRUCT_RE="${CONSTRUCT_RE}|${B}KeychainStores[[:space:]]*\\.[[:space:]]*production${E}"
-CONSTRUCT_RE="${CONSTRUCT_RE}|${B}(BorrowController|MutationCoordinator)[[:space:]]*\\.[[:space:]]*production[[:space:]]*\\("
+CONSTRUCT_RE="${CONSTRUCT_RE}|${B}(BorrowController|MutationCoordinator|InteractiveLaneCore)[[:space:]]*\\.[[:space:]]*production[[:space:]]*\\("
 
 # 델리게이트의 직접 생성. 어댑터는 타입(`AppDelegate.self`)만 받으므로 여기 걸리지 않는다.
 DELEGATE_CONSTRUCT_RE="${B}AppDelegate[[:space:]]*(\\(|\\.[[:space:]]*init[[:space:]]*\\()"
@@ -131,6 +133,18 @@ expect miss construct 'Text(NotificationGate.deniedBannerText)'
 expect miss construct '// let b = BorrowController.production()'
 expect miss construct 'let s = "BorrowController.production()"'
 expect miss construct 'let s = BorrowControllerState.production(x)'
+expect hit construct 'let r = try InteractiveLaneRuntime(core: c, inventory: i)'
+expect hit construct 'let c = try InteractiveLaneCore.production(env: e, usage: u)'
+expect hit construct 'let q = InteractiveNoticeQueue { drain() }'
+expect hit construct 'let q = InteractiveNoticeQueue(capacity: 8) {}'
+expect hit construct 'let l = try LaneLock(vaultDirectory: v)'
+expect miss construct 'let l = try openLaneLock(vaultDirectory: v)'
+expect miss construct 'private var laneSlot: InteractiveLaneRuntime?'
+expect miss construct 'init(capacity: Int = InteractiveNoticeQueue.capacity) {'
+expect miss construct 'final class InteractiveNoticeQueue: InteractiveNoticeSink, Sendable {'
+expect miss construct 'if x == InteractiveNoticeQueue.capacity {'
+expect miss construct '// let r = try InteractiveLaneRuntime(core: c)'
+expect miss construct 'let s = "InteractiveLaneCore.production(env: e)"'
 expect hit delegate_construct 'let d = AppDelegate()'
 expect hit delegate_construct 'let d = AppDelegate.init()'
 expect hit delegate_construct 'let d: AppDelegate = .init()'
@@ -143,6 +157,8 @@ expect hit state '@StateObject var holder: TickWork'
 expect hit state '@ObservedObject private var s: EngineState'
 expect hit state "$(printf '@State\nprivate var timer: DispatchSourceTimer?')"
 expect hit state '@State private var t = DispatchSource.makeTimerSource(queue: q)'
+expect hit state '@State private var q: InteractiveNoticeQueue'
+expect hit state '@StateObject var lane: InteractiveLaneRuntime'
 expect miss state '@State private var expanded = false'
 expect miss state 'let state: EngineState'
 expect miss state '@NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate'
@@ -205,6 +221,15 @@ if ! printf '%s\n' "$delegate_text" | grep -qE "${B}EngineState[[:space:]]*\\(";
 fi
 if ! printf '%s\n' "$delegate_text" | grep -qE "${B}makeTimerSource${E}"; then
     echo "check-app-ownership: 델리게이트 파일이 틱 타이머(makeTimerSource)를 만들지 않습니다" >&2
+    VIOLATIONS=$((VIOLATIONS + 1))
+fi
+# 대화형 레인도 델리게이트가 만든다 — 핵심과 그 위의 런타임 둘 다.
+if ! printf '%s\n' "$delegate_text" | grep -qE "${B}InteractiveLaneCore[[:space:]]*\\.[[:space:]]*production[[:space:]]*\\("; then
+    echo "check-app-ownership: 델리게이트 파일이 레인 핵심(InteractiveLaneCore.production)을 만들지 않습니다" >&2
+    VIOLATIONS=$((VIOLATIONS + 1))
+fi
+if ! printf '%s\n' "$delegate_text" | grep -qE "${B}InteractiveLaneRuntime[[:space:]]*\\("; then
+    echo "check-app-ownership: 델리게이트 파일이 레인 런타임(InteractiveLaneRuntime)을 만들지 않습니다" >&2
     VIOLATIONS=$((VIOLATIONS + 1))
 fi
 # 메뉴바 씬이 존재한다 — 없으면 단언 2 가 지키는 대상이 없다.

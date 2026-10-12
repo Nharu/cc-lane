@@ -73,12 +73,20 @@ final class BorrowLaneLockProbe: BorrowLockProbing, @unchecked Sendable {
     func probe() -> LaneLockProbe { lock.probe() }
 }
 
-/// 조정자에 제출하고 결과를 기다린다.
-struct BorrowCoordinatorSubmitter: BorrowSubmitting {
+/// 조정자에 제출하고 결과를 래치 게이트에 넘긴다. 앱 프로세스의 비스케줄러 정문이 받은 결과는 모두 여기서
+/// 정확히 한 번 보고된다.
+///
+/// 게이트로 입장시키지 않는다 — 래치가 걸린 동안에도 차용은 자기 규칙대로 제출하고 결과만 보고한다. 게이트가
+/// 없으면(런타임 조립이 실패했으면) 보고하지 않고 결과는 감사에만 남는다. 같은 요청 둘이 디바운스 창 안에서
+/// 결과 하나를 나누면 두 번 보고되며, 그것을 여기서 걸러내지 않는다.
+struct GateReportingSubmitter: BorrowSubmitting {
     let coordinator: MutationCoordinator
+    let gate: SafeIdleGate?
 
     func submit(_ request: MutationRequest) async -> MutationOutcome {
-        await coordinator.submit(request).outcome
+        let outcome = await coordinator.submit(request).outcome
+        gate?.report(outcome, from: request.actor)
+        return outcome
     }
 }
 

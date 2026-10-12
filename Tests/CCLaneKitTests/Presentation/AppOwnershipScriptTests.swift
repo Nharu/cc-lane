@@ -20,6 +20,11 @@ import Foundation
             let timer = DispatchSource.makeTimerSource(queue: q)
             tickTimer = timer
         }
+        func assembleLane() throws {
+            let queue = InteractiveNoticeQueue { drain() }
+            let core = try InteractiveLaneCore.production(env: e, usage: u, keychainPath: k, audit: a)
+            let runtime = try InteractiveLaneRuntime(core: core, inventory: i, notices: queue)
+        }
     }
     """
 
@@ -129,6 +134,48 @@ import Foundation
             let outcome = try await run(files: files)
             #expect(outcome.status == 1, "\(call)")
             #expect(outcome.stderr.contains("MenuContentView.swift"), "\(call)")
+        }
+    }
+
+    /// 레인 핵심·런타임·알림 큐와 레인 잠금도 델리게이트 밖에서 만들면 실패한다. 상태 선언이 큐를 붙들어도
+    /// 실패한다.
+    @Test func laneTypesConstructedOutsideTheDelegateFail() async throws {
+        for call in ["let c = try InteractiveLaneCore.production(env: e)",
+                     "let r = try InteractiveLaneRuntime(core: c)",
+                     "let q = InteractiveNoticeQueue { drain() }",
+                     "let l = try LaneLock(vaultDirectory: v)",
+                     "@State private var q: InteractiveNoticeQueue"] {
+            var files = goodTree
+            files["MenuContentView.swift"] = Self.menu.replacingOccurrences(
+                of: "@State private var expanded = false", with: call)
+            let outcome = try await run(files: files)
+            #expect(outcome.status == 1, "\(call)")
+            #expect(outcome.stderr.contains("MenuContentView.swift"), "\(call)")
+        }
+    }
+
+    /// 이름에 `LaneLock` 을 품은 다른 호출은 생성이 아니다.
+    @Test func laneLockMatchesOnAWordBoundary() async throws {
+        var files = goodTree
+        files["MenuContentView.swift"] = Self.menu.replacingOccurrences(
+            of: "@State private var expanded = false", with: "let l = try openLaneLock(vaultDirectory: v)")
+        let outcome = try await run(files: files)
+        #expect(outcome.status == 0, "\(outcome.stderr)")
+    }
+
+    /// 델리게이트가 레인 핵심이나 런타임을 만들지 않으면 실패한다.
+    @Test func delegateWithoutTheLaneFails() async throws {
+        for (dropped, message) in [
+            ("let core = try InteractiveLaneCore.production(env: e, usage: u, keychainPath: k, audit: a)",
+             "InteractiveLaneCore.production"),
+            ("let runtime = try InteractiveLaneRuntime(core: core, inventory: i, notices: queue)",
+             "InteractiveLaneRuntime"),
+        ] {
+            var files = goodTree
+            files["AppDelegate.swift"] = Self.delegate.replacingOccurrences(of: dropped, with: "")
+            let outcome = try await run(files: files)
+            #expect(outcome.status == 1, "\(message)")
+            #expect(outcome.stderr.contains(message), "\(message)")
         }
     }
 

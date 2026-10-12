@@ -63,6 +63,8 @@ final class InteractiveScheduler: Sendable {
     private let longHold: Duration
     /// 제출부터 결과까지가 이보다 길면 감사 행에 `parked` 를 단다. 결정에 하중이 없다.
     private let parkedAfter: Duration
+    /// 자동 스왑 스위치. `nil` 이면 늘 켜짐이다.
+    private let autoSwap: AutoSwapSwitch?
 
     private let queue = DispatchQueue(label: "cc-lane.scheduler")
     private let state: OSAllocatedUnfairLock<TickState>
@@ -71,7 +73,7 @@ final class InteractiveScheduler: Sendable {
     init(gate: SafeIdleGate, facts: any SchedulerFactSource, submitter: GatedRebindSubmitter,
          store: SchedulerEnvelopeStore, notices: NoticeGate, audit: any AuditLogWriting, heartbeat: TickHeartbeat,
          clocks: any SchedulerClocks, mutationClock: MutationClock, wakeHint: WakeHint, config: CoordinatorConfig,
-         laneRoot: String, envelope: TimingEnvelope, envelopeOnDisk: Bool) {
+         laneRoot: String, envelope: TimingEnvelope, envelopeOnDisk: Bool, autoSwap: AutoSwapSwitch? = nil) {
         self.gate = gate
         self.facts = facts
         self.submitter = submitter
@@ -85,6 +87,7 @@ final class InteractiveScheduler: Sendable {
         self.laneRoot = laneRoot
         self.longHold = WatchdogThresholds(config: config, schedulerPeriod: Self.period).mutation
         self.parkedAfter = GatedRebindSubmitter.freshness + config.lockAcquireBudget + .seconds(10)
+        self.autoSwap = autoSwap
         self.state = OSAllocatedUnfairLock(initialState: TickState(envelope: envelope,
                                                                    disk: envelopeOnDisk ? envelope : nil))
         notices.restore(envelope.noticeLedger)
@@ -183,6 +186,9 @@ final class InteractiveScheduler: Sendable {
         if latched { return hold(&s, "latched") }
         if s.inFlight != nil || gate.pendingSubmission() != nil { return hold(&s, "in_flight") }
         if mutationClock.inFlightSince() != nil { return hold(&s, "mutation_in_flight") }
+        // 꺼짐이면 사실을 모으지 않는다 — 후보 판단·제출·정책 알림이 멈춘다. 봉투 쓰기는 아래 `persist` 가
+        // 스위치와 무관하게 한다.
+        if let autoSwap, !autoSwap.read().isEnabled { return hold(&s, "auto_swap_disabled") }
 
         let gathered = facts.gather(now: wall, wakeEpoch: s.wake.wakeEpoch)
         if case .bound(let bound) = gathered.policy.cc {

@@ -867,3 +867,227 @@ import Testing
         #expect(worstHealthy <= target)
     }
 }
+
+// MARK: - 보고 제출기
+
+extension BorrowControllerTests {
+    private static let stateUnknown = MutationFault.rollbackFailedStateUnknown(
+        RollbackFailure(lane: .cc, stage: "restore", cause: .other("injected")))
+
+    private func vault() throws -> URL {
+        let vault = testTemporaryRoot.appendingPathComponent("cc-lane-borrow-report-\(UUID().uuidString)",
+                                                            isDirectory: true)
+        try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
+        trash.track(vault)
+        return vault
+    }
+
+    /// 차용 메커니즘만 각본대로 도는 실제 조정자.
+    private func scriptedCoordinator(vault: URL, borrow: FakeMutationMechanism, debounce: Duration = .zero,
+                                     now: @escaping @Sendable () -> Date = Date.init) throws -> MutationCoordinator {
+        MutationCoordinator(vaultDirectory: vault, laneLock: try LaneLock(vaultDirectory: vault),
+                            mechanism: FakeMutationMechanism(), childSpawner: NoopChildSpawner(),
+                            audit: InMemoryAuditLog(), sidecarWriter: InMemoryAtomicWriter(),
+                            config: CoordinatorConfig(debounceWindow: debounce), now: now,
+                            borrow: makeBorrowWiring(mechanism: borrow, store: InMemoryBorrowRecordStore(), root: vault))
+    }
+
+    /// 조정자에 주입하는 수동 벽시계. 디바운스 판정을 러너의 속도와 떼어 놓는다.
+    private final class ManualDate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var current = Date(timeIntervalSince1970: 1_700_000_000)
+
+        var now: Date { lock.lock(); defer { lock.unlock() }; return current }
+        func advance(seconds: TimeInterval) { lock.lock(); current += seconds; lock.unlock() }
+    }
+
+    /// 가짜 한 벌의 배선에서 제출 자리만 보고 제출기로 바꾼다.
+    private static func controller(_ rig: BorrowControllerRig, submitter: GateReportingSubmitter) -> BorrowController {
+        let w = rig.wiring()
+        return BorrowController(wiring: BorrowControllerWiring(
+            usage: w.usage, inventory: w.inventory, flag: w.flag, records: w.records, pool: w.pool,
+            tracker: w.tracker, census: w.census, leases: w.leases, homeOrg: w.homeOrg, lock: w.lock,
+            submitter: submitter, audit: w.audit, clock: w.clock))
+    }
+
+    private static func latchedNotices(_ sink: RecordingNoticeSink) -> Int {
+        sink.count { if case .latched = $0 { return true } else { return false } }
+    }
+
+    private static func incident(_ gate: SafeIdleGate) -> LatchIncident? {
+        if case .engaged(let incident, _, _) = gate.state { return incident }
+        return nil
+    }
+
+    /// 래치 류 결과는 틱마다 한 번 보고되고, 연속 두 결함은 사건을 바꿔 단다. 성공 결과는 래치도 알림도 내지
+    /// 않는다.
+    @Test func reportingSubmitterLatchesOncePerOutcome() async throws {
+        let vault = try vault()
+        let paths = SchedulerPaths(vaultRoot: vault)
+        try paths.ensureDirectory()
+        let io = ManualLatchIO()
+        let sink = RecordingNoticeSink()
+        let gateAudit = InMemoryAuditLog()
+        let gate = SafeIdleGate.load(store: SafeIdleLatchStore(paths: paths), audit: gateAudit,
+                                     notices: NoticeGate(sink: sink), now: Date.init, io: io)
+        let borrow = makeBorrowFakeMechanism()
+        borrow.configure { $0.applyError = Self.stateUnknown }
+        let coordinator = try scriptedCoordinator(vault: vault, borrow: borrow)
+        let rig = Self.rig(.valid(Self.record(.returning(.writeback))))
+        let controller = Self.controller(rig, submitter: GateReportingSubmitter(coordinator: coordinator, gate: gate))
+
+        await controller.tick(now: F.now)
+        io.drain()
+        #expect(await controller.takeTickReport()?.submitted?.outcome == .fault(Self.stateUnknown))
+        #expect(Self.latchedNotices(sink) == 1)
+        let first = try #require(Self.incident(gate))
+        #expect(first.kind == .rollbackStateUnknown)
+        let firstRow = try #require(gateAudit.last(event: "scheduler_safe_idle_latched"))
+        #expect(firstRow.fields["reported_by"] == .string("scheduler"))
+        #expect(firstRow.fields["replaced_incident"] == nil)
+
+        await controller.tick(now: F.now + 30)
+        io.drain()
+        #expect(Self.latchedNotices(sink) == 2)
+        let second = try #require(Self.incident(gate))
+        #expect(second.id != first.id)
+        #expect(second.kind == .rollbackStateUnknown)
+        let secondRow = try #require(gateAudit.last(event: "scheduler_safe_idle_latched"))
+        #expect(secondRow.fields["replaced_incident"] == .string(first.id.uuidString))
+        #expect(secondRow.fields["reported_by"] == .string("scheduler"))
+
+        borrow.configure { $0.applyError = nil }
+        await controller.tick(now: F.now + 60)
+        io.drain()
+        guard case .borrowTransitioned? = await controller.takeTickReport()?.submitted?.outcome else {
+            Issue.record("성공 결과의 틱이 아니다"); return
+        }
+        #expect(Self.latchedNotices(sink) == 2)
+        #expect(Self.incident(gate)?.id == second.id)
+        #expect(borrow.read { $0.applyCount } == 3)
+    }
+
+    /// 게이트가 없으면 결과를 그대로 돌려주고 아무것도 보고하지 않는다.
+    @Test func reportingSubmitterWithoutGateOnlyPassesOutcome() async throws {
+        let vault = try vault()
+        let borrow = makeBorrowFakeMechanism()
+        borrow.configure { $0.applyError = Self.stateUnknown }
+        let coordinator = try scriptedCoordinator(vault: vault, borrow: borrow)
+        let rig = Self.rig(.valid(Self.record(.returning(.writeback))))
+        let controller = Self.controller(rig, submitter: GateReportingSubmitter(coordinator: coordinator, gate: nil))
+        await controller.tick(now: F.now)
+        #expect(await controller.takeTickReport()?.submitted?.outcome == .fault(Self.stateUnknown))
+        #expect(rig.audit.last(event: "scheduler_safe_idle_latched") == nil)
+        #expect(!FileManager.default.fileExists(atPath: SchedulerPaths(vaultRoot: vault).directory.path))
+    }
+
+    private static func reconcile() -> MutationRequest {
+        MutationRequest(intent: .reconcileBorrow(lane: .cc), precondition: .none, actor: .scheduler,
+                        coalescingKey: .reconcileBorrow(.cc))
+    }
+
+    /// 디바운스 창 안의 같은 요청 둘은 결과 하나를 나눈다. 메커니즘은 한 번 불리고 보고는 두 번이며, 둘째
+    /// 보고가 사건을 바꿔 단다. 한 번만 내면 행 하나다. 두 요청의 간격은 주입한 시계로 50 ms 에 고정한다 —
+    /// 벽시계에 기대면 느린 러너에서 둘째 요청이 창 밖으로 밀린다.
+    @Test(arguments: [2, 1])
+    func debouncedDuplicateReportsTwice(submissions: Int) async throws {
+        let vault = try vault()
+        let paths = SchedulerPaths(vaultRoot: vault)
+        try paths.ensureDirectory()
+        let gateAudit = InMemoryAuditLog()
+        let gate = SafeIdleGate.load(paths: paths, audit: gateAudit, notices: NoticeGate(sink: RecordingNoticeSink()))
+        let borrow = makeBorrowFakeMechanism()
+        borrow.configure { $0.applyError = Self.stateUnknown }
+        let clock = ManualDate()
+        let coordinator = try scriptedCoordinator(vault: vault, borrow: borrow, debounce: .milliseconds(400),
+                                                  now: { clock.now })
+        let submitter = GateReportingSubmitter(coordinator: coordinator, gate: gate)
+
+        var outcomes: [MutationOutcome] = []
+        for index in 0..<submissions {
+            if index > 0 { clock.advance(seconds: 0.05) }
+            outcomes.append(await submitter.submit(Self.reconcile()))
+        }
+        gate.drainIO()
+
+        #expect(outcomes.allSatisfy { $0 == .fault(Self.stateUnknown) })
+        #expect(borrow.read { $0.applyCount } == 1)
+        let rows = gateAudit.recorded().filter { $0.event == "scheduler_safe_idle_latched" }
+        #expect(rows.count == submissions)
+        #expect(rows.dropFirst().allSatisfy { $0.fields["replaced_incident"] != nil })
+        #expect(Self.incident(gate)?.kind == .rollbackStateUnknown)
+    }
+}
+
+// MARK: - 공유 조정자 위의 차용
+
+extension BorrowControllerTests {
+    private struct CoreInputs {
+        let env: EngineEnv
+        let usage: UsageEnvironment
+    }
+
+    private func coreInputs() throws -> CoreInputs {
+        let fixture = try RebindFixture(trash: trash)
+        let fm = FileManager.default
+        let cci = fixture.root.appendingPathComponent("lane-cci", isDirectory: true)
+        try fm.createDirectory(at: cci, withIntermediateDirectories: true)
+        let env = EngineEnv(vaultRoot: fixture.env.vaultRoot, runStateRoot: fixture.env.runStateRoot,
+                            laneConfigRoots: ["cc": fixture.env.laneConfigRoots["cc"]!, "cci": cci])
+        let home = fixture.root.appendingPathComponent("home", isDirectory: true)
+        try fm.createDirectory(at: home, withIntermediateDirectories: true)
+        let inventory = InventoryEnvironment(home: home.path,
+                                             inventoryFile: fixture.root.appendingPathComponent("accounts.json"),
+                                             leasesDirectory: fixture.root.appendingPathComponent("leases", isDirectory: true))
+        let usage = UsageEnvironment(inventory: inventory, usageFile: fixture.root.appendingPathComponent("usage.json"),
+                                     trackerPlist: fixture.root.appendingPathComponent("tracker.plist"))
+        return CoreInputs(env: env, usage: usage)
+    }
+
+    private static func borrowRecords(_ inputs: CoreInputs) -> BorrowRecordFile {
+        BorrowRecordFile(url: inputs.usage.usageDirectory.appendingPathComponent("borrow.json"))
+    }
+
+    /// 접기 전 앱 팩토리의 모양: 차용만의 조정자 하나와 그 레인 잠금. 차용 의도는 주 메커니즘 자리를 쓰지
+    /// 않으므로 그 자리에는 부르지 않는 가짜를 둔다.
+    private static func borrowOnlyCoordinator(_ inputs: CoreInputs) throws -> MutationCoordinator {
+        let account = LoginKeychainAccount(environmentUser: nil, systemUserName: NSUserName()).name
+        let slot = try #require(BorrowAssembly.slot(configDir: try inputs.env.laneConfigRoot("cc").path,
+                                                    account: account))
+        let wiring = BorrowAssembly.wiring(
+            env: inputs.env, store: InMemoryKeychain(), liveSlot: slot, account: account,
+            usageEnvironment: inputs.usage, records: borrowRecords(inputs),
+            usage: BorrowUsageFile(url: inputs.usage.usageFile),
+            inventory: BorrowInventoryFile(environment: inputs.usage.inventory),
+            homeOrg: BorrowVaultHomeOrg(layout: inputs.env.vault), leaseTable: BorrowAssembly.leaseTable(inputs.usage),
+            clock: { BorrowAssembly.epochSeconds(Date()) })
+        return MutationCoordinator.production(env: inputs.env, laneLock: try LaneLock(vaultDirectory: inputs.env.vaultRoot),
+                                              mechanism: FakeMutationMechanism(), audit: InMemoryAuditLog(),
+                                              borrow: wiring)
+    }
+
+    /// 레인 핵심의 조정자로 낸 차용·반납은 차용만의 조정자로 낸 것과 같은 결과와 같은 기록을 낸다.
+    @Test func sharedCoordinatorBorrowMatchesBorrowOnlyCoordinator() async throws {
+        let shared = try coreInputs()
+        let core = try InteractiveLaneCore(env: shared.env, usage: shared.usage, audit: InMemoryAuditLog(),
+                                           keychain: InMemoryKeychain())
+        let separate = try coreInputs()
+        let borrowOnly = try Self.borrowOnlyCoordinator(separate)
+
+        let donor = BorrowDonor(id: "u1", configDir: "/fixture/.claude-u1", triggerWindow: .manual,
+                                homeWindows: .unknown)
+        let requests = [
+            MutationRequest(intent: .borrow(lane: .cc, donor: donor), precondition: .none, actor: .scheduler,
+                            coalescingKey: .borrow(.cc)),
+            MutationRequest(intent: .unborrow(lane: .cc), precondition: .none, actor: .scheduler,
+                            coalescingKey: .unborrow(.cc)),
+        ]
+        let submitter = GateReportingSubmitter(coordinator: core.coordinator, gate: nil)
+        for request in requests {
+            let viaCore = await submitter.submit(request)
+            let viaBorrowOnly = await borrowOnly.submit(request).outcome
+            #expect(viaCore == viaBorrowOnly, "\(request.intent)")
+            #expect(Self.borrowRecords(shared).read() == Self.borrowRecords(separate).read(), "\(request.intent)")
+        }
+    }
+}

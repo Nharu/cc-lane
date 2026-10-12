@@ -1,7 +1,7 @@
 import Testing
 import Foundation
 import Darwin
-import CCLaneKit
+@testable import CCLaneKit
 
 /// 유계 락 취득의 회귀 게이트.
 ///
@@ -196,5 +196,99 @@ import CCLaneKit
         guard case .applied = recovered else {
             Issue.record("경합 이후 정상 변형이 통과하지 못했다: \(recovered)"); return
         }
+    }
+
+    // MARK: - 한 핵심과 두 조정자
+
+    /// 메커니즘이 `apply` 에 들어올 때까지 유계로 기다린다.
+    private func waitForApply(_ mech: FakeMutationMechanism, count: Int = 1) async -> Bool {
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            if mech.read({ $0.applyCount }) >= count { return true }
+            await OffPool.pause(.milliseconds(10))
+        }
+        return false
+    }
+
+    /// 레인 핵심의 모양: 잠금 하나와 그 위의 조정자 하나. 차용 의도가 메커니즘에 붙잡힌 동안 낸 `.rebind` 는
+    /// 잠금 예산을 쓰지 않고 게이트에서 기다렸다가 제출 순서대로 끝난다. 같은 잠금의 차용 탐침은 그 보유를
+    /// 보고, 차용 틱은 잠금 바쁨으로 건너뛴다.
+    @Test func oneCoreSerializesBorrowAndRebindWithoutContention() async throws {
+        let fixture = try makeFixture()
+        let laneLock = try LaneLock(vaultDirectory: fixture.vault)
+        let probe = BorrowLaneLockProbe(laneLock)
+        let borrowMech = makeBorrowFakeMechanism()
+        borrowMech.configure { $0.applyDelay = .milliseconds(600) }
+        let rebindMech = FakeMutationMechanism()
+        let coord = MutationCoordinator(
+            vaultDirectory: fixture.vault, laneLock: laneLock, mechanism: rebindMech,
+            childSpawner: NoopChildSpawner(), audit: InMemoryAuditLog(), sidecarWriter: InMemoryAtomicWriter(),
+            config: CoordinatorConfig(lockAcquireBudget: .milliseconds(50), debounceWindow: .zero),
+            borrow: makeBorrowWiring(mechanism: borrowMech, store: InMemoryBorrowRecordStore(), root: fixture.vault))
+
+        let reconcile = coord.submit(MutationRequest(intent: .reconcileBorrow(lane: .cc), precondition: .none,
+                                                     actor: .scheduler, coalescingKey: .reconcileBorrow(.cc)))
+        guard await waitForApply(borrowMech) else {
+            Issue.record("전제 불성립: 차용 의도가 메커니즘에 닿지 않았다"); return
+        }
+        let rebindHandle = coord.submit(rebind("b"))
+
+        // 붙잡힌 동안 차용 탐침은 보유를 보고, 차용 틱은 제출하지 않는다.
+        #expect(probe.probe() == .heldByOther)
+        let rig = BorrowControllerRig(record: .valid(BorrowRecordTests.record(.returning(.writeback))))
+        let controller = rig.controller(lock: probe)
+        await controller.tick(now: BorrowPolicyFixture.now)
+        #expect(rig.submitted.isEmpty)
+        #expect(await controller.takeTickReport()?.lockBusySkipped == true)
+
+        let firstSink = OutcomeSink()
+        let secondSink = OutcomeSink()
+        OffPool.observe { firstSink.set(await reconcile.outcome) }
+        OffPool.observe { secondSink.set(await rebindHandle.outcome) }
+        guard let first = await firstSink.wait(upTo: 8), let second = await secondSink.wait(upTo: 8) else {
+            Issue.record("두 변형이 모두 종단하지 않았다"); return
+        }
+        guard case .borrowTransitioned = first else {
+            Issue.record("차용 의도가 끝나지 않았다: \(first)"); return
+        }
+        guard case .applied = second else {
+            Issue.record("한 잠금 위의 리바인드가 다퉜다: \(second)"); return
+        }
+        #expect(borrowMech.read { $0.applyCompletedCount } == 1)
+        #expect(rebindMech.read { $0.applyCount } == 1)
+        #expect(probe.probe() == .free)
+    }
+
+    /// 접기 전의 모양: 잠금 둘과 조정자 둘. 첫째가 붙잡은 동안 둘째는 예산을 다 쓰고 같은 프로세스를
+    /// 홀더로 보고한다.
+    @Test func twoCoordinatorsOnTwoLocksContend() async throws {
+        let fixture = try makeFixture()
+        let holdingMech = FakeMutationMechanism()
+        holdingMech.configure { $0.applyDelay = .milliseconds(600) }
+        let config = CoordinatorConfig(lockAcquireBudget: .milliseconds(50), debounceWindow: .zero)
+        let holding = MutationCoordinator(
+            vaultDirectory: fixture.vault, laneLock: try LaneLock(vaultDirectory: fixture.vault),
+            mechanism: holdingMech, childSpawner: NoopChildSpawner(), audit: InMemoryAuditLog(),
+            sidecarWriter: FileSystemAtomicWriter(), config: config)
+        let waitingMech = FakeMutationMechanism()
+        let waiting = MutationCoordinator(
+            vaultDirectory: fixture.vault, laneLock: try LaneLock(vaultDirectory: fixture.vault),
+            mechanism: waitingMech, childSpawner: NoopChildSpawner(), audit: InMemoryAuditLog(),
+            sidecarWriter: InMemoryAtomicWriter(), config: config)
+
+        let held = holding.submit(rebind("b"))
+        guard await waitForApply(holdingMech) else {
+            Issue.record("전제 불성립: 첫 조정자가 메커니즘에 닿지 않았다"); return
+        }
+        let outcome = await waiting.runBlocking(rebind("c"))
+        guard case .fault(.lockHeldByOtherProcess(let contention)) = outcome else {
+            Issue.record("두 잠금 위의 두 조정자가 다투지 않았다: \(outcome)"); return
+        }
+        #expect(contention?.holderPid == getpid())
+        #expect(waitingMech.read { $0.applyCount } == 0)
+
+        let sink = OutcomeSink()
+        OffPool.observe { sink.set(await held.outcome) }
+        #expect(await sink.wait(upTo: 8) != nil)
     }
 }

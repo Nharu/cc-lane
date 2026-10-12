@@ -18,24 +18,6 @@ extension MutationCoordinator {
     }
 }
 
-/// 차용 조립의 조정자가 주 메커니즘 자리에 두는 대역. 차용 밖의 의도는 모두 거부한다 — 차용 컨트롤러는 차용
-/// 의도 셋만 내므로, 이 조정자에 재결속 능력을 줄 이유가 없다.
-struct BorrowOnlyMechanism: MutationMechanism {
-    enum Refusal: Error, Equatable, Sendable {
-        case notWired
-    }
-
-    func observe(_ lane: LaneID) throws -> LaneObservation { throw Refusal.notWired }
-
-    func apply(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws -> MutationApplyResult {
-        throw Refusal.notWired
-    }
-
-    func rollback(_ lane: LaneID, spawn: BoundChildSpawner) async throws -> RollbackEffect { throw Refusal.notWired }
-
-    func verify(_ intent: MutationIntent, spawn: BoundChildSpawner) async throws { throw Refusal.notWired }
-}
-
 // MARK: - 증인
 
 /// 반환 마지막 단계의 증인. `usage.json` 을 쓰지 않는 증인이며 LaunchAgent 가 그 파일의 유일한 기록자다.
@@ -212,68 +194,46 @@ struct BorrowVaultHomeOrg: BorrowHomeOrgSource {
 // MARK: - 컨트롤러 팩토리
 
 extension BorrowController {
-    /// 강등 사유.
+    /// 핵심이 있을 때의 강등 사유. 핵심이 없는 사유는 `LaneCoreUnavailable.reason` 이다.
     enum WiringFailure: String, Sendable {
-        case usageEnvironmentUnresolved = "usage_environment_unresolved"
-        case laneLockUnavailable = "lane_lock_unavailable"
         case menubarUsagePathMissing = "menubar_usage_path_missing"
         case usagePathMismatch = "usage_path_mismatch"
-        case keychainNotAStore = "keychain_not_a_store"
         case accountHomeInvalid = "account_home_invalid"
-        case laneSlotUnavailable = "lane_slot_unavailable"
     }
 
-    /// 운영 컨트롤러. 던지지 않는다 — 어느 입력이든 쓸 수 없으면 강등 컨트롤러를 돌려주고, 강등 컨트롤러는
-    /// 생성 때 감사 행을 한 번 쓴다.
+    /// 운영 컨트롤러. 레인 핵심의 조정자로 제출하고 핵심의 레인 잠금을 탐침한다. 던지지 않는다 — 핵심이
+    /// 없거나 어느 입력이든 쓸 수 없으면 강등 컨트롤러를 돌려주고, 강등 컨트롤러는 생성 때 감사 행을 한 번 쓴다.
     ///
     /// - Parameters:
-    ///   - keychain: 위임자가 쥔 잠금 탐침 값. 저장소로 내리는 일은 여기서만 일어난다.
+    ///   - core: 레인 핵심. 없으면 그 사유로 강등한다.
+    ///   - gate: 결과를 보고할 래치 게이트. 런타임이 없으면 `nil` 이고 보고하지 않는다.
     ///   - accountHome: 사용자 데이터베이스의 절대 홈 디렉터리. `$HOME` 이 아니다.
-    ///   - laneLock: 위임자가 연 레인 잠금. 조정자에 넘기므로 위임자는 더 쓰지 않는다.
     ///   - menubarUsageFile: 앱의 메뉴바가 읽는 사용량 경로. 컨트롤러가 읽는 경로와 같아야 한다.
-    package static func production(env: EngineEnv, usageEnvironment: Result<UsageEnvironment, any Error>,
-                                   laneLock: sending Result<LaneLock, any Error>, audit: any AuditLogWriting,
-                                   keychain: any KeychainLockProbe, accountHome: String, menubarUsageFile: URL?,
+    package static func production(core: Result<InteractiveLaneCore, LaneCoreUnavailable>, gate: SafeIdleGate?,
+                                   audit: any AuditLogWriting, accountHome: String, menubarUsageFile: URL?,
                                    policyConfigFile: URL) -> BorrowController {
-        func degraded(_ failure: WiringFailure) -> BorrowController {
-            BorrowController(unavailable: failure.rawValue, audit: audit)
+        func degraded(_ reason: String) -> BorrowController {
+            BorrowController(unavailable: reason, audit: audit)
         }
-        guard case .success(let usageEnvironment) = usageEnvironment else {
-            return degraded(.usageEnvironmentUnresolved)
+        let built: InteractiveLaneCore
+        switch core {
+        case .success(let assembled): built = assembled
+        case .failure(let unavailable): return degraded(unavailable.reason)
         }
-        guard case .success(let laneLock) = laneLock else { return degraded(.laneLockUnavailable) }
-        guard let menubarUsageFile else { return degraded(.menubarUsagePathMissing) }
-        guard BorrowAssembly.samePath(usageEnvironment.usageFile, menubarUsageFile) else {
-            return degraded(.usagePathMismatch)
+        let core = built
+        guard let menubarUsageFile else { return degraded(WiringFailure.menubarUsagePathMissing.rawValue) }
+        guard BorrowAssembly.samePath(core.usage.usageFile, menubarUsageFile) else {
+            return degraded(WiringFailure.usagePathMismatch.rawValue)
         }
-        guard let store = keychain as? any KeychainStore else { return degraded(.keychainNotAStore) }
-        guard accountHome.hasPrefix("/") else { return degraded(.accountHomeInvalid) }
-        let account = LoginKeychainAccount(environmentUser: nil, systemUserName: NSUserName()).name
-        guard let laneRoot = env.laneConfigRoots[LaneID.cc.rawValue],
-              let liveSlot = BorrowAssembly.slot(configDir: laneRoot.path, account: account)
-        else { return degraded(.laneSlotUnavailable) }
-
-        let clock: @Sendable () -> Int64 = { BorrowAssembly.epochSeconds(Date()) }
-        let recordFile = usageEnvironment.usageDirectory.appendingPathComponent("borrow.json")
-        let records = BorrowRecordFile(url: recordFile)
-        let usage = BorrowUsageFile(url: usageEnvironment.usageFile)
-        let inventory = BorrowInventoryFile(environment: usageEnvironment.inventory)
-        let homeOrg = BorrowVaultHomeOrg(layout: env.vault)
-        let leaseTable = BorrowAssembly.leaseTable(usageEnvironment)
-        let wiring = BorrowAssembly.wiring(env: env, store: store, liveSlot: liveSlot, account: account,
-                                           usageEnvironment: usageEnvironment, records: records, usage: usage,
-                                           inventory: inventory, homeOrg: homeOrg, leaseTable: leaseTable, clock: clock)
-        // 탐침 포장은 조정자에 넘기기 전에 만든다. 포장이 부르는 것은 새 기술자를 여는 탐침뿐이라, 같은
-        // 인스턴스를 조정자가 쥐어도 두 쪽이 가변 상태를 나누지 않는다.
-        let probe = BorrowLaneLockProbe(laneLock)
-        let coordinator = MutationCoordinator.production(env: env, laneLock: laneLock, mechanism: BorrowOnlyMechanism(),
-                                                         audit: audit, borrow: wiring)
+        guard accountHome.hasPrefix("/") else { return degraded(WiringFailure.accountHomeInvalid.rawValue) }
         return BorrowController(wiring: BorrowControllerWiring(
-            usage: usage, inventory: inventory, flag: BorrowSwitch(file: policyConfigFile), records: records,
-            pool: BorrowVaultPool(layout: env.vault), tracker: BorrowTrackerFile(plist: usageEnvironment.trackerPlist),
+            usage: core.borrowUsage, inventory: core.borrowInventory, flag: BorrowSwitch(file: policyConfigFile),
+            records: core.borrowRecords, pool: BorrowVaultPool(layout: core.env.vault),
+            tracker: BorrowTrackerFile(plist: core.usage.trackerPlist),
             census: BorrowProcessCensus(census: DirLivenessCensus(accountHome: accountHome)),
-            leases: BorrowRouterLeases(table: leaseTable), homeOrg: homeOrg, lock: probe,
-            submitter: BorrowCoordinatorSubmitter(coordinator: coordinator), audit: audit, clock: clock))
+            leases: BorrowRouterLeases(table: core.leaseTable), homeOrg: core.homeOrg, lock: core.lockProbe,
+            submitter: GateReportingSubmitter(coordinator: core.coordinator, gate: gate), audit: audit,
+            clock: core.clock))
     }
 }
 

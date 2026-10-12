@@ -117,9 +117,13 @@ import Foundation
     private final class EnvelopeWrites: @unchecked Sendable {
         private let lock = NSLock()
         private var count = 0
+        private var failing = false
+
+        func fail(_ value: Bool) { lock.lock(); failing = value; lock.unlock() }
 
         func write(_ data: Data, _ url: URL) throws {
-            lock.lock(); count += 1; lock.unlock()
+            lock.lock(); count += 1; let fails = failing; lock.unlock()
+            if fails { throw CocoaError(.fileWriteNoPermission) }
             try data.write(to: url, options: .atomic)
         }
 
@@ -137,6 +141,13 @@ import Foundation
         let audit: InMemoryAuditLog
         let sink: RecordingNoticeSink
         let store: SchedulerEnvelopeStore
+        let heartbeat: TickHeartbeat
+        /// 자동 스왑 스위치가 읽는 정책 설정 파일. 처음에는 없다.
+        let configFile: URL
+
+        func setAutoSwap(_ text: String) throws {
+            try Data(text.utf8).write(to: configFile, options: .atomic)
+        }
 
         /// 틱 하나를 돌려 제출까지 가고, 결과를 채운 뒤 처리될 때까지 기다린다.
         func drive(_ outcome: MutationOutcome, before: (() -> Void)? = nil) async {
@@ -154,7 +165,7 @@ import Foundation
         var now: Int64 { Int64(clocks.wall().timeIntervalSince1970.rounded(.down)) }
     }
 
-    private func makeHarness(envelope: TimingEnvelope = .empty,
+    private func makeHarness(envelope: TimingEnvelope = .empty, envelopeOnDisk: Bool = true,
                              config: CoordinatorConfig = .init()) throws -> Harness {
         let fm = FileManager.default
         let root = testTemporaryRoot.appendingPathComponent("cc-lane-scheduler-\(UUID().uuidString)", isDirectory: true)
@@ -182,12 +193,16 @@ import Foundation
             store: store, clocks: clocks, audit: audit, wakeHint: wakeHint,
             submitRequest: { coordinator.submit($0) })
         let facts = ScriptedFacts(documentFile: documentFile)
+        let heartbeat = TickHeartbeat()
+        let configFile = root.appendingPathComponent("cc-swap.config.json")
         let scheduler = InteractiveScheduler(
             gate: gate, facts: facts, submitter: submitter, store: store, notices: notices, audit: audit,
-            heartbeat: TickHeartbeat(), clocks: clocks, mutationClock: MutationClock(), wakeHint: wakeHint,
-            config: config, laneRoot: Self.laneRoot, envelope: envelope, envelopeOnDisk: true)
+            heartbeat: heartbeat, clocks: clocks, mutationClock: MutationClock(), wakeHint: wakeHint,
+            config: config, laneRoot: Self.laneRoot, envelope: envelope, envelopeOnDisk: envelopeOnDisk,
+            autoSwap: AutoSwapSwitch(file: configFile))
         return Harness(scheduler: scheduler, facts: facts, coordinator: coordinator, writes: writes, clocks: clocks,
-                       gate: gate, io: io, audit: audit, sink: sink, store: store)
+                       gate: gate, io: io, audit: audit, sink: sink, store: store, heartbeat: heartbeat,
+                       configFile: configFile)
     }
 
     // MARK: - 제출
@@ -497,6 +512,98 @@ import Foundation
         #expect(harness.facts.safetyCount == 0)
         #expect(harness.facts.gatherCount == 21)
         #expect(harness.events("scheduler_hold").count == holds)
+        #expect(harness.coordinator.submitted.isEmpty)
+    }
+
+    // MARK: - 자동 스왑 스위치
+
+    /// 제출을 조용히 끝내는 결과.
+    private static let quietOutcome = MutationOutcome.droppedPreconditionMismatch(
+        expected: .expect(slug: "a", generation: 3),
+        observed: LaneObservation(lane: .cc, boundSlug: "a", boundAccountUuid: "u-a", laneGeneration: 3))
+
+    /// 꺼짐 N 틱: 보류 행은 에피소드 하나로 한 번, 사실 수집·제출·알림 없음, 하트비트는 N 번 끝난다.
+    @Test func disabledSwitchHoldsEveryTickWithOneAuditRow() throws {
+        let harness = try makeHarness()
+        try harness.setAutoSwap(#"{"autoSwap":{"enabled":false}}"#)
+        let ticks = 6
+        for _ in 0..<ticks {
+            harness.scheduler.runTick()
+            harness.clocks.awake(30)
+        }
+        let holds = harness.events("scheduler_hold")
+        #expect(holds.count == 1)
+        #expect(holds.first?.fields["reason"] == .string("auto_swap_disabled"))
+        #expect(harness.coordinator.submitted.isEmpty)
+        #expect(harness.facts.gatherCount == 0)
+        #expect(harness.facts.safetyCount == 0)
+        #expect(harness.heartbeat.completedTicks == Int64(ticks))
+        #expect(harness.sink.count { _ in true } == 0)
+        #expect(harness.writes.total == 0)
+    }
+
+    /// 형태가 틀린 설정도 꺼짐이다. 다시 켜면 다음 틱이 사실을 모아 제출한다.
+    @Test func malformedSwitchHoldsAndReenablingResumes() async throws {
+        let harness = try makeHarness()
+        try harness.setAutoSwap(#"{"autoSwap":{"enabled":1}}"#)
+        harness.scheduler.runTick()
+        #expect(harness.audit.last(event: "scheduler_hold")?.fields["reason"] == .string("auto_swap_disabled"))
+        #expect(harness.coordinator.submitted.isEmpty)
+
+        try harness.setAutoSwap(#"{"autoSwap":{"enabled":true}}"#)
+        harness.scheduler.runTick()
+        #expect(harness.coordinator.submitted.count == 1)
+        harness.coordinator.fulfillLast(Self.quietOutcome)
+        await harness.scheduler.waitForOutcome()
+    }
+
+    /// 래치는 스위치보다 앞선다.
+    @Test func latchHoldPrecedesTheSwitch() async throws {
+        let harness = try makeHarness()
+        await harness.drive(.fault(.rollbackFailedStateUnknown(RollbackFailure(lane: .cc, stage: "restore",
+                                                                               cause: .other("injected")))))
+        guard case .engaged = harness.gate.state else { Issue.record("래치되어야 한다"); return }
+        try harness.setAutoSwap(#"{"autoSwap":{"enabled":false}}"#)
+        harness.scheduler.runTick()
+        harness.scheduler.runTick()
+        #expect(harness.audit.last(event: "scheduler_hold")?.fields["reason"] == .string("latched"))
+        #expect(!harness.events("scheduler_hold").contains { $0.fields["reason"] == .string("auto_swap_disabled") })
+    }
+
+    /// 진행 중 제출은 스위치보다 앞선다.
+    @Test func inFlightHoldPrecedesTheSwitch() async throws {
+        let harness = try makeHarness()
+        harness.scheduler.runTick()
+        #expect(harness.coordinator.submitted.count == 1)
+        try harness.setAutoSwap(#"{"autoSwap":{"enabled":false}}"#)
+        harness.scheduler.runTick()
+        #expect(harness.audit.last(event: "scheduler_hold")?.fields["reason"] == .string("in_flight"))
+        harness.coordinator.fulfillLast(Self.quietOutcome)
+        await harness.scheduler.waitForOutcome()
+        harness.scheduler.runTick()
+        #expect(harness.audit.last(event: "scheduler_hold")?.fields["reason"] == .string("auto_swap_disabled"))
+        #expect(harness.coordinator.submitted.count == 1)
+    }
+
+    /// 봉투 쓰기 실패의 알림은 정책 판단이 아니라 저장소 신호라서 꺼짐 동안에도 남는다.
+    @Test func storeUnwritableSurvivesTheDisabledSwitch() throws {
+        let harness = try makeHarness(envelopeOnDisk: false)
+        try harness.setAutoSwap(#"{"autoSwap":{"enabled":false}}"#)
+        harness.writes.fail(true)
+        harness.scheduler.runTick()
+        #expect(harness.facts.gatherCount == 0)
+        #expect(harness.writes.total == 1)
+        #expect(harness.sink.count { if case .storeUnwritable = $0 { return true }; return false } == 1)
+        #expect(harness.events("scheduler_hold").contains { $0.fields["reason"] == .string("envelope_unwritable") })
+
+        // 쓰기가 비어 있는 동안 꺼짐에도 틱마다 다시 쓴다.
+        harness.scheduler.runTick()
+        #expect(harness.writes.total == 2)
+        harness.writes.fail(false)
+        harness.scheduler.runTick()
+        #expect(harness.writes.total == 3)
+        harness.scheduler.runTick()
+        #expect(harness.writes.total == 3)
         #expect(harness.coordinator.submitted.isEmpty)
     }
 

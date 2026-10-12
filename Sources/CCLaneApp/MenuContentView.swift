@@ -316,7 +316,8 @@ struct MenuContentView: View {
                 if let borrow = state.borrow {
                     BorrowCardView(borrow: borrow, now: now)
                 }
-                if !state.menuNotices.isEmpty {
+                AutoSwapStatusView(state: state, actions: actions)
+                if !state.allMenuNotices.isEmpty {
                     RecentNoticesView(notices: state.visibleMenuNotices, overflow: state.hiddenMenuNoticeCount)
                 }
                 accounts(now: now)
@@ -361,6 +362,9 @@ struct MenuContentView: View {
         }
         if let problem = state.stateProblem {
             NoticeBanner(text: problem)
+        }
+        if let problem = state.laneProblem {
+            NoticeBanner(text: problem, symbol: "bolt.slash.fill")
         }
     }
 
@@ -528,6 +532,30 @@ struct NoticeBanner: View {
             }
         }
         .card(tint: MenuTokens.orange)
+    }
+}
+
+/// 자동 스왑 상태 줄. 래치가 걸려 있을 때만 해제 단추가 보이고, 단추는 확인 대화상자를 거친다.
+struct AutoSwapStatusView: View {
+    let state: EngineState
+    let actions: any MenuActions
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: state.latch != nil ? "pause.circle.fill" : "arrow.left.arrow.right.circle")
+                .font(.system(size: 12))
+                .foregroundStyle(state.latch != nil ? MenuTokens.red : Color.secondary)
+            Text(state.autoSwapStatusText)
+                .font(.system(size: 11))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            if let latch = state.latch {
+                Button("정지 해제\u{2026}") { actions.releaseLatch(incident: latch.id) }
+                    .controlSize(.small)
+                    .focusable(false)
+            }
+        }
+        .padding(.horizontal, 2)
     }
 }
 
@@ -704,6 +732,14 @@ struct NoticeRow: View {
         case .slotDisposition, .publishOverdue: return ("exclamationmark.triangle.fill", MenuTokens.orange)
         case .recordCorrupt: return ("xmark.octagon.fill", MenuTokens.red)
         case .wiringUnavailable: return ("bolt.slash.fill", .secondary)
+        case .swapApplied: return ("arrow.left.arrow.right.circle.fill", .accentColor)
+        case .swapProblem, .swapDelayed: return ("exclamationmark.triangle.fill", MenuTokens.orange)
+        case .latched: return ("pause.circle.fill", MenuTokens.red)
+        case .latchReleased: return ("play.circle.fill", .secondary)
+        case .swapHeld, .noticesDropped: return ("info.circle", .secondary)
+        case .storeUnwritable: return ("externaldrive.badge.exclamationmark", MenuTokens.orange)
+        case .runtimeUnavailable: return ("bolt.slash.fill", MenuTokens.orange)
+        case .tickSilent: return ("clock.badge.exclamationmark", MenuTokens.orange)
         }
     }
 }

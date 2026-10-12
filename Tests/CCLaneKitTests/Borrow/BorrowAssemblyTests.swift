@@ -264,29 +264,31 @@ import Testing
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
         let env = EngineEnv(vaultRoot: vault, runStateRoot: root.appendingPathComponent("run", isDirectory: true),
-                            laneConfigRoots: ["cc": root.appendingPathComponent("lane-cc", isDirectory: true)])
+                            laneConfigRoots: ["cc": root.appendingPathComponent("lane-cc", isDirectory: true),
+                                              "cci": root.appendingPathComponent("lane-cci", isDirectory: true)])
         let usage = try UsageEnvironment.resolve(home: home.path, xdgConfigHome: nil, xdgStateHome: nil)
         return Inputs(env: env, home: home, usage: usage, vault: vault,
                       policy: home.appendingPathComponent(".config/cc-lane/policy.json"))
     }
 
-    private struct ProbeOnly: KeychainLockProbe {
-        func probeLockStatus(_ slot: KeychainSlot) async throws(KeychainError) -> KeychainLockStatus { .unlocked }
+    /// 레인 핵심. 실패하면 앱이 넘기는 것과 같은 사유 값이다.
+    private func core(_ inputs: Inputs, env: EngineEnv? = nil,
+                      audit: InMemoryAuditLog) -> Result<InteractiveLaneCore, LaneCoreUnavailable> {
+        do {
+            return .success(try InteractiveLaneCore(env: env ?? inputs.env, usage: inputs.usage, audit: audit,
+                                                    keychain: InMemoryKeychain()))
+        } catch {
+            return .failure(.core(error))
+        }
     }
 
-    private enum Unresolved: Error { case failed }
-
     private func build(_ inputs: Inputs, audit: InMemoryAuditLog,
-                       usage: Result<UsageEnvironment, any Error>? = nil, lockFails: Bool = false,
-                       keychain: any KeychainLockProbe = InMemoryKeychain(), accountHome: String? = nil,
+                       core: Result<InteractiveLaneCore, LaneCoreUnavailable>? = nil, accountHome: String? = nil,
                        menubar: URL?? = nil) -> BorrowController {
-        let lock: Result<LaneLock, any Error> = lockFails
-            ? .failure(Unresolved.failed)
-            : Result { try LaneLock(vaultDirectory: inputs.vault) }
-        return BorrowController.production(
-            env: inputs.env, usageEnvironment: usage ?? .success(inputs.usage), laneLock: lock, audit: audit,
-            keychain: keychain, accountHome: accountHome ?? inputs.home.path,
-            menubarUsageFile: menubar ?? inputs.usage.usageFile, policyConfigFile: inputs.policy)
+        BorrowController.production(
+            core: core ?? self.core(inputs, audit: audit), gate: nil, audit: audit,
+            accountHome: accountHome ?? inputs.home.path, menubarUsageFile: menubar ?? inputs.usage.usageFile,
+            policyConfigFile: inputs.policy)
     }
 
     @Test func factoryBuildsWithInMemoryKeychain() async throws {
@@ -303,26 +305,25 @@ import Testing
     @Test func factoryDegradesOnEachUnusableInput() async throws {
         let inputs = try inputs()
         typealias Reason = BorrowController.WiringFailure
-        let cases: [(Reason, (InMemoryAuditLog) -> BorrowController)] = [
-            (.usageEnvironmentUnresolved, { build(inputs, audit: $0, usage: .failure(Unresolved.failed)) }),
-            (.laneLockUnavailable, { build(inputs, audit: $0, lockFails: true) }),
-            (.menubarUsagePathMissing, { build(inputs, audit: $0, menubar: .some(nil)) }),
-            (.usagePathMismatch, {
+        let cases: [(String, (InMemoryAuditLog) -> BorrowController)] = [
+            ("usage_environment_unresolved", { build(inputs, audit: $0, core: .failure(.usageEnvironmentUnresolved)) }),
+            ("lane_lock_unavailable", { build(inputs, audit: $0, core: .failure(.core(.laneLockUnavailable))) }),
+            (Reason.menubarUsagePathMissing.rawValue, { build(inputs, audit: $0, menubar: .some(nil)) }),
+            (Reason.usagePathMismatch.rawValue, {
                 build(inputs, audit: $0, menubar: inputs.home.appendingPathComponent("elsewhere/usage.json"))
             }),
-            (.keychainNotAStore, { build(inputs, audit: $0, keychain: ProbeOnly()) }),
-            (.accountHomeInvalid, { build(inputs, audit: $0, accountHome: "") }),
-            (.accountHomeInvalid, { build(inputs, audit: $0, accountHome: "relative/home") }),
+            (Reason.accountHomeInvalid.rawValue, { build(inputs, audit: $0, accountHome: "") }),
+            (Reason.accountHomeInvalid.rawValue, { build(inputs, audit: $0, accountHome: "relative/home") }),
         ]
         for (reason, make) in cases {
             let audit = InMemoryAuditLog()
             let controller = make(audit)
-            #expect(await controller.state == .wiringUnavailable(reason: reason.rawValue))
+            #expect(await controller.state == .wiringUnavailable(reason: reason))
             await controller.tick()
             let events = audit.recorded()
-            #expect(events.count == 1, "\(reason.rawValue)")
+            #expect(events.count == 1, "\(reason)")
             #expect(events.first?.event == BorrowController.Event.wiringUnavailable)
-            #expect(events.first?.fields["reason"] == .string(reason.rawValue))
+            #expect(events.first?.fields["reason"] == .string(reason))
         }
     }
 
@@ -330,12 +331,9 @@ import Testing
         let inputs = try inputs()
         let env = EngineEnv(vaultRoot: inputs.env.vaultRoot, runStateRoot: inputs.env.runStateRoot, laneConfigRoots: [:])
         let audit = InMemoryAuditLog()
-        let controller = BorrowController.production(
-            env: env, usageEnvironment: .success(inputs.usage),
-            laneLock: Result { try LaneLock(vaultDirectory: inputs.vault) }, audit: audit,
-            keychain: InMemoryKeychain(), accountHome: inputs.home.path, menubarUsageFile: inputs.usage.usageFile,
-            policyConfigFile: inputs.policy)
-        #expect(await controller.state == .wiringUnavailable(reason: BorrowController.WiringFailure.laneSlotUnavailable.rawValue))
+        let controller = build(inputs, audit: audit, core: core(inputs, env: env, audit: audit))
+        #expect(await controller.state == .wiringUnavailable(reason: LaneCoreUnavailable.core(.liveSlotUnderivable).reason))
+        #expect(await controller.state == .wiringUnavailable(reason: "lane_slot_unavailable"))
         #expect(audit.recorded().count == 1)
     }
 
@@ -356,20 +354,22 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: inputs.policy.path))
     }
 
-    /// 앱 팩토리의 조정자는 그대로 재결속을 못 하는 기구를 주 슬롯에 둔다.
-    @Test func appFactoryMainSlotStillRefusesMigrate() async throws {
-        let fx = try BorrowFixture(trash: trash)
-        await #expect(throws: BorrowOnlyMechanism.Refusal.notWired) {
-            _ = try await BorrowOnlyMechanism().apply(.migrate(lane: .cc), spawn: fx.spawn)
-        }
-        let text = try String(contentsOf: packageRootDirectory()
+    /// 앱 팩토리는 조정자도 레인 잠금도 만들지 않고 레인 핵심의 것을 쓴다. 홈 결합 기구는 CLI 팩토리에만 있고,
+    /// 레인 핵심도 그것을 쓰지 않는다.
+    @Test func appFactoryBuildsNoCoordinatorOrLock() throws {
+        let root = packageRootDirectory()
+        let text = try String(contentsOf: root
             .appendingPathComponent("Sources/CCLaneKit/Borrow/BorrowAssembly.swift"), encoding: .utf8)
         let app = try #require(text.range(of: "extension BorrowController {"))
         let cli = try #require(text.range(of: "extension BorrowCommandCore {"))
-        let appFactory = text[app.upperBound..<cli.lowerBound]
-        #expect(appFactory.contains("mechanism: BorrowOnlyMechanism()"))
+        let appFactory = String(text[app.upperBound..<cli.lowerBound])
+        #expect(!appFactory.contains("MutationCoordinator.production("))
+        #expect(appFactory.range(of: #"\bLaneLock\("#, options: .regularExpression) == nil)
         #expect(!appFactory.contains("HomeBindingMechanism"))
         #expect(text[cli.upperBound...].contains("HomeBindingMechanism("))
+        let core = try String(contentsOf: root
+            .appendingPathComponent("Sources/CCLaneKit/Scheduler/InteractiveLaneRuntime.swift"), encoding: .utf8)
+        #expect(!core.contains("HomeBindingMechanism"))
     }
 
     /// `status` 는 잠금 파일도 열지 않고, 조정자를 만들지 않는다.

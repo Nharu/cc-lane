@@ -2,8 +2,8 @@ import Testing
 import Foundation
 @testable import CCLaneKit
 
-/// 조립. 지정 init 에 차용 키체인 가짜와 발행자 가짜를 넣는다 — 로그인 키체인과 실제 상태 디렉터리에
-/// 닿는 경로가 없다.
+/// 조립. 핵심의 지정 init 에 차용 키체인 가짜를 넣는다 — 로그인 키체인과 실제 상태 디렉터리에 닿는 경로가
+/// 없다.
 @Suite struct InteractiveLaneRuntimeTests {
     private let trash = FixtureTrash()
     private static let legacyName = "ccSwap" + "Generation"
@@ -17,7 +17,9 @@ import Foundation
         let daemonDir: URL
         let audit = InMemoryAuditLog()
 
-        var borrowRecordFile: URL { fixture.root.appendingPathComponent("borrow.json") }
+        /// 핵심이 읽는 차용 기록. 사용량 파일과 같은 디렉터리에 있다.
+        var borrowRecordFile: URL { usage.usageDirectory.appendingPathComponent("borrow.json") }
+        var policyConfigFile: URL { fixture.root.appendingPathComponent("cc-swap.config.json") }
     }
 
     private func makeRig() throws -> Rig {
@@ -39,20 +41,35 @@ import Foundation
         return Rig(fixture: fixture, env: env, inventory: inventory, usage: usage, home: home, daemonDir: daemonDir)
     }
 
-    private func assemble(_ rig: Rig, env: EngineEnv? = nil,
-                          legacyField: String = legacyName) throws(RuntimeAssemblyError) -> InteractiveLaneRuntime {
-        let daemonLock: DaemonLock
+    private func daemonLock(_ rig: Rig) -> DaemonLock {
         do {
-            daemonLock = try DaemonLock.acquireHeld(vaultDirectory: rig.daemonDir)
+            return try DaemonLock.acquireHeld(vaultDirectory: rig.daemonDir)
         } catch {
             fatalError("데몬 락을 잡지 못했다: \(error)")
         }
-        return try InteractiveLaneRuntime(
-            env: env ?? rig.env, inventory: rig.inventory, usage: rig.usage, keychainAccount: "tester",
-            borrowRecordFile: rig.borrowRecordFile, borrowPoolFile: rig.fixture.env.vault.poolFile,
-            accountHome: rig.home.path, legacyGenerationField: legacyField, daemonLock: daemonLock,
-            audit: rig.audit, notices: RecordingNoticeSink(), clocks: SteppedSchedulerClocks(),
-            keychain: ScriptedBorrowKeychain(seed: [:]), publisher: FakeBorrowPublisher())
+    }
+
+    private func assemble(_ rig: Rig, env: EngineEnv? = nil, legacyField: String = legacyName,
+                          clocks: SteppedSchedulerClocks = SteppedSchedulerClocks())
+        throws(RuntimeAssemblyError) -> InteractiveLaneRuntime {
+        try InteractiveLaneRuntime(
+            env: env ?? rig.env, inventory: rig.inventory, usage: rig.usage, accountHome: rig.home.path,
+            legacyGenerationField: legacyField, policyConfigFile: rig.policyConfigFile, daemonLock: daemonLock(rig),
+            audit: rig.audit, notices: RecordingNoticeSink(), clocks: clocks,
+            keychain: ScriptedBorrowKeychain(seed: [:]))
+    }
+
+    private func makeCore(_ rig: Rig) throws(CoreAssemblyError) -> InteractiveLaneCore {
+        try InteractiveLaneCore(env: rig.env, usage: rig.usage, audit: rig.audit,
+                                keychain: ScriptedBorrowKeychain(seed: [:]))
+    }
+
+    private func assemble(_ rig: Rig, core: InteractiveLaneCore,
+                          legacyField: String = legacyName) throws(RuntimeAssemblyError) -> InteractiveLaneRuntime {
+        try InteractiveLaneRuntime(
+            core: core, inventory: rig.inventory, accountHome: rig.home.path, legacyGenerationField: legacyField,
+            policyConfigFile: rig.policyConfigFile, daemonLock: daemonLock(rig), audit: rig.audit,
+            notices: RecordingNoticeSink(), clocks: SteppedSchedulerClocks())
     }
 
     /// `error` 의 정적 타입을 잡는다. `type(of:)` 는 존재 상자를 연 동적 타입을 돌려주므로 쓸 수 없다.
@@ -71,11 +88,10 @@ import Foundation
         let daemonLock = try DaemonLock.acquireHeld(vaultDirectory: rig.daemonDir)
         do {
             _ = try InteractiveLaneRuntime(
-                env: rig.env, inventory: rig.inventory, usage: rig.usage, keychainAccount: "tester",
-                borrowRecordFile: rig.borrowRecordFile, borrowPoolFile: rig.fixture.env.vault.poolFile,
-                accountHome: rig.home.path, legacyGenerationField: "notALegacyField", daemonLock: daemonLock,
-                audit: rig.audit, notices: RecordingNoticeSink(), clocks: SteppedSchedulerClocks(),
-                keychain: ScriptedBorrowKeychain(seed: [:]), publisher: FakeBorrowPublisher())
+                env: rig.env, inventory: rig.inventory, usage: rig.usage, accountHome: rig.home.path,
+                legacyGenerationField: "notALegacyField", policyConfigFile: rig.policyConfigFile,
+                daemonLock: daemonLock, audit: rig.audit, notices: RecordingNoticeSink(),
+                clocks: SteppedSchedulerClocks(), keychain: ScriptedBorrowKeychain(seed: [:]))
             Issue.record("거부된 레거시 필드는 조립 실패여야 한다")
         } catch {
             #expect(ObjectIdentifier(staticType(of: [error])) == ObjectIdentifier(RuntimeAssemblyError.self))
@@ -91,11 +107,10 @@ import Foundation
         do {
             try untypedStep()
             _ = try InteractiveLaneRuntime(
-                env: rig.env, inventory: rig.inventory, usage: rig.usage, keychainAccount: "tester",
-                borrowRecordFile: rig.borrowRecordFile, borrowPoolFile: rig.fixture.env.vault.poolFile,
-                accountHome: rig.home.path, legacyGenerationField: "notALegacyField", daemonLock: daemonLock,
-                audit: rig.audit, notices: RecordingNoticeSink(), clocks: SteppedSchedulerClocks(),
-                keychain: ScriptedBorrowKeychain(seed: [:]), publisher: FakeBorrowPublisher())
+                env: rig.env, inventory: rig.inventory, usage: rig.usage, accountHome: rig.home.path,
+                legacyGenerationField: "notALegacyField", policyConfigFile: rig.policyConfigFile,
+                daemonLock: daemonLock, audit: rig.audit, notices: RecordingNoticeSink(),
+                clocks: SteppedSchedulerClocks(), keychain: ScriptedBorrowKeychain(seed: [:]))
             Issue.record("거부된 레거시 필드는 조립 실패여야 한다")
         } catch {
             #expect(ObjectIdentifier(staticType(of: [error])) == ObjectIdentifier((any Error).self))
@@ -119,7 +134,7 @@ import Foundation
 
     @Test func bothLanesGetLiveSlotsFromTheirConfigDirectories() throws {
         let rig = try makeRig()
-        let slots = try InteractiveLaneRuntime.liveSlots(env: rig.env, account: "tester")
+        let slots = try InteractiveLaneCore.liveSlots(env: rig.env, account: "tester")
         #expect(Set(slots.keys) == [.cc, .cci])
         for lane in [LaneID.cc, LaneID.cci] {
             let root = try rig.env.laneConfigRoot(lane.rawValue)
@@ -129,6 +144,13 @@ import Foundation
             }
             #expect(slots[lane] == KeychainSlot(service: service, account: "tester"))
         }
+    }
+
+    /// 핵심의 키체인 계정은 차용 팩토리가 쓰던 규칙과 같다 — 환경 변수가 아니라 시스템 사용자 이름이다.
+    @Test func coreAccountFollowsTheLoginKeychainRule() throws {
+        let rig = try makeRig()
+        let core = try makeCore(rig)
+        #expect(core.account == LoginKeychainAccount(environmentUser: nil, systemUserName: NSUserName()).name)
     }
 
     @Test func missingLaneIsLiveSlotUnderivable() throws {
@@ -162,16 +184,52 @@ import Foundation
         #expect(runtime.thresholds.mutation == config.stuckDeadline + config.rollbackBudget + .seconds(30))
     }
 
-    /// 운영 발행자는 `usage.json` 을 쓰지 않는 증인이다. 차용 기록이 없으면 대기 오류를 던지고 사용량 파일을
-    /// 만들지 않는다.
-    @Test func productionPublisherIsTheNonWritingWitness() throws {
+    // MARK: - 두 단계
+
+    /// 런타임 조립이 성공하면 런타임의 조정자는 핵심의 조정자 그 객체다.
+    @Test func runtimeSharesTheCoreCoordinator() throws {
         let rig = try makeRig()
-        let witness = InteractiveLaneRuntime.productionPublisher(env: rig.env, usage: rig.usage,
-                                                                 borrowRecordFile: rig.borrowRecordFile)
-        #expect(throws: PublishedHomeWitness.Waiting.recordUnavailable) {
-            try witness.publishOnce(now: Date())
+        let core = try makeCore(rig)
+        let runtime = try assemble(rig, core: core)
+        #expect(runtime.coordinator === core.coordinator)
+    }
+
+    /// 런타임 조립만 실패해도 차용 컨트롤러는 핵심 위에서 만들어지고, 핵심의 조정자로 제출한다. 게이트가
+    /// 없으므로 보고하지 않는다.
+    @Test func borrowTicksOnTheCoreWhenRuntimeAssemblyFails() async throws {
+        let rig = try makeRig()
+        let core = try makeCore(rig)
+        do throws(RuntimeAssemblyError) {
+            _ = try assemble(rig, core: core, legacyField: "")
+            Issue.record("빈 이름은 거부된다")
+        } catch {
+            #expect(error == .legacyFieldRejected)
         }
-        #expect(!FileManager.default.fileExists(atPath: rig.usage.usageFile.path))
+        try BorrowRecordCodec.encode(BorrowRecordTests.record(.intent(.admit))).write(to: rig.borrowRecordFile)
+
+        let controller = BorrowController.production(
+            core: .success(core), gate: nil, audit: rig.audit, accountHome: rig.home.path,
+            menubarUsageFile: rig.usage.usageFile, policyConfigFile: rig.policyConfigFile)
+        #expect(await controller.state == .ready)
+        await controller.tick(now: BorrowPolicyFixture.now)
+        let report = try #require(await controller.takeTickReport())
+        let submitted = try #require(report.submitted)
+        #expect(submitted.intent == .reconcileBorrow(lane: .cc))
+        #expect(!report.lockBusySkipped)
+        #expect(rig.audit.last(event: "scheduler_safe_idle_latched") == nil)
+    }
+
+    /// 핵심이 없으면 차용은 그 사유로 강등한다.
+    @Test func missingCoreDegradesBorrowWithItsReason() async throws {
+        let rig = try makeRig()
+        for (unavailable, reason) in [(LaneCoreUnavailable.core(.laneLockUnavailable), "lane_lock_unavailable"),
+                                      (.core(.liveSlotUnderivable), "lane_slot_unavailable"),
+                                      (.usageEnvironmentUnresolved, "usage_environment_unresolved")] {
+            let controller = BorrowController.production(
+                core: .failure(unavailable), gate: nil, audit: rig.audit, accountHome: rig.home.path,
+                menubarUsageFile: rig.usage.usageFile, policyConfigFile: rig.policyConfigFile)
+            #expect(await controller.state == .wiringUnavailable(reason: reason))
+        }
     }
 
     // MARK: - 배선
@@ -207,6 +265,90 @@ import Foundation
         runtime.scheduler.runTick()
         let hold = try #require(rig.audit.last(event: "scheduler_hold"))
         #expect(hold.fields["reason"] == .string("latched"))
+    }
+
+    // MARK: - 틱 미시작
+
+    /// 시작하지 않은 런타임은 조립 시각부터 잰다.
+    @Test func overdueCountsFromAssemblyWithoutATick() throws {
+        let rig = try makeRig()
+        let clocks = SteppedSchedulerClocks()
+        let runtime = try assemble(rig, clocks: clocks)
+        clocks.awake(119)
+        #expect(runtime.tickStartOverdue() == nil)
+        clocks.awake(1)
+        #expect(runtime.tickStartOverdue() == .seconds(120))
+    }
+
+    /// 마지막 틱 시작부터 잰다.
+    @Test func overdueCountsFromTheLastTickStart() throws {
+        let rig = try makeRig()
+        let clocks = SteppedSchedulerClocks()
+        let runtime = try assemble(rig, clocks: clocks)
+        clocks.awake(60)
+        runtime.scheduler.runTick()
+        clocks.awake(119)
+        #expect(runtime.tickStartOverdue() == nil)
+        clocks.awake(1)
+        #expect(runtime.tickStartOverdue() == .seconds(120))
+    }
+
+    /// 도는 틱이 있으면 묻지 않는다 — 멈춘 틱은 watchdog 의 몫이다.
+    @Test func runningTickIsNotOverdue() throws {
+        let rig = try makeRig()
+        let clocks = SteppedSchedulerClocks()
+        let runtime = try assemble(rig, clocks: clocks)
+        let seq = runtime.heartbeat.begin(at: clocks.suspending())
+        clocks.awake(600)
+        #expect(runtime.tickStartOverdue() == nil)
+        runtime.heartbeat.end(seq)
+        #expect(runtime.tickStartOverdue() == .seconds(600))
+    }
+
+    /// 깨어남 힌트는 기준 시각을 깨어난 때로 민다.
+    @Test func wakeMovesTheOverdueMark() throws {
+        let rig = try makeRig()
+        let clocks = SteppedSchedulerClocks()
+        let runtime = try assemble(rig, clocks: clocks)
+        clocks.awake(100)
+        runtime.noteWake()
+        clocks.awake(119)
+        #expect(runtime.tickStartOverdue() == nil)
+        clocks.awake(1)
+        #expect(runtime.tickStartOverdue() == .seconds(120))
+    }
+
+    /// 잠자기는 일시 중지 시계를 세우지 않으므로 그것을 건너 보고하지 않는다.
+    @Test func sleepIsNotOverdue() throws {
+        let rig = try makeRig()
+        let clocks = SteppedSchedulerClocks()
+        let runtime = try assemble(rig, clocks: clocks)
+        clocks.advance(wall: 3600, suspending: 0, continuous: 3600)
+        #expect(runtime.tickStartOverdue() == nil)
+    }
+
+    // MARK: - 종료
+
+    /// 보고 경로로 건 래치는 종료 비우기 뒤 디스크에 있다.
+    @Test func terminationDrainLeavesTheLatchOnDisk() throws {
+        let rig = try makeRig()
+        let runtime = try assemble(rig)
+        runtime.gate.report(.fault(.rollbackFailedStateUnknown(
+            RollbackFailure(lane: .cc, stage: "restore", cause: .other("injected")))), from: .scheduler)
+        runtime.drainForTermination()
+
+        guard case .engaged(let incident, _, _) = runtime.gate.state else {
+            Issue.record("보고가 래치를 걸어야 한다")
+            return
+        }
+        let reloaded = SafeIdleGate.load(paths: SchedulerPaths(vaultRoot: rig.env.vaultRoot), audit: InMemoryAuditLog(),
+                                         notices: NoticeGate(sink: RecordingNoticeSink()))
+        guard case .engaged(let onDisk, _, _) = reloaded.state else {
+            Issue.record("종료 비우기 뒤 래치 파일이 디스크에 있어야 한다")
+            return
+        }
+        #expect(onDisk.id == incident.id)
+        #expect(onDisk.kind == .rollbackStateUnknown)
     }
 
     @Test func startAndStopRunWatchdogFirst() throws {

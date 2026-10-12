@@ -13,6 +13,10 @@ enum OwnedComponent: String, CaseIterable, Sendable {
     case tickTimer
     case borrowTimer
     case configWatcher
+    /// 대화형 레인 칸. 조립에 실패해 강등된 칸도 쥔 것으로 센다 — 칸이 있다는 것은 델리게이트가 조립을
+    /// 시도했고 그 결과를 쥐고 있다는 뜻이다.
+    case interactiveLane
+    case noticeQueue
 }
 
 /// 기동 시점에 델리게이트가 자기 보유를 보고한 것.
@@ -23,6 +27,15 @@ struct OwnershipReport: Equatable, Sendable {
     let ownerIsApplicationDelegate: Bool
     /// 실제로 쥐고 있는 것. 타이머는 무장(resume)된 경우에만 쥔 것으로 센다.
     let held: Set<OwnedComponent>
+    /// 레인 칸의 상태 — `running`·`core_only`·`unavailable`. 칸이 없으면 `nil`.
+    let laneSlot: String?
+
+    init(ownerType: String, ownerIsApplicationDelegate: Bool, held: Set<OwnedComponent>, laneSlot: String? = nil) {
+        self.ownerType = ownerType
+        self.ownerIsApplicationDelegate = ownerIsApplicationDelegate
+        self.held = held
+        self.laneSlot = laneSlot
+    }
 }
 
 /// 애플리케이션 델리게이트의 정체성.
@@ -69,12 +82,11 @@ enum OwnershipAssertion {
                                      ownerIsApplicationDelegate: report.ownerIsApplicationDelegate,
                                      missing: missing)
         }
-        return AuditEvent(
-            event: auditEventName,
-            actor: .menubar,
-            fields: [
-                "owner": .string(report.ownerType),
-                "components": .array(OwnedComponent.allCases.map { .string($0.rawValue) }),
-            ])
+        var fields: [String: AuditValue] = [
+            "owner": .string(report.ownerType),
+            "components": .array(OwnedComponent.allCases.map { .string($0.rawValue) }),
+        ]
+        if let laneSlot = report.laneSlot { fields["lane_slot"] = .string(laneSlot) }
+        return AuditEvent(event: auditEventName, actor: .menubar, fields: fields)
     }
 }
