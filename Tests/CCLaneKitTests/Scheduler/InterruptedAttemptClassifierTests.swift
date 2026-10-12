@@ -135,13 +135,12 @@ import Foundation
         let daemonDir = fixture.root.appendingPathComponent("daemon", isDirectory: true)
         try fm.createDirectory(at: daemonDir, withIntermediateDirectories: true)
         return try InteractiveLaneRuntime(
-            env: env, inventory: inventory, usage: usage, keychainAccount: "tester",
-            borrowRecordFile: fixture.root.appendingPathComponent("borrow.json"),
-            borrowPoolFile: fixture.env.vault.poolFile, accountHome: home.path,
+            env: env, inventory: inventory, usage: usage, accountHome: home.path,
             legacyGenerationField: Self.legacyName,
+            policyConfigFile: fixture.root.appendingPathComponent("cc-swap.config.json"),
             daemonLock: try DaemonLock.acquireHeld(vaultDirectory: daemonDir),
             audit: InMemoryAuditLog(), notices: RecordingNoticeSink(), clocks: clocks,
-            keychain: fixture.keychain, publisher: FakeBorrowPublisher())
+            keychain: fixture.keychain)
     }
 
     private func seedEnvelope(_ fixture: RebindFixture) throws {

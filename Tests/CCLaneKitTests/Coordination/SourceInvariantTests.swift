@@ -209,4 +209,71 @@ import CCLaneKit
         #expect(!sites.isEmpty, "조정자 생성 지점을 찾지 못했다")
         #expect(sites.allSatisfy { $0.hasPrefix("BorrowAssembly.swift:") }, "조정자 생성 지점이 조립 파일 밖에 있다: \(sites)")
     }
+
+    /// `token` 이 줄에 단어 경계로 나오는가. 앞 글자가 식별자 글자이면 다른 이름의 일부다 — `openLaneLock(` 은
+    /// `LaneLock(` 이 아니다. 식별자 글자로 시작하지 않는 토큰(`.submit(`)은 그 자체가 경계다.
+    static func occursOnWordBoundary(_ token: String, in line: Substring) -> Bool {
+        guard let first = token.first, first.isLetter || first.isNumber || first == "_" else {
+            return line.contains(token)
+        }
+        var rest = line[...]
+        while let range = rest.range(of: token) {
+            let preceding = range.lowerBound == line.startIndex ? nil : line[line.index(before: range.lowerBound)]
+            if let preceding, preceding.isLetter || preceding.isNumber || preceding == "_" {
+                rest = rest[range.upperBound...]
+                continue
+            }
+            return true
+        }
+        return false
+    }
+
+    /// 디렉터리 아래 Swift 소스에서 `tokens` 가 단어 경계로 나오는 줄. 주석 줄은 건너뛴다.
+    private func sites(of tokens: [String], under directory: URL,
+                       excluding excluded: Set<String> = []) throws -> (scanned: Int, sites: [String]) {
+        let walker = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: nil)
+        var scanned = 0
+        var sites: [String] = []
+        while let url = walker?.nextObject() as? URL {
+            guard url.pathExtension == "swift", !excluded.contains(url.lastPathComponent) else { continue }
+            scanned += 1
+            let text = try String(contentsOf: url, encoding: .utf8)
+            for (number, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                guard !trimmed.hasPrefix("//"), !trimmed.hasPrefix("*"), !trimmed.hasPrefix("/*") else { continue }
+                for token in tokens where Self.occursOnWordBoundary(token, in: line) {
+                    sites.append("\(url.lastPathComponent):\(number + 1) \(token)")
+                }
+            }
+        }
+        return (scanned, sites)
+    }
+
+    /// 단어 경계 술어의 고정물 판정. 레인 잠금 생성 줄은 잡고, 이름에 그것을 품은 호출은 잡지 않는다.
+    @Test func laneLockPredicateMatchesOnAWordBoundary() {
+        #expect(Self.occursOnWordBoundary("LaneLock(", in: "let l = try LaneLock(vaultDirectory: v)"))
+        #expect(Self.occursOnWordBoundary("LaneLock(", in: "LaneLock(vaultDirectory: v)"))
+        #expect(!Self.occursOnWordBoundary("LaneLock(", in: "let l = try openLaneLock(vaultDirectory: v)"))
+        #expect(!Self.occursOnWordBoundary("LaneLock(", in: "let p = BorrowLaneLockProbe(lock)"))
+        #expect(Self.occursOnWordBoundary(".submit(", in: "await coordinator.submit(request)"))
+    }
+
+    /// 앱 소스는 레인 잠금을 열지 않고 조정자에 직접 제출하지 않는다 — 잠금과 조정자는 Kit 의 레인 핵심 하나가
+    /// 만들고, 앱은 차용 컨트롤러와 런타임을 통해서만 변형한다.
+    @Test func appSourcesOpenNoLaneLockAndSubmitNothing() throws {
+        let app = packageRootDirectory().appendingPathComponent("Sources/CCLaneApp", isDirectory: true)
+        let found = try sites(of: ["LaneLock(", ".submit("], under: app)
+        #expect(found.scanned >= 10, "앱 소스를 찾지 못했다 — 경로 유도가 빗나갔다: \(app.path)")
+        #expect(found.sites.isEmpty, "앱 소스가 레인 잠금을 열거나 직접 제출한다: \(found.sites)")
+    }
+
+    /// 대화형 재바인딩 정문과 디렉터리 변형 가드는 소스 어디서도 만들지 않는다 — 조정자를 거치지 않는
+    /// 변형 경로가 다시 생기지 않게 한다. 정의 파일은 뺀다.
+    @Test func rebindAndMutationGuardAreConstructedNowhere() throws {
+        let sources = packageRootDirectory().appendingPathComponent("Sources", isDirectory: true)
+        let found = try sites(of: ["InteractiveRebind(", "DirectoryMutationGuard("], under: sources,
+                              excluding: ["InteractiveRebind.swift", "DirectoryMutationGuard.swift"])
+        #expect(found.scanned >= 100, "소스를 찾지 못했다 — 경로 유도가 빗나갔다: \(sources.path)")
+        #expect(found.sites.isEmpty, "정문 생성 지점이 있다: \(found.sites)")
+    }
 }

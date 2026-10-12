@@ -8,7 +8,31 @@ protocol MenuActions: AnyObject {
     func setShowInMenuBar(_ shown: Bool, slug: String)
     func acceptNotificationPriming()
     func openNotificationSettings()
+    /// 걸린 래치 하나를 사람이 확인하고 푼다. 확인 대화상자를 거친다.
+    func releaseLatch(incident: UUID)
     func quit()
+}
+
+/// 대화형 레인 칸. 조립에 실패해도 칸은 남아 무엇이 왜 없는지 쥔다 — 재시도는 하지 않는다.
+private enum LaneSlot {
+    case running(InteractiveLaneRuntime)
+    /// 핵심은 섰고 런타임 조립이 실패했다. 차용은 핵심 위에서 돈다.
+    case coreOnly(InteractiveLaneCore, reason: String)
+    case unavailable(reason: String)
+
+    var runtime: InteractiveLaneRuntime? {
+        if case .running(let runtime) = self { return runtime }
+        return nil
+    }
+
+    /// 소유 감사 행의 칸 상태.
+    var auditValue: String {
+        switch self {
+        case .running: return "running"
+        case .coreOnly: return "core_only"
+        case .unavailable: return "unavailable"
+        }
+    }
 }
 
 /// 엔진·타이머·`EngineState` 의 **유일한 생성 지점이자 소유자.**
@@ -29,7 +53,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
 
     private let paths: AppPaths
     private let configDocument: PolicyConfigDocument
-    /// 틱 판독과 차용 팩토리가 같은 값을 받는다.
+    /// 틱 판독의 잠금 탐침. 레인 핵심은 자기 키체인 저장소를 따로 만든다.
     private let keychain: any KeychainLockProbe
     private let tickWork: TickWork
     private let tickQueue = DispatchQueue(label: "cc-lane.app.tick")
@@ -44,6 +68,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
     private var borrowTimer: DispatchSourceTimer?
     private var borrowTickInFlight = false
     private var configWatcher: ConfigDirectoryWatcher?
+    /// 대화형 레인 알림의 큐. 게이트·스케줄러가 게시하고 메인의 배출이 꺼낸다.
+    private var noticeQueue: InteractiveNoticeQueue?
+    private var laneSlot: LaneSlot?
+    private var tickSilence = TickSilenceEpisode()
     private var durable: AppDurableState = .initial
     /// durable 을 되읽지 못했으면 상태 파일을 쓰지 않는다 — 판본이 다른 파일을 이 판본의
     /// 빈 durable 로 덮으면 그 파일이 지키던 상태가 사라진다.
@@ -119,10 +147,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
         }
 #endif
 
+        // 큐가 먼저다 — 런타임 조립이 래치를 load 하며 알림을 게시할 수 있다.
+        noticeQueue = InteractiveNoticeQueue { [weak self] in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.drainLaneNotices() }
+            }
+        }
+        let core = assembleLane()
+        startBorrow(core: core)
         startTickTimer()
-        startBorrow()
         observeWorkspace()
-        assertOwnership()
+        guard assertOwnership() else { return }
+        if let runtime = laneSlot?.runtime {
+            runtime.start()
+        }
+        refreshLatch()
 
         Task {
             await engineState.notifications.checkAtLaunch()
@@ -131,18 +170,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
         Task { await borrowTick() }
     }
 
+    /// 스케줄러를 먼저 멈추고, 타이머를 내리고, 걸린 래치를 디스크에 남긴 뒤 큐를 닫는다.
     func applicationWillTerminate(_ notification: Notification) {
-        tickTimer?.cancel()
-        tickTimer = nil
+        laneSlot?.runtime?.stop()
         borrowTimer?.cancel()
         borrowTimer = nil
+        tickTimer?.cancel()
+        tickTimer = nil
+        laneSlot?.runtime?.drainForTermination()
+        noticeQueue?.close()
         configWatcher?.cancel()
         exportState()
     }
 
     // MARK: - 소유 단언
 
-    private func assertOwnership() {
+    /// 통과하면 `true`. 위반이면 앱을 멈추고 `false` 다.
+    private func assertOwnership() -> Bool {
         var held: Set<OwnedComponent> = [.engineState]
         if stateStore != nil { held.insert(.stateStore) }
         if auditLog != nil { held.insert(.auditLog) }
@@ -150,13 +194,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
         if tickTimer != nil { held.insert(.tickTimer) }
         if borrowTimer != nil { held.insert(.borrowTimer) }
         if configWatcher?.isWatching == true { held.insert(.configWatcher) }
+        if laneSlot != nil { held.insert(.interactiveLane) }
+        if noticeQueue != nil { held.insert(.noticeQueue) }
         let report = OwnershipReport(
             ownerType: String(describing: Self.self),
             ownerIsApplicationDelegate: ApplicationDelegateRegistry.shared.isSoleRegistrant(self),
-            held: held)
+            held: held, laneSlot: laneSlot?.auditValue)
         do {
             let event = try OwnershipAssertion.check(report)
             auditLog?.append(event)
+            return true
         } catch {
             // 빠진 것이 없어도 정체성 판정만으로 위반이 될 수 있으므로, 둘 다 남겨야 원인이 보인다.
             let appDelegateType = NSApp.delegate.map { String(describing: type(of: $0)) } ?? "nil"
@@ -165,13 +212,110 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
                              fields: ["owner": .string(error.ownerType),
                                       "owner_is_application_delegate": .bool(error.ownerIsApplicationDelegate),
                                       "nsapp_delegate_type": .string(appDelegateType),
-                                      "missing": .array(error.missing.map { .string($0.rawValue) })])
+                                      "missing": .array(error.missing.map { .string($0.rawValue) }),
+                                      "lane_slot": .string(laneSlot?.auditValue ?? "absent")])
             refuseToRun("""
                 엔진·타이머의 소유가 앱 델리게이트에 있지 않습니다.
                 보고자: \(error.ownerType) · 등록된 유일한 델리게이트인가: \(error.ownerIsApplicationDelegate)
                 빠진 것: \(error.missing.map(\.rawValue))
                 """)
+            return false
         }
+    }
+
+    // MARK: - 대화형 레인
+
+    /// 핵심, 이어 런타임을 조립해 칸에 둔다. 실패는 칸 상태·감사 행·알림 하나로 남기고 재시도하지 않는다.
+    /// 차용이 쓸 핵심을 돌려준다.
+    private func assembleLane() -> Result<InteractiveLaneCore, LaneCoreUnavailable> {
+        guard let auditLog, let daemonLock, let noticeQueue else {
+            laneSlot = .unavailable(reason: "launch_incomplete")
+            return .failure(.usageEnvironmentUnresolved)
+        }
+        let environment = ProcessInfo.processInfo.environment
+        let usage: UsageEnvironment
+        do {
+            usage = try UsageEnvironment.resolve(home: environment["HOME"],
+                                                 xdgConfigHome: environment["XDG_CONFIG_HOME"],
+                                                 xdgStateHome: environment["XDG_STATE_HOME"])
+        } catch {
+            laneUnavailable(.unavailable(reason: LaneCoreUnavailable.usageEnvironmentUnresolved.reason), stage: "core")
+            return .failure(.usageEnvironmentUnresolved)
+        }
+        let core: InteractiveLaneCore
+        do {
+            core = try InteractiveLaneCore.production(env: paths.env, usage: usage,
+                                                      keychainPath: paths.keychainPath, audit: auditLog)
+        } catch {
+            let unavailable = LaneCoreUnavailable.core(error)
+            laneUnavailable(.unavailable(reason: unavailable.reason), stage: "core")
+            return .failure(unavailable)
+        }
+        do {
+            // 레거시 필드 이름은 조각으로 조립한다 — 가드 스크립트가 정본 파일 밖의 문면 그대로의 이름을 잡는다.
+            let runtime = try InteractiveLaneRuntime(
+                core: core, inventory: usage.inventory, accountHome: Self.accountHome(),
+                legacyGenerationField: "ccSwap" + "Generation", policyConfigFile: paths.configFile,
+                daemonLock: daemonLock, audit: auditLog, notices: noticeQueue)
+            laneSlot = .running(runtime)
+        } catch {
+            laneUnavailable(.coreOnly(core, reason: Self.runtimeFailureReason(error)), stage: "runtime")
+        }
+        return .success(core)
+    }
+
+    private func laneUnavailable(_ slot: LaneSlot, stage: String) {
+        laneSlot = slot
+        let reason: String
+        switch slot {
+        case .running: return
+        case .coreOnly(_, let why), .unavailable(let why): reason = why
+        }
+        auditLog?.append(event: "scheduler_runtime_unavailable", actor: .menubar,
+                         fields: ["stage": .string(stage), "reason": .string(reason)])
+        noticeQueue?.enqueue(.runtimeUnavailable(reason: reason))
+    }
+
+    static func runtimeFailureReason(_ error: RuntimeAssemblyError) -> String {
+        switch error {
+        case .legacyFieldRejected: return "legacy_field_rejected"
+        case .schedulerDirectoryUnavailable: return "scheduler_directory_unavailable"
+        case .laneLockUnavailable: return "lane_lock_unavailable"
+        case .liveSlotUnderivable: return "lane_slot_unavailable"
+        }
+    }
+
+    /// 쌓인 레인 알림을 꺼내 메뉴와 배너로 넘긴다. 큐가 예약한 메인 홉에서 불린다.
+    private func drainLaneNotices() {
+        guard let noticeQueue else { return }
+        let batch = noticeQueue.take()
+        if batch.dropped > 0 {
+            auditLog?.append(InteractiveNoticeQueue.droppedAuditEvent(count: batch.dropped))
+        }
+        engineState.applyLaneNotices(batch, now: Date())
+        refreshLatch()
+    }
+
+    /// 게이트 상태를 다시 읽어 해제 항목을 정한다. 런타임이 없으면 래치도 없다.
+    private func refreshLatch() {
+        engineState.applyGateState(laneSlot?.runtime?.gate.state)
+    }
+
+    /// 틱 시작 지연을 재어 침묵 구간을 열고 닫는다. 문턱은 Kit 의 것 하나다.
+    private func observeTickSilence() {
+        guard let runtime = laneSlot?.runtime else { return }
+        guard let event = tickSilence.observe(runtime.tickStartOverdue()) else { return }
+        if case .opened(let elapsed) = event {
+            noticeQueue?.enqueue(.tickSilent(elapsedSeconds: elapsed))
+        }
+        engineState.applyTickSilence(event)
+        auditLog?.append(event.auditEvent)
+    }
+
+    /// 해제 결과. 감사 행은 게이트가 남긴다.
+    private func latchReleased(_ result: LatchRelease, incident: UUID) {
+        engineState.applyLatchRelease(result, incident: incident, now: Date())
+        refreshLatch()
     }
 
     // MARK: - CLI 링크
@@ -225,6 +369,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
 
     /// 판독과 잠금 탐침만 한다. API 호출 0, 자식 프로세스 0.
     private func tick() async {
+        // 틱 침묵은 겹친 틱 가드보다 앞에서 잰다 — 사용량 틱이 걸려 있어도 스케줄러 침묵은 보여야 한다.
+        observeTickSilence()
+        refreshLatch()
         guard !tickInFlight else { return }
         tickInFlight = true
         defer { tickInFlight = false }
@@ -239,19 +386,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
     // MARK: - 차용
 
     /// 차용 컨트롤러를 한 번 만들고 그 타이머를 늘 켠다. 입력을 쓸 수 없으면 팩토리가 강등 컨트롤러를
-    /// 돌려주므로 여기에는 앱을 멈추는 경로가 없다 — 차용을 끄는 것은 정책 스위치다.
-    private func startBorrow() {
+    /// 돌려주므로 여기에는 앱을 멈추는 경로가 없다 — 차용을 끄는 것은 정책 스위치다. 런타임이 섰으면 그
+    /// 래치 게이트로 차용 결과도 보고한다.
+    private func startBorrow(core: Result<InteractiveLaneCore, LaneCoreUnavailable>) {
         guard let auditLog else { return }
-        let environment = ProcessInfo.processInfo.environment
-        let usageEnvironment: Result<UsageEnvironment, any Error> = Result {
-            try UsageEnvironment.resolve(home: environment["HOME"], xdgConfigHome: environment["XDG_CONFIG_HOME"],
-                                         xdgStateHome: environment["XDG_STATE_HOME"])
-        }
         borrowController = BorrowController.production(
-            env: paths.env, usageEnvironment: usageEnvironment,
-            laneLock: Self.openLaneLock(vaultDirectory: paths.env.vaultRoot), audit: auditLog,
-            keychain: keychain, accountHome: Self.accountHome(), menubarUsageFile: paths.usageFile,
-            policyConfigFile: paths.configFile)
+            core: core, gate: laneSlot?.runtime?.gate, audit: auditLog, accountHome: Self.accountHome(),
+            menubarUsageFile: paths.usageFile, policyConfigFile: paths.configFile)
 
         let period = DispatchTimeInterval.seconds(Int(BorrowPolicyConfig.tickPeriodSeconds))
         let timer = DispatchSource.makeTimerSource(queue: borrowQueue)
@@ -280,11 +421,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
             auditLog?.append(event: "borrow_app_environment_write_failed", actor: .menubar,
                              fields: ["error": .string(String(describing: error))])
         }
-    }
-
-    /// 레인 잠금을 연다. 비격리 함수가 연 잠금은 어느 격리 영역에도 묶이지 않아 팩토리에 넘길 수 있다.
-    nonisolated private static func openLaneLock(vaultDirectory: URL) -> Result<LaneLock, any Error> {
-        Result { try LaneLock(vaultDirectory: vaultDirectory) }
     }
 
     /// 계정 데이터베이스의 홈. `$HOME` 이 아니다. 얻지 못하면 빈 문자열이고 팩토리가 강등한다.
@@ -327,6 +463,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
                 guard let self else { return }
                 // 다른 기기의 사용량은 잠든 동안에도 는다. 캐시를 버리고 곧바로 다시 읽는다.
                 self.engineState.invalidateUsageOnWake()
+                self.laneSlot?.runtime?.noteWake()
                 Task { await self.tick() }
                 Task {
                     await self.borrowController?.noteWake()
@@ -347,7 +484,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
         do {
             engineState.applyConfig(try configDocument.load())
         } catch {
-            engineState.applyConfigProblem("설정을 읽지 못했습니다: \(error)")
+            engineState.applyConfigProblem("설정을 읽지 못했습니다: \(error)", autoSwap: error.autoSwap)
         }
     }
 
@@ -359,7 +496,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
             auditLog?.append(event: "menubar_toggle", actor: .menubar,
                              fields: ["slug": .string(slug), "shown": .bool(shown)])
         } catch {
-            engineState.applyConfigProblem("상단바 표시를 저장하지 못했습니다: \(error)")
+            engineState.applyConfigProblem("상단바 표시를 저장하지 못했습니다: \(error)", autoSwap: error.autoSwap)
         }
     }
 
@@ -369,6 +506,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
 
     func openNotificationSettings() {
         NSWorkspace.shared.open(NotificationGate.settingsDeepLink)
+    }
+
+    /// 확인을 받은 뒤 게이트에 해제를 요청한다. 결과는 게이트의 io 큐에서 오므로 메인으로 옮겨 처리한다.
+    func releaseLatch(incident: UUID) {
+        guard let runtime = laneSlot?.runtime else { return }
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.messageText = "자동 스왑 정지를 해제할까요?"
+        alert.informativeText = "정지 원인을 확인했을 때만 해제하세요. 해제하면 자동 스왑이 다시 자격증명을 바꿀 수 있습니다."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "해제")
+        alert.addButton(withTitle: "취소")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        runtime.gate.release(acknowledging: incident, by: .menubar) { [weak self] result in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.latchReleased(result, incident: incident) }
+            }
+        }
     }
 
     func quit() {

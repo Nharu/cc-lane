@@ -35,6 +35,26 @@ import Foundation
         }
     }
 
+    /// 대화형 레인 칸을 쥐지 않은 델리게이트는 실패한다 — 스케줄러 틱이 메뉴 표시와 무관하게 돌아야 한다.
+    @Test func missingInteractiveLaneFails() {
+        let report = OwnershipReport(ownerType: "AppDelegate", ownerIsApplicationDelegate: true,
+                                     held: Self.everything.subtracting([.interactiveLane]), laneSlot: nil)
+        #expect(throws: OwnershipViolation(ownerType: "AppDelegate", ownerIsApplicationDelegate: true,
+                                           missing: [.interactiveLane])) {
+            try OwnershipAssertion.check(report)
+        }
+    }
+
+    /// 조립에 실패해 강등된 칸도 쥔 것이다. 감사 행에 칸 상태가 실린다.
+    @Test(arguments: ["running", "core_only", "unavailable"])
+    func degradedLaneSlotStillPasses(_ slot: String) throws {
+        let event = try OwnershipAssertion.check(OwnershipReport(
+            ownerType: "AppDelegate", ownerIsApplicationDelegate: true, held: Self.everything, laneSlot: slot))
+        #expect(event.fields["lane_slot"] == .string(slot))
+        #expect(event.fields["components"]
+            == .array(OwnedComponent.allCases.map { .string($0.rawValue) }))
+    }
+
     @Test func everyMissingComponentIsReported() {
         let report = OwnershipReport(ownerType: "AppDelegate", ownerIsApplicationDelegate: true,
                                      held: [.engineState])

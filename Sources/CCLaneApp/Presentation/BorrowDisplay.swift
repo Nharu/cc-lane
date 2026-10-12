@@ -53,6 +53,21 @@ struct MenuNotice: Identifiable, Equatable, Sendable {
         case publishOverdue
         case recordCorrupt
         case wiringUnavailable
+        // 대화형 레인의 알림. 배정은 `SchedulerNoticePresentation` 이 한다.
+        case swapApplied
+        /// 되돌림·되돌림 거부·스왑 뒤 사용 중.
+        case swapProblem
+        /// 잠금 대기·요청 지연.
+        case swapDelayed
+        /// 정지와 해제 거부·실패.
+        case latched
+        case latchReleased
+        /// 창마다 한 번 알림.
+        case swapHeld
+        case storeUnwritable
+        case runtimeUnavailable
+        case tickSilent
+        case noticesDropped
     }
 
     let id: String
@@ -276,6 +291,16 @@ enum MenuFixture: String, CaseIterable, Equatable, Sendable {
         case .publishOverdue: text = ("반환이 확인되지 않음", "사용량 발행기(LaunchAgent)가 도는지 확인하세요")
         case .recordCorrupt: text = ("차용 기록 손상", "기록을 읽지 못해 차용을 판단하지 않습니다")
         case .wiringUnavailable: text = ("차용 배선 불가", "입력을 쓸 수 없어 차용이 꺼져 있습니다")
+        case .swapApplied: text = ("자동 스왑", "cc 가 u1 에서 u2 로 옮겼습니다")
+        case .swapProblem: text = ("자동 스왑 되돌림", "u2 로 옮기다 실패해 원래 계정으로 되돌렸습니다")
+        case .swapDelayed: text = ("자동 스왑 지연", "u2 로의 스왑 요청이 시작되지 않거나 결과가 오지 않습니다")
+        case .latched: text = ("자동 스왑 정지", "변형이 멈췄습니다 — 확인 전까지 자격증명 작업을 멈춥니다")
+        case .latchReleased: text = ("자동 스왑 정지 해제", "정지를 풀었습니다. 자동 스왑이 다시 돕니다")
+        case .swapHeld: text = ("옮길 계정 없음", "자동 스왑할 후보 계정이 없습니다")
+        case .storeUnwritable: text = ("스케줄러 상태 저장 실패", "스케줄러 타이밍 봉투를 쓰지 못했습니다")
+        case .runtimeUnavailable: text = ("자동 스왑을 시작하지 못함", "대화형 레인을 조립하지 못했습니다")
+        case .tickSilent: text = ("스케줄러 틱 멈춤", "자동 스왑 스케줄러의 틱이 시작되지 않았습니다")
+        case .noticesDropped: text = ("알림 일부 생략", "알림이 몰려 3건을 버렸습니다")
         }
         return MenuNotice(id: "fixture.\(kind).\(Int(postedAt.timeIntervalSince1970))", kind: kind,
                           title: text.title, body: text.body, postedAt: postedAt)

@@ -12,6 +12,9 @@ import CCLaneKit
 //   accounts.<slug>.showInMenuBar  — 계정별 「상단바 표시」 토글, 없으면 표시
 // 이 밖의 키는 해석하지 않고 전부 보존한다. 최상위 `borrow`(`{"enabled": true}` 만 켜짐)는 차용
 // 스위치의 자리이고, 그 판독과 쓰기는 Kit 의 `BorrowSwitch` 가 한다 — 토글은 이 키도 그대로 둔다.
+// 최상위 `autoSwap`(`{"enabled": false}` 만 끔, 없으면 켜짐)은 자동 스왑 스위치의 자리이고, 그 판독은
+// Kit 의 `AutoSwapSwitch` 가 한다 — 이 문서는 같은 바이트를 그 해석기에 넘겨 결과를 싣기만 하고, 토글은
+// 이 키도 그대로 둔다.
 
 /// 판독된 정책 중 표현 계층이 쓰는 부분.
 struct PolicyConfig: Equatable, Sendable {
@@ -19,6 +22,8 @@ struct PolicyConfig: Equatable, Sendable {
     let priorityByLane: [String: [String]]
     /// 계정별 상단바 표시 토글. 키가 없는 계정은 표시한다.
     let menuBarToggles: [String: Bool]
+    /// Kit 해석기가 읽은 자동 스왑 스위치.
+    var autoSwap: AutoSwapSetting = .enabled
 
     static let empty = PolicyConfig(priorityByLane: [:], menuBarToggles: [:])
 
@@ -42,6 +47,16 @@ enum PolicyConfigError: Error, Equatable, Sendable {
     case notAJSONObject
     case readFailed(String)
     case writeFailed(String)
+
+    /// 이 실패가 자동 스왑 스위치에 뜻하는 것. 읽기 쪽 실패는 Kit 해석기와 같이 꺼짐이고, 쓰기 실패는
+    /// 디스크의 문서를 바꾸지 않았으므로 `nil` 이다.
+    var autoSwap: AutoSwapSetting? {
+        switch self {
+        case .notAJSONObject: return .invalid(.notAJSONObject)
+        case .readFailed: return .invalid(.readFailed)
+        case .writeFailed: return nil
+        }
+    }
 }
 
 struct PolicyConfigDocument: Sendable {
@@ -60,15 +75,16 @@ struct PolicyConfigDocument: Sendable {
         self.writer = writer
     }
 
-    /// 매번 디스크에서 새로 읽는다. 파일이 없으면 빈 정책이다.
+    /// 매번 디스크에서 새로 읽는다. 파일이 없으면 빈 정책이고 자동 스왑은 켜짐이다.
     func load() throws(PolicyConfigError) -> PolicyConfig {
-        Self.interpret(try readObject() ?? [:])
+        guard let read = try readObject() else { return Self.interpret([:]) }
+        return Self.interpret(read.root, autoSwap: AutoSwapSwitch.setting(read.data))
     }
 
     /// 계정 하나의 상단바 토글을 바꾼다. 새로 읽은 문서에서 그 키 하나만 바꾸고 나머지는 보존한다.
     @discardableResult
     func setShowInMenuBar(_ shown: Bool, slug: String) throws(PolicyConfigError) -> PolicyConfig {
-        var root = try readObject() ?? [:]
+        var root = try readObject()?.root ?? [:]
         var accounts = root[Self.accountsKey] as? [String: Any] ?? [:]
         var entry = accounts[slug] as? [String: Any] ?? [:]
         entry[Self.menuBarToggleKey] = shown
@@ -86,10 +102,11 @@ struct PolicyConfigDocument: Sendable {
         } catch {
             throw .writeFailed(String(describing: error))
         }
-        return Self.interpret(root)
+        return Self.interpret(root, autoSwap: AutoSwapSwitch.setting(data))
     }
 
-    private func readObject() throws(PolicyConfigError) -> [String: Any]? {
+    /// 읽은 바이트와 그 객체. 자동 스왑 판정은 같은 바이트로 한다.
+    private func readObject() throws(PolicyConfigError) -> (data: Data, root: [String: Any])? {
         let data: Data
         do {
             data = try Data(contentsOf: url)
@@ -101,12 +118,13 @@ struct PolicyConfigDocument: Sendable {
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw .notAJSONObject
         }
-        return object
+        return (data, object)
     }
 
     /// 문서에서 표현 계층이 쓰는 부분만 뽑는다. 모르는 형태는 무시하고 실패하지 않는다 —
-    /// 이 판독은 표시용이고, 정책 검증은 그것을 소비하는 스케줄러의 몫이다.
-    static func interpret(_ root: [String: Any]) -> PolicyConfig {
+    /// 이 판독은 표시용이고, 정책 검증은 그것을 소비하는 스케줄러의 몫이다. 자동 스왑은 Kit 해석기가 이미
+    /// 판정한 값을 싣는다.
+    static func interpret(_ root: [String: Any], autoSwap: AutoSwapSetting = .enabled) -> PolicyConfig {
         var priorityByLane: [String: [String]] = [:]
         if let lanes = root[lanesKey] as? [String: Any] {
             for (lane, value) in lanes {
@@ -131,6 +149,6 @@ struct PolicyConfigDocument: Sendable {
                 toggles[slug] = flag.boolValue
             }
         }
-        return PolicyConfig(priorityByLane: priorityByLane, menuBarToggles: toggles)
+        return PolicyConfig(priorityByLane: priorityByLane, menuBarToggles: toggles, autoSwap: autoSwap)
     }
 }

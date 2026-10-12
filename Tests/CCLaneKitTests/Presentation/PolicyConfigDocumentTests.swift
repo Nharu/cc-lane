@@ -2,6 +2,11 @@ import Testing
 import Foundation
 @testable import CCLaneKit
 
+private struct SilentAuthorizer: NotificationAuthorizing {
+    func authorizationStatus() async -> NotificationAuthorization { .denied }
+    func requestAuthorization() async -> Bool { false }
+}
+
 // 계정별 상단바 토글과 monitor-only 표시의 상태 전이, 그리고 config 의 read-modify-write.
 @Suite struct PolicyConfigDocumentTests {
     private static let base = """
@@ -103,6 +108,68 @@ import Foundation
         #expect(borrow.count == 1)
         #expect(borrow["enabled"] as? Bool == true)
         #expect(BorrowSwitch(file: doc.url).isEnabled())
+    }
+
+    /// 자동 스왑을 끈 문서에서 토글을 해도 `autoSwap` 객체가 그대로 남고, Kit 해석기도 여전히 꺼짐으로 읽는다.
+    @Test func toggleKeepsAutoSwapSwitch() throws {
+        let (doc, dir) = try document()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        #expect(try doc.load().autoSwap == .enabled)
+        var edited = try object(at: doc.url)
+        edited["autoSwap"] = ["enabled": false, "note": "x"]
+        try JSONSerialization.data(withJSONObject: edited).write(to: doc.url)
+        #expect(try doc.load().autoSwap == .disabled)
+
+        let after = try doc.setShowInMenuBar(false, slug: "a")
+        #expect(after.autoSwap == .disabled)
+        let written = try object(at: doc.url)
+        let autoSwap = try #require(written["autoSwap"] as? [String: Any])
+        #expect(autoSwap.count == 2)
+        #expect(autoSwap["enabled"] as? Bool == false)
+        #expect(AutoSwapSwitch(file: doc.url).read() == .disabled)
+        #expect(try doc.load() == after)
+    }
+
+    /// 형태가 틀린 자동 스왑 설정은 꺼짐이고 메뉴에 설정 문제로 보인다. 숫자 `1` 도 형태 오류다.
+    @Test(arguments: [
+        (#"{"autoSwap":{"enabled":1}}"#, AutoSwapProblem.enabledNotABool),
+        (#"{"autoSwap":"off"}"#, .autoSwapNotAnObject),
+    ])
+    @MainActor
+    func malformedAutoSwapIsAConfigProblem(text: String, problem: AutoSwapProblem) throws {
+        let (doc, dir) = try document()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data(text.utf8).write(to: doc.url)
+        let config = try doc.load()
+        #expect(config.autoSwap == .invalid(problem))
+
+        let state = EngineState(notifications: NotificationGate(authorizer: SilentAuthorizer()))
+        state.applyConfig(config)
+        #expect(state.autoSwap == .invalid(problem))
+        #expect(state.configProblem?.contains(problem.rawValue) == true)
+        #expect(state.health == .degraded)
+
+        try Data(#"{"autoSwap":{"enabled":false}}"#.utf8).write(to: doc.url)
+        state.applyConfig(try doc.load())
+        #expect(state.autoSwap == .disabled)
+        #expect(state.configProblem == nil)
+    }
+
+    /// 문서가 객체가 아니면 읽기는 실패하고, 그 실패가 자동 스왑을 꺼짐으로 바꾼다.
+    @Test @MainActor func unreadableDocumentTurnsAutoSwapOff() throws {
+        let (doc, dir) = try document()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data("[1]".utf8).write(to: doc.url)
+        let state = EngineState(notifications: NotificationGate(authorizer: SilentAuthorizer()))
+        do {
+            state.applyConfig(try doc.load())
+            Issue.record("객체가 아닌 문서는 읽기 실패여야 한다")
+        } catch {
+            #expect(error == .notAJSONObject)
+            state.applyConfigProblem("설정을 읽지 못했습니다", autoSwap: error.autoSwap)
+        }
+        #expect(state.autoSwap == .invalid(.notAJSONObject))
+        #expect(PolicyConfigError.writeFailed("x").autoSwap == nil)
     }
 
     /// 깨진 문서는 되쓰지 않는다 — 반쯤 고친 사용자 문서를 한 키짜리 문서로 덮으면 안 된다.
