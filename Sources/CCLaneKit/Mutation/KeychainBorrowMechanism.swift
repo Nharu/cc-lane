@@ -266,19 +266,20 @@ final class KeychainBorrowMechanism: MutationMechanism {
     private func returnFromWriteback(_ start: BorrowRecord, target: LaneTarget) async throws -> BorrowTransition {
         var record = start
         let donorSlot = slotOfDonor(try donorDirectory(record))
-        var written = try await writeBack(&record, target: target, donorSlot: donorSlot)
+        let homeSlug = try homeSlug(record)
+        let parking = VaultSlotNaming.accountSlot(slug: homeSlug, account: target.liveSlot.account)
+        // 반환 변형 안에서 파킹 슬롯은 재주입 전까지 쓰이지 않으므로 한 번 읽어 되쓰기 확인과 재주입이 함께 쓴다.
+        let parked = try await read(parking)
+        var written = try await writeBack(&record, target: target, donorSlot: donorSlot, parked: parked)
         // 덮기 전 재판독 — 그사이 cc 가 갱신됐으면 그 사본을 한 번 더 되쓴다.
         var current = try await read(target.liveSlot)
         if !BorrowRecovery.sameOAuth(current, written) {
-            written = try await writeBack(&record, target: target, donorSlot: donorSlot)
+            written = try await writeBack(&record, target: target, donorSlot: donorSlot, parked: parked)
             current = try await read(target.liveSlot)
             guard BorrowRecovery.sameOAuth(current, written) else {
                 throw MutationFault.borrowStepFailed(.recheckMismatch)
             }
         }
-        let homeSlug = try homeSlug(record)
-        let parking = VaultSlotNaming.accountSlot(slug: homeSlug, account: target.liveSlot.account)
-        let parked = try await read(parking)
         record = advanced(record, to: .returning(.reinject))
         try writeRecord(record)
         try await reinject(parked, parking: parking, into: current, target: target, home: homeSlug)
@@ -287,12 +288,18 @@ final class KeychainBorrowMechanism: MutationMechanism {
         return transition(target.lane, before: start.phase, after: record)
     }
 
-    /// cc 의 `claudeAiOauth` 를 기증자 슬롯에 되쓰고 쓴 블롭을 돌려준다.
+    /// cc 의 `claudeAiOauth` 를 기증자 슬롯에 되쓰고 쓴 블롭을 돌려준다. cc 에 grant 가 없거나 cc 가 이미
+    /// 파킹된 홈 사본(`parked`)이면 쓰지 않고 분쟁이다.
     private func writeBack(_ record: inout BorrowRecord, target: LaneTarget,
-                           donorSlot: KeychainSlot) async throws -> Data {
+                           donorSlot: KeychainSlot, parked: Data) async throws -> Data {
         let current = try await read(target.liveSlot)
         let donorBlob = try await read(donorSlot)
         guard LoginCredentialProjection.projectGrant(current) != nil else {
+            throw MutationFault.borrowSlotDisputed(BorrowDisputeReport(lane: target.lane, phase: record.phase,
+                                                                       slot: .lane))
+        }
+        // 이미 돌아온 홈 사본을 기증자 슬롯에 쓰지 않는다 — 기증자의 refresh 토큰을 덮게 된다.
+        if BorrowRecovery.sameOrMatch(current, parked) {
             throw MutationFault.borrowSlotDisputed(BorrowDisputeReport(lane: target.lane, phase: record.phase,
                                                                        slot: .lane))
         }
