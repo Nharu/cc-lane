@@ -71,6 +71,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
     /// 대화형 레인 알림의 큐. 게이트·스케줄러가 게시하고 메인의 배출이 꺼낸다.
     private var noticeQueue: InteractiveNoticeQueue?
     private var laneSlot: LaneSlot?
+    /// 핵심 조립 결과. `assembleLane()` 이 채우고 `startBorrow()` 가 차용 팩토리에 넘긴다.
+    private var laneCore: Result<InteractiveLaneCore, LaneCoreUnavailable>?
     private var tickSilence = TickSilenceEpisode()
     private var durable: AppDurableState = .initial
     /// durable 을 되읽지 못했으면 상태 파일을 쓰지 않는다 — 판본이 다른 파일을 이 판본의
@@ -153,8 +155,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
                 MainActor.assumeIsolated { self?.drainLaneNotices() }
             }
         }
-        let core = assembleLane()
-        startBorrow(core: core)
+        laneCore = assembleLane()
+        startBorrow()
         startTickTimer()
         observeWorkspace()
         guard assertOwnership() else { return }
@@ -388,8 +390,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
     /// 차용 컨트롤러를 한 번 만들고 그 타이머를 늘 켠다. 입력을 쓸 수 없으면 팩토리가 강등 컨트롤러를
     /// 돌려주므로 여기에는 앱을 멈추는 경로가 없다 — 차용을 끄는 것은 정책 스위치다. 런타임이 섰으면 그
     /// 래치 게이트로 차용 결과도 보고한다.
-    private func startBorrow(core: Result<InteractiveLaneCore, LaneCoreUnavailable>) {
-        guard let auditLog else { return }
+    private func startBorrow() {
+        guard let auditLog, let core = laneCore else { return }
         borrowController = BorrowController.production(
             core: core, gate: laneSlot?.runtime?.gate, audit: auditLog, accountHome: Self.accountHome(),
             menubarUsageFile: paths.usageFile, policyConfigFile: paths.configFile)

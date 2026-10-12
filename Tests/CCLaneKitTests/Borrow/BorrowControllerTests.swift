@@ -883,13 +883,22 @@ extension BorrowControllerTests {
     }
 
     /// 차용 메커니즘만 각본대로 도는 실제 조정자.
-    private func scriptedCoordinator(vault: URL, borrow: FakeMutationMechanism,
-                                     debounce: Duration = .zero) throws -> MutationCoordinator {
+    private func scriptedCoordinator(vault: URL, borrow: FakeMutationMechanism, debounce: Duration = .zero,
+                                     now: @escaping @Sendable () -> Date = Date.init) throws -> MutationCoordinator {
         MutationCoordinator(vaultDirectory: vault, laneLock: try LaneLock(vaultDirectory: vault),
                             mechanism: FakeMutationMechanism(), childSpawner: NoopChildSpawner(),
                             audit: InMemoryAuditLog(), sidecarWriter: InMemoryAtomicWriter(),
-                            config: CoordinatorConfig(debounceWindow: debounce),
+                            config: CoordinatorConfig(debounceWindow: debounce), now: now,
                             borrow: makeBorrowWiring(mechanism: borrow, store: InMemoryBorrowRecordStore(), root: vault))
+    }
+
+    /// 조정자에 주입하는 수동 벽시계. 디바운스 판정을 러너의 속도와 떼어 놓는다.
+    private final class ManualDate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var current = Date(timeIntervalSince1970: 1_700_000_000)
+
+        var now: Date { lock.lock(); defer { lock.unlock() }; return current }
+        func advance(seconds: TimeInterval) { lock.lock(); current += seconds; lock.unlock() }
     }
 
     /// 가짜 한 벌의 배선에서 제출 자리만 보고 제출기로 바꾼다.
@@ -978,7 +987,8 @@ extension BorrowControllerTests {
     }
 
     /// 디바운스 창 안의 같은 요청 둘은 결과 하나를 나눈다. 메커니즘은 한 번 불리고 보고는 두 번이며, 둘째
-    /// 보고가 사건을 바꿔 단다. 한 번만 내면 행 하나다.
+    /// 보고가 사건을 바꿔 단다. 한 번만 내면 행 하나다. 두 요청의 간격은 주입한 시계로 50 ms 에 고정한다 —
+    /// 벽시계에 기대면 느린 러너에서 둘째 요청이 창 밖으로 밀린다.
     @Test(arguments: [2, 1])
     func debouncedDuplicateReportsTwice(submissions: Int) async throws {
         let vault = try vault()
@@ -988,13 +998,16 @@ extension BorrowControllerTests {
         let gate = SafeIdleGate.load(paths: paths, audit: gateAudit, notices: NoticeGate(sink: RecordingNoticeSink()))
         let borrow = makeBorrowFakeMechanism()
         borrow.configure { $0.applyError = Self.stateUnknown }
-        let coordinator = try scriptedCoordinator(vault: vault, borrow: borrow, debounce: .milliseconds(400))
+        let clock = ManualDate()
+        let coordinator = try scriptedCoordinator(vault: vault, borrow: borrow, debounce: .milliseconds(400),
+                                                  now: { clock.now })
         let submitter = GateReportingSubmitter(coordinator: coordinator, gate: gate)
 
-        let started = ContinuousClock.now
         var outcomes: [MutationOutcome] = []
-        for _ in 0..<submissions { outcomes.append(await submitter.submit(Self.reconcile())) }
-        #expect(ContinuousClock.now - started < .milliseconds(100))
+        for index in 0..<submissions {
+            if index > 0 { clock.advance(seconds: 0.05) }
+            outcomes.append(await submitter.submit(Self.reconcile()))
+        }
         gate.drainIO()
 
         #expect(outcomes.allSatisfy { $0 == .fault(Self.stateUnknown) })
