@@ -395,6 +395,39 @@ struct BorrowFixture {
         #expect(try await fx.access(fx.liveSlot) == "home-acc")
     }
 
+    /// 라이브가 이미 파킹된 홈 사본이면(낡은 차용 기록의 반환) 기증자 슬롯에 쓰지 않고 분쟁으로 끝난다.
+    @Test func unborrowWithHomeCopyLiveIsDisputedWithoutWritingDonor() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        try await fx.borrow()
+        await fx.keychain.plant(try #require(await fx.keychain.peek(fx.parkingSlot)), in: fx.liveSlot)
+        let donorBytes = await fx.keychain.peek(fx.donorSlot)
+        let keychainWrites = await fx.keychain.totalWriteAttempts
+        let recordWrites = fx.records.writes.count
+
+        await #expect(throws: MutationFault.borrowSlotDisputed(
+            BorrowDisputeReport(lane: .cc, phase: .borrowed(.settle), slot: .lane))) {
+            _ = try await fx.run(.unborrow(lane: .cc))
+        }
+        #expect(await fx.keychain.peek(fx.donorSlot) == donorBytes)
+        #expect(await fx.keychain.totalWriteAttempts == keychainWrites)
+        #expect(fx.records.writes.count == recordWrites)
+        #expect(fx.phase == .borrowed(.settle))
+    }
+
+    /// 차용 중 갱신된 기증자 grant 는 파킹 사본과 맞지 않으므로 오늘처럼 되쓰고 끝난다.
+    @Test func unborrowWithDonorGrantRefreshedDuringBorrowStillWritesBack() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        try await fx.borrow()
+        let refreshed = BorrowFixture.credential(access: "donor-acc-3", refresh: "donor-ref-3",
+                                                 expiresAt: (BorrowFixture.epoch + 7_200) * 1000)
+        await fx.keychain.plant(Data(refreshed.utf8), in: fx.liveSlot)
+
+        let transition = try await fx.run(.unborrow(lane: .cc))
+        #expect(transition.after == .returning(.settle))
+        #expect(try await fx.access(fx.donorSlot) == "donor-acc-3")
+        #expect(try await fx.access(fx.liveSlot) == "home-acc")
+    }
+
     /// 반환 중 k 번째 쓰기가 실패하면 단계가 남고, 정숙 뒤 진행이 그 단계부터 이어 간다.
     @Test(arguments: [1, 2])
     func unborrowWriteFailureResumesThroughReconcile(k: Int) async throws {

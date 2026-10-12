@@ -2,10 +2,10 @@ import Foundation
 import Security
 import os
 
-// 프로덕션 어댑터의 오케스트레이션. security는 정확히 두 곳 — read fetch, write store — 에서만 spawn하며
+// 프로덕션 어댑터의 오케스트레이션. security는 read fetch 와 store(write·createItem 공유) 에서만 spawn하며
 // (시크릿 바이트 이동 전용), 나머지 질문(존재?·잠김?·어느 keychain?)은 in-process로 프롬프트 없이 답한다.
 // 가변 상태가 없는 Sendable struct다.
-internal struct SecurityCLIKeychain: KeychainStore {
+internal struct SecurityCLIKeychain: KeychainStore, KeychainItemCreating {
     private let environment: KeychainEnvironment
     private let runner: SecuritySpawner
 
@@ -24,6 +24,9 @@ internal struct SecurityCLIKeychain: KeychainStore {
     // security가 항목을 찾지 못했을 때의 종료 코드. preflight가 없는 슬롯을 이미 선점하므로
     // 이 코드는 preflight 이후 항목이 사라진 경우에만 도달한다.
     private static let itemNotFoundExit: Int32 = 44
+    // `-U` 없는 add-generic-password 가 이미 있는 항목을 만났을 때의 종료 코드. 테스트 더블이 같은 값을
+    // 실어 두 구현이 하나의 관측 계약을 제시한다.
+    static let itemDuplicateExit: Int32 = 45
 
     // MARK: - KeychainStore
 
@@ -55,10 +58,16 @@ internal struct SecurityCLIKeychain: KeychainStore {
         }
         // 3. pre-flight — 존재 + 잠금, spawn 없음.
         try preflight(slot)
-        // 4. 정확한 바이트 라인 구성 후 전제로 라우팅(read-back 아님).
+        // 4~6. 라우팅·spawn·exit 처리·read-back verify.
+        try await store(blob, at: slot, update: true)
+    }
+
+    // 정확한 바이트 라인 구성 후 전제로 라우팅(read-back 아님) → spawn → exit 처리 → read-back verify.
+    // write 와 createItem 이 공유하며, 둘의 차이는 `-U` 유무뿐이다.
+    private func store(_ blob: Data, at slot: KeychainSlot, update: Bool) async throws(KeychainError) {
         let result: SpawnResult
         switch Self.routeWrite(blob: blob, account: slot.account, service: slot.service,
-                               keychainPath: environment.keychainPath) {
+                               keychainPath: environment.keychainPath, update: update) {
         case .stdin(let line):
             // stdin 경로 — 정확한 바이트를 자식 stdin에.
             result = try await runner.run(.write, arguments: ["-i"], stdin: Data(line.utf8), deadline: Self.deadline)
@@ -68,13 +77,34 @@ internal struct SecurityCLIKeychain: KeychainStore {
             Self.log.warning("credential write via argv (hex visible to same-uid ps); intrinsic security-CLI limitation")
             result = try await runner.run(.write, arguments: arguments, stdin: nil, deadline: Self.deadline)
         }
-        // 5. exit 처리.
+        // exit 처리 — 생성에서 항목이 이미 있으면 security 의 중복 종료 코드가 그대로 실린다.
         guard result.exitCode == 0 else {
             throw .securityCommandFailed(op: .write, exitCode: result.exitCode,
                                          stderr: String(decoding: result.stderr, as: UTF8.self))
         }
-        // 6. read-back verify — exit 0으로 store는 이미 커밋됐으나 exit 0만으로 성공을 주장하지 않는다.
+        // read-back verify — exit 0으로 store는 이미 커밋됐으나 exit 0만으로 성공을 주장하지 않는다.
         try await readBackVerify(blob, slot: slot)
+    }
+
+    // MARK: - KeychainItemCreating
+
+    func createItem(_ blob: Data, at slot: KeychainSlot) async throws(KeychainError) {
+        // 1. 이름 가드(무 I/O).
+        guard Self.isValidService(slot.service) else {
+            throw .serviceNameRejected(service: slot.service)
+        }
+        // 2. vault 값역 가드(무 I/O) — 라이브 레인 슬롯은 spawn 이전에 끊는다.
+        guard VaultSlotNaming.isVaultManaged(service: slot.service) else {
+            throw .serviceNameRejected(service: slot.service)
+        }
+        // 3. 왕복 가드(무 I/O).
+        guard Self.roundTrips(blob) else {
+            throw .blobRejected(slot: slot)
+        }
+        // 4. keychain 잠금 점검, spawn 없음.
+        try requireUnlockedKeychain()
+        // 5~7. `-U` 없이 저장 — 있는 항목이면 security 가 중복으로 실패한다 — 그리고 read-back verify.
+        try await store(blob, at: slot, update: false)
     }
 
     func entryExists(_ slot: KeychainSlot) async throws(KeychainError) -> Bool {
@@ -101,6 +131,16 @@ internal struct SecurityCLIKeychain: KeychainStore {
         // 경로 문자열의 단일 출처도 주입값이다.
         _ = try LegacyKeychainAPI.containingKeychain(ofItemRef: ref)
         return KeychainRef(path: environment.keychainPath)
+    }
+
+    // MARK: - 단일 네이티브 lock 점검 (생성 전용)
+
+    // 생성은 아직 없는 항목이 대상이라 항목 기준 holder 를 찾을 수 없다 — 주입된 keychain 자체의 잠금을 본다.
+    private func requireUnlockedKeychain() throws(KeychainError) {
+        let keychain = try openKeychain()
+        if try !LegacyKeychainAPI.isUnlocked(keychain) {
+            throw .keychainLocked(keychain: KeychainRef(path: environment.keychainPath))
+        }
     }
 
     // MARK: - 단일 네이티브 pre-flight — spawn 0으로 라이브-슬롯 생성과 잠긴-keychain spawn을 자식 이전에 닫는다
@@ -175,15 +215,21 @@ internal struct SecurityCLIKeychain: KeychainStore {
 
     /// `security -i`에 보낼 write 한 줄을 구성한다. 라우팅 판정과 테스트 더블의 절단 시뮬레이션이
     /// 같은 문자열을 봐야 하므로 유일한 구성 지점으로 둔다 — 한쪽만 바뀌면 절단 오라클이 조용히 무효가 된다.
-    static func writeLine(account: String, service: String, hex: String, keychainPath: String) -> String {
-        "add-generic-password -U -a \"\(account)\" -s \"\(service)\" -X \"\(hex)\" \"\(keychainPath)\"\n"
+    /// `update` 가 거짓이면 `-U` 를 싣지 않는다 — 항목 생성(`createItem`)의 라인이며, 있는 항목에서는
+    /// `security` 가 덮어쓰지 않고 중복으로 실패한다.
+    static func writeLine(account: String, service: String, hex: String, keychainPath: String,
+                          update: Bool = true) -> String {
+        let flag = update ? " -U" : ""
+        return "add-generic-password\(flag) -a \"\(account)\" -s \"\(service)\" -X \"\(hex)\" \"\(keychainPath)\"\n"
     }
 
     // 라인이 4032 이하이고 모든 토큰이 stdin-safe면 stdin, 그 외엔 argv 폴백.
     // 비대칭이 방향을 자명하게 한다 — false-argv는 성능만 손해로 무해하고 false-stdin은 손상이므로 의심되면 argv.
-    static func routeWrite(blob: Data, account: String, service: String, keychainPath: String) -> WriteRoute {
+    static func routeWrite(blob: Data, account: String, service: String, keychainPath: String,
+                           update: Bool = true) -> WriteRoute {
         let hex = hexEncode(blob)
-        let line = writeLine(account: account, service: service, hex: hex, keychainPath: keychainPath)
+        let line = writeLine(account: account, service: service, hex: hex, keychainPath: keychainPath,
+                             update: update)
         // service도 직접 검사한다 — write()의 이름 가드가 이미 걸러내지만, 이 함수는 가드를 거치지 않고
         // 직접 호출될 수 있으므로 호출자 가드에만 의존하지 않는다(방어 심층).
         let tokensStdinSafe = isStdinSafe(account) && isStdinSafe(service) && isStdinSafe(keychainPath)
@@ -211,7 +257,8 @@ internal struct SecurityCLIKeychain: KeychainStore {
         // 그래도 척도를 맞추지 않는다 — 절단은 자식이 읽는 바이트 스트림에서 일어나므로 바이트로
         // 재는 쪽이 옳고, UTF-16 단위로 재면 비-ASCII 라인의 실제 바이트 수를 과소평가해 절단을 놓친다.
         // (유일한 대안인 -i 라인은 4096자에서 절단되어 조용히 손상 저장 — 더 나쁘다.)
-        return .argv(["add-generic-password", "-U", "-a", account, "-s", service, "-X", hex, keychainPath])
+        return .argv(["add-generic-password"] + (update ? ["-U"] : [])
+                     + ["-a", account, "-s", service, "-X", hex, keychainPath])
     }
 
     // MARK: - 와이어 모델

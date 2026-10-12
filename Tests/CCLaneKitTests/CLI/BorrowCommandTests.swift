@@ -1,0 +1,723 @@
+import Foundation
+import Testing
+@testable import CCLaneKit
+
+/// `cc-lane borrow` 동사의 판단과 결과 사상. 조정자·기록 판독기·스위치·인벤토리·사용량을 주입한다.
+@Suite struct BorrowCommandTests {
+    private typealias F = BorrowPolicyFixture
+
+    // MARK: 대역
+
+    /// 받은 요청을 남기고, 의도마다 시험이 정한 결과를 돌려준다.
+    private final class ScriptedSubmitter: BorrowSubmitting, @unchecked Sendable {
+        private let lock = NSLock()
+        private var received: [MutationRequest] = []
+        private let respond: @Sendable (MutationIntent) -> MutationOutcome
+
+        init(_ respond: @escaping @Sendable (MutationIntent) -> MutationOutcome) {
+            self.respond = respond
+        }
+
+        var intents: [MutationIntent] { lock.withLock { received.map(\.intent) } }
+        var requests: [MutationRequest] { lock.withLock { received } }
+
+        func submit(_ request: MutationRequest) async -> MutationOutcome {
+            lock.withLock { received.append(request) }
+            return respond(request.intent)
+        }
+    }
+
+    private final class FakeFlag: BorrowSwitchControlling, @unchecked Sendable {
+        private let lock = NSLock()
+        private var enabled: Bool
+        private var sets: [Bool] = []
+        private let failing: Bool
+
+        init(_ enabled: Bool, failing: Bool = false) {
+            self.enabled = enabled
+            self.failing = failing
+        }
+
+        var writes: [Bool] { lock.withLock { sets } }
+
+        func isEnabled() -> Bool { lock.withLock { enabled } }
+
+        func setEnabled(_ value: Bool) throws(BorrowSwitchError) {
+            if failing { throw .writeFailed("fixture") }
+            lock.withLock {
+                sets.append(value)
+                enabled = value
+            }
+        }
+    }
+
+    private struct FakeInventory: BorrowInventorySource {
+        let rows: [InventoryAccount]?
+        func accounts() -> [InventoryAccount]? { rows }
+    }
+
+    private struct FakeUsage: BorrowUsageSource {
+        let data: Data?
+        func read() -> Data? { data }
+    }
+
+    private struct Rig {
+        let core: BorrowCommandCore
+        let submitter: ScriptedSubmitter
+        let flag: FakeFlag
+        let records: InMemoryBorrowRecordStore
+    }
+
+    private static let inventory = [F.ccAccount, F.account("u3"), F.account("u4"), F.account("me", reserved: true)]
+
+    private static var usage: Data {
+        F.encode(F.snapshot(writtenAt: F.now - 10, [
+            F.row("cc", org: "org-home-hash", five: F.window(0.95, observed: Double(F.now - 10)), seven: nil),
+            F.row("u3", org: "org-donor-hash", five: F.window(0.2, observed: Double(F.now - 10)), seven: nil),
+        ]))
+    }
+
+    /// 기본 응답: 차용은 `borrowed/settle` 로, 반환은 `returning/writeback` 으로, 복구는 할 일 없이, 결합은 성공.
+    private static func defaultOutcome(_ intent: MutationIntent) -> MutationOutcome {
+        switch intent {
+        case .borrow(_, let donor):
+            return .borrowTransitioned(BorrowTransition(lane: .cc, before: .none, after: .borrowed(.settle),
+                                                        donorID: donor.id, notBeforeEpoch: F.now + 60))
+        case .unborrow:
+            return .borrowTransitioned(BorrowTransition(lane: .cc, before: .borrowed(.steady),
+                                                        after: .returning(.writeback), donorID: "u3",
+                                                        notBeforeEpoch: nil))
+        case .reconcileBorrow:
+            return .borrowTransitioned(BorrowTransition(lane: .cc, before: .intent(.park), after: .none,
+                                                        donorID: nil, notBeforeEpoch: nil))
+        case .migrate:
+            return .applied(binding)
+        default:
+            return .fault(.borrowRefused(.wiringAbsent))
+        }
+    }
+
+    private static let binding = LaneBinding(lane: .cc, slug: "cc", boundAccountUuid: "uuid-secret-home",
+                                             generationAfter: 3)
+
+    private static func rig(record: BorrowRecordRead = .absent, enabled: Bool = true, flagFails: Bool = false,
+                            inventory: [InventoryAccount]? = inventory, usage: Data? = usage,
+                            respond: @escaping @Sendable (MutationIntent) -> MutationOutcome = defaultOutcome)
+        -> Rig {
+        let submitter = ScriptedSubmitter(respond)
+        let flag = FakeFlag(enabled, failing: flagFails)
+        let records = InMemoryBorrowRecordStore(record)
+        let core = BorrowCommandCore(submitter: submitter, records: records, flag: flag,
+                                     inventory: FakeInventory(rows: inventory), usage: FakeUsage(data: usage),
+                                     clock: { F.now })
+        return Rig(core: core, submitter: submitter, flag: flag, records: records)
+    }
+
+    /// 결과 하나와 그 기대 토큰·종료 코드. `nil` 토큰은 성공이다.
+    struct OutcomeCase: Sendable, CustomTestStringConvertible {
+        let outcome: MutationOutcome
+        let token: String?
+        let exit: Int32
+
+        init(_ outcome: MutationOutcome, _ token: String?, _ exit: Int32) {
+            self.outcome = outcome
+            self.token = token
+            self.exit = exit
+        }
+
+        var testDescription: String { "\(token ?? "success") \(exit)" }
+    }
+
+    static func record(_ phase: BorrowPhase, trigger: BorrowTriggerWindow? = .fiveHour,
+                               windows: BorrowHomeWindows = .unknown) -> BorrowRecordRead {
+        let donor = phase == .none ? nil : BorrowRecordDonor(id: "u3", configDir: "/acct/u3",
+                                                             group: [BorrowGroupMember(id: "u3", configDir: "/acct/u3")])
+        return .valid(BorrowRecord(phase: phase, laneConfigDir: "/acct/cc", donor: donor,
+                                   triggerWindow: phase == .none ? nil : trigger, homeWindows: windows,
+                                   home: phase == .none ? nil : "cc", sinceEpoch: phase == .none ? 0 : F.now - 600,
+                                   nonce: "0123456789abcdef0123456789abcdef", writtenAtEpoch: F.now - 600,
+                                   notBeforeEpoch: nil, attempt: 0))
+    }
+
+    static let disputed = MutationOutcome.fault(.borrowSlotDisputed(
+        BorrowDisputeReport(lane: .cc, phase: .intent(.park), slot: .parking)))
+
+    private static func isReconcile(_ intent: MutationIntent) -> Bool {
+        if case .reconcileBorrow(.cc) = intent { return true }
+        return false
+    }
+
+    // MARK: status
+
+    @Test func statusReadsWithoutSubmitting() {
+        let windows = BorrowHomeWindows(fiveHour: BorrowWindowReading(utilizationBP: 9500, resetsAtEpoch: F.now + 3600),
+                                        sevenDay: BorrowWindowReading(utilizationBP: 4000, resetsAtEpoch: F.now + 86_400))
+        let rig = Self.rig(record: Self.record(.borrowed(.steady), trigger: .fiveHour, windows: windows))
+        let status = rig.core.readStatus()
+        #expect(status == BorrowStatus(stage: .phase(.borrowed(.steady)), donorID: "u3", sinceEpoch: F.now - 600,
+                                       homeResetsAtEpoch: F.now + 3600, homeResetWindow: .fiveHour, enabled: true,
+                                       interlockOpen: true))
+        let report = rig.core.status()
+        #expect(report.exit == 0)
+        #expect(report.err.isEmpty)
+        #expect(report.out == [
+            "단계: borrowed/steady",
+            "기증자: u3",
+            "시작: \(BorrowCommandCore.timestamp(F.now - 600))",
+            "홈 리셋: \(BorrowCommandCore.timestamp(F.now + 3600)) (five_hour)",
+            "플래그: 켜짐",
+            "인터록: 열림",
+        ])
+        #expect(rig.submitter.requests.isEmpty)
+        #expect(rig.flag.writes.isEmpty)
+        #expect(rig.records.writeAttempts == 0)
+    }
+
+    @Test func statusOfAbsentAndCorruptRecords() {
+        let absent = Self.rig(record: .absent, enabled: false).core.readStatus()
+        #expect(absent == BorrowStatus(stage: .phase(.none), donorID: nil, sinceEpoch: nil, homeResetsAtEpoch: nil,
+                                       homeResetWindow: nil, enabled: false, interlockOpen: false))
+        let corrupt = Self.rig(record: .corrupt, inventory: nil)
+        #expect(corrupt.core.readStatus().stage == .corrupt)
+        #expect(corrupt.core.readStatus().interlockOpen == false)
+        #expect(corrupt.core.status().out.first == "단계: 손상")
+        #expect(corrupt.submitter.requests.isEmpty)
+    }
+
+    @Test func statusOfNoneRecordShowsNoStartOrReset() {
+        let report = Self.rig(record: Self.record(.none)).core.status()
+        #expect(report.out.contains("시작: —"))
+        #expect(report.out.contains("홈 리셋: —"))
+        #expect(report.out.contains("기증자: 없음"))
+    }
+
+    // MARK: 복구 선행
+
+    static let inProgress: [BorrowPhase] = BorrowPhase.Intent.allCases.map(BorrowPhase.intent)
+        + [.borrowed(.settle)] + BorrowPhase.Returning.allCases.map(BorrowPhase.returning)
+
+    @Test(arguments: inProgress)
+    func mutatingVerbsReconcileFirstInProgress(_ phase: BorrowPhase) async {
+        let start = Self.rig(record: Self.record(phase))
+        _ = await start.core.start("u3")
+        #expect(start.submitter.intents.count == 2)
+        #expect(start.submitter.intents.first.map(Self.isReconcile) == true)
+
+        let ret = Self.rig(record: Self.record(phase))
+        _ = await ret.core.returnBorrow()
+        #expect(ret.submitter.intents == [.reconcileBorrow(lane: .cc), .unborrow(lane: .cc)])
+
+        let enable = Self.rig(record: Self.record(phase))
+        _ = await enable.core.enable()
+        #expect(enable.submitter.intents == [.reconcileBorrow(lane: .cc), .migrate(lane: .cc)])
+
+        let disable = Self.rig(record: Self.record(phase))
+        _ = await disable.core.disable()
+        #expect(disable.submitter.intents == [.reconcileBorrow(lane: .cc)])
+    }
+
+    @Test(arguments: [BorrowRecordRead.absent, .corrupt, record(.none), record(.borrowed(.steady))])
+    func settledRecordsAreNotReconciled(_ read: BorrowRecordRead) async {
+        let rig = Self.rig(record: read)
+        _ = await rig.core.returnBorrow()
+        _ = await rig.core.disable()
+        #expect(rig.submitter.intents == [.unborrow(lane: .cc)])
+    }
+
+    @Test func requestsComeFromTheCLIWithoutPrecondition() async {
+        let rig = Self.rig(record: Self.record(.intent(.admit)))
+        _ = await rig.core.start("u3")
+        _ = await rig.core.enable()
+        let requests = rig.submitter.requests
+        #expect(requests.allSatisfy { $0.actor == .cli && $0.precondition == .none })
+        #expect(requests.map(\.coalescingKey) == [.reconcileBorrow(.cc), .borrow(.cc), .reconcileBorrow(.cc),
+                                                    .migrate(.cc)])
+    }
+
+    @Test func recoveryLinesPrecedeTheVerbResult() async {
+        let report = await Self.rig(record: Self.record(.returning(.publish))).core.returnBorrow()
+        #expect(report.exit == 0)
+        #expect(report.out == ["단계 복구: intent/park → none", "borrowed/steady → returning/writeback (기증자 u3)"])
+    }
+
+    /// 복구가 잠금 경합으로 예산 안에 끝나지 않으면 미뤘다고 알리고 자기 의도를 낸다.
+    @Test func lockBusyRecoveryIsDeferred() async {
+        let rig = Self.rig(record: Self.record(.intent(.inject))) { intent in
+            Self.isReconcile(intent) ? .fault(.lockHeldByOtherProcess(nil)) : Self.defaultOutcome(intent)
+        }
+        let report = await rig.core.returnBorrow()
+        #expect(rig.submitter.intents == [.reconcileBorrow(lane: .cc), .unborrow(lane: .cc)])
+        #expect(report.err == ["cc-lane: 단계 복구를 미뤘다: lock_busy"])
+        #expect(report.exit == 0)
+    }
+
+    /// 복구가 실패나 롤백으로 끝나면 `start`·`return`·`enable` 은 자기 의도를 내지 않고 그 결과로 끝난다.
+    static let failedRecoveries: [OutcomeCase] = [
+        OutcomeCase(disputed, "slot_disputed", 3),
+        OutcomeCase(.fault(.borrowStepFailed(.publishFailed)), "borrow_step_failed", 1),
+        OutcomeCase(.fault(.rollbackFailedStateUnknown(RollbackFailure(lane: .cc, stage: "s", cause: .other("x")))),
+                    "state_unknown", 4),
+        OutcomeCase(.autoRolledBack(rollback), "auto_rolled_back", 1),
+        OutcomeCase(.rolledBack(rollback), "rolled_back", 1),
+    ]
+
+    @Test(arguments: failedRecoveries)
+    func failedRecoveryStopsTheVerb(_ row: OutcomeCase) async {
+        let outcome = row.outcome
+        let respond: @Sendable (MutationIntent) -> MutationOutcome = { intent in
+            Self.isReconcile(intent) ? outcome : Self.defaultOutcome(intent)
+        }
+        for verb in [Verb.start, .return, .enable] {
+            let rig = Self.rig(record: Self.record(.intent(.park)), respond: respond)
+            let report = await verb.run(rig.core)
+            #expect(rig.submitter.intents == [.reconcileBorrow(lane: .cc)], "\(verb)")
+            #expect(report.exit == row.exit, "\(verb)")
+            #expect(report.err == ["cc-lane: 거부: \(row.token ?? "")"], "\(verb)")
+            #expect(rig.flag.writes.isEmpty, "\(verb)")
+        }
+    }
+
+    /// `disable` 만 플래그를 끈 뒤 복구 결과의 토큰과 종료 코드를 낸다.
+    @Test func disableTurnsTheFlagOffDespiteAFailedRecovery() async {
+        let rig = Self.rig(record: Self.record(.intent(.park))) { intent in
+            Self.isReconcile(intent) ? Self.disputed : Self.defaultOutcome(intent)
+        }
+        let report = await rig.core.disable()
+        #expect(rig.flag.writes == [false])
+        #expect(report.exit == 3)
+        #expect(report.err == ["cc-lane: 거부: slot_disputed"])
+        #expect(report.out == ["플래그: 꺼짐", BorrowCommandCore.returnGuidance])
+    }
+
+    private enum Verb: CustomStringConvertible {
+        case start, `return`, enable
+
+        func run(_ core: BorrowCommandCore) async -> BorrowCommandReport {
+            switch self {
+            case .start: return await core.start("u3")
+            case .return: return await core.returnBorrow()
+            case .enable: return await core.enable()
+            }
+        }
+
+        var description: String {
+            switch self {
+            case .start: return "start"
+            case .return: return "return"
+            case .enable: return "enable"
+            }
+        }
+    }
+
+    // MARK: start
+
+    @Test func startBorrowsFromTheNamedDonorWithManualTrigger() async throws {
+        let rig = Self.rig(record: Self.record(.none))
+        let report = await rig.core.start("u3")
+        #expect(report == BorrowCommandReport(exit: 0, out: ["none → borrowed/settle (기증자 u3)"], err: []))
+        guard case .borrow(let lane, let donor)? = rig.submitter.intents.first else {
+            Issue.record("차용 의도가 아니다: \(rig.submitter.intents)")
+            return
+        }
+        #expect(rig.submitter.intents.count == 1)
+        #expect(lane == .cc)
+        #expect(donor.id == "u3")
+        #expect(donor.triggerWindow == .manual)
+        let snapshot = try #require(BorrowUsageSnapshot.decode(Self.usage))
+        #expect(donor == BorrowPolicy.donor(F.account("u3"), triggerWindow: .manual, snapshot: snapshot,
+                                            laneConfigDir: "/acct/cc", now: F.now))
+    }
+
+    @Test func startRefusesWhenTheFlagIsOff() async {
+        let rig = Self.rig(enabled: false)
+        let report = await rig.core.start("u3")
+        #expect(report == BorrowCommandReport(exit: 1, out: [], err: ["cc-lane: 거부: borrow_disabled"]))
+        #expect(rig.submitter.intents.isEmpty)
+    }
+
+    @Test(arguments: [nil, Data("not json".utf8), usage(without: "u3")] as [Data?])
+    func startRefusesUnusableUsage(_ usage: Data?) async {
+        let rig = Self.rig(usage: usage)
+        let report = await rig.core.start("u3")
+        #expect(report == BorrowCommandReport(exit: 1, out: [], err: ["cc-lane: 거부: usage_unusable"]))
+        #expect(rig.submitter.intents.isEmpty)
+        #expect(rig.records.writeAttempts == 0)
+    }
+
+    static func usage(without id: String) -> Data {
+        F.encode(F.snapshot(writtenAt: F.now - 10, [
+            F.row("cc", org: "org-home-hash", five: F.window(0.95, observed: Double(F.now - 10)), seven: nil),
+        ]))
+    }
+
+    /// `<id>` 의 문제는 잠금 없이, 복구보다 먼저 인자 오류다 — 진행 중 기록이 있어도 아무것도 내지 않는다.
+    @Test(arguments: ["cc", "nobody", "me"])
+    func startRejectsBadDonorIDsBeforeRecovery(_ id: String) async {
+        let rig = Self.rig(record: Self.record(.intent(.park)))
+        let report = await rig.core.start(id)
+        #expect(report.exit == 2)
+        #expect(report.out.isEmpty)
+        #expect(report.err.count == 1)
+        #expect(rig.submitter.intents.isEmpty)
+        #expect(rig.flag.writes.isEmpty)
+    }
+
+    @Test func startRejectsWhenTheInventoryIsUnreadable() async {
+        let rig = Self.rig(inventory: nil)
+        let report = await rig.core.start("u3")
+        #expect(report.exit == 2)
+        #expect(rig.submitter.intents.isEmpty)
+    }
+
+    // MARK: return
+
+    @Test func returnIgnoresTheFlag() async {
+        let rig = Self.rig(record: Self.record(.borrowed(.steady)), enabled: false)
+        let report = await rig.core.returnBorrow()
+        #expect(rig.submitter.intents == [.unborrow(lane: .cc)])
+        #expect(report.exit == 0)
+        #expect(rig.flag.writes.isEmpty)
+    }
+
+    // MARK: enable
+
+    @Test func enableMigratesOnceAndTurnsTheFlagOnOnlyWhenApplied() async {
+        let rig = Self.rig(enabled: false)
+        let report = await rig.core.enable()
+        #expect(rig.submitter.intents == [.migrate(lane: .cc)])
+        #expect(rig.flag.writes == [true])
+        #expect(report == BorrowCommandReport(exit: 0, out: ["홈 결합: cc → cc", "플래그: 켜짐"], err: []))
+    }
+
+    static let failedMigrations: [OutcomeCase] = [
+        OutcomeCase(.fault(.borrowRefused(.homeNotReserved)), "home_not_reserved", 1),
+        OutcomeCase(.fault(.borrowRefused(.homeNotLoggedIn)), "home_not_logged_in", 1),
+        OutcomeCase(.fault(.borrowRefused(.laneBoundElsewhere)), "lane_bound_elsewhere", 1),
+        OutcomeCase(.autoRolledBack(rollback), "auto_rolled_back", 1),
+    ]
+
+    @Test(arguments: failedMigrations)
+    func enableLeavesTheFlagWhenMigrationFails(_ row: OutcomeCase) async {
+        let outcome = row.outcome
+        let rig = Self.rig(enabled: false) { _ in outcome }
+        let report = await rig.core.enable()
+        #expect(rig.submitter.intents == [.migrate(lane: .cc)])
+        #expect(rig.flag.writes.isEmpty)
+        #expect(report == BorrowCommandReport(exit: row.exit, out: [], err: ["cc-lane: 거부: \(row.token ?? "")"]))
+    }
+
+    /// 차용 중에는 조정자의 배제가 `.migrate` 를 거부하고, 플래그는 그대로다.
+    @Test(arguments: [record(.borrowed(.steady)), BorrowRecordRead.corrupt])
+    func enableWhileBorrowedIsRefused(_ read: BorrowRecordRead) async {
+        let rig = Self.rig(record: read, enabled: false) { intent in
+            if case .migrate = intent { return .fault(.laneHeldByBorrow(nil)) }
+            return Self.defaultOutcome(intent)
+        }
+        let report = await rig.core.enable()
+        #expect(rig.submitter.intents == [.migrate(lane: .cc)])
+        #expect(report == BorrowCommandReport(exit: 1, out: [], err: ["cc-lane: 거부: lane_held_by_borrow"]))
+        #expect(rig.flag.writes.isEmpty)
+        #expect(rig.flag.isEnabled() == false)
+    }
+
+    @Test func enableReportsAFailedFlagWrite() async {
+        let rig = Self.rig(enabled: false, flagFails: true)
+        let report = await rig.core.enable()
+        #expect(report.exit == 1)
+        #expect(report.err == ["cc-lane: 거부: flag_write_failed"])
+    }
+
+    // MARK: disable
+
+    @Test func disableOnlyTurnsTheFlagOff() async {
+        let rig = Self.rig(record: Self.record(.none))
+        let report = await rig.core.disable()
+        #expect(rig.submitter.intents.isEmpty)
+        #expect(rig.flag.writes == [false])
+        #expect(report == BorrowCommandReport(exit: 0, out: ["플래그: 꺼짐"], err: []))
+    }
+
+    @Test(arguments: [record(.borrowed(.steady)), BorrowRecordRead.corrupt])
+    func disableGuidesToReturnWhileBorrowed(_ read: BorrowRecordRead) async {
+        let rig = Self.rig(record: read)
+        let report = await rig.core.disable()
+        #expect(rig.submitter.intents.isEmpty)
+        #expect(report.out == ["플래그: 꺼짐", BorrowCommandCore.returnGuidance])
+        #expect(report.out.last?.contains("cc-lane borrow return") == true)
+        #expect(report.exit == 0)
+    }
+
+    @Test func disableReportsAFailedFlagWrite() async {
+        let report = await Self.rig(flagFails: true).core.disable()
+        #expect(report == BorrowCommandReport(exit: 1, out: [], err: ["cc-lane: 거부: flag_write_failed"]))
+    }
+
+    // MARK: 결과 표
+
+    static let rollback = RollbackReport(lane: .cc, restoredGeneration: 1, reason: .userRequested, cause: nil)
+
+    /// 결과 표의 모든 사례.
+    static let table: [OutcomeCase] = [
+        OutcomeCase(.applied(binding), nil, 0),
+        OutcomeCase(.refreshed(slug: "cc"), nil, 0),
+        OutcomeCase(.droppedPreconditionMismatch(expected: .none, observed: LaneObservation(
+            lane: .cc, boundSlug: "a", boundAccountUuid: "u", laneGeneration: 1)), nil, 0),
+        OutcomeCase(.borrowTransitioned(BorrowTransition(lane: .cc, before: .none, after: .none, donorID: nil,
+                                                         notBeforeEpoch: nil)), nil, 0),
+        OutcomeCase(.autoRolledBack(rollback), "auto_rolled_back", 1),
+        OutcomeCase(.rolledBack(rollback), "rolled_back", 1),
+        OutcomeCase(.fault(.rollbackRefusedLaneDrifted(LaneDriftReport(
+            lane: .cc, expectedPostAccountUuid: "e", liveAccountUuid: "l", expectedGenerationAfter: 2,
+            liveLaneGeneration: 3))), "lane_drifted", 3),
+        OutcomeCase(.fault(.rollbackFailedStateUnknown(RollbackFailure(lane: .cc, stage: "s", cause: .other("x")))),
+                    "state_unknown", 4),
+        OutcomeCase(.fault(.unreapableChildLockRetained(StuckHolderReport(
+            lane: .cc, slug: "b", childPid: nil, heldSince: Date(timeIntervalSince1970: 1)))), "state_unknown", 4),
+        OutcomeCase(.fault(.keychainLocked), "keychain_locked", 1),
+        OutcomeCase(.fault(.lockHeldByStuckHolder), "lock_busy", 1),
+        OutcomeCase(.fault(.lockHeldByOtherProcess(nil)), "lock_busy", 1),
+        OutcomeCase(.fault(.lockHeldByOtherProcess(LaneLockContention(
+            holderPid: 4242, heldSince: Date(timeIntervalSince1970: 1),
+            waitedFor: .seconds(10)))), "lock_busy", 1),
+        OutcomeCase(.fault(.laneLockUnavailable(.flockFailed(errno: 9))), "lane_lock_unavailable", 1),
+        OutcomeCase(.fault(.configCorrupt), "config_corrupt", 1),
+        OutcomeCase(.fault(.store(.writeFailed(errno: 5))), "store", 1),
+        OutcomeCase(.fault(.refreshFailed(slug: "s", cause: .other("x"))), "refresh_failed", 1),
+        OutcomeCase(.fault(.laneHeldByBorrow(.borrowed(.steady))), "lane_held_by_borrow", 1),
+        OutcomeCase(.fault(.laneHeldByBorrow(nil)), "lane_held_by_borrow", 1),
+        OutcomeCase(.fault(.borrowStepFailed(.publishFailed)), "borrow_step_failed", 1),
+        OutcomeCase(disputed, "slot_disputed", 3),
+    ]
+
+    @Test(arguments: table)
+    func outcomeTableMapsTokenAndExit(_ row: OutcomeCase) async {
+        let outcome = row.outcome
+        let failure = BorrowCommandCore.failure(of: outcome)
+        #expect(failure?.token == row.token)
+        #expect((failure?.exit ?? 0) == row.exit)
+        // 동사 하나를 거쳐도 같은 줄과 종료 코드다.
+        let report = await Self.rig(record: Self.record(.borrowed(.steady))) { _ in outcome }.core.returnBorrow()
+        #expect(report.exit == row.exit)
+        #expect(report.err == (row.token.map { ["cc-lane: 거부: \($0)"] } ?? []))
+    }
+
+    @Test func refusalTokensAreTheSnakeCaseOfEveryCase() {
+        let expected: [(BorrowRefusal, String)] = [
+            (.wiringAbsent, "wiring_absent"), (.recordBusy, "record_busy"), (.recordCorrupt, "record_corrupt"),
+            (.recordWriteFailed, "record_write_failed"), (.usageUnusable, "usage_unusable"),
+            (.donorGroupUnknown, "donor_group_unknown"), (.admitRefused, "admit_refused"),
+            (.leaseTableUndecidable, "lease_table_undecidable"), (.borrowDisabled, "borrow_disabled"),
+            (.homeNotReserved, "home_not_reserved"), (.laneUnbound, "lane_unbound"),
+            (.donorIneligible, "donor_ineligible"), (.keychainAccessDenied, "keychain_access_denied"),
+            (.outgoingTokenExpiring, "outgoing_token_expiring"), (.homeNotLoggedIn, "home_not_logged_in"),
+            (.laneBoundElsewhere, "lane_bound_elsewhere"),
+        ]
+        for (refusal, token) in expected {
+            #expect(BorrowCommandCore.token(refusal) == token)
+            #expect(BorrowCommandCore.failure(of: .borrowRefused(refusal)) == .init(token: token, exit: 1))
+        }
+        #expect(Set(expected.map(\.1)).count == expected.count)
+    }
+
+    // MARK: 출력 비노출
+
+    /// 결과와 `status` 의 줄에는 설정 디렉터리·조직 해시·계정 uuid 가 없다 — 계정 id 만 쓴다.
+    @Test func outputCarriesAccountIDsOnly() async {
+        let windows = BorrowHomeWindows(fiveHour: BorrowWindowReading(utilizationBP: 9500, resetsAtEpoch: F.now + 60),
+                                        sevenDay: .unknown)
+        var lines: [String] = []
+        let rig = Self.rig(record: Self.record(.borrowed(.settle), windows: windows))
+        lines += rig.core.status().out
+        for report in [await rig.core.start("u3"), await rig.core.returnBorrow(), await rig.core.enable(),
+                       await rig.core.disable()] {
+            lines += report.out + report.err
+        }
+        for row in Self.table {
+            let outcome = row.outcome
+            let report = await Self.rig(record: Self.record(.intent(.park))) { _ in outcome }.core.returnBorrow()
+            lines += report.out + report.err
+        }
+        let forbidden = ["/acct/", "org-home-hash", "org-donor-hash", "uuid-secret-home", "@"]
+        for line in lines {
+            for value in forbidden { #expect(!line.contains(value), "\(line)") }
+        }
+    }
+
+    // MARK: 진입점 원문
+
+    /// 인자 없음·`help`·모르는 명령의 세 도움말 자리가 모두 `BorrowCommands.usage` 를 낸다.
+    @Test func entryPrintsBorrowUsageAtAllThreeHelpSites() throws {
+        let url = packageRootDirectory().appendingPathComponent("Sources/cc-lane/CCLaneCLI.swift")
+        let text = try String(contentsOf: url, encoding: .utf8)
+        func block(after marker: String) throws -> Substring {
+            let start = try #require(text.range(of: marker))
+            let rest = text[start.upperBound...]
+            let end = rest.range(of: "code = ")?.lowerBound ?? rest.endIndex
+            return rest[..<end]
+        }
+        #expect(try block(after: "case nil:").contains("Console.err(BorrowCommands.usage)"))
+        #expect(try block(after: "case \"help\", \"-h\", \"--help\":").contains("Console.out(BorrowCommands.usage)"))
+        #expect(try block(after: "default:").contains("Console.err(BorrowCommands.usage)"))
+        let borrow = try #require(text.range(of: "case \"borrow\":"))
+        let publish = try #require(text.range(of: "case \"publish-agent\":"))
+        #expect(borrow.lowerBound < publish.lowerBound)
+    }
+
+    // MARK: launchd 문맥 대조
+
+    /// 같은 값, 둘 다 비었거나 없음, 끝 줄바꿈만 다른 값은 통과한다.
+    @Test func launchdMatchPasses() {
+        typealias C = BorrowCommandCore
+        #expect(C.launchdMismatch(name: "XDG_STATE_HOME", shell: "/s", launchd: .value("/s\n")) == nil)
+        #expect(C.launchdMismatch(name: "XDG_STATE_HOME", shell: nil, launchd: .value("")) == nil)
+        #expect(C.launchdMismatch(name: "XDG_STATE_HOME", shell: "", launchd: .value("\n")) == nil)
+        #expect(C.launchdMismatch(name: "XDG_CONFIG_HOME", shell: "/c", launchd: .value("/c")) == nil)
+    }
+
+    /// 한쪽만 있거나 값이 다르면 셸과 launchd 의 값을 함께 낸다.
+    @Test func launchdMismatchRefuses() throws {
+        typealias C = BorrowCommandCore
+        let differ = try #require(C.launchdMismatch(name: "XDG_STATE_HOME", shell: "/shell", launchd: .value("/agent\n")))
+        #expect(differ.first?.contains("셸의 XDG_STATE_HOME 이 launchd 사용자 문맥의 값과 다르다") == true)
+        #expect(Array(differ.dropFirst()) == ["셸: /shell", "launchd: /agent"])
+        let shellOnly = try #require(C.launchdMismatch(name: "XDG_CONFIG_HOME", shell: "/shell", launchd: .value("")))
+        #expect(Array(shellOnly.dropFirst()) == ["셸: /shell", "launchd: 없음"])
+        let launchdOnly = try #require(C.launchdMismatch(name: "XDG_STATE_HOME", shell: nil, launchd: .value("/agent")))
+        #expect(Array(launchdOnly.dropFirst()) == ["셸: 없음", "launchd: /agent"])
+    }
+
+    /// launchd 값을 읽지 못하면 같다고 가정하지 않고 거부한다.
+    @Test func launchdLookupFailureRefuses() throws {
+        let lines = try #require(BorrowCommandCore.launchdMismatch(name: "XDG_STATE_HOME", shell: nil,
+                                                                  launchd: .failed("exit 113")))
+        #expect(lines.first?.contains("읽지 못했다 — exit 113") == true)
+        #expect(lines.last == "셸: 없음")
+    }
+
+    /// CLI 합성 루트는 두 XDG 값을 사전 검사에 넘기고, 그 검사를 경로 조립보다 먼저 하며, 걸리면 멈춘다.
+    @Test func compositionRootChecksBothXDGValuesBeforeResolving() throws {
+        let url = packageRootDirectory().appendingPathComponent("Sources/cc-lane/BorrowCommands.swift")
+        let text = try String(contentsOf: url, encoding: .utf8)
+        let check = try #require(text.range(of: "BorrowCommandCore.environmentPreflight("))
+        let call = text[check.lowerBound...].prefix(400)
+        #expect(call.contains("stateHome: inputs.xdgStateHome, configHome: inputs.xdgConfigHome, launchd: launchdValue"))
+        #expect(call.contains("app: BorrowAppEnvironment.read(BorrowAppEnvironment.file(vaultRoot: vaultRoot))"))
+        #expect(call.contains("return nil"))
+        let resolve = try #require(text.range(of: "UsageEnvironment.resolve("))
+        let engine = try #require(text.range(of: "EngineEnv("))
+        #expect(check.lowerBound < resolve.lowerBound && check.lowerBound < engine.lowerBound)
+        #expect(text.contains("vaultRoot: vaultRoot,"))
+    }
+
+    // MARK: 사전 검사
+
+    private static func launchd(_ values: [String: String]) -> (String) -> BorrowCommandCore.LaunchdValue {
+        { name in .value(values[name] ?? "") }
+    }
+
+    /// launchd 와 앱 기록이 모두 셸과 같으면 통과한다. 빈 값과 없음은 같다.
+    @Test func preflightPassesWhenLaunchdAndAppAgree() {
+        let app = BorrowAppEnvironmentRead.valid(BorrowAppEnvironment(xdgStateHome: "/s", xdgConfigHome: ""))
+        #expect(BorrowCommandCore.environmentPreflight(
+            stateHome: "/s", configHome: nil, launchd: Self.launchd(["XDG_STATE_HOME": "/s\n"]), app: app) == nil)
+    }
+
+    /// 두 이름을 모두 launchd 에 묻는다.
+    @Test func preflightAsksLaunchdForBothNames() {
+        var names: [String] = []
+        let app = BorrowAppEnvironmentRead.valid(BorrowAppEnvironment(xdgStateHome: nil, xdgConfigHome: nil))
+        _ = BorrowCommandCore.environmentPreflight(stateHome: nil, configHome: nil, launchd: { name in
+            names.append(name)
+            return .value("")
+        }, app: app)
+        #expect(names == ["XDG_STATE_HOME", "XDG_CONFIG_HOME"])
+    }
+
+    /// launchd 와 어긋나거나 launchd 를 읽지 못하면, 앱 기록이 맞아도 거부하고 launchd 처방을 낸다.
+    @Test func preflightRefusesOnLaunchdMismatchOrFailure() throws {
+        let app = BorrowAppEnvironmentRead.valid(BorrowAppEnvironment(xdgStateHome: nil, xdgConfigHome: "/c"))
+        let differ = try #require(BorrowCommandCore.environmentPreflight(
+            stateHome: nil, configHome: "/c", launchd: Self.launchd([:]), app: app))
+        #expect(differ.first?.contains("셸의 XDG_CONFIG_HOME 이 launchd 사용자 문맥의 값과 다르다") == true)
+        #expect(differ.last == BorrowCommandCore.launchdPrescription)
+        let failed = try #require(BorrowCommandCore.environmentPreflight(
+            stateHome: nil, configHome: nil, launchd: { _ in .failed("exit 113") },
+            app: .valid(BorrowAppEnvironment(xdgStateHome: nil, xdgConfigHome: nil))))
+        #expect(failed.first?.contains("읽지 못했다 — exit 113") == true)
+    }
+
+    /// launchd 는 맞지만 떠 있는 앱이 시작할 때 받은 값과 다르면 거부한다 — `launchctl setenv` 뒤 앱을 다시 띄우지
+    /// 않은 상태다.
+    @Test func preflightRefusesWhenRunningAppStartedWithOtherValue() throws {
+        let launchd = Self.launchd(["XDG_STATE_HOME": "/new"])
+        let stale = BorrowAppEnvironmentRead.valid(BorrowAppEnvironment(xdgStateHome: "/old", xdgConfigHome: nil))
+        let lines = try #require(BorrowCommandCore.environmentPreflight(
+            stateHome: "/new", configHome: nil, launchd: launchd, app: stale))
+        #expect(lines.first?.contains("셸의 XDG_STATE_HOME 이 메뉴바 앱이 시작할 때 받은 값과 다르다") == true)
+        #expect(Array(lines.dropFirst()) == ["셸: /new", "앱: /old", BorrowCommandCore.appPrescription])
+        let unset = BorrowAppEnvironmentRead.valid(BorrowAppEnvironment(xdgStateHome: nil, xdgConfigHome: "/c"))
+        let config = try #require(BorrowCommandCore.environmentPreflight(
+            stateHome: nil, configHome: nil, launchd: Self.launchd([:]), app: unset))
+        #expect(Array(config.dropFirst()) == ["셸: 없음", "앱: /c", BorrowCommandCore.appPrescription])
+    }
+
+    /// 앱 기록이 없거나 손상이면 같다고 가정하지 않고 거부한다.
+    @Test(arguments: [BorrowAppEnvironmentRead.absent, .corrupt])
+    func preflightRefusesWithoutAppRecord(_ app: BorrowAppEnvironmentRead) throws {
+        let lines = try #require(BorrowCommandCore.environmentPreflight(
+            stateHome: nil, configHome: nil, launchd: Self.launchd([:]), app: app))
+        #expect(lines.first?.contains("메뉴바 앱이 시작할 때 남긴 환경 기록") == true)
+        #expect(lines.last == BorrowCommandCore.appPrescription)
+    }
+
+    // MARK: 앱 환경 기록
+
+    private let trash = FixtureTrash()
+
+    private func directory() throws -> URL {
+        let url = testTemporaryRoot
+            .appendingPathComponent("cc-lane-borrow-app-env-\(UUID().uuidString)", isDirectory: true)
+        trash.track(url)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    /// 쓴 값을 그대로 읽고, 빈 값은 없음으로 남는다. 파일은 볼트 루트 바로 아래 권한 600 이다.
+    @Test func appEnvironmentRoundTrips() throws {
+        let vault = try directory()
+        let file = BorrowAppEnvironment.file(vaultRoot: vault)
+        #expect(file.deletingLastPathComponent().standardizedFileURL == vault.standardizedFileURL)
+        #expect(BorrowAppEnvironment.read(file) == .absent)
+        try BorrowAppEnvironment(xdgStateHome: "/s", xdgConfigHome: "").write(to: file)
+        #expect(BorrowAppEnvironment.read(file) == .valid(BorrowAppEnvironment(xdgStateHome: "/s", xdgConfigHome: nil)))
+        let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber
+        #expect(mode?.int16Value == 0o600)
+    }
+
+    /// 계약에 맞지 않는 기록은 없음이 아니라 손상이다.
+    @Test(arguments: [
+        "not json",
+        #"{"xdg_state_home":null,"xdg_config_home":null}"#,
+        #"{"schema":2,"xdg_state_home":null,"xdg_config_home":null}"#,
+        #"{"schema":1,"xdg_state_home":null}"#,
+        #"{"schema":1,"xdg_state_home":3,"xdg_config_home":null}"#,
+    ])
+    func malformedAppEnvironmentIsCorrupt(_ text: String) throws {
+        let file = try directory().appendingPathComponent("borrow-app-environment.json")
+        try Data(text.utf8).write(to: file)
+        #expect(BorrowAppEnvironment.read(file) == .corrupt)
+    }
+
+    /// 앱은 잠금을 얻은 뒤, 차용 컨트롤러를 만들기 전에 자기 환경의 두 값을 기록한다.
+    @Test func appRecordsItsEnvironmentAfterTheLockBeforeBorrowing() throws {
+        let url = packageRootDirectory().appendingPathComponent("Sources/CCLaneApp/AppDelegate.swift")
+        let text = try String(contentsOf: url, encoding: .utf8)
+        let lock = try #require(text.range(of: "DaemonLock.acquireHeld("))
+        let record = try #require(text.range(of: "        recordBorrowEnvironment()\n"))
+        let borrow = try #require(text.range(of: "        startBorrow()\n"))
+        #expect(lock.lowerBound < record.lowerBound && record.lowerBound < borrow.lowerBound)
+        #expect(text.contains("BorrowAppEnvironment(xdgStateHome: environment[\"XDG_STATE_HOME\"],"))
+        #expect(text.contains("xdgConfigHome: environment[\"XDG_CONFIG_HOME\"])"))
+        #expect(text.contains("try? FileManager.default.removeItem(at: file)"))
+    }
+}

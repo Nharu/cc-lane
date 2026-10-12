@@ -481,6 +481,11 @@ package enum BorrowRefusal: Error, Sendable, Equatable {
     case keychainAccessDenied
     /// 나가는(홈) 토큰의 만료까지 남은 시간이 모자란다.
     case outgoingTokenExpiring
+    // 아래는 홈 결합의 사전 조건이다.
+    /// 홈 계정이 로그인돼 있지 않다 — 레인 문서에 계정 uuid 가 없거나 비었거나, 레인의 라이브 슬롯이 없다.
+    case homeNotLoggedIn
+    /// 레인 `cc` 가 홈 아닌 계정에 묶여 있거나, 풀에 없는 홈 슬러그에 묶여 있다.
+    case laneBoundElsewhere
 }
 
 /// 반환·진행의 실패. 단계를 유지하고 다음 진행이 이어 간다.

@@ -46,6 +46,8 @@ final class EngineState {
     private(set) var interactiveAccountID = AccountPresentation.defaultInteractiveAccountID
     /// 디버그 픽스처가 걸려 있다. 걸린 동안 틱과 설정자는 보이는 것을 바꾸지 않는다. 릴리스에서는 늘 거짓이다.
     private var displayPinned = false
+    /// 틱 보고의 사상과 배너 원장. 앱 메모리에만 있다.
+    private var borrowPresentation = BorrowPresentation()
     let notifications: NotificationGate
 
     init(notifications: NotificationGate) {
@@ -148,6 +150,26 @@ final class EngineState {
         } else {
             interactiveAccountID = AccountPresentation.defaultInteractiveAccountID
         }
+    }
+
+    /// 차용 틱 보고 하나를 표시·최근 알림·배너로 옮긴다. 보고가 `nil` 이면 메뉴 상태를 그대로 둔다.
+    ///
+    /// 설정자 셋으로 표시를 바꾸고, 배너 묶음을 게이트에 넘긴 뒤 게시되지 않은 사건과 배너 아닌 사건을 최근
+    /// 알림으로 넘긴다.
+    func applyBorrow(_ report: BorrowTickReport?, now: Date) async {
+        guard !displayPinned, let report else { return }
+        let ingest = borrowPresentation.ingest(report, now: now)
+        applyBorrowDisplay(ingest.display)
+        applyInteractiveAccountID(ingest.interactiveAccountID)
+        let unposted = await notifications.deliver(ingest.events.compactMap(\.banner))
+        applyMenuNotices(borrowPresentation.settle(ingest.events, unposted: unposted, now: now))
+    }
+
+    /// 차용 컨트롤러가 배선 없이 강등됐다. 배너 없이 최근 알림 하나만 세운다.
+    func applyBorrowWiringUnavailable(now: Date) {
+        guard !displayPinned else { return }
+        let events = borrowPresentation.wiringUnavailable(now: now)
+        applyMenuNotices(borrowPresentation.settle(events, unposted: [], now: now))
     }
 
 #if DEBUG

@@ -86,6 +86,33 @@ enum BorrowAssembly {
     static func samePath(_ lhs: URL, _ rhs: URL) -> Bool {
         lhs.standardizedFileURL.path == rhs.standardizedFileURL.path
     }
+
+    static func leaseTable(_ usageEnvironment: UsageEnvironment) -> RouterLeaseTable {
+        RouterLeaseTable(leasesDirectory: usageEnvironment.inventory.leasesDirectory, probe: SystemProcessProbe(),
+                         bootEpoch: { BootClock.epochSecond() })
+    }
+
+    /// 조정자에 넣는 차용 배선. 앱과 CLI 의 조정자가 같은 기구·기록·반환 증인을 쓴다 — 그래서 CLI 의 복구
+    /// 경로도 증인 발행 뒤에만 `none` 을 쓴다.
+    static func wiring(env: EngineEnv, store: any KeychainStore, liveSlot: KeychainSlot, account: String,
+                       usageEnvironment: UsageEnvironment, records: BorrowRecordFile, usage: BorrowUsageFile,
+                       inventory: BorrowInventoryFile, homeOrg: BorrowVaultHomeOrg, leaseTable: RouterLeaseTable,
+                       clock: @escaping @Sendable () -> Int64) -> BorrowWiring {
+        let witness = PublishedHomeWitness(usage: usage, records: records, homeOrg: homeOrg)
+        let mechanism = KeychainBorrowMechanism(
+            env: env, keychain: store, liveSlots: [.cc: liveSlot],
+            // 인벤토리의 설정 디렉터리는 절대 경로라 유도가 실패하지 않는다. 실패하면 빈 서비스명이 키체인
+            // 이름 가드에 걸려 그 차용이 첫 쓰기 전에 실패한다.
+            donorSlot: { BorrowAssembly.slot(configDir: $0, account: account)
+                ?? KeychainSlot(service: "", account: account) },
+            records: records, leases: leaseTable, usageFile: usageEnvironment.usageFile,
+            inventory: { inventory.accounts() ?? [] }, publisher: witness, now: clock,
+            nonce: { UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() })
+        return BorrowWiring(mechanism: mechanism, recordStore: records,
+                            exclusion: BorrowExclusion(poolFile: env.vault.poolFile), recordFile: records.url,
+                            usageFile: usageEnvironment.usageFile,
+                            leasesDirectory: usageEnvironment.inventory.leasesDirectory, publisher: witness)
+    }
 }
 
 struct BorrowUsageFile: BorrowUsageSource {
@@ -232,22 +259,10 @@ extension BorrowController {
         let usage = BorrowUsageFile(url: usageEnvironment.usageFile)
         let inventory = BorrowInventoryFile(environment: usageEnvironment.inventory)
         let homeOrg = BorrowVaultHomeOrg(layout: env.vault)
-        let leaseTable = RouterLeaseTable(leasesDirectory: usageEnvironment.inventory.leasesDirectory,
-                                          probe: SystemProcessProbe(), bootEpoch: { BootClock.epochSecond() })
-        let witness = PublishedHomeWitness(usage: usage, records: records, homeOrg: homeOrg)
-        let mechanism = KeychainBorrowMechanism(
-            env: env, keychain: store, liveSlots: [.cc: liveSlot],
-            // 인벤토리의 설정 디렉터리는 절대 경로라 유도가 실패하지 않는다. 실패하면 빈 서비스명이 키체인
-            // 이름 가드에 걸려 그 차용이 첫 쓰기 전에 실패한다.
-            donorSlot: { BorrowAssembly.slot(configDir: $0, account: account)
-                ?? KeychainSlot(service: "", account: account) },
-            records: records, leases: leaseTable, usageFile: usageEnvironment.usageFile,
-            inventory: { inventory.accounts() ?? [] }, publisher: witness, now: clock,
-            nonce: { UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() })
-        let wiring = BorrowWiring(mechanism: mechanism, recordStore: records,
-                                  exclusion: BorrowExclusion(poolFile: env.vault.poolFile), recordFile: recordFile,
-                                  usageFile: usageEnvironment.usageFile,
-                                  leasesDirectory: usageEnvironment.inventory.leasesDirectory, publisher: witness)
+        let leaseTable = BorrowAssembly.leaseTable(usageEnvironment)
+        let wiring = BorrowAssembly.wiring(env: env, store: store, liveSlot: liveSlot, account: account,
+                                           usageEnvironment: usageEnvironment, records: records, usage: usage,
+                                           inventory: inventory, homeOrg: homeOrg, leaseTable: leaseTable, clock: clock)
         // 탐침 포장은 조정자에 넘기기 전에 만든다. 포장이 부르는 것은 새 기술자를 여는 탐침뿐이라, 같은
         // 인스턴스를 조정자가 쥐어도 두 쪽이 가변 상태를 나누지 않는다.
         let probe = BorrowLaneLockProbe(laneLock)
@@ -259,5 +274,88 @@ extension BorrowController {
             census: BorrowProcessCensus(census: DirLivenessCensus(accountHome: accountHome)),
             leases: BorrowRouterLeases(table: leaseTable), homeOrg: homeOrg, lock: probe,
             submitter: BorrowCoordinatorSubmitter(coordinator: coordinator), audit: audit, clock: clock))
+    }
+}
+
+// MARK: - CLI 팩토리
+
+/// CLI 동사의 제출 자리. 첫 제출에서 레인 잠금을 열고 조정자를 만든다 — `status` 와 제출 전에 끝나는 동사는
+/// 잠금 파일도 키체인도 열지 않는다. 조정자를 만들 수 없으면 모든 제출이 그 사유의 결과다.
+final class BorrowCLISubmitter: BorrowSubmitting, @unchecked Sendable {
+    enum Built: Sendable {
+        case coordinator(MutationCoordinator)
+        case refused(MutationFault)
+    }
+
+    private let make: @Sendable () -> Built
+    private let lock = NSLock()
+    private var built: Built?
+
+    init(make: @escaping @Sendable () -> Built) {
+        self.make = make
+    }
+
+    func submit(_ request: MutationRequest) async -> MutationOutcome {
+        switch resolved() {
+        case .coordinator(let coordinator): return await coordinator.runBlocking(request)
+        case .refused(let fault): return .fault(fault)
+        }
+    }
+
+    private func resolved() -> Built {
+        lock.withLock {
+            if let built { return built }
+            let made = make()
+            built = made
+            return made
+        }
+    }
+}
+
+extension BorrowCommandCore {
+    /// CLI 의 운영 코어. 던지지 않는다.
+    ///
+    /// CLI 전용 조정자는 주 슬롯에 홈 결합 기구를 두어 `.migrate(lane: .cc)` 를 받고, 차용 배선은 앱 조정자와
+    /// 같다. 앱 팩토리의 조정자는 그대로 재결속을 못 한다 — 이 팩토리는 CLI 만 부른다.
+    ///
+    /// - Parameters:
+    ///   - accountHome: 사용자 데이터베이스의 절대 홈 디렉터리. 키체인 파일을 그 아래에서 찾는다.
+    ///   - policyConfigFile: 차용 스위치가 든 정책 설정 파일.
+    package static func production(env: EngineEnv, usageEnvironment: UsageEnvironment, audit: any AuditLogWriting,
+                                   accountHome: String, policyConfigFile: URL) -> BorrowCommandCore {
+        let clock: @Sendable () -> Int64 = { BorrowAssembly.epochSeconds(Date()) }
+        let records = BorrowRecordFile(url: usageEnvironment.usageDirectory.appendingPathComponent("borrow.json"))
+        let usage = BorrowUsageFile(url: usageEnvironment.usageFile)
+        let inventory = BorrowInventoryFile(environment: usageEnvironment.inventory)
+        let submitter = BorrowCLISubmitter {
+            let keychainPath = URL(fileURLWithPath: accountHome, isDirectory: true)
+                .appendingPathComponent("Library/Keychains/login.keychain-db").path
+            let account = LoginKeychainAccount(environmentUser: nil, systemUserName: NSUserName()).name
+            guard accountHome.hasPrefix("/"),
+                  let store = KeychainStores.production(keychainPath: keychainPath)
+                      as? any KeychainStore & KeychainItemCreating,
+                  let laneRoot = env.laneConfigRoots[LaneID.cc.rawValue],
+                  let liveSlot = BorrowAssembly.slot(configDir: laneRoot.path, account: account)
+            else { return .refused(.borrowRefused(.wiringAbsent)) }
+            let laneLock: LaneLock
+            do {
+                laneLock = try LaneLock(vaultDirectory: env.vaultRoot)
+            } catch let error as LockError {
+                return .refused(.laneLockUnavailable(error))
+            } catch {
+                // 잠금 생성은 `LockError` 만 던진다. 형 밖의 오류에 errno 를 지어내지 않는다.
+                return .refused(.borrowRefused(.wiringAbsent))
+            }
+            let wiring = BorrowAssembly.wiring(
+                env: env, store: store, liveSlot: liveSlot, account: account, usageEnvironment: usageEnvironment,
+                records: records, usage: usage, inventory: inventory, homeOrg: BorrowVaultHomeOrg(layout: env.vault),
+                leaseTable: BorrowAssembly.leaseTable(usageEnvironment), clock: clock)
+            let mechanism = HomeBindingMechanism(env: env, keychain: store, liveSlot: liveSlot,
+                                                 inventory: { inventory.accounts() })
+            return .coordinator(MutationCoordinator.production(env: env, laneLock: laneLock, mechanism: mechanism,
+                                                               audit: audit, borrow: wiring))
+        }
+        return BorrowCommandCore(submitter: submitter, records: records, flag: BorrowSwitch(file: policyConfigFile),
+                                 inventory: inventory, usage: usage, clock: clock)
     }
 }

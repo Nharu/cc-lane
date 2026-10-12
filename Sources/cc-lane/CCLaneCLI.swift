@@ -13,6 +13,7 @@ struct CCLaneCLI {
         switch arguments.first {
         case nil:
             Console.err(AccountCommands.usage)
+            Console.err(BorrowCommands.usage)
             Console.err(PublishAgentCommands.usage)
             code = .usage
         case "--version":
@@ -20,6 +21,7 @@ struct CCLaneCLI {
             code = .success
         case "help", "-h", "--help":
             Console.out(AccountCommands.usage)
+            Console.out(BorrowCommands.usage)
             Console.out(PublishAgentCommands.usage)
             code = .success
         case "account":
@@ -39,6 +41,12 @@ struct CCLaneCLI {
                     xdgStateHome: environment["XDG_STATE_HOME"],
                     trackerPlist: trackerPlist)
             }
+        case "borrow":
+            let environment = ProcessInfo.processInfo.environment
+            code = BorrowCommands.run(Array(arguments.dropFirst()), inputs: BorrowInputs(
+                home: environment["HOME"],
+                xdgConfigHome: environment["XDG_CONFIG_HOME"],
+                xdgStateHome: environment["XDG_STATE_HOME"]))
         case "publish-agent":
             let rest = Array(arguments.dropFirst())
             var o7 = LoginFeed.O7.absent
@@ -63,6 +71,7 @@ struct CCLaneCLI {
         default:
             Console.err("cc-lane: 모르는 명령: \(arguments[0])")
             Console.err(AccountCommands.usage)
+            Console.err(BorrowCommands.usage)
             Console.err(PublishAgentCommands.usage)
             code = .usage
         }

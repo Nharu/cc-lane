@@ -501,6 +501,257 @@ import Testing
         #expect(reasons == [.string("disabled"), .string("interlock_closed"), .string("disabled")])
     }
 
+    // MARK: 틱 보고
+
+    /// 한 틱을 돌리고 그 틱의 보고를 꺼낸다.
+    private static func tickReport(_ controller: BorrowController, now: Int64 = F.now) async throws -> BorrowTickReport {
+        await controller.tick(now: now)
+        return try #require(await controller.takeTickReport())
+    }
+
+    /// 제출하지 않는 단계에서도 기증자 행의 5시간 판독을 싣는다.
+    @Test(arguments: [Self.record(.intent(.park), written: F.now - 1),
+                      Self.record(.borrowed(.settle), notBefore: F.now + 10),
+                      Self.record(.returning(.settle), notBefore: F.now + 10),
+                      Self.record(.returning(.publish), written: F.now - 30)])
+    func reportCarriesDonorFiveHourInEveryPhase(record: BorrowRecord) async throws {
+        let rig = Self.rig(.valid(record))
+        rig.setUsage(Self.usage([("cc", Self.donorOrg, 0.3, 0.3), ("d1", Self.donorOrg, 0.2, 0.4)]))
+        let report = try await Self.tickReport(rig.controller())
+        #expect(rig.submitted.isEmpty)
+        #expect(report.donorFiveHour == BorrowWindowReading(utilizationBP: 2000, resetsAtEpoch: Int64(F.reset)))
+        #expect(report.recordAtEnd == .valid(record))
+    }
+
+    /// 낡은 판독은 마지막 값 대신 모름이고, 기증자 행이 없거나 기록이 없으면 `nil` 이다.
+    @Test func reportDonorFiveHourIsUnknownWhenStaleAndNilWithoutRow() async throws {
+        let rig = Self.rig(.valid(Self.record(.intent(.park), written: F.now - 1)))
+        rig.setUsage(Self.usage(writtenAt: F.now - 600, [("d1", Self.donorOrg, 0.2, 0.4)]))
+        let controller = rig.controller()
+        #expect(try await Self.tickReport(controller).donorFiveHour == .unknown)
+        rig.setUsage(Self.usage([("cc", Self.donorOrg, 0.3, 0.3)]))
+        #expect(try await Self.tickReport(controller, now: F.now + 1).donorFiveHour == nil)
+        rig.setRecord(.absent)
+        rig.setUsage(Self.usage([("cc", Self.ccOrg, 0.3, 0.3), ("d1", Self.donorOrg, 0.2, 0.4)]))
+        let none = try await Self.tickReport(controller, now: F.now + 2)
+        #expect(none.donorFiveHour == nil)
+        #expect(none.recordAtEnd == .absent)
+        #expect(none.homeResetsAtEpoch == nil && none.homeResetWindow == nil)
+    }
+
+    @Test func reportRecordAtEndCarriesCorruptRecord() async throws {
+        let rig = Self.rig(.corrupt)
+        let report = try await Self.tickReport(rig.controller())
+        #expect(report.recordAtEnd == .corrupt)
+        #expect(report.blocked == .recordCorrupt)
+    }
+
+    struct HomeResetCase: Sendable, CustomTestStringConvertible {
+        let trigger: BorrowTriggerWindow
+        let five: Int64?
+        let seven: Int64?
+        let expected: Int64?
+        let window: BorrowTriggerWindow?
+        var testDescription: String { "\(trigger) \(String(describing: five)) \(String(describing: seven))" }
+    }
+
+    private static let homeResetCases: [HomeResetCase] = [
+        HomeResetCase(trigger: .fiveHour, five: F.now + 1000, seven: F.now + 500, expected: F.now + 1000,
+                      window: .fiveHour),
+        HomeResetCase(trigger: .sevenDay, five: F.now + 1000, seven: F.now + 500, expected: F.now + 500,
+                      window: .sevenDay),
+        HomeResetCase(trigger: .manual, five: F.now + 1000, seven: F.now + 500, expected: F.now + 500,
+                      window: .sevenDay),
+        HomeResetCase(trigger: .rejected, five: F.now + 400, seven: F.now + 500, expected: F.now + 400,
+                      window: .fiveHour),
+        HomeResetCase(trigger: .manual, five: nil, seven: F.now + 500, expected: F.now + 500, window: .sevenDay),
+        HomeResetCase(trigger: .rejected, five: nil, seven: nil, expected: nil, window: nil),
+        HomeResetCase(trigger: .fiveHour, five: nil, seven: F.now + 500, expected: nil, window: nil),
+    ]
+
+    /// 홈 리셋은 트리거 창이 5시간·7일이면 그 창, 수동·거부면 리셋을 아는 둘 중 이른 쪽이다.
+    @Test(arguments: Self.homeResetCases)
+    func reportHomeResetFollowsTriggerWindow(_ given: HomeResetCase) async throws {
+        let home = BorrowHomeWindows(fiveHour: BorrowWindowReading(utilizationBP: 9000, resetsAtEpoch: given.five),
+                                     sevenDay: BorrowWindowReading(utilizationBP: 5000, resetsAtEpoch: given.seven))
+        let rig = Self.rig(.valid(Self.record(.intent(.park), written: F.now - 1, trigger: given.trigger, home: home)))
+        let report = try await Self.tickReport(rig.controller())
+        #expect(report.homeResetsAtEpoch == given.expected)
+        #expect(report.homeResetWindow == given.window)
+    }
+
+    @Test func reportInteractiveAccountIDIsReservedRow() async throws {
+        let rig = Self.rig()
+        let controller = rig.controller()
+        #expect(try await Self.tickReport(controller).interactiveAccountID == "cc")
+        rig.setInventory([F.account("cc"), F.account("d1")])
+        #expect(try await Self.tickReport(controller, now: F.now + 1).interactiveAccountID == nil)
+        rig.setInventory(nil)
+        #expect(try await Self.tickReport(controller, now: F.now + 2).interactiveAccountID == nil)
+    }
+
+    /// 닫힌 게이트 아래에서도 트리거가 섰다는 것과 막힌 사유를 싣고, 아무것도 제출하지 않는다.
+    @Test(arguments: [("flag", BorrowController.BlockReason.disabled), ("interlock", .interlockClosed)])
+    func reportCarriesBlockedTriggerUnderClosedGate(cause: String, reason: BorrowController.BlockReason) async throws {
+        let rig = Self.rig()
+        rig.setUsage(Self.usage([("cc", Self.ccOrg, 1.0, 0.3), ("d1", Self.donorOrg, 0.2, 0.2)]))
+        if cause == "flag" { rig.setEnabled(false) } else { rig.setInventory([F.account("cc"), F.account("d1")]) }
+        let report = try await Self.tickReport(rig.controller())
+        #expect(rig.submitted.isEmpty)
+        #expect(report.blocked == reason)
+        #expect(report.newBorrowTriggerStood)
+        #expect(report.submitted == nil)
+        #expect(report.steadyHold == nil)
+    }
+
+    @Test func reportWithoutTriggerHasNoBlockOrSubmission() async throws {
+        let rig = Self.rig()
+        rig.setUsage(Self.usage([("cc", Self.ccOrg, 0.5, 0.3), ("d1", Self.donorOrg, 0.2, 0.2)]))
+        let report = try await Self.tickReport(rig.controller())
+        #expect(report.blocked == nil)
+        #expect(!report.newBorrowTriggerStood)
+        #expect(report.submitted == nil)
+        #expect(!report.publishOverdue && !report.lockBusySkipped)
+    }
+
+    @Test func reportSubmittedCarriesIntentAndOutcome() async throws {
+        let rig = Self.rig()
+        rig.setUsage(Self.usage([("cc", Self.ccOrg, 1.0, 0.3), ("d1", Self.donorOrg, 0.2, 0.2)]))
+        let report = try await Self.tickReport(rig.controller())
+        let submitted = try #require(report.submitted)
+        guard case .borrow(.cc, let donor) = submitted.intent else {
+            Issue.record("차용 의도 기대, 실제 \(submitted.intent)"); return
+        }
+        #expect(donor.id == "d1")
+        guard case .borrowTransitioned(let transition) = submitted.outcome else {
+            Issue.record("차용 전이 기대, 실제 \(submitted.outcome)"); return
+        }
+        #expect(transition.after == .borrowed(.settle))
+        #expect(!submitted.chained)
+        #expect(report.newBorrowTriggerStood)
+    }
+
+    @Test func reportSteadyHoldNotForcing() async throws {
+        let rig = Self.steadyRig(home: Self.pendingFive)
+        let report = try await Self.tickReport(rig.controller())
+        #expect(rig.submitted.isEmpty)
+        #expect(report.steadyHold == .notForcing)
+    }
+
+    @Test func reportSteadyHoldNoCandidate() async throws {
+        let rig = Self.steadyRig(home: Self.pendingFive, donorFive: 1.0, accounts: [F.ccAccount, F.account("d1")])
+        let report = try await Self.tickReport(rig.controller())
+        #expect(rig.submitted.isEmpty)
+        #expect(report.steadyHold == .noCandidate)
+        #expect(report.donorFiveHour?.utilizationBP == 10_000)
+    }
+
+    @Test func reportSteadyHoldGateClosed() async throws {
+        let rig = Self.steadyRig(home: Self.pendingFive, donorFive: 1.0)
+        rig.setEnabled(false)
+        let report = try await Self.tickReport(rig.controller())
+        #expect(rig.submitted.isEmpty)
+        #expect(report.steadyHold == .gateClosed)
+        #expect(report.blocked == .disabled)
+    }
+
+    /// 대기가 기증자 그룹을 겨냥해 강제가 섰는데 사용량을 읽지 못했다.
+    @Test func reportSteadyHoldUsageUnknown() async throws {
+        let rig = Self.steadyRig(home: Self.pendingFive)
+        rig.setUsage(nil)
+        rig.setWaits([BorrowLiveWait(account: "d1", configDir: "/acct/d1")])
+        let report = try await Self.tickReport(rig.controller())
+        #expect(rig.submitted.isEmpty)
+        #expect(report.steadyHold == .usageUnknown)
+        #expect(report.donorFiveHour == nil)
+    }
+
+    /// 체인 아래의 차용 제출은 `chained` 를 싣는다.
+    @Test func reportMarksChainedBorrow() async throws {
+        let rig = Self.steadyRig(home: Self.pendingFive, donorFive: 1.0)
+        rig.setOutcome(Self.returnStarted)
+        let controller = rig.controller()
+        let first = try await Self.tickReport(controller)
+        #expect(first.submitted?.intent == .unborrow(lane: .cc))
+        #expect(first.submitted?.chained == false)
+        #expect(first.steadyHold == nil)
+
+        let borrowed = MutationOutcome.borrowTransitioned(
+            BorrowTransition(lane: .cc, before: .none, after: .borrowed(.settle), donorID: "d2", notBeforeEpoch: nil))
+        rig.setOutcome(borrowed)
+        Self.reachNone(rig)
+        let chained = try await Self.tickReport(controller, now: F.now + 61)
+        let submitted = try #require(chained.submitted)
+        guard case .borrow(.cc, let donor) = submitted.intent else {
+            Issue.record("차용 의도 기대, 실제 \(submitted.intent)"); return
+        }
+        #expect(donor.id == "d2")
+        #expect(submitted.outcome == borrowed)
+        #expect(submitted.chained)
+    }
+
+    /// 발행 대기가 지평을 넘는 동안 매 틱 참이고, 기록이 그 단계를 떠나면 거짓이다. 감사 가드와 무관하다.
+    @Test func reportPublishOverdueIsReevaluatedEveryTick() async throws {
+        let stamp = F.now
+        let rig = Self.rig(.valid(Self.record(.returning(.publish), written: stamp)))
+        rig.setUsage(nil)
+        let controller = rig.controller()
+        #expect(try await !Self.tickReport(controller, now: stamp + 180).publishOverdue)
+        #expect(try await Self.tickReport(controller, now: stamp + 181).publishOverdue)
+        #expect(try await Self.tickReport(controller, now: stamp + 240).publishOverdue)
+        #expect(rig.events(BorrowController.Event.returnWaitingPublish).count == 1)
+        rig.setRecord(.valid(Self.record(.returning(.publish), written: stamp).revertedToNone(at: stamp + 250)))
+        #expect(try await !Self.tickReport(controller, now: stamp + 260).publishOverdue)
+    }
+
+    @Test func reportMarksLockBusySkip() async throws {
+        let rig = Self.rig(.valid(Self.record(.returning(.writeback))))
+        rig.setLockHeld(true)
+        let controller = rig.controller()
+        let skipped = try await Self.tickReport(controller)
+        #expect(skipped.lockBusySkipped)
+        #expect(skipped.submitted == nil)
+        rig.setLockHeld(false)
+        let next = try await Self.tickReport(controller, now: F.now + 30)
+        #expect(!next.lockBusySkipped)
+        #expect(next.submitted?.intent == .reconcileBorrow(lane: .cc))
+    }
+
+    /// 꺼낸 보고는 다시 나오지 않는다.
+    @Test func takenReportIsNotTakenTwice() async throws {
+        let rig = Self.rig()
+        let controller = rig.controller()
+        #expect(await controller.takeTickReport() == nil)
+        _ = try await Self.tickReport(controller)
+        #expect(await controller.takeTickReport() == nil)
+    }
+
+    /// 진행 중에 겹쳐 온 틱은 보고를 남기지 않는다. 끝난 틱의 보고만 남는다.
+    @Test func overlappingTickLeavesNoReport() async throws {
+        let rig = Self.rig(.valid(Self.record(.returning(.writeback))))
+        rig.holdSubmissions()
+        let controller = rig.controller()
+        let first = Task { await controller.tick(now: F.now) }
+        let deadline = Date().addingTimeInterval(5)
+        while rig.submitted.isEmpty && Date() < deadline { await OffPool.pause(.milliseconds(10)) }
+        await controller.tick(now: F.now + 30)
+        #expect(await controller.takeTickReport() == nil)
+        rig.releaseSubmissions()
+        await first.value
+        let report = try #require(await controller.takeTickReport())
+        #expect(report.submitted?.intent == .reconcileBorrow(lane: .cc))
+    }
+
+    /// 배선 없는 틱은 보고를 남기지 않고, 표시 쪽은 상태에서 강등을 읽는다.
+    @Test func degradedTickLeavesNoReport() async {
+        let controller = BorrowController(unavailable: "menubar_usage_path_missing", audit: InMemoryAuditLog())
+        await controller.tick()
+        #expect(await controller.takeTickReport() == nil)
+        await controller.tick(now: F.now)
+        #expect(await controller.takeTickReport() == nil)
+        #expect(await controller.state == .wiringUnavailable(reason: "menubar_usage_path_missing"))
+    }
+
     // MARK: 깨어남
 
     private static func confirmingUsage(_ writtenAt: Int64) -> BorrowUsageSnapshot {

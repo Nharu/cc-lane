@@ -100,6 +100,87 @@ struct BorrowControllerWiring: Sendable {
     let clock: @Sendable () -> Int64
 }
 
+// MARK: - 틱 보고
+
+/// 한 틱이 이미 읽고 판단한 값. 정책과 감사 행은 바꾸지 않고 싣기만 한다.
+///
+/// 배선 불가는 싣지 않는다 — 배선이 없는 틱은 보고를 만들기 전에 돌아가므로, 표시 쪽은 `nil` 보고를 받은
+/// 틱에 컨트롤러의 `state` 를 읽는다.
+package struct BorrowTickReport: Equatable, Sendable {
+    /// `borrowed/steady` 의 `.hold` 원인. 강제 조건이 서지 않은 유지는 `notForcing` 이다.
+    package enum SteadyHold: Equatable, Sendable { case notForcing, noCandidate, gateClosed, usageUnknown }
+
+    package struct Submitted: Equatable, Sendable {
+        package let intent: MutationIntent
+        package let outcome: MutationOutcome
+        /// 이 틱의 `.borrow` 제출이 살아 있는 체인 표지 아래에서 났다.
+        package let chained: Bool
+
+        package init(intent: MutationIntent, outcome: MutationOutcome, chained: Bool) {
+            self.intent = intent
+            self.outcome = outcome
+            self.chained = chained
+        }
+    }
+
+    /// 틱 끝에 읽은 기록(없음·손상 포함).
+    package let recordAtEnd: BorrowRecordRead
+    /// 새 차용이 막힌 사유. 감사 `borrow_blocked` 와 같은 값이다.
+    package let blocked: BorrowController.BlockReason?
+    package let newBorrowTriggerStood: Bool
+    package let steadyHold: SteadyHold?
+    /// 틱의 사용량 판독에서 기록의 기증자 행 5시간 창. 단계와 무관하다. 낡은 판독은 `.unknown` 이다.
+    package let donorFiveHour: BorrowWindowReading?
+    package let submitted: Submitted?
+    /// 기록이 `returning/publish` 에 머문 시간이 발행 지평을 넘었다. 매 틱 다시 판정한다.
+    package let publishOverdue: Bool
+    package let lockBusySkipped: Bool
+    package let homeResetsAtEpoch: Int64?
+    /// `.fiveHour` 나 `.sevenDay` 만.
+    package let homeResetWindow: BorrowTriggerWindow?
+    /// 인벤토리의 대화형 예약 행 id.
+    package let interactiveAccountID: String?
+
+    package init(recordAtEnd: BorrowRecordRead, blocked: BorrowController.BlockReason?, newBorrowTriggerStood: Bool,
+                 steadyHold: SteadyHold?, donorFiveHour: BorrowWindowReading?, submitted: Submitted?,
+                 publishOverdue: Bool, lockBusySkipped: Bool, homeResetsAtEpoch: Int64?,
+                 homeResetWindow: BorrowTriggerWindow?, interactiveAccountID: String?) {
+        self.recordAtEnd = recordAtEnd
+        self.blocked = blocked
+        self.newBorrowTriggerStood = newBorrowTriggerStood
+        self.steadyHold = steadyHold
+        self.donorFiveHour = donorFiveHour
+        self.submitted = submitted
+        self.publishOverdue = publishOverdue
+        self.lockBusySkipped = lockBusySkipped
+        self.homeResetsAtEpoch = homeResetsAtEpoch
+        self.homeResetWindow = homeResetWindow
+        self.interactiveAccountID = interactiveAccountID
+    }
+
+    /// 기록의 홈 창에서 리셋 시각을 고른다. 트리거 창이 5시간·7일이면 그 창, 수동·거부면 리셋을 아는 둘 중
+    /// 이른 쪽이고, 그 밖이나 고른 창을 모르면 둘 다 `nil` 이다.
+    static func homeReset(_ record: BorrowRecord) -> (epoch: Int64, window: BorrowTriggerWindow)? {
+        let five = record.homeWindows.fiveHour.resetsAtEpoch
+        let seven = record.homeWindows.sevenDay.resetsAtEpoch
+        switch record.triggerWindow {
+        case .fiveHour?:
+            return five.map { ($0, .fiveHour) }
+        case .sevenDay?:
+            return seven.map { ($0, .sevenDay) }
+        case .manual?, .rejected?:
+            switch (five, seven) {
+            case let (five?, seven?): return seven < five ? (seven, .sevenDay) : (five, .fiveHour)
+            case let (five?, nil): return (five, .fiveHour)
+            case let (nil, seven?): return (seven, .sevenDay)
+            case (nil, nil): return nil
+            }
+        case nil:
+            return nil
+        }
+    }
+}
+
 // MARK: - 컨트롤러
 
 /// 차용 컨트롤러. 주기마다 잠금 없이 읽고, 차용 기록의 단계와 사용량을 보고 많아야 하나를 제출한다.
@@ -122,7 +203,7 @@ package actor BorrowController {
     }
 
     /// 새 차용을 막는 사유. 바뀔 때만 감사한다.
-    enum BlockReason: String, Sendable, Equatable {
+    package enum BlockReason: String, Sendable, Equatable {
         case recordCorrupt = "record_corrupt"
         case disabled
         case interlockClosed = "interlock_closed"
@@ -152,6 +233,19 @@ package actor BorrowController {
     private var waitingPublishAudited: Set<String> = []
     /// 기록 nonce 마다 얻은 홈 조직 해시. 지금 기록의 것 하나만 둔다.
     private var homeOrgCache: [String: String] = [:]
+    /// 진행 중인 틱이 보고에 실을 값. 틱마다 새로 시작한다.
+    private var notes = TickNotes()
+    /// 끝난 틱이 남긴 보고. `takeTickReport()` 가 꺼내면 비운다.
+    private var lastReport: BorrowTickReport?
+
+    private struct TickNotes {
+        var usage: BorrowUsageSnapshot?
+        var blocked: BlockReason?
+        var newBorrowTriggerStood = false
+        var steadyHold: BorrowTickReport.SteadyHold?
+        var submitted: BorrowTickReport.Submitted?
+        var lockBusySkipped = false
+    }
 
     init(wiring: BorrowControllerWiring) {
         self.state = .ready
@@ -175,12 +269,45 @@ package actor BorrowController {
         await tick(now: wiring.clock())
     }
 
-    /// 한 틱. 진행 중에 온 틱은 버린다. 한 틱은 많아야 하나를 제출한다.
+    /// 한 틱. 진행 중에 온 틱은 버린다. 한 틱은 많아야 하나를 제출하고, 끝에서 그 틱의 보고를 남긴다.
     package func tick(now: Int64) async {
         guard let wiring, !inFlight else { return }
         inFlight = true
         defer { inFlight = false }
-        await run(wiring, now: now)
+        notes = TickNotes()
+        let inventory = await run(wiring, now: now)
+        lastReport = report(wiring, inventory: inventory, now: now)
+    }
+
+    /// 마지막 틱이 남긴 보고를 꺼내고 비운다. 배선이 없거나 진행 중이라 떨어진 틱은 보고를 남기지 않는다.
+    package func takeTickReport() -> BorrowTickReport? {
+        defer { lastReport = nil }
+        return lastReport
+    }
+
+    /// 틱 끝의 기록과 이 틱의 판독으로 보고를 짓는다.
+    private func report(_ wiring: BorrowControllerWiring, inventory: [InventoryAccount]?,
+                        now: Int64) -> BorrowTickReport {
+        let recordAtEnd = wiring.records.read()
+        let record: BorrowRecord?
+        if case .valid(let held) = recordAtEnd { record = held } else { record = nil }
+        let usage = notes.usage
+        var donorFiveHour: BorrowWindowReading?
+        if let usage, let donor = record?.donor, let row = usage.row(id: donor.id) {
+            donorFiveHour = BorrowPolicy.reading(row.fiveHour, now: now,
+                                                 horizon: BorrowPolicy.freshHorizon(usage, now: now))
+        }
+        var publishOverdue = false
+        if let record, record.phase == .returning(.publish), let horizon = Self.publishHorizon(usage) {
+            publishOverdue = now - record.writtenAtEpoch > horizon
+        }
+        let reset = record.flatMap(BorrowTickReport.homeReset)
+        return BorrowTickReport(
+            recordAtEnd: recordAtEnd, blocked: notes.blocked, newBorrowTriggerStood: notes.newBorrowTriggerStood,
+            steadyHold: notes.steadyHold, donorFiveHour: donorFiveHour, submitted: notes.submitted,
+            publishOverdue: publishOverdue, lockBusySkipped: notes.lockBusySkipped,
+            homeResetsAtEpoch: reset?.epoch, homeResetWindow: reset?.window,
+            interactiveAccountID: inventory?.first { $0.interactiveReserved }?.id)
     }
 
     /// 잠자기에서 깨어났다. 트리거 이력을 지운다.
@@ -190,13 +317,21 @@ package actor BorrowController {
 
     // MARK: 한 틱
 
-    private func run(_ wiring: BorrowControllerWiring, now: Int64) async {
+    /// 이 틱이 읽은 인벤토리를 돌려준다 — 보고가 같은 판독을 쓴다.
+    private func run(_ wiring: BorrowControllerWiring, now: Int64) async -> [InventoryAccount]? {
         let enabled = wiring.flag.isEnabled()
         let inventory = wiring.inventory.accounts()
+        await step(wiring, now: now, enabled: enabled, inventory: inventory)
+        return inventory
+    }
+
+    private func step(_ wiring: BorrowControllerWiring, now: Int64, enabled: Bool,
+                      inventory: [InventoryAccount]?) async {
         let gateOpen = BorrowInterlock.evaluate(enabled: enabled, inventory: inventory)
         if !gateOpen { chainMarker = nil }
         let read = wiring.records.read()
         let usage = wiring.usage.read().flatMap(BorrowUsageSnapshot.decode)
+        notes.usage = usage
         let record: BorrowRecord?
         if case .valid(let held) = read { record = held } else { record = nil }
         let laneConfigDir = record?.laneConfigDir
@@ -283,9 +418,11 @@ package actor BorrowController {
         let basis: BorrowDwellBasis = record.map { .none(writtenAtEpoch: $0.writtenAtEpoch) } ?? .noRecord
         // 표지는 그것을 세운 기록이 반환으로 `none` 에 닿았을 때만 따른다 — 반환은 nonce 를 유지한다.
         if let marker = chainMarker, marker.nonce != record?.nonce { chainMarker = nil }
-        guard BorrowPolicy.wantsBorrow(gateOpen: reading.gateOpen, chainMarker: chainMarker != nil,
-                                       trigger: trigger, basis: basis, now: reading.now)
-        else { return }
+        // 보고는 게이트와 따로 트리거가 섰는지를 싣는다 — 닫힌 게이트 아래의 트리거가 거부 알림이 된다.
+        let stood = BorrowPolicy.wantsBorrow(gateOpen: true, chainMarker: chainMarker != nil,
+                                             trigger: trigger, basis: basis, now: reading.now)
+        notes.newBorrowTriggerStood = stood
+        guard reading.gateOpen, stood else { return }
         // 잠금에 막힌 틱은 차용 판단으로 세지 않는다 — 후보를 보기 전에 탐침한다.
         guard lockFree(wiring) else { return }
         guard let usage = reading.usage,
@@ -298,8 +435,10 @@ package actor BorrowController {
         guard let window = chainMarker?.triggerWindow ?? trigger.triggerWindow else { return }
         let donor = BorrowPolicy.donor(candidate, triggerWindow: window, snapshot: usage,
                                        laneConfigDir: reading.laneConfigDir, now: reading.now)
+        let chained = chainMarker != nil
         chainMarker = nil
-        let outcome = await submit(.borrow(lane: .cc, donor: donor), key: .borrow(.cc), wiring: wiring)
+        let outcome = await submit(.borrow(lane: .cc, donor: donor), key: .borrow(.cc), wiring: wiring,
+                                   chained: chained)
         // 차용 단계로 넘어간 결과만 성공이다. 거절·롤백·단계 실패는 모두 이 기증자를 빼 다음 순위가 평가되게
         // 한다 — 원인이 기증자 쪽이 아니어도 과다 제외는 차용을 늦출 뿐이다.
         if case .borrowTransitioned(let transition) = outcome, case .borrowed = transition.after { return }
@@ -356,14 +495,26 @@ package actor BorrowController {
         let forcing = BorrowPolicy.forcing(alarm: alarm,
                                            waitNamesDonorGroup: BorrowPolicy.waitNamesGroup(waits, group: donor.group),
                                            dwellMet: conditions.dwellMet)
+        // 체인을 볼 수 없던 원인. 판정이 닫힘을 부르지 않았으면 강제 조건이 서지 않은 유지다.
+        var unavailable: BorrowTickReport.SteadyHold?
         let decision = BorrowPolicy.steadyDecision(conditions: conditions, forcing: forcing) {
-            guard reading.gateOpen, let usage = reading.usage else { return false }
+            guard reading.gateOpen else {
+                unavailable = .gateClosed
+                return false
+            }
+            guard let usage = reading.usage else {
+                unavailable = .usageUnknown
+                return false
+            }
             let excluded = refusedDonorIDs(now: reading.now).union([donor.id])
-            return firstCandidate(usage: usage, reading: reading, homeOrg: homeOrg, excludedIDs: excluded,
-                                  wiring: wiring) != nil
+            let found = firstCandidate(usage: usage, reading: reading, homeOrg: homeOrg, excludedIDs: excluded,
+                                       wiring: wiring) != nil
+            if !found { unavailable = .noCandidate }
+            return found
         }
         switch decision {
         case .hold:
+            notes.steadyHold = unavailable ?? .notForcing
             clearChainMarker(of: record)
         case .unborrow:
             clearChainMarker(of: record)
@@ -403,10 +554,7 @@ package actor BorrowController {
             await submit(.reconcileBorrow(lane: .cc), key: .reconcileBorrow(.cc), wiring: wiring)
             return
         }
-        // 발행 주기를 파일에서 모르면(파일이 없거나 깨졌을 때) 발행 일정의 주기로 잰다.
-        let horizon = BorrowPolicyConfig.horizon(interval: reading.usage?.publishIntervalSeconds)
-            ?? BorrowPolicyConfig.horizon(interval: PublishSchedule.intervalSeconds)
-        guard let horizon, reading.now - record.writtenAtEpoch > horizon,
+        guard let horizon = Self.publishHorizon(reading.usage), reading.now - record.writtenAtEpoch > horizon,
               !waitingPublishAudited.contains(record.nonce)
         else { return }
         waitingPublishAudited.insert(record.nonce)
@@ -414,6 +562,12 @@ package actor BorrowController {
             "nonce": .string(record.nonce),
             "stage_age_s": .int(Int(reading.now - record.writtenAtEpoch)),
         ])
+    }
+
+    /// 발행 대기의 지평. 발행 주기를 파일에서 모르면(파일이 없거나 깨졌을 때) 발행 일정의 주기로 잰다.
+    private static func publishHorizon(_ usage: BorrowUsageSnapshot?) -> Int64? {
+        BorrowPolicyConfig.horizon(interval: usage?.publishIntervalSeconds)
+            ?? BorrowPolicyConfig.horizon(interval: PublishSchedule.intervalSeconds)
     }
 
     // MARK: 제출
@@ -424,7 +578,9 @@ package actor BorrowController {
     /// 풀림을 볼 때까지 제출하지 않는다.
     private func lockFree(_ wiring: BorrowControllerWiring) -> Bool {
         switch wiring.lock.probe() {
-        case .heldByOther: return false
+        case .heldByOther:
+            notes.lockBusySkipped = true
+            return false
         case .free: return true
         }
     }
@@ -432,9 +588,10 @@ package actor BorrowController {
     /// 호출자가 먼저 `lockFree` 로 탐침한다. 감사 행을 쓴 뒤 결과를 돌려준다.
     @discardableResult
     private func submit(_ intent: MutationIntent, key: CoalescingKey,
-                        wiring: BorrowControllerWiring) async -> MutationOutcome {
+                        wiring: BorrowControllerWiring, chained: Bool = false) async -> MutationOutcome {
         let request = MutationRequest(intent: intent, precondition: .none, actor: .scheduler, coalescingKey: key)
         let outcome = await wiring.submitter.submit(request)
+        notes.submitted = BorrowTickReport.Submitted(intent: intent, outcome: outcome, chained: chained)
         var fields: [String: AuditValue] = [
             "intent": .string(Self.intentName(key)),
             "outcome": .string(Self.outcomeName(outcome)),
@@ -445,6 +602,7 @@ package actor BorrowController {
     }
 
     private func noteBlocked(_ reason: BlockReason?) {
+        notes.blocked = reason
         guard reason != lastBlocked else { return }
         lastBlocked = reason
         guard let reason else { return }

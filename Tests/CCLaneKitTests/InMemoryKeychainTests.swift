@@ -130,4 +130,42 @@ import Foundation
         #expect(await kc.spawnCount == 1)
         #expect(try await kc.read(slot) == updated)
     }
+
+    // MARK: - createItem
+
+    private let vaultSlot = KeychainSlot(service: "Claude Code-credentials-acct-work", account: "lane1")
+
+    // 없는 vault 항목을 만들고, 만든 값을 그대로 읽는다.
+    @Test func createItemCreatesAbsentVaultSlot() async throws {
+        let kc = InMemoryKeychain()
+        try await kc.createItem(Data("{}".utf8), at: vaultSlot)
+        #expect(try await kc.read(vaultSlot) == Data("{}".utf8))
+    }
+
+    // 있는 항목은 덮어쓰지 않고 중복 종료 코드로 실패하며, 기존 값이 남는다.
+    @Test func createItemOnPresentSlotFailsAndKeepsValue() async throws {
+        let original = Data("{\"v\":1}".utf8)
+        let kc = InMemoryKeychain(seed: [vaultSlot: original])
+        do {
+            try await kc.createItem(Data("{}".utf8), at: vaultSlot)
+            Issue.record("securityCommandFailed 기대")
+        } catch {
+            guard case .securityCommandFailed(let op, let code, _) = error else {
+                Issue.record("securityCommandFailed 기대, 실제 \(error)"); return
+            }
+            #expect(op == .write)
+            #expect(code == SecurityCLIKeychain.itemDuplicateExit)
+        }
+        #expect(try await kc.read(vaultSlot) == original)
+    }
+
+    // vault 값역 밖의 라이브 슬롯은 거부되고 저장소는 그대로다.
+    @Test func createItemRejectsNonVaultLiveSlot() async throws {
+        let kc = InMemoryKeychain()
+        await #expect(throws: KeychainError.serviceNameRejected(service: slot.service)) {
+            try await kc.createItem(Data("{}".utf8), at: slot)
+        }
+        #expect(try await kc.entryExists(slot) == false)
+        #expect(await kc.spawnCount == 0)
+    }
 }

@@ -129,7 +129,7 @@ env:
   # 않는다. 둘 다 하한이므로 그 갈라짐 자체는 게이트를 깨지 않는다.
   COUNT_TOTAL: "64"
   COUNT_SKIP: "38"
-  COUNT_FIXTURE: "26"
+  COUNT_FIXTURE: "27"
   COUNT_STRICT: "38"
 
   # 스킵 대상은 **부모 스위트 이름 하나**다. 자식 이름을 나열하지 않는 이유는 그 부모가
@@ -724,7 +724,7 @@ jobs:
 
           # 번들은 테스트 타깃마다 하나씩 나오므로 번들마다 돌려 합산한다 — 이유는
           # strict-pool-gate 의 같은 자리에 적었다. 이 잡의 하한 COUNT_TOTAL 64 도 세 번들을
-          # 합친 수이고, 그 내역은 픽스처 스위트 26(COUNT_FIXTURE)과 나머지 38(COUNT_SKIP)이다.
+          # 합친 수이고, 그 내역은 픽스처 스위트 27(COUNT_FIXTURE)과 나머지 38(COUNT_SKIP)이다.
           set -- "$BINDIR"/*.xctest
           if [ ! -e "$1" ]; then
             echo "::error::*.xctest 번들이 하나도 없습니다 — $BINDIR"

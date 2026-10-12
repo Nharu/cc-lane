@@ -65,7 +65,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
             keychain: keychain,
             keychainAccount: paths.keychainAccount)
         self.engineState = EngineState(
-            notifications: NotificationGate(authorizer: UserNotificationAuthorizer()))
+            notifications: NotificationGate(authorizer: UserNotificationAuthorizer(),
+                                            poster: UserNotificationPoster()))
         super.init()
         ApplicationDelegateRegistry.shared.register(self)
     }
@@ -87,6 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
 
         auditLog = AuditLog(path: paths.auditLogFile)
         healCLILink()
+        recordBorrowEnvironment()
         let store = StateStore<AppDurableState, AppDerivedState>(path: paths.env.vault.stateFile)
         stateStore = store
         do {
@@ -261,6 +263,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
         borrowTimer = timer
     }
 
+    /// 이 인스턴스가 경로를 정한 XDG 두 값을 볼트에 남긴다. `cc-lane borrow` 가 자기 셸 값을 이것과 대조한다 —
+    /// `launchctl setenv` 는 떠 있는 앱에 닿지 않으므로 launchd 값만으로는 지금 앱이 보는 차용 기록을 알 수 없다.
+    /// 잠금을 얻은 인스턴스만 부른다. 쓰지 못하면 옛 기록을 지운다 — 앞선 기동의 값이 남으면 CLI 가 이 인스턴스와
+    /// 다른 값으로 통과한다. 기록이 없으면 CLI 는 거부한다.
+    private func recordBorrowEnvironment() {
+        let environment = ProcessInfo.processInfo.environment
+        let record = BorrowAppEnvironment(xdgStateHome: environment["XDG_STATE_HOME"],
+                                          xdgConfigHome: environment["XDG_CONFIG_HOME"])
+        let file = BorrowAppEnvironment.file(vaultRoot: paths.env.vaultRoot)
+        do {
+            try record.write(to: file)
+        } catch {
+            Self.log.error("borrow environment record not written: \(String(describing: error), privacy: .public)")
+            try? FileManager.default.removeItem(at: file)
+            auditLog?.append(event: "borrow_app_environment_write_failed", actor: .menubar,
+                             fields: ["error": .string(String(describing: error))])
+        }
+    }
+
     /// 레인 잠금을 연다. 비격리 함수가 연 잠금은 어느 격리 영역에도 묶이지 않아 팩토리에 넘길 수 있다.
     nonisolated private static func openLaneLock(vaultDirectory: URL) -> Result<LaneLock, any Error> {
         Result { try LaneLock(vaultDirectory: vaultDirectory) }
@@ -277,6 +298,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
         borrowTickInFlight = true
         defer { borrowTickInFlight = false }
         await borrowController.tick()
+        // 틱이 겹치지 않으므로 그 사이에 다른 틱이 보고를 바꾸지 않는다. `nil` 이면 직전 표시를 그대로 둔다.
+        if let report = await borrowController.takeTickReport() {
+            await engineState.applyBorrow(report, now: Date())
+        } else if case .wiringUnavailable = await borrowController.state {
+            engineState.applyBorrowWiringUnavailable(now: Date())
+        }
     }
 
     private func exportState() {
