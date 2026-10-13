@@ -30,6 +30,10 @@ enum ResetPassPresentation {
     static let sessionResetMarginSeconds: Int64 = 7_200
     /// 만료가 이만큼 안으로 들어오면 만료 임박이다.
     static let expirySoonSeconds: Int64 = 259_200
+    /// 리셋권을 사용 표시한 뒤 이만큼은 그 리셋권이 비운 창의 판독을 리셋 전 값일 수 있다고 본다. 창 판독은
+    /// 관측 시각을 싣지 않고 트래커 행은 TTL 동안 known 으로 남으므로, 사용 시각보다 앞서 관측된 판독이 남을 수
+    /// 있는 최대 시간이 TTL 이다.
+    static let pressedReadingStaleSeconds = Int64(UsageSnapshotReader.sourceTTL.values.max() ?? 0)
     static let unknownKindText = "종류를 모릅니다 \u{2014} 설정 > 사용량 > Resets 에서 확인 후 누르세요"
     static let unreadableLine = "리셋권 기록을 읽지 못했습니다"
 
@@ -65,11 +69,14 @@ enum ResetPassPresentation {
 
     /// 계정·종류 묶음마다 만료가 가장 이른 보유 리셋권 하나를 보고, 그 창을 지금 비울 때인지 판정한다.
     ///
-    /// 주간 조건과 5시간 조건은 주간 사용률 문턱의 양쪽이라 한 리셋권에서 함께 서지 않는다.
+    /// 주간 조건과 5시간 조건은 주간 사용률 문턱의 양쪽이라 한 리셋권에서 함께 서지 않는다. 방금 사용 표시된
+    /// 리셋권이 비운 창은 판독이 아직 리셋 전 값일 수 있으므로 판정하지 않는다 — 그러지 않으면 같은 종류의 다음
+    /// 리셋권이 이미 비운 창을 위해 눌리라고 안내된다.
     static func pressAlerts(record: ResetPassRecord, usage: UsageSnapshot, now: Int64,
                             calendar: Calendar) -> [ResetPassAlert] {
         var alerts: [ResetPassAlert] = []
         for account in Set(record.passes.map(\.account)).sorted() {
+            let pressed = recentlyPressedWindows(record: record, account: account, now: now)
             var earliest: [String: ResetPass] = [:]
             var kinds: [String] = []
             for pass in record.held(account: account, now: now) where earliest[pass.kind.rawValue] == nil {
@@ -79,7 +86,7 @@ enum ResetPassPresentation {
             let reading = usage.usage(for: account)
             for kind in kinds {
                 guard let pass = earliest[kind] else { continue }
-                for window in candidateWindows(pass.kind) {
+                for window in candidateWindows(pass.kind) where !pressed.contains(window) {
                     guard let reset = pressReset(window, reading: reading, expiresAt: pass.expiresAtEpoch, now: now)
                     else { continue }
                     alerts.append(pressAlert(pass, window: window, reset: reset, reading: reading, calendar: calendar))
@@ -117,6 +124,16 @@ enum ResetPassPresentation {
         case .fiveHour: return [.fiveHour]
         case .sevenDay: return [.sevenDay]
         case .both, .unknown, .other: return [.sevenDay, .fiveHour]
+        }
+    }
+
+    /// 그 계정에서 사용 표시된 지 `pressedReadingStaleSeconds` 가 안 된 리셋권이 비웠을 창. 종류를 모르는 리셋권은
+    /// 어느 창을 비웠는지 모르므로 두 창 다다.
+    private static func recentlyPressedWindows(record: ResetPassRecord, account: String,
+                                               now: Int64) -> Set<ResetPassWindow> {
+        record.passes.filter { $0.account == account }.reduce(into: []) { windows, pass in
+            guard let used = pass.usedAtEpoch, now - used < pressedReadingStaleSeconds else { return }
+            windows.formUnion(candidateWindows(pass.kind))
         }
     }
 

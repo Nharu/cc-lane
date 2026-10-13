@@ -95,6 +95,68 @@ import Foundation
         #expect(!work[1].content.body.contains(ResetPassPresentation.unknownKindText))
     }
 
+    /// 고정 입력의 리셋권 하나를 사용 표시하고, `work` 에 주간 리셋권 하나를 더한 기록.
+    private static func pressedRecord(_ id: String, usedAt: Int64) throws -> ResetPassRecord {
+        let passes = try record().passes.map { pass in
+            pass.id != id ? pass : ResetPass(id: pass.id, account: pass.account, kind: pass.kind,
+                                             expiresAtEpoch: pass.expiresAtEpoch, addedAtEpoch: pass.addedAtEpoch,
+                                             usedAtEpoch: usedAt, note: pass.note)
+        }
+        return ResetPassRecord(passes: passes + [ResetPass(
+            id: "rp-00000011", account: "work", kind: .sevenDay, expiresAtEpoch: 1_802_000_000,
+            addedAtEpoch: 1_799_900_000, usedAtEpoch: nil, note: nil)])
+    }
+
+    /// 주간 리셋권을 누르고 사용 표시한 직후 사용량은 아직 리셋 전 96% 다. 그 창은 TTL 동안 판정하지 않으므로
+    /// 같은 종류의 다음 리셋권도, 종류를 모르는 리셋권도 누르라고 하지 않는다.
+    @Test func justPressedWindowIsNotPressedAgain() throws {
+        let usage = Self.replacing(try Self.usage(), "work",
+                                   sevenDay: .known(utilization: 0.96, resetsAtEpoch: 1_800_200_000))
+        let earlier = try Self.pressedRecord("rp-0000000b", usedAt: Self.now - 3600)
+        #expect(ResetPassPresentation.pressAlerts(record: earlier, usage: usage, now: Self.now, calendar: Self.utc)
+            .filter { $0.account == "work" }.map(\.content.identifier) == [
+                "resetpass.press.rp-0000000a.seven_day.1800200000",
+                "resetpass.press.rp-00000011.seven_day.1800200000",
+            ])
+
+        let pressed = try Self.pressedRecord("rp-0000000b", usedAt: Self.now - 60)
+        let stale = ResetPassPresentation.pressAlerts(record: pressed, usage: usage, now: Self.now, calendar: Self.utc)
+        #expect(stale.filter { $0.account == "work" }.isEmpty)
+        #expect(ResetPassPresentation.badges(account: "work", alerts: stale) == [])
+        #expect(stale.map(\.account) == ["full"])
+
+        let last = Self.now - 60 + ResetPassPresentation.pressedReadingStaleSeconds - 1
+        #expect(ResetPassPresentation.pressAlerts(record: pressed, usage: usage, now: last, calendar: Self.utc)
+            .filter { $0.account == "work" }.isEmpty)
+        let after = last + 1
+        #expect(ResetPassPresentation.pressAlerts(record: pressed, usage: usage, now: after, calendar: Self.utc)
+            .filter { $0.account == "work" }.map(\.content.identifier) == [
+                "resetpass.press.rp-0000000a.seven_day.1800200000",
+                "resetpass.press.rp-00000011.seven_day.1800200000",
+            ])
+    }
+
+    /// 방금 쓴 리셋권이 주간이면 5시간 창은 그대로 판정하고, 종류를 모르면 두 창 다 멈춘다.
+    @Test func justPressedWindowFollowsTheUsedKind() throws {
+        let usage = Self.replacing(try Self.usage(), "work",
+                                   fiveHour: .known(utilization: 0.85, resetsAtEpoch: 1_800_009_000),
+                                   sevenDay: .known(utilization: 0.50, resetsAtEpoch: 1_800_200_000))
+        let weekly = try Self.pressedRecord("rp-0000000b", usedAt: Self.now - 60)
+        #expect(ResetPassPresentation.pressAlerts(record: weekly, usage: usage, now: Self.now, calendar: Self.utc)
+            .filter { $0.account == "work" }.map(\.content.identifier) == [
+                "resetpass.press.rp-0000000a.five_hour.1800009000",
+            ])
+
+        let unknown = try Self.pressedRecord("rp-0000000a", usedAt: Self.now - 60)
+        #expect(ResetPassPresentation.pressAlerts(record: unknown, usage: usage, now: Self.now, calendar: Self.utc)
+            .filter { $0.account == "work" }.isEmpty)
+    }
+
+    /// TTL 은 판독기의 트래커 TTL 과 같다.
+    @Test func pressedReadingStaleSecondsIsTheTrackerTTL() {
+        #expect(ResetPassPresentation.pressedReadingStaleSeconds == 1800)
+    }
+
     /// 주간 리셋이 24시간에서 1초 모자라면 그 전에 만료되는 리셋권만 누른다.
     @Test func weeklyResetMarginBoundary() throws {
         let usage = Self.replacing(try Self.usage(), "work",
