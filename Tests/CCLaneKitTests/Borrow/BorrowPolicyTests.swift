@@ -412,24 +412,83 @@ import Testing
         let live = DirLiveness.live(resolvedPath: "/acct/b", counted: DirUsage(bySpelling: [.defaulted: [7]]))
         let undeterminable = DirLiveness.undeterminable(resolvedPath: nil, counted: .empty,
                                                         causes: [.queryNonexistent])
-        let pick = BorrowPolicy.firstPassing(screen, lease: { $0.id == "a" ? .leased : nil }, census: { account in
-            if account.id == "b" { return live }
-            if account.id == "c" { return undeterminable }
-            return .idle(resolvedPath: account.configDir)
+        let pick = BorrowPolicy.firstPassing(screen, inventory: screen.ranked,
+                                             lease: { $0.id == "a" ? .liveWait : .free }, census: { dir in
+            if dir == "/acct/b" { return live }
+            if dir == "/acct/c" { return undeterminable }
+            return .idle(resolvedPath: dir)
         })
         #expect(pick.chosen?.id == "d")
+        #expect(pick.toleratedHolders == nil)
         // 고른 계정 뒤 순위는 토큰을 얻지 않는다.
-        #expect(pick.tokens == ["x": .reserved, "a": .leased, "b": .censusLive, "c": .censusUndeterminable])
+        #expect(pick.tokens == ["x": .reserved, "a": .leaseWait, "b": .censusLive, "c": .censusUndeterminable])
         #expect(pick.censusCauses == ["query_nonexistent"])
-        let first = BorrowPolicy.firstPassing(screen, lease: { _ in nil }, census: { .idle(resolvedPath: $0.configDir) })
+        let first = BorrowPolicy.firstPassing(screen, inventory: screen.ranked, lease: { _ in .free },
+                                              census: { .idle(resolvedPath: $0) })
         #expect(first.chosen?.id == "a")
         #expect(first.tokens == ["x": .reserved])
-        let none = BorrowPolicy.firstPassing(screen, lease: { _ in .leaseTableUndecidable },
-                                             census: { .idle(resolvedPath: $0.configDir) })
+        let none = BorrowPolicy.firstPassing(screen, inventory: screen.ranked, lease: { _ in .undecidable },
+                                             census: { .idle(resolvedPath: $0) })
         #expect(none.chosen == nil)
         #expect(none.tokens.count == 6)
         #expect(none.tokens.filter { $0.key != "x" }.values.allSatisfy { $0 == .leaseTableUndecidable })
         #expect(none.censusCauses.isEmpty)
+    }
+
+    /// 임대 분류마다의 토큰. 갓 쓰인 `grant` 와 대기, 판정 불가는 어느 단에서도 받지 않는다.
+    @Test func leaseClassificationTokens() {
+        let screen = BorrowCandidateScreen(ranked: ["a", "b", "c"].map { F.account($0) }, tokens: [:])
+        let classes: [String: RouterLeaseClassification] = ["a": .youngGrant, "b": .liveWait, "c": .undecidable]
+        let selection = BorrowPolicy.firstPassing(screen, inventory: screen.ranked, lease: { classes[$0.id] ?? .free },
+                                                  census: { .idle(resolvedPath: $0) })
+        #expect(selection.chosen == nil)
+        #expect(selection.tokens == ["a": .leaseGrantYoung, "b": .leaseWait, "c": .leaseTableUndecidable])
+    }
+
+    /// 같은 순위에서 1단이 2단보다 먼저 고르고, 2단은 1단이 하나도 고르지 못했을 때만 본다.
+    @Test func leaseFreeTierIsTriedBeforeAgedGrants() {
+        let inventory = ["a", "b"].map { F.account($0) }
+        let screen = BorrowCandidateScreen(ranked: inventory, tokens: [:])
+        let aged = RouterLeaseClassification.agedGrants(members: [BorrowGroupMember(id: "a", configDir: "/acct/a")])
+        // a 가 순위는 앞서지만 2단이라, 1단인 b 가 먼저 뽑힌다.
+        let lease: (InventoryAccount) -> RouterLeaseClassification = { $0.id == "a" ? aged : .free }
+        let tierOne = BorrowPolicy.firstPassing(screen, inventory: inventory, lease: lease,
+                                                census: { .idle(resolvedPath: $0) })
+        #expect(tierOne.chosen?.id == "b")
+        #expect(tierOne.toleratedHolders == nil)
+        // b 의 센서스가 살아 있으면 1단이 비고, 2단에서 a 를 구성원 집합과 함께 고른다.
+        let live = DirLiveness.live(resolvedPath: "/acct/b", counted: DirUsage(bySpelling: [.defaulted: [7]]))
+        let tierTwo = BorrowPolicy.firstPassing(screen, inventory: inventory, lease: lease, census: { dir in
+            dir == "/acct/b" ? live : .idle(resolvedPath: dir)
+        })
+        #expect(tierTwo.chosen?.id == "a")
+        #expect(tierTwo.toleratedHolders == [BorrowGroupMember(id: "a", configDir: "/acct/a")])
+        #expect(tierTwo.tokens == ["b": .censusLive])
+    }
+
+    /// 2단은 `grant` 를 쥔 구성원마다 기록의 디렉터리가 인벤토리 디렉터리와 같고 그 디렉터리가 idle 이어야
+    /// 고른다. 아니면 `lease_member_busy` 이고, 구성원이 통과해도 기증자 센서스가 걸리면 센서스 토큰이다.
+    @Test func agedGrantsNeedEveryHolderIdleInItsInventoryDirectory() {
+        let inventory = ["a", "b"].map { F.account($0) }
+        let screen = BorrowCandidateScreen(ranked: [inventory[0]], tokens: [:])
+        func pick(_ members: [BorrowGroupMember], census: @escaping (String) -> DirLiveness) -> BorrowCandidateSelection {
+            BorrowPolicy.firstPassing(screen, inventory: inventory, lease: { _ in .agedGrants(members: members) },
+                                      census: census)
+        }
+        let idle: (String) -> DirLiveness = { .idle(resolvedPath: $0) }
+        let live = DirLiveness.live(resolvedPath: "/acct/b", counted: DirUsage(bySpelling: [.defaulted: [7]]))
+        let both = [BorrowGroupMember(id: "a", configDir: "/acct/a"), BorrowGroupMember(id: "b", configDir: "/acct/b/")]
+        #expect(pick(both, census: idle).toleratedHolders
+                == [BorrowGroupMember(id: "a", configDir: "/acct/a"), BorrowGroupMember(id: "b", configDir: "/acct/b")])
+        #expect(pick(both, census: { $0 == "/acct/b" ? live : .idle(resolvedPath: $0) }).tokens == ["a": .leaseMemberBusy])
+        let elsewhere = [BorrowGroupMember(id: "b", configDir: "/elsewhere/.claude-b")]
+        #expect(pick(elsewhere, census: idle).tokens == ["a": .leaseMemberBusy])
+        let stranger = [BorrowGroupMember(id: "zz", configDir: "/acct/zz")]
+        #expect(pick(stranger, census: idle).tokens == ["a": .leaseMemberBusy])
+        let donorLive = DirLiveness.live(resolvedPath: "/acct/a", counted: DirUsage(bySpelling: [.defaulted: [9]]))
+        let onlyB = [BorrowGroupMember(id: "b", configDir: "/acct/b")]
+        #expect(pick(onlyB, census: { $0 == "/acct/a" ? donorLive : .idle(resolvedPath: $0) }).tokens
+                == ["a": .censusLive])
     }
 
     /// 센서스 원인은 이름만 싣고, 정렬하고 중복을 뺀다. 원인이 없으면 센서스를 쓸 수 없었다는 이름이다.
@@ -440,8 +499,9 @@ import Testing
             "b": [F.process(.environmentDenied(uid: 502)), .queryUnresolvable(errno: 13)],
             "c": [],
         ]
-        let selection = BorrowPolicy.firstPassing(screen, lease: { _ in nil }, census: { account in
-            F.undeterminable(account.configDir, causes[account.id] ?? [])
+        let selection = BorrowPolicy.firstPassing(screen, inventory: screen.ranked, lease: { _ in .free },
+                                                  census: { dir in
+            F.undeterminable(dir, causes[String(dir.dropFirst("/acct/".count))] ?? [])
         })
         #expect(selection.chosen == nil)
         #expect(selection.censusCauses == ["census_unavailable", "environment_denied", "process_table_unreadable",

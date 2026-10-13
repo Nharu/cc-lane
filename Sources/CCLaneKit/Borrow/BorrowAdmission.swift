@@ -63,7 +63,11 @@ struct BorrowAdmission {
         afterRename()
 
         // 판정은 메모리의 `group` 이 아니라 방금 쓴 기록의 목록으로 한다 — 라우터가 읽는 것이 그 목록이다.
-        let verdict = leases.admit(group: record.donor?.group ?? [])
+        // 2단 기증자는 틱 시작 경계보다 먼저 쓰였고 센서스가 idle 로 확인한 구성원이 쥔 `grant` 만 견딘다.
+        // 경계는 틱 시작에 고정됐으므로 입장이 늦을수록 판정은 엄격해질 뿐이다.
+        let verdict = leases.admit(group: record.donor?.group ?? [],
+                                   toleratingGrantsWrittenBy: donor.toleratedGrantsWrittenBy,
+                                   heldBy: donor.toleratedGrantHolders)
         let refusal: BorrowRefusal
         switch verdict {
         case .allow:

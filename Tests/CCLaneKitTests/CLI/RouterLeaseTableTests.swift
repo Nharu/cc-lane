@@ -46,11 +46,13 @@ import Foundation
 
     @Test func goldenGrantRecordIsReadAsTheRouterWroteIt() throws {
         let f = try fixture()
-        try put(f, Self.goldenName, Self.golden(configDir: f.accountDirectory("work")))
+        let modified = InventoryFixture.bootEpoch + 600
+        try put(f, Self.goldenName, Self.golden(configDir: f.accountDirectory("work")), modified: modified)
         let holder = RouterLease.Holder(pid: 4242, fingerprint: InventoryFixture.fingerprint)
         #expect(table(f).read() == .table([RouterLease(runID: "20260926-0e084ae8", lineage: "S1#implement", kind: "grant",
                                                        account: "work",
-                                                       configDir: f.accountDirectory("work"), holders: [holder])]))
+                                                       configDir: f.accountDirectory("work"), holders: [holder],
+                                                       modifiedAtEpoch: modified)]))
         #expect(RouterLeaseTable.key(run: "20260926-0e084ae8", lineage: "S1#implement") + ".lease" == Self.goldenName)
     }
 
@@ -150,6 +152,90 @@ import Foundation
         #expect(table(f, FakeProcessProbe(alive: [])).admit(group: group(f, "u3")) == .allow)
         let broken = try put(f, "run-1+s9.lease", "{not json", modified: InventoryFixture.bootEpoch + 60)
         #expect(table(f).admit(group: group(f, "u3")) == .refusedUndecidable(.entryUnreadable(path: broken.path)))
+    }
+
+    // MARK: - 묵은 grant 분류
+
+    /// 분류와 견딤의 경계. 고정물 수정 시각은 이 앞뒤로 둔다.
+    private static let bound = InventoryFixture.bootEpoch + 1000
+
+    /// 살아 있는 보유자 하나를 가진 임대를 쓰고 수정 시각을 `modified` 로 둔다.
+    @discardableResult
+    private func drop(_ f: InventoryFixture, lineage: String, account: String, configDir: String? = nil,
+                      kind: String = "grant", modified: Int64) throws -> URL {
+        let file = try f.writeLease(run: "run-1", lineage: lineage, configDir: configDir ?? f.accountDirectory(account),
+                                    holders: [(501, InventoryFixture.fingerprint)], kind: kind, account: account)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: TimeInterval(modified))],
+                                              ofItemAtPath: file.path)
+        return file
+    }
+
+    private func liveProbe() throws -> FakeProcessProbe {
+        FakeProcessProbe(alive: [501], starts: [501: try recordedStart()])
+    }
+
+    @Test func classifyNamesFreeAgedYoungWaitAndUndecidable() throws {
+        let f = try fixture()
+        let probe = try liveProbe()
+        #expect(table(f, probe).classify(group: group(f, "u3"), toleratingGrantsWrittenBy: Self.bound) == .free)
+
+        try drop(f, lineage: "S2", account: "u3", modified: Self.bound - 1)
+        #expect(table(f, probe).classify(group: group(f, "u3", "u4"), toleratingGrantsWrittenBy: Self.bound)
+                == .agedGrants(members: group(f, "u3")))
+        #expect(table(f, probe).classify(group: group(f, "u3"), toleratingGrantsWrittenBy: nil) == .youngGrant)
+
+        // 수정 시각이 경계와 같으면 묵지 않았다.
+        try drop(f, lineage: "S2", account: "u3", modified: Self.bound)
+        #expect(table(f, probe).classify(group: group(f, "u3"), toleratingGrantsWrittenBy: Self.bound) == .youngGrant)
+
+        try drop(f, lineage: "S2", account: "u3", modified: Self.bound - 1)
+        try drop(f, lineage: "S3", account: "u4", kind: "wait", modified: Self.bound - 1)
+        #expect(table(f, probe).classify(group: group(f, "u3", "u4"), toleratingGrantsWrittenBy: Self.bound) == .liveWait)
+
+        let broken = try put(f, "run-1+s9.lease", "{not json", modified: InventoryFixture.bootEpoch + 60)
+        #expect(table(f, probe).classify(group: group(f, "u3"), toleratingGrantsWrittenBy: Self.bound) == .undecidable)
+        try FileManager.default.removeItem(at: broken)
+    }
+
+    /// 종류가 `grant`·`wait` 가 아닌 살아 있는 기록은 판정 불가다.
+    @Test func unknownLiveKindIsUndecidable() throws {
+        let f = try fixture()
+        try drop(f, lineage: "S2", account: "u3", kind: "hold", modified: Self.bound - 1)
+        #expect(table(f, try liveProbe()).classify(group: group(f, "u3"), toleratingGrantsWrittenBy: Self.bound)
+                == .undecidable)
+    }
+
+    /// 수정 시각을 모르는 기록(심볼릭 링크)은 묵었다고 보지 않고, 견디지도 않는다.
+    @Test func unknownModificationTimeIsNeverTolerated() throws {
+        let f = try fixture()
+        let target = try drop(f, lineage: "S2", account: "u3", modified: Self.bound - 1)
+        let moved = target.deletingLastPathComponent().appendingPathComponent("record.json")
+        try FileManager.default.moveItem(at: target, to: moved)
+        try FileManager.default.createSymbolicLink(at: target, withDestinationURL: moved)
+        let probe = try liveProbe()
+        #expect(table(f, probe).classify(group: group(f, "u3"), toleratingGrantsWrittenBy: Self.bound) == .youngGrant)
+        #expect(table(f, probe).admit(group: group(f, "u3"), toleratingGrantsWrittenBy: Self.bound,
+                                      heldBy: group(f, "u3"))
+                == .refusedLiveLease(run: "run-1", lineage: "S2", kind: "grant"))
+    }
+
+    /// 경계를 받은 판정은 실어 온 구성원이 자기 디렉터리로 쥔 묵은 grant 만 견딘다.
+    @Test func admitToleratesOnlyAgedGrantsOfCarriedHolders() throws {
+        let f = try fixture()
+        let probe = try liveProbe()
+        try drop(f, lineage: "S2", account: "u3", modified: Self.bound - 1)
+        #expect(table(f, probe).admit(group: group(f, "u3", "u4"), toleratingGrantsWrittenBy: Self.bound,
+                                      heldBy: group(f, "u3")) == .allow)
+        #expect(table(f, probe).admit(group: group(f, "u3", "u4"), toleratingGrantsWrittenBy: Self.bound,
+                                      heldBy: group(f, "u4"))
+                == .refusedLiveLease(run: "run-1", lineage: "S2", kind: "grant"))
+        #expect(table(f, probe).admit(group: group(f, "u3", "u4"))
+                == .refusedLiveLease(run: "run-1", lineage: "S2", kind: "grant"))
+
+        try drop(f, lineage: "S2", account: "u3", configDir: "/elsewhere/.claude-x", modified: Self.bound - 1)
+        #expect(table(f, probe).admit(group: group(f, "u3"), toleratingGrantsWrittenBy: Self.bound,
+                                      heldBy: group(f, "u3"))
+                == .refusedLiveLease(run: "run-1", lineage: "S2", kind: "grant"))
     }
 
     // MARK: - 나열 집합

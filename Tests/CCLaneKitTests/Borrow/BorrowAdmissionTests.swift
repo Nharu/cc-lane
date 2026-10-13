@@ -19,10 +19,16 @@ import Foundation
         let usageFile: URL
         let start: Int64
 
-        /// 살아 있는 보유자 하나를 가진 임대를 라우터 모양으로 쓴다.
-        func dropLease(lineage: String, configDir: String, account: String, kind: String = "grant") {
-            _ = try? fixture.writeLease(run: "run-1", lineage: lineage, configDir: configDir,
-                                        holders: [(501, InventoryFixture.fingerprint)], kind: kind, account: account)
+        /// 살아 있는 보유자 하나를 가진 임대를 라우터 모양으로 쓴다. `modified` 가 있으면 파일 수정 시각을
+        /// 그 시각으로 둔다.
+        func dropLease(lineage: String, configDir: String, account: String, kind: String = "grant",
+                       modified: Int64? = nil) {
+            guard let file = try? fixture.writeLease(run: "run-1", lineage: lineage, configDir: configDir,
+                                                     holders: [(501, InventoryFixture.fingerprint)], kind: kind,
+                                                     account: account),
+                  let modified else { return }
+            try? FileManager.default.setAttributes(
+                [.modificationDate: Date(timeIntervalSince1970: TimeInterval(modified))], ofItemAtPath: file.path)
         }
 
         var probe: FakeProcessProbe { FakeProcessProbe(alive: [501], starts: [501: start]) }
@@ -46,8 +52,9 @@ import Foundation
         return Rig(fixture: fixture, usageFile: usageFile, start: start)
     }
 
-    private func admit(_ admission: BorrowAdmission) -> Result<BorrowRecord, BorrowRefusal> {
-        admission.admit(laneConfigDir: Self.laneConfigDir, home: "work", donor: Self.donor,
+    private func admit(_ admission: BorrowAdmission,
+                       donor: BorrowDonor = BorrowAdmissionTests.donor) -> Result<BorrowRecord, BorrowRefusal> {
+        admission.admit(laneConfigDir: Self.laneConfigDir, home: "work", donor: donor,
                         inventory: QuotaGroupMapTests.inventory)
     }
 
@@ -177,6 +184,109 @@ import Foundation
         #expect(admit(admission) == .failure(.recordWriteFailed))
         guard case .valid(let left) = store.read() else { Issue.record("기록이 남아야 한다"); return }
         #expect(left.phase == .intent(.admit))
+    }
+
+    // MARK: - 묵은 grant 를 견디는 입장
+
+    /// 컨트롤러가 틱 시작 시각에서 정한 경계.
+    static let leaseBound = epoch - BorrowPolicyConfig.leaseGrantMinAgeSeconds
+
+    /// 2단에서 고른 기증자. 경계와 센서스 idle 구성원 집합을 싣는다.
+    static func agedDonor(holders: [String]) -> BorrowDonor {
+        BorrowDonor(id: donor.id, configDir: donor.configDir, triggerWindow: donor.triggerWindow,
+                    homeWindows: donor.homeWindows, toleratedGrantsWrittenBy: leaseBound,
+                    toleratedGrantHolders: holders.map(QuotaGroupMapTests.member))
+    }
+
+    @Test func agedGrantOfACarriedHolderIsTolerated() throws {
+        let r = try rig()
+        r.dropLease(lineage: "S2", configDir: QuotaGroupMapTests.dir("u2"), account: "u2", modified: Self.leaseBound - 1)
+        let store = InMemoryBorrowRecordStore()
+        guard case .success = admit(r.admission(store), donor: Self.agedDonor(holders: ["u2"])) else {
+            Issue.record("허용되어야 한다"); return
+        }
+        #expect(store.writes.count == 1)
+    }
+
+    /// 경계 앞에 쓰였던 grant 가 rename 과 임대 판독 사이에 다시 쓰이면 경계 이상이 되어 거부한다.
+    @Test func grantRewrittenAfterTheRenameIsRefused() throws {
+        let r = try rig()
+        r.dropLease(lineage: "S2", configDir: QuotaGroupMapTests.dir("u2"), account: "u2", modified: Self.leaseBound - 1)
+        let store = InMemoryBorrowRecordStore()
+        let admission = r.admission(store) {
+            r.dropLease(lineage: "S2", configDir: QuotaGroupMapTests.dir("u2"), account: "u2", modified: Self.leaseBound)
+        }
+        #expect(admit(admission, donor: Self.agedDonor(holders: ["u2"])) == .failure(.admitRefused))
+        try expectRevertedToNone(store)
+    }
+
+    /// 실어 온 구성원 집합 밖 구성원, 다른 디렉터리를 가리키는 grant, 대기 예약은 경계가 있어도 거부한다.
+    @Test(arguments: [("u5", QuotaGroupMapTests.dir("u5"), "grant"), ("u2", "/elsewhere/.claude-x", "grant"),
+                      ("u2", QuotaGroupMapTests.dir("u2"), "wait")])
+    func leaseOutsideTheToleranceIsRefused(account: String, configDir: String, kind: String) throws {
+        let r = try rig()
+        let store = InMemoryBorrowRecordStore()
+        let admission = r.admission(store) {
+            r.dropLease(lineage: "S5", configDir: configDir, account: account, kind: kind,
+                        modified: Self.leaseBound - 1)
+        }
+        #expect(admit(admission, donor: Self.agedDonor(holders: ["u2"])) == .failure(.admitRefused))
+        try expectRevertedToNone(store)
+    }
+
+    /// 경계를 싣지 않은 1단 기증자는 묵은 grant 도 받지 않는다.
+    @Test func leaseFreeDonorRefusesAnAgedGrant() throws {
+        let r = try rig()
+        let store = InMemoryBorrowRecordStore()
+        let admission = r.admission(store) {
+            r.dropLease(lineage: "S2", configDir: QuotaGroupMapTests.dir("u2"), account: "u2",
+                        modified: Self.leaseBound - 1)
+        }
+        #expect(admit(admission) == .failure(.admitRefused))
+        try expectRevertedToNone(store)
+    }
+
+    /// 이 필드가 생기기 전의 기록. 같은 그룹의 `intent/admit` 이다.
+    static var legacyRecordText: String {
+        let group = expectedGroup.map { "{\"id\": \"\($0.id)\", \"config_dir\": \"\($0.configDir)\"}" }
+            .joined(separator: ", ")
+        return """
+        {"schema": "cc-lane-borrow v1", "state": "intent", "lane_config_dir": "\(laneConfigDir)", \
+        "donor": {"id": "u1", "config_dir": "\(QuotaGroupMapTests.dir("u1"))", "group": [\(group)]}, \
+        "trigger_window": "five_hour", "home_windows": {"five_hour": {"utilization_bp": 9900, \
+        "resets_at_epoch": 1790420000}, "seven_day": {"utilization_bp": null, "resets_at_epoch": null}}, \
+        "since_epoch": \(epoch), "nonce": "0123456789abcdef0123456789abcdef", "written_at_epoch": \(epoch), \
+        "home": "work", "stage": "intent/admit", "not_before_epoch": null, "attempt": 0}
+
+        """
+    }
+
+    /// 견딜 grant 의 경계와 구성원은 메모리에만 있다. 2단 입장 뒤의 디스크 바이트는 1단 입장의 것과 같고 키
+    /// 집합도 그대로이며, 이 필드가 생기기 전 모양의 기록도 같은 값으로 읽힌다.
+    @Test func toleratedGrantsAreNotPersisted() throws {
+        let aged = try rig()
+        aged.dropLease(lineage: "S2", configDir: QuotaGroupMapTests.dir("u2"), account: "u2",
+                       modified: Self.leaseBound - 1)
+        let agedFile = BorrowRecordFile(url: URL(fileURLWithPath: aged.fixture.home).appendingPathComponent("borrow.json"))
+        guard case .success(let record) = admit(aged.admission(agedFile), donor: Self.agedDonor(holders: ["u2"])) else {
+            Issue.record("허용되어야 한다"); return
+        }
+        let free = try rig()
+        let freeFile = BorrowRecordFile(url: URL(fileURLWithPath: free.fixture.home).appendingPathComponent("borrow.json"))
+        guard case .success = admit(free.admission(freeFile)) else { Issue.record("허용되어야 한다"); return }
+
+        let written = try Data(contentsOf: agedFile.url)
+        #expect(written == (try Data(contentsOf: freeFile.url)))
+        guard case .object(let object) = try CanonJSON.parse(written),
+              case .present(.object(let donor)) = object.get("donor") else { Issue.record("객체여야 한다"); return }
+        #expect(object.keys == ["schema", "state", "lane_config_dir", "donor", "trigger_window", "home_windows",
+                                "since_epoch", "nonce", "written_at_epoch", "home", "stage", "not_before_epoch",
+                                "attempt"])
+        #expect(donor.keys == ["id", "config_dir", "group"])
+
+        let legacy = BorrowRecordFile(url: URL(fileURLWithPath: free.fixture.home).appendingPathComponent("legacy.json"))
+        try StoreIO.writeAtomic(Data(Self.legacyRecordText.utf8), to: legacy.url)
+        #expect(legacy.read() == .valid(record))
     }
 
     // MARK: - 조정자를 거친 판정

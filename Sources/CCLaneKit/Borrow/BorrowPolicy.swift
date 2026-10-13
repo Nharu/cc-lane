@@ -14,6 +14,10 @@ package enum BorrowPolicyConfig {
     /// 반환 체류와 재차용 체류(초).
     static let dwellSeconds: Int64 = 1800
 
+    /// 2단 후보가 견디는 `grant` 의 최소 나이(초). 틱 시작에서 이만큼 앞이 경계이고, 그보다 엄격히 먼저 쓰인
+    /// `grant` 만 견딘다 — 라우팅 쓰기 뒤 스테이지 생성까지의 지연이 이보다 작다는 전제에 기댄다.
+    static let leaseGrantMinAgeSeconds: Int64 = 300
+
     /// 홈 트리거의 두 발행 확인 문턱.
     static let homeConfirm = BorrowThreshold(fiveHour: 0.9, sevenDay: 0.9)
     /// 기증자 경보의 두 발행 확인 문턱. 주간은 후보 하한과 같아, 하한 바로 아래로 들어온 기증자가 곧바로
@@ -183,7 +187,8 @@ enum BorrowCandidateToken: String, Sendable, Equatable, CaseIterable {
     case sevenDayFloor = "seven_day_floor"
     case excludedGroup = "excluded_group"
     case leaseWait = "lease_wait"
-    case leased
+    case leaseGrantYoung = "lease_grant_young"
+    case leaseMemberBusy = "lease_member_busy"
     case leaseTableUndecidable = "lease_table_undecidable"
     case censusLive = "census_live"
     case censusUndeterminable = "census_undeterminable"
@@ -210,11 +215,13 @@ struct BorrowCandidateScreen: Sendable, Equatable {
 }
 
 /// 후보 선택의 결과. `chosen` 이 없으면 모든 인벤토리 계정이 토큰을 갖는다. `censusCauses` 는 센서스
-/// 판정불가 원인의 이름을 정렬하고 중복을 뺀 것이다.
+/// 판정불가 원인의 이름을 정렬하고 중복을 뺀 것이다. `toleratedHolders` 는 2단에서 골랐을 때만 값이 있고,
+/// 센서스가 idle 로 확인한 `grant` 보유 구성원(계정 id 와 인벤토리 디렉터리)이다.
 struct BorrowCandidateSelection: Sendable, Equatable {
     let chosen: InventoryAccount?
     let tokens: [String: BorrowCandidateToken]
     let censusCauses: [String]
+    var toleratedHolders: [BorrowGroupMember]? = nil
 }
 
 /// 차용 중 홈의 실시간 창. 모르면 `nil`.
@@ -391,29 +398,80 @@ enum BorrowPolicy {
         return BorrowCandidateScreen(ranked: ranked.map(\.account), tokens: tokens)
     }
 
-    /// 순위 목록에서 처음으로 임대 판정과 센서스를 함께 통과한 후보. `lease` 는 걸리면 그 토큰을, 통과하면
-    /// `nil` 을 돌려준다. 센서스는 `.idle` 만 통과한다 — `.live` 와 `.undeterminable` 은 뺀다. 판정은
-    /// 순서대로 하나씩 하고 통과하면 멈추므로, 고른 계정 뒤 순위의 계정은 토큰을 얻지 않는다.
-    static func firstPassing(_ screen: BorrowCandidateScreen, lease: (InventoryAccount) -> BorrowCandidateToken?,
-                             census: (InventoryAccount) -> DirLiveness) -> BorrowCandidateSelection {
+    /// 순위 목록을 두 단으로 훑어 처음으로 임대 분류와 센서스를 함께 통과한 후보. 센서스는 디렉터리를 받고
+    /// `.idle` 만 통과한다 — `.live` 와 `.undeterminable` 은 뺀다.
+    ///
+    /// 1단은 그룹을 겨냥한 살아 있는 임대가 없고(`free`) 기증자 디렉터리가 idle 인 계정이다. 1단이 하나도
+    /// 고르지 못했을 때만 2단을 같은 순위로 훑는다 — 살아 있는 임대가 모두 경계보다 먼저 쓰인 `grant`
+    /// (`agedGrants`)이고, 그 `grant` 를 쥔 구성원마다 기록의 디렉터리가 그 계정의 인벤토리 디렉터리와 같고
+    /// 그 디렉터리가 idle 이며, 기증자 디렉터리도 idle 인 계정이다. 판정은 순서대로 하나씩 하고 통과하면
+    /// 멈추므로, 고른 계정 뒤 순위의 계정은 토큰을 얻지 않는다.
+    static func firstPassing(_ screen: BorrowCandidateScreen, inventory: [InventoryAccount],
+                             lease: (InventoryAccount) -> RouterLeaseClassification,
+                             census: (String) -> DirLiveness) -> BorrowCandidateSelection {
         var tokens = screen.tokens
         var causes: Set<String> = []
-        for account in screen.ranked {
-            if let token = lease(account) {
-                tokens[account.id] = token
-                continue
-            }
-            switch census(account) {
+        /// 디렉터리가 idle 이면 참. 아니면 계정에 센서스 토큰을 단다.
+        func idle(_ configDir: String, account: InventoryAccount) -> Bool {
+            switch census(configDir) {
             case .idle:
-                return BorrowCandidateSelection(chosen: account, tokens: tokens, censusCauses: causes.sorted())
+                return true
             case .live:
                 tokens[account.id] = .censusLive
             case .undeterminable(_, _, let reasons):
                 tokens[account.id] = .censusUndeterminable
                 causes.formUnion(censusCauses(reasons))
             }
+            return false
+        }
+        var aged: [(account: InventoryAccount, members: [BorrowGroupMember])] = []
+        for account in screen.ranked {
+            switch lease(account) {
+            case .free:
+                if idle(account.configDir, account: account) {
+                    return BorrowCandidateSelection(chosen: account, tokens: tokens, censusCauses: causes.sorted())
+                }
+            case .agedGrants(let members):
+                aged.append((account, members))
+            case .youngGrant:
+                tokens[account.id] = .leaseGrantYoung
+            case .liveWait:
+                tokens[account.id] = .leaseWait
+            case .undecidable:
+                tokens[account.id] = .leaseTableUndecidable
+            }
+        }
+        for (account, members) in aged {
+            guard let holders = idleHolders(members, inventory: inventory, census: census) else {
+                tokens[account.id] = .leaseMemberBusy
+                continue
+            }
+            if idle(account.configDir, account: account) {
+                return BorrowCandidateSelection(chosen: account, tokens: tokens, censusCauses: causes.sorted(),
+                                                toleratedHolders: holders)
+            }
         }
         return BorrowCandidateSelection(chosen: nil, tokens: tokens, censusCauses: causes.sorted())
+    }
+
+    /// `grant` 를 쥔 구성원마다 인벤토리 디렉터리로 옮긴 짝. 어느 구성원이든 인벤토리에 없거나, 기록의
+    /// 디렉터리가 인벤토리 디렉터리와 다르거나, 그 디렉터리가 idle 이 아니면 `nil` 이다 — 센서스한 적 없는
+    /// 디렉터리의 `grant` 는 견디지 않는다.
+    private static func idleHolders(_ members: [BorrowGroupMember], inventory: [InventoryAccount],
+                                    census: (String) -> DirLiveness) -> [BorrowGroupMember]? {
+        var holders: [BorrowGroupMember] = []
+        for member in members {
+            guard let account = inventory.first(where: { $0.id == member.id }), !member.configDir.isEmpty,
+                  LeaseDirectoryMatch.isSameDirectory(member.configDir, URL(fileURLWithPath: account.configDir))
+            else { return nil }
+            switch census(account.configDir) {
+            case .idle:
+                holders.append(BorrowGroupMember(id: account.id, configDir: account.configDir))
+            case .live, .undeterminable:
+                return nil
+            }
+        }
+        return holders
     }
 
     /// 센서스 판정불가 원인의 이름. pid·이미지 이름·errno 는 싣지 않는다. 원인이 없으면 센서스를 쓸 수
@@ -568,15 +626,17 @@ enum BorrowPolicy {
                                    resetsAtEpoch: Int64(known.resetsAtEpoch.rounded(.down)))
     }
 
-    /// `.borrow` 의 기증자 인자. `homeWindows` 는 같은 판독의 cc 행 두 창이다.
+    /// `.borrow` 의 기증자 인자. `homeWindows` 는 같은 판독의 cc 행 두 창이다. 경계와 구성원 집합은 2단
+    /// 기증자만 싣는다 — 1단과 수동 경로는 기본값이라 살아 있는 임대 하나로 입장이 거부된다.
     static func donor(_ account: InventoryAccount, triggerWindow: BorrowTriggerWindow, snapshot: BorrowUsageSnapshot,
-                      laneConfigDir: String?, now: Int64) -> BorrowDonor {
+                      laneConfigDir: String?, now: Int64, toleratingGrantsWrittenBy bound: Int64? = nil,
+                      toleratedGrantHolders holders: [BorrowGroupMember] = []) -> BorrowDonor {
         let horizon = freshHorizon(snapshot, now: now)
         let cc = snapshot.ccRow(laneConfigDir: laneConfigDir)
         let home = BorrowHomeWindows(fiveHour: reading(cc?.fiveHour, now: now, horizon: horizon),
                                      sevenDay: reading(cc?.sevenDay, now: now, horizon: horizon))
         return BorrowDonor(id: account.id, configDir: account.configDir, triggerWindow: triggerWindow,
-                           homeWindows: home)
+                           homeWindows: home, toleratedGrantsWrittenBy: bound, toleratedGrantHolders: holders)
     }
 
     // MARK: - 증인
