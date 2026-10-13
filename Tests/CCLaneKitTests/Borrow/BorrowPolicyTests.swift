@@ -17,12 +17,13 @@ import Testing
         ])
     }
 
-    /// 판독 하나를 그 발행 5초 뒤에 이력에 먹인다.
+    /// 판독 하나를 그 발행 5초 뒤에 이력에 먹인다. 문턱은 홈 트리거의 것이다.
     @discardableResult
     private static func feed(_ history: inout BorrowTriggerHistory, _ snapshot: BorrowUsageSnapshot,
                              at now: Int64? = nil) -> BorrowTriggerOutcome {
         let at = now ?? (snapshot.writtenAtEpoch ?? Self.now) + 5
-        return history.observe(snapshot, row: snapshot.ccRow(laneConfigDir: nil), now: at)
+        return history.observe(snapshot, row: snapshot.ccRow(laneConfigDir: nil), now: at,
+                               confirm: BorrowPolicyConfig.homeConfirm)
     }
 
     // MARK: - T1 발행 정체성
@@ -114,7 +115,8 @@ import Testing
     }
 
     private static func confirms(_ a: BorrowSample, _ b: BorrowSample) -> Bool {
-        BorrowPolicy.confirms(a: a.windows[.fiveHour]!, b: b.windows[.fiveHour]!, previous: a, current: b, horizon: 180)
+        BorrowPolicy.confirms(a: a.windows[.fiveHour]!, b: b.windows[.fiveHour]!, previous: a, current: b, horizon: 180,
+                              threshold: BorrowPolicyConfig.homeConfirm.fiveHour)
     }
 
     @Test func twoPublicationConfirmationNeedsAllSixConditions() {
@@ -132,8 +134,22 @@ import Testing
         #expect(!Self.confirms(Self.sample(writtenAt: t - 60, utilization: 0.92, observed: Double(t - 90), org: nil),
                                Self.sample(writtenAt: t, utilization: 0.93, observed: Double(t - 30), org: nil)))
         #expect(!Self.confirms(a, Self.sample(writtenAt: t, utilization: 0.93, observed: Double(t - 30), org: "o",
-                                              resets: Self.reset + 1)))
+                                              resets: Self.reset + 121)))
+        #expect(!Self.confirms(a, Self.sample(writtenAt: t, utilization: 0.93, observed: Double(t - 30), org: "o",
+                                              resets: Self.reset + 18000)))
         #expect(!Self.confirms(Self.sample(writtenAt: t - 181, utilization: 0.92, observed: Double(t - 200), org: "o"), b))
+    }
+
+    /// 같은 창 인스턴스의 리셋은 발행마다 1초 미만으로 흔들린다. 허용 안의 차는 확인하고, 허용 밖이나 다음
+    /// 인스턴스(5시간 뒤)는 확인하지 않는다.
+    @Test(arguments: [(1.0, true), (0.255, true), (-0.206, true), (0.826, true), (120.0, true), (-120.0, true),
+                      (121.0, false), (-121.0, false), (18000.0, false)])
+    func resetJitterTolerance(delta: Double, confirms: Bool) {
+        let t = Self.now
+        let a = Self.sample(writtenAt: t - 60, utilization: 0.92, observed: Double(t - 90), org: "o")
+        let b = Self.sample(writtenAt: t, utilization: 0.93, observed: Double(t - 30), org: "o",
+                            resets: Self.reset + delta)
+        #expect(Self.confirms(a, b) == confirms)
     }
 
     @Test func confirmationThroughHistory() {
@@ -227,7 +243,55 @@ import Testing
         // 차용 중 cc 행의 1.0 은 경보가 아니다.
         var alarm = BorrowTriggerHistory()
         let donorRow = BorrowPolicy.watchedRow(snapshot, record: Self.record(.borrowed(.steady)), laneConfigDir: "/acct/cc")
-        #expect(!alarm.observe(snapshot, row: donorRow, now: t + 5).isTriggered)
+        #expect(!alarm.observe(snapshot, row: donorRow, now: t + 5,
+                               confirm: BorrowPolicyConfig.donorAlarmConfirm).isTriggered)
+    }
+
+    // MARK: - 역할별 확인 문턱
+
+    /// 기증자 행의 주간 창만 채운 두 발행을 기증자 경보 문턱으로 먹인다.
+    private static func donorAlarm(sevenDay utilization: Double) -> BorrowTriggerOutcome {
+        let t = Self.now
+        func snapshot(_ writtenAt: Int64) -> BorrowUsageSnapshot {
+            F.snapshot(writtenAt: writtenAt, [
+                F.row("u1", org: "d1", five: nil, seven: F.window(utilization, observed: Double(writtenAt - 5))),
+            ])
+        }
+        var alarm = BorrowTriggerHistory()
+        let first = snapshot(t - 60)
+        _ = alarm.observe(first, row: first.row(id: "u1"), now: t - 55, confirm: BorrowPolicyConfig.donorAlarmConfirm)
+        let second = snapshot(t)
+        return alarm.observe(second, row: second.row(id: "u1"), now: t + 5, confirm: BorrowPolicyConfig.donorAlarmConfirm)
+    }
+
+    @Test func donorAlarmWeeklyThreshold() {
+        #expect(!Self.donorAlarm(sevenDay: 0.94).isTriggered)
+        #expect(Self.donorAlarm(sevenDay: 0.95).confirmed[.sevenDay] != nil)
+    }
+
+    /// 홈 트리거의 주간 문턱은 0.9 그대로다.
+    @Test func homeTriggerWeeklyThresholdUnchanged() {
+        let t = Self.now
+        func outcome(_ utilization: Double) -> BorrowTriggerOutcome {
+            func snapshot(_ writtenAt: Int64) -> BorrowUsageSnapshot {
+                F.snapshot(writtenAt: writtenAt, [
+                    F.row("cc", org: "home", five: nil, seven: F.window(utilization, observed: Double(writtenAt - 5))),
+                ])
+            }
+            var history = BorrowTriggerHistory()
+            Self.feed(&history, snapshot(t - 60))
+            return Self.feed(&history, snapshot(t))
+        }
+        #expect(!outcome(0.89).isTriggered)
+        #expect(outcome(0.9).confirmed[.sevenDay] != nil)
+    }
+
+    /// 반환 하한은 창마다 홈 트리거 이하이고, 기증자 경보는 후보 하한 이상이다.
+    @Test func thresholdInvariants() {
+        for kind in BorrowWindowKind.allCases {
+            #expect(BorrowPolicyConfig.returnFloor.value(kind) <= BorrowPolicyConfig.homeConfirm.value(kind))
+            #expect(BorrowPolicyConfig.donorAlarmConfirm.value(kind) >= BorrowPolicyConfig.candidateFloor.value(kind))
+        }
     }
 
     // MARK: - 후보
@@ -239,10 +303,16 @@ import Testing
               seven: F.window(seven, observed: Double(F.now - 10), resets: sevenResets))
     }
 
+    private static func screen(_ rows: [BorrowUsageRow], inventory: [InventoryAccount],
+                               excludedGroups: BorrowExcludedGroups = BorrowExcludedGroups(),
+                               excludedIDs: Set<String> = [], writtenAt: Int64 = F.now) -> BorrowCandidateScreen {
+        BorrowPolicy.screenCandidates(inventory: inventory, snapshot: F.snapshot(writtenAt: writtenAt, rows), now: F.now,
+                                      excludedGroups: excludedGroups, excludedIDs: excludedIDs)
+    }
+
     private static func ranked(_ rows: [BorrowUsageRow], inventory: [InventoryAccount],
-                               excludedGroups: Set<String> = [], excludedIDs: Set<String> = []) -> [String] {
-        BorrowPolicy.rankedCandidates(inventory: inventory, snapshot: F.snapshot(writtenAt: F.now, rows), now: F.now,
-                                      excludedGroups: excludedGroups, excludedIDs: excludedIDs).map(\.id)
+                               excludedIDs: Set<String> = []) -> [String] {
+        screen(rows, inventory: inventory, excludedIDs: excludedIDs).ranked.map(\.id)
     }
 
     @Test func candidateFloorBoundaries() {
@@ -250,27 +320,42 @@ import Testing
         let rows = [
             Self.usageRow("a", org: "oa", five: 0.69, seven: 0.1),
             Self.usageRow("b", org: "ob", five: 0.70, seven: 0.1),
-            Self.usageRow("c", org: "oc", five: 0.1, seven: 0.89),
-            Self.usageRow("d", org: "od", five: 0.1, seven: 0.90),
+            Self.usageRow("c", org: "oc", five: 0.1, seven: 0.94),
+            Self.usageRow("d", org: "od", five: 0.1, seven: 0.95),
         ]
-        #expect(Set(Self.ranked(rows, inventory: inventory)) == ["a", "c"])
+        let screen = Self.screen(rows, inventory: inventory)
+        #expect(Set(screen.ranked.map(\.id)) == ["a", "c"])
+        #expect(screen.tokens == ["b": .fiveHourFloor, "d": .sevenDayFloor])
     }
 
     @Test func unattendedOffAndReservedAreExcluded() {
         let inventory = [F.account("a", unattended: .disabled), F.account("b", unattended: .draining),
-                         F.account("c", reserved: true), F.account("d")]
-        let rows = ["a", "b", "c", "d"].map { Self.usageRow($0, org: "o\($0)", five: 0.1, seven: 0.1) }
-        #expect(Self.ranked(rows, inventory: inventory) == ["d"])
+                         F.account("c", reserved: true), F.account("d"), F.account("e")]
+        let rows = ["a", "b", "c", "d", "e"].map { Self.usageRow($0, org: "o\($0)", five: 0.1, seven: 0.1) }
+        let screen = Self.screen(rows, inventory: inventory, excludedIDs: ["e"])
+        #expect(screen.ranked.map(\.id) == ["d"])
+        #expect(screen.tokens == ["a": .notUnattended, "b": .notUnattended, "c": .reserved, "e": .refusedDwell])
     }
 
     @Test func unknownWindowExcludes() {
-        let inventory = ["a", "b", "c"].map { F.account($0) }
+        let inventory = ["a", "b", "c", "d"].map { F.account($0) }
         let rows = [
             Self.usageRow("a", org: "oa", five: 0.1, seven: 0.1, fiveObserved: F.now - 181),
             Self.usageRow("b", org: "ob", five: 0.1, seven: 0.1, sevenResets: Double(F.now)),
             Self.usageRow("c", org: "oc", five: 0.1, seven: nil),
         ]
-        #expect(Self.ranked(rows, inventory: inventory).isEmpty)
+        let screen = Self.screen(rows, inventory: inventory)
+        #expect(screen.ranked.isEmpty)
+        #expect(screen.tokens == ["a": .windowUnknown, "b": .windowUnknown, "c": .windowUnknown, "d": .windowUnknown])
+    }
+
+    /// 신선하지 않은 파일에서는 모든 계정이 창을 모른다 — 다른 검사보다 먼저다.
+    @Test func staleSnapshotMakesEveryAccountWindowUnknown() {
+        let inventory = [F.ccAccount, F.account("a"), F.account("b", reserved: true)]
+        let rows = ["a", "b"].map { Self.usageRow($0, org: "o\($0)", five: 0.1, seven: 0.1) }
+        let screen = Self.screen(rows, inventory: inventory, writtenAt: F.now - 181)
+        #expect(screen.ranked.isEmpty)
+        #expect(screen.tokens == ["cc": .windowUnknown, "a": .windowUnknown, "b": .windowUnknown])
     }
 
     @Test func groupExclusions() {
@@ -288,13 +373,26 @@ import Testing
         let groups = BorrowPolicy.excludedGroups(snapshot: snapshot, laneConfigDir: "/acct/cc", homeOrg: "home",
                                                  waits: [BorrowLiveWait(account: nil, configDir: "/acct/d")],
                                                  inventory: inventory)
-        #expect(groups == ["org:seat", "org:home", "org:waited"])
-        let ranked = BorrowPolicy.rankedCandidates(inventory: inventory, snapshot: snapshot, now: t,
+        #expect(groups.own == ["org:seat", "org:home"])
+        #expect(groups.waited == ["org:waited"])
+        let screen = BorrowPolicy.screenCandidates(inventory: inventory, snapshot: snapshot, now: t,
                                                    excludedGroups: groups, excludedIDs: [])
-        #expect(ranked.map(\.id) == ["e"])
+        #expect(screen.ranked.map(\.id) == ["e"])
+        #expect(screen.tokens == ["cc": .notUnattended, "a": .excludedGroup, "b": .excludedGroup,
+                                  "c": .leaseWait, "d": .leaseWait])
         // 현재 기증자 배제.
-        #expect(BorrowPolicy.rankedCandidates(inventory: inventory, snapshot: snapshot, now: t, excludedGroups: groups,
-                                              excludedIDs: ["e"]).isEmpty)
+        let current = BorrowPolicy.screenCandidates(inventory: inventory, snapshot: snapshot, now: t,
+                                                    excludedGroups: groups, excludedIDs: ["e"])
+        #expect(current.ranked.isEmpty)
+        #expect(current.tokens["e"] == .refusedDwell)
+    }
+
+    /// 한 그룹이 cc·홈 그룹이면서 대기가 지명한 그룹이기도 하면 앞의 사유다.
+    @Test func ownGroupWinsOverWaitedGroup() {
+        let groups = BorrowExcludedGroups(own: ["org:seat"], waited: ["org:seat", "org:waited"])
+        #expect(groups.token(for: "org:seat") == .excludedGroup)
+        #expect(groups.token(for: "org:waited") == .leaseWait)
+        #expect(groups.token(for: "org:free") == nil)
     }
 
     @Test func rankingAndTieBreak() {
@@ -309,20 +407,48 @@ import Testing
     }
 
     @Test func admitAndCensusFilterFallsToNextCandidate() {
-        let ranked = ["a", "b", "c", "d"].map { F.account($0) }
+        let screen = BorrowCandidateScreen(ranked: ["a", "b", "c", "d", "e"].map { F.account($0) },
+                                           tokens: ["x": .reserved])
         let live = DirLiveness.live(resolvedPath: "/acct/b", counted: DirUsage(bySpelling: [.defaulted: [7]]))
         let undeterminable = DirLiveness.undeterminable(resolvedPath: nil, counted: .empty,
                                                         causes: [.queryNonexistent])
-        let pick = BorrowPolicy.firstPassing(ranked, admits: { $0.id != "a" }, census: { account in
+        let pick = BorrowPolicy.firstPassing(screen, lease: { $0.id == "a" ? .leased : nil }, census: { account in
             if account.id == "b" { return live }
             if account.id == "c" { return undeterminable }
             return .idle(resolvedPath: account.configDir)
         })
-        #expect(pick?.id == "d")
-        #expect(BorrowPolicy.firstPassing(ranked, admits: { _ in true },
-                                          census: { .idle(resolvedPath: $0.configDir) })?.id == "a")
-        #expect(BorrowPolicy.firstPassing(ranked, admits: { _ in false },
-                                          census: { .idle(resolvedPath: $0.configDir) }) == nil)
+        #expect(pick.chosen?.id == "d")
+        // 고른 계정 뒤 순위는 토큰을 얻지 않는다.
+        #expect(pick.tokens == ["x": .reserved, "a": .leased, "b": .censusLive, "c": .censusUndeterminable])
+        #expect(pick.censusCauses == ["query_nonexistent"])
+        let first = BorrowPolicy.firstPassing(screen, lease: { _ in nil }, census: { .idle(resolvedPath: $0.configDir) })
+        #expect(first.chosen?.id == "a")
+        #expect(first.tokens == ["x": .reserved])
+        let none = BorrowPolicy.firstPassing(screen, lease: { _ in .leaseTableUndecidable },
+                                             census: { .idle(resolvedPath: $0.configDir) })
+        #expect(none.chosen == nil)
+        #expect(none.tokens.count == 6)
+        #expect(none.tokens.filter { $0.key != "x" }.values.allSatisfy { $0 == .leaseTableUndecidable })
+        #expect(none.censusCauses.isEmpty)
+    }
+
+    /// 센서스 원인은 이름만 싣고, 정렬하고 중복을 뺀다. 원인이 없으면 센서스를 쓸 수 없었다는 이름이다.
+    @Test func censusCausesAreNamedSortedAndUnique() {
+        let screen = BorrowCandidateScreen(ranked: ["a", "b", "c"].map { F.account($0) }, tokens: [:])
+        let causes: [String: [UndeterminedReason]] = [
+            "a": [F.process(.environmentDenied(uid: 501)), .processTableUnreadable(errno: 1)],
+            "b": [F.process(.environmentDenied(uid: 502)), .queryUnresolvable(errno: 13)],
+            "c": [],
+        ]
+        let selection = BorrowPolicy.firstPassing(screen, lease: { _ in nil }, census: { account in
+            F.undeterminable(account.configDir, causes[account.id] ?? [])
+        })
+        #expect(selection.chosen == nil)
+        #expect(selection.censusCauses == ["census_unavailable", "environment_denied", "process_table_unreadable",
+                                           "query_unresolvable"])
+        #expect(BorrowPolicy.censusCauses([F.process(.exitedDuringRead), F.process(.resolutionFailed(errno: 2)),
+                                           .queryNotAbsolute])
+                == ["exited_during_read", "resolution_failed", "query_not_absolute"])
     }
 
     // MARK: - I7
@@ -380,6 +506,20 @@ import Testing
         #expect(!BorrowPolicy.returnConditions(record: record, live: BorrowHomeLive(fiveHour: 0.1, sevenDay: nil), now: t).isMet)
         #expect(!BorrowPolicy.returnConditions(record: record, live: .unknown, now: t).isMet)
         #expect(!BorrowPolicy.returnConditions(record: record, live: BorrowHomeLive(fiveHour: 0.1, sevenDay: 0.9), now: t).isMet)
+    }
+
+    /// 반환 하한은 5시간 0.7, 주간 0.9 그대로다.
+    @Test func returnFloorBoundaries() {
+        let t = F.now
+        let record = Self.record(.borrowed(.steady), trigger: .manual,
+                                 home: Self.homeWindows(five: 100, fiveResets: t - 10, seven: 100, sevenResets: t - 10))
+        func met(_ five: Double, _ seven: Double) -> Bool {
+            BorrowPolicy.returnConditions(record: record, live: BorrowHomeLive(fiveHour: five, sevenDay: seven), now: t).isMet
+        }
+        #expect(met(0.69, 0.1))
+        #expect(!met(0.70, 0.1))
+        #expect(met(0.1, 0.89))
+        #expect(!met(0.1, 0.90))
     }
 
     private static func trackerRow(org: String, ageSeconds: Int64, session: Double?, weekly: Double?) -> TrackerRow {
@@ -472,7 +612,8 @@ import Testing
             F.row("cc", org: "home", five: F.window(1.0, observed: Double(t - 5), resets: Double(t + 100)),
                   seven: F.window(1.2, observed: Double(t - 5), resets: Double(t + 9000))),
         ])
-        #expect(history.observe(snapshot, row: snapshot.ccRow(laneConfigDir: nil), now: t + 5).triggerWindow == .sevenDay)
+        #expect(history.observe(snapshot, row: snapshot.ccRow(laneConfigDir: nil), now: t + 5,
+                                confirm: BorrowPolicyConfig.homeConfirm).triggerWindow == .sevenDay)
     }
 
     @Test func donorCarriesGivenTriggerWindowAndHomeWindows() {
