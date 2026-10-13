@@ -14,6 +14,7 @@ struct CCLaneCLI {
         case nil:
             Console.err(AccountCommands.usage)
             Console.err(BorrowCommands.usage)
+            Console.err(ResetPassCommands.usage)
             Console.err(PublishAgentCommands.usage)
             code = .usage
         case "--version":
@@ -22,6 +23,7 @@ struct CCLaneCLI {
         case "help", "-h", "--help":
             Console.out(AccountCommands.usage)
             Console.out(BorrowCommands.usage)
+            Console.out(ResetPassCommands.usage)
             Console.out(PublishAgentCommands.usage)
             code = .success
         case "account":
@@ -40,6 +42,14 @@ struct CCLaneCLI {
                     xdgConfigHome: environment["XDG_CONFIG_HOME"],
                     xdgStateHome: environment["XDG_STATE_HOME"],
                     trackerPlist: trackerPlist)
+            }
+        case "reset-pass":
+            code = ResetPassCommands.run(Array(arguments.dropFirst())) { () throws(UsageEnvironmentError) in
+                let environment = ProcessInfo.processInfo.environment
+                return try UsageEnvironment.resolve(
+                    home: environment["HOME"],
+                    xdgConfigHome: environment["XDG_CONFIG_HOME"],
+                    xdgStateHome: environment["XDG_STATE_HOME"])
             }
         case "borrow":
             let environment = ProcessInfo.processInfo.environment
@@ -72,6 +82,7 @@ struct CCLaneCLI {
             Console.err("cc-lane: 모르는 명령: \(arguments[0])")
             Console.err(AccountCommands.usage)
             Console.err(BorrowCommands.usage)
+            Console.err(ResetPassCommands.usage)
             Console.err(PublishAgentCommands.usage)
             code = .usage
         }
