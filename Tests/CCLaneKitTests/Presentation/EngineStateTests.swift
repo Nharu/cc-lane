@@ -220,6 +220,70 @@ private actor CollectingPoster: NotificationPosting {
         ])
     }
 
+    // MARK: - 리셋권 알림
+
+    /// 주간 사용률이 `weekly` 인 계정 `f` 와 그 계정의 주간 리셋권 하나, 만료가 이틀 뒤.
+    private static func resetPassTick(weekly: Double = 0.98) -> TickResult {
+        let pass = ResetPass(id: "rp-00000001", account: "f", kind: .sevenDay, expiresAtEpoch: 1_800_172_800,
+                             addedAtEpoch: 1_799_900_000, usedAtEpoch: nil, note: nil)
+        return TickResult(usage: UsageSnapshot(fileFailure: nil, accounts: [
+            "f": AccountUsage(id: "f", fiveHour: .known(utilization: 0.2, resetsAtEpoch: 1_800_003_600),
+                              sevenDay: .known(utilization: weekly, resetsAtEpoch: 1_800_432_000),
+                              exhaustedUntilEpoch: nil, status: nil),
+        ]), keychain: .unlocked, resetPasses: .present(ResetPassRecord(passes: [pass])))
+    }
+
+    private static let resetPassIdentifiers = [
+        "resetpass.press.rp-00000001.seven_day.1800432000", "resetpass.expiry.rp-00000001",
+    ]
+
+    /// 같은 식별자는 한 번만 낸다 — 다음 틱에도 조건이 서 있어도 다시 게시하지 않는다.
+    @Test func resetPassAlertsAreDeliveredOnce() async {
+        let poster = CollectingPoster()
+        let s = EngineState(notifications: NotificationGate(authorizer: FixedAuthorizer(status: .authorized),
+                                                            poster: poster))
+        await s.notifications.checkAtLaunch()
+        s.applyTick(Self.resetPassTick(), at: Self.now)
+        await s.bannerChain?.value
+        s.applyTick(Self.resetPassTick(), at: Self.now.addingTimeInterval(30))
+        await s.bannerChain?.value
+        #expect(await poster.posted.map(\.identifier) == Self.resetPassIdentifiers)
+        #expect(s.resetPassLedger == Set(Self.resetPassIdentifiers))
+        #expect(s.rows.first { $0.id == "f" }?.resetPassBadges == [.pressNow, .expiringSoon])
+    }
+
+    /// 권한을 받기 전에 선 알림도 장부에 적히고 리셋권을 계기로 안내를 연다. 그 알림은 다시 나가지 않는다.
+    /// 주간 사용률은 경고 임계 아래로 두어 만료 임박 하나만 서게 한다.
+    @Test func resetPassAlertsBeforeAuthorizationAreLedgered() async {
+        let poster = CollectingPoster()
+        let s = EngineState(notifications: NotificationGate(authorizer: FixedAuthorizer(status: .notDetermined),
+                                                            poster: poster))
+        await s.notifications.checkAtLaunch()
+        s.applyTick(Self.resetPassTick(weekly: 0.5), at: Self.now)
+        await s.bannerChain?.value
+        #expect(s.resetPassLedger == ["resetpass.expiry.rp-00000001"])
+        #expect(s.notifications.primingMoment == .resetPass)
+        #expect(await poster.posted.isEmpty)
+        s.applyTick(Self.resetPassTick(weekly: 0.5), at: Self.now.addingTimeInterval(30))
+        await s.bannerChain?.value
+        #expect(s.resetPassLedger == ["resetpass.expiry.rp-00000001"])
+        #expect(await poster.posted.isEmpty)
+    }
+
+    /// 기록이 없거나 읽지 못했으면 알림이 없다.
+    @Test func noResetPassAlertsWithoutARecord() async {
+        let s = state()
+        await s.notifications.checkAtLaunch()
+        for read in [ResetPassRead.absent, .unreadable(reason: "x")] {
+            var tick = Self.resetPassTick()
+            tick.resetPasses = read
+            s.applyTick(tick, at: Self.now)
+        }
+        #expect(s.resetPassLedger.isEmpty)
+        #expect(s.bannerChain == nil)
+        #expect(s.rows.first { $0.id == "f" }?.resetPassLine == ResetPassPresentation.unreadableLine)
+    }
+
     private func notice(_ id: String, kind: MenuNotice.Kind = .borrowed, ago: TimeInterval) -> MenuNotice {
         MenuNotice(id: id, kind: kind, title: id, body: nil, postedAt: Self.now.addingTimeInterval(-ago))
     }

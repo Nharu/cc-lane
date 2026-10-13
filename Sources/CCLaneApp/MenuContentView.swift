@@ -1,4 +1,5 @@
 import AppKit
+import CCLaneKit
 import SwiftUI
 
 // 메뉴바 씬의 내용. 이 파일의 뷰는 **관찰만** 한다 — `EngineState` 와 동작 위임을 받은 그대로
@@ -377,7 +378,7 @@ struct MenuContentView: View {
             let mode = state.interactiveCardMode
             if interactive != nil || mode != .gauges {
                 InteractiveSectionView(interactiveID: state.interactiveAccountID, row: interactive, mode: mode,
-                                       donorRow: state.donorRow, now: now)
+                                       donorRow: state.donorRow, now: now, actions: actions)
             }
             let ordered = state.orderedAccountRows
             if !ordered.isEmpty {
@@ -400,7 +401,7 @@ struct MenuContentView: View {
                     row.id == $0.donorID ? AccountPresentation.donorDescription($0) : nil
                 }
                 AccountCardView(row: row, now: now, donorDescription: donorDescription,
-                                accent: donorDescription != nil)
+                                accent: donorDescription != nil, actions: actions)
             }
         }
     }
@@ -751,6 +752,7 @@ struct InteractiveSectionView: View {
     let mode: InteractiveCardMode
     let donorRow: AccountRow?
     let now: Date
+    var actions: (any MenuActions)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: MenuTokens.cardSpacing) {
@@ -758,7 +760,7 @@ struct InteractiveSectionView: View {
             switch mode {
             case .gauges:
                 if let row {
-                    AccountCardView(row: row, now: now, accent: true)
+                    AccountCardView(row: row, now: now, accent: true, actions: actions)
                 }
             case .borrowed(let donorID):
                 borrowedCard(badge: "차용 중", badgeColor: .accentColor, lines: [
@@ -840,6 +842,8 @@ struct AccountCardView: View {
     var donorDescription: String?
     /// 아바타를 강조 색으로 — 대화형 계정과 기증자.
     var accent = false
+    /// 리셋권 메뉴의 동작. `nil` 이면 메뉴를 그리지 않는다.
+    var actions: (any MenuActions)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -854,6 +858,9 @@ struct AccountCardView: View {
                 if donorDescription != nil {
                     Badge(text: "기증 중", color: .accentColor)
                 }
+                ForEach(row.resetPassBadges, id: \.self) { badge in
+                    Badge(text: badge.rawValue, color: badge == .pressNow ? MenuTokens.red : MenuTokens.orange)
+                }
                 Spacer(minLength: 8)
                 Text(description)
                     .font(.system(size: 11))
@@ -865,17 +872,83 @@ struct AccountCardView: View {
                 UsageWindowRow(name: "5시간", reading: row.usage.fiveHour, now: now)
                 UsageWindowRow(name: "주간", reading: row.usage.sevenDay, now: now)
             }
+            if row.resetPassLine != nil || actions != nil {
+                HStack(spacing: 6) {
+                    if let line = row.resetPassLine {
+                        Text(line)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    Spacer(minLength: 4)
+                    if let actions {
+                        ResetPassMenu(row: row, actions: actions)
+                    }
+                }
+            }
         }
         .card(padding: MenuTokens.accountCardPadding)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(AccountPresentation.accountCardAccessibilityLabel(
-            row: row, now: now, donorDescription: donorDescription))
+        .accessibilityLabel(accessibilityText)
+        .accessibilityAction(named: "리셋권 추가") {
+            guard let actions, actions.resetPassMenuEnabled else { return }
+            actions.addResetPass(account: row.id)
+        }
+    }
+
+    private var accessibilityText: String {
+        var text = AccountPresentation.accountCardAccessibilityLabel(row: row, now: now,
+                                                                     donorDescription: donorDescription)
+        if let line = row.resetPassLine { text += " \(line)." }
+        if !row.resetPassBadges.isEmpty { text += " \(row.resetPassBadges.map(\.rawValue).joined(separator: ", "))." }
+        return text
     }
 
     private var description: String {
         if let donorDescription { return donorDescription }
         if row.isMonitorOnly { return "모니터 전용" }
         return row.lanes.joined(separator: " \u{00B7} ")
+    }
+}
+
+/// 계정 카드의 `리셋권` 메뉴 — 추가와, 보유 리셋권마다 사용 표시·종류 지정·삭제. 기록 경로를 풀지 못했으면
+/// 꺼진다. 쓴 결과는 다음 틱이 보인다.
+struct ResetPassMenu: View {
+    let row: AccountRow
+    let actions: any MenuActions
+
+    private static let kinds: [ResetPassKind] = [.unknown, .fiveHour, .sevenDay]
+
+    var body: some View {
+        Menu("리셋권") {
+            Button("추가\u{2026}") { actions.addResetPass(account: row.id) }
+            if !row.resetPassesHeld.isEmpty { Divider() }
+            ForEach(row.resetPassesHeld, id: \.id) { pass in
+                Menu(title(pass)) {
+                    Button("사용 표시") { actions.useResetPass(account: row.id, passID: pass.id) }
+                    Menu("종류 지정") {
+                        ForEach(Self.kinds, id: \.rawValue) { kind in
+                            Button(ResetPassPresentation.kindText(kind)) {
+                                actions.setResetPassKind(passID: pass.id, kind: kind)
+                            }
+                            .disabled(kind == pass.kind)
+                        }
+                    }
+                    Button("삭제", role: .destructive) { actions.removeResetPass(passID: pass.id) }
+                }
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .font(.system(size: 11))
+        .disabled(!actions.resetPassMenuEnabled)
+        .focusable(false)
+    }
+
+    private func title(_ pass: ResetPass) -> String {
+        let expiry = ResetPassPresentation.stamp(pass.expiresAtEpoch, calendar: .autoupdatingCurrent)
+        return "\(pass.id) \u{00B7} \(ResetPassPresentation.kindText(pass.kind)) \u{00B7} 만료 \(expiry)"
     }
 }
 
