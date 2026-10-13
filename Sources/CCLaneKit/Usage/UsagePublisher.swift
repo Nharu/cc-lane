@@ -22,6 +22,17 @@ package struct UsagePublishReport: Equatable, Sendable {
     package let accountCount: Int
     /// 트래커 행이 조인돼 창이 채워진 계정 수.
     package let observedAccountCount: Int
+    /// 리셋권 기록 판독 상태.
+    package let resetPassStatus: ResetPassRecordStatus
+}
+
+/// 발행 때 리셋권 기록을 읽은 결과.
+package enum ResetPassRecordStatus: String, Equatable, Sendable {
+    /// 기록 파일이 없다. 모든 계정이 보유 없음·예비 0 으로 실린다.
+    case absent
+    case read
+    /// 기록을 읽지 못했거나 검사를 통과하지 못했다. 모든 계정의 `reset_passes` 가 `null` 이다.
+    case unreadable
 }
 
 /// 사용량 파일(`usage.json`)의 유일한 기록자.
@@ -29,8 +40,11 @@ package struct UsagePublishReport: Equatable, Sendable {
 /// 인벤토리의 계정마다 디렉터리의 신원(로그인 상태·조직 해시)을 읽고, 트래커의 살아 있는 행과 조직
 /// 해시로 조인해 두 창을 채운다 — `five_hour` 는 세션, `seven_day` 는 주간이다. 조인할 행이 없거나
 /// 트래커가 `ok` 가 아니면 두 창은 `null` 이고, 판독기는 그것을 `unknown` 으로 읽는다 — 결코 여유로
-/// 읽히지 않는다. 사용량의 출처는 트래커 하나다. CLI 서브커맨드는 사용량·리셋 필드를 내놓지 않으므로
-/// 부르지 않는다.
+/// 읽히지 않는다. 사용량 출처는 여전히 트래커 하나이고, 리셋권은 사람이 쓴 기록에서 온다. CLI
+/// 서브커맨드는 사용량·리셋 필드를 내놓지 않으므로 부르지 않는다.
+///
+/// 리셋권 기록은 잠금 없이 읽는다 — 기록자는 원자적 rename 으로만 바꾸므로 옛 문서나 새 문서만 보인다.
+/// 기록을 읽지 못해도 발행은 성공하고 모든 계정의 `reset_passes` 만 `null` 이 된다.
 ///
 /// 기록은 같은 디렉터리 락 파일의 `flock` 아래에서 원자적으로 한다(임시 파일 → rename, 모드 600).
 /// 동시에 뜬 두 발행기가 서로의 파일을 반쯤 덮지 않게, 그리고 판독기가 옛 파일이나 새 파일만 보게.
@@ -63,38 +77,59 @@ package struct UsagePublisher: Sendable {
         let nowSeconds = Int64(now.timeIntervalSince1970.rounded(.down))
         let accounts = try inventoryAccounts()
         let tracker = TrackerIngest(plist: environment.trackerPlist).read(nowSeconds: nowSeconds)
-        let document = Self.document(accounts: accounts, tracker: tracker, nowSeconds: nowSeconds,
-                                     publishIntervalSeconds: publishIntervalSeconds, login: login)
+        let resetPasses: ResetPassRecord?
+        let resetPassStatus: ResetPassRecordStatus
+        switch ResetPassStore(file: environment.resetPassFile).read() {
+        case .absent:
+            (resetPasses, resetPassStatus) = (ResetPassRecord(passes: []), .absent)
+        case .present(let record):
+            (resetPasses, resetPassStatus) = (record, .read)
+        case .unreadable:
+            (resetPasses, resetPassStatus) = (nil, .unreadable)
+        }
+        let document = Self.document(accounts: accounts, tracker: tracker, resetPasses: resetPasses,
+                                     nowSeconds: nowSeconds, publishIntervalSeconds: publishIntervalSeconds,
+                                     login: login)
         try write(document.bytes)
         return UsagePublishReport(
             trackerStatus: tracker.status.rawValue,
             accountCount: document.accounts.count,
-            observedAccountCount: document.accounts.filter(\.isObserved).count)
+            observedAccountCount: document.accounts.filter(\.isObserved).count,
+            resetPassStatus: resetPassStatus)
     }
 
     /// 인벤토리 계정과 트래커 판독에서 문서로. 신원 판독 외에는 I/O 가 없다.
     ///
     /// 계정은 같은 조직 해시를 가진 행 가운데 plist 순서로 처음 살아 있는 행과 조인한다. 리셋 시각으로
     /// 거르지 않는다 — 리셋이 지난 행도 판독기가 `reset_elapsed` 로 읽을 수 있게 싣는다.
-    static func document(accounts: [InventoryAccount], tracker: TrackerReading, nowSeconds: Int64,
-                         publishIntervalSeconds: Int64, login: UsageLoginSource) -> UsageDocument {
+    /// `resetPasses` 가 `nil` 이면 기록 판독 실패이고 모든 계정의 요약이 `nil` 이다.
+    static func document(accounts: [InventoryAccount], tracker: TrackerReading, resetPasses: ResetPassRecord?,
+                         nowSeconds: Int64, publishIntervalSeconds: Int64,
+                         login: UsageLoginSource) -> UsageDocument {
         let rows = tracker.status == .ok ? tracker.rows : []
         let usage = accounts.map { account -> UsageAccount in
             let identity = AccountIdentity.read(configDir: account.configDir)
             let row = identity.orgHash.flatMap { hash in rows.first { $0.orgHash == hash } }
+            let fiveHour = row.flatMap {
+                UsageWindow(percentRaw: $0.sessionPercentRaw, resetCocoa: $0.sessionResetCocoa,
+                            lastUpdatedCocoa: $0.lastUpdatedCocoa)
+            }
+            let sevenDay = row.flatMap {
+                UsageWindow(percentRaw: $0.weeklyPercentRaw, resetCocoa: $0.weeklyResetCocoa,
+                            lastUpdatedCocoa: $0.lastUpdatedCocoa)
+            }
             return UsageAccount(
                 id: account.id,
                 configDir: account.configDir,
                 orgHash: identity.orgHash,
                 login: login.token(id: account.id, configDir: account.configDir, identity: identity),
                 status: nil,
-                fiveHour: row.flatMap {
-                    UsageWindow(percentRaw: $0.sessionPercentRaw, resetCocoa: $0.sessionResetCocoa,
-                                lastUpdatedCocoa: $0.lastUpdatedCocoa)
-                },
-                sevenDay: row.flatMap {
-                    UsageWindow(percentRaw: $0.weeklyPercentRaw, resetCocoa: $0.weeklyResetCocoa,
-                                lastUpdatedCocoa: $0.lastUpdatedCocoa)
+                fiveHour: fiveHour,
+                sevenDay: sevenDay,
+                resetPasses: resetPasses.map {
+                    ResetPassSummary.make(record: $0, account: account.id,
+                                          fiveHourUtilization: fiveHour?.utilization,
+                                          sevenDayUtilization: sevenDay?.utilization, now: nowSeconds)
                 })
         }
         return UsageDocument(

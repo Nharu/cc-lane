@@ -108,6 +108,35 @@ struct UsageFixture {
         return "{\"name\": \"\(name)\", \(orgField)\"claudeUsage\": {\(usage.joined(separator: ", "))}}"
     }
 
+    // MARK: - 리셋권 계약 고정 입력
+
+    /// 합성 조직 uuid 둘 더. 계약 고정 입력의 네 계정이 서로 다른 조직에 있어야 한다.
+    static let orgC = "00000000-0000-4000-8000-000000000003"
+    static let orgD = "00000000-0000-4000-8000-000000000004"
+
+    /// 계약 고정 입력의 계정 순서와 조직. `spare` 는 로그인 기록이 없다.
+    static let contractAccounts: [(id: String, org: String?)] = [
+        ("work", orgA), ("busy", orgB), ("late", orgC), ("full", orgD), ("spare", nil),
+    ]
+
+    /// 계약 고정 입력의 창 값을 주는 트래커 행. 갱신은 전부 60초 전, 5시간 리셋은 전부 1시간 뒤다.
+    static let contractProfiles: [String] = [
+        profile(org: orgA, name: "work", weekly: "35", session: "12.5", weeklyResetIn: 86_400),
+        profile(org: orgB, name: "busy", weekly: "30", session: "40", weeklyResetIn: 7200),
+        profile(org: orgC, name: "late", weekly: "70", session: "10", weeklyResetIn: 345_600),
+        profile(org: orgD, name: "full", weekly: "99", session: "20", weeklyResetIn: 432_000),
+    ]
+
+    /// 계약 고정 입력의 계정 디렉터리·인벤토리·트래커를 쓴다. 리셋권 기록은 호출자가 둔다.
+    func writeContractInputs() throws {
+        var inventory: [(id: String, configDir: String)] = []
+        for account in Self.contractAccounts {
+            inventory.append((account.id, try self.account(account.id, org: account.org)))
+        }
+        try writeInventory(inventory)
+        try writeTracker("[" + Self.contractProfiles.joined(separator: ", ") + "]")
+    }
+
     private static func cocoaToken(_ epoch: Double) -> String {
         let value = cocoa(epoch)
         return value == value.rounded() ? String(Int64(value)) : String(value)

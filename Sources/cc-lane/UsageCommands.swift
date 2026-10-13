@@ -65,6 +65,11 @@ enum UsageCommands {
         }
         Console.out("usage.json 발행: tracker=\(report.trackerStatus) accounts=\(report.accountCount) "
                     + "observed=\(report.observedAccountCount)")
+        // 리셋권 기록 결함은 종료 코드를 바꾸지 않는다 — 사용량 창은 멀쩡히 발행됐다.
+        if report.resetPassStatus == .unreadable {
+            Console.err("cc-lane: 경고: 리셋권 기록 판독 실패(\(resolved.resetPassFile.path)) — "
+                        + "모든 계정의 reset_passes 를 null 로 발행했다")
+        }
         if report.trackerStatus == "parse-error" {
             Console.err("cc-lane: 경고: 트래커 판독 결함(parse-error) — 모든 창을 unknown 으로 발행했다")
             return .trackerDefect
