@@ -193,6 +193,257 @@ import Testing
         rig.setUsage(Self.usage([("cc", Self.ccOrg, 1.0, 0.3), ("d1", Self.donorOrg, 0.2, 0.2)]))
         await rig.controller().tick(now: F.now)
         #expect(rig.submitted.isEmpty)
+        #expect(rig.holds == [BorrowHoldRow(stage: "borrow", reason: "no_candidate",
+                                            accounts: ["cc": "not_unattended", "d1": "lease_table_undecidable"])])
+    }
+
+    // MARK: 실측 인벤토리 재현
+
+    /// 실측 인벤토리의 (id, 5시간, 주간). 순위는 u7, u5, u2, u1, u6, u3, u4 다.
+    private static let reproAccounts: [(String, Double, Double)] = [
+        ("u1", 0.07, 0.76), ("u2", 0.34, 0.70), ("u3", 0, 0.80), ("u4", 0, 0.85),
+        ("u5", 0.05, 0.63), ("u6", 0.01, 0.78), ("u7", 0.6, 0.38),
+    ]
+
+    /// 앞 세 순위(u7·u5·u2)는 임대 표에 걸리고 디렉터리도 쓰이는 중이다.
+    private static func reproRig() -> BorrowControllerRig {
+        let rig = Self.rig(accounts: [F.ccAccount] + reproAccounts.map { F.account($0.0) })
+        for id in ["u2", "u5", "u7"] {
+            rig.refuseAdmit(id)
+            rig.setCensus("/acct/\(id)", .live(resolvedPath: "/acct/\(id)",
+                                               counted: DirUsage(bySpelling: [.defaulted: [7]])))
+        }
+        return rig
+    }
+
+    /// cc 주간 0.90 인 발행 하나. cc 주간 리셋만 받은 값이다.
+    private static func reproUsage(writtenAt: Int64, ccWeeklyReset: Double) -> BorrowUsageSnapshot {
+        let seen = Double(writtenAt - 10)
+        let weekReset = Double(F.now + 3 * 86_400)
+        let cc = F.row("cc", org: ccOrg, five: F.window(0.2, observed: seen),
+                       seven: F.window(0.90, observed: seen, resets: ccWeeklyReset))
+        return F.snapshot(writtenAt: writtenAt, [cc] + reproAccounts.map { id, five, seven in
+            F.row(id, org: "org-\(id)", five: F.window(five, observed: seen),
+                  seven: F.window(seven, observed: seen, resets: weekReset))
+        })
+    }
+
+    /// 두 발행에 걸쳐 cc 주간 리셋이 0.255초 흔들렸다. 대화형 세션은 없다.
+    private static func runRepro(_ rig: BorrowControllerRig) async {
+        let controller = rig.controller()
+        let weekly = Double(F.now + 3 * 86_400) + 0.412
+        rig.setUsage(reproUsage(writtenAt: F.now - 65, ccWeeklyReset: weekly))
+        await controller.tick(now: F.now - 60)
+        rig.setUsage(reproUsage(writtenAt: F.now - 5, ccWeeklyReset: weekly + 0.255))
+        await controller.tick(now: F.now)
+    }
+
+    @Test func measuredInventoryBorrowsFirstLeaseFreeDonor() async throws {
+        let rig = Self.reproRig()
+        await Self.runRepro(rig)
+        #expect(Self.borrowDonors(rig) == ["u1"])
+        let request = try #require(rig.submitted.first)
+        guard case .borrow(_, let donor) = request.intent else { Issue.record("차용 의도 기대"); return }
+        #expect(donor.triggerWindow == .sevenDay)
+        #expect(rig.submittedTiers == ["lease_free"])
+    }
+
+    @Test func measuredInventoryFallsToNextWhenFirstLeaseFreeIsRefused() async {
+        let rig = Self.reproRig()
+        rig.refuseAdmit("u1")
+        await Self.runRepro(rig)
+        #expect(Self.borrowDonors(rig) == ["u6"])
+    }
+
+    // MARK: 보류 행
+
+    /// cc 가 포화했고 후보가 모두 걸린 판독. `a` 는 5시간, `b` 는 주간 하한에 걸린다.
+    private static func noCandidateUsage(writtenAt: Int64, cc: Double = 1.0, aFive: Double = 0.75)
+        -> BorrowUsageSnapshot {
+        usage(writtenAt: writtenAt, [("cc", ccOrg, cc, 0.3), ("a", "oa", aFive, 0.1), ("b", "ob", 0.1, 0.96),
+                                     ("c", "oc", 0.1, 0.1), ("d", "od", 0.2, 0.2)])
+    }
+
+    private static func noCandidateRig() -> BorrowControllerRig {
+        let rig = Self.rig(accounts: [F.ccAccount] + ["a", "b", "c", "d"].map { F.account($0) })
+        rig.refuseAdmit("c")
+        rig.setCensus("/acct/d", F.undeterminable("/acct/d", [F.process(.environmentDenied(uid: 502))]))
+        return rig
+    }
+
+    private static let noCandidateAccounts = ["cc": "not_unattended", "a": "five_hour_floor", "b": "seven_day_floor",
+                                              "c": "leased", "d": "census_undeterminable"]
+
+    @Test func noCandidateWritesOneRowPerEpisode() async {
+        let rig = Self.noCandidateRig()
+        let controller = rig.controller()
+        rig.setUsage(Self.noCandidateUsage(writtenAt: F.now - 5))
+        await controller.tick(now: F.now)
+        let first = BorrowHoldRow(stage: "borrow", reason: "no_candidate", accounts: Self.noCandidateAccounts,
+                                  censusCauses: ["environment_denied"])
+        #expect(rig.holds == [first])
+        #expect(rig.submitted.isEmpty)
+
+        // 같은 상태의 다음 발행은 행을 쓰지 않는다. 센서스 원인만 바뀌어도 쓰지 않는다.
+        rig.setUsage(Self.noCandidateUsage(writtenAt: F.now + 55))
+        await controller.tick(now: F.now + 60)
+        rig.setCensus("/acct/d", F.undeterminable("/acct/d", [.queryNonexistent]))
+        rig.setUsage(Self.noCandidateUsage(writtenAt: F.now + 115))
+        await controller.tick(now: F.now + 120)
+        #expect(rig.holds == [first])
+
+        // 토큰 하나가 바뀌면 새 행이다.
+        rig.refuseAdmit("a")
+        rig.setUsage(Self.noCandidateUsage(writtenAt: F.now + 175, aFive: 0.1))
+        await controller.tick(now: F.now + 180)
+        var changed = Self.noCandidateAccounts
+        changed["a"] = "leased"
+        let second = BorrowHoldRow(stage: "borrow", reason: "no_candidate", accounts: changed,
+                                   censusCauses: ["query_nonexistent"])
+        #expect(rig.holds == [first, second])
+
+        // cc 가 홈 확인 문턱 아래로 내려갔다 다시 오르면 같은 서명도 새 행이다.
+        rig.setUsage(Self.noCandidateUsage(writtenAt: F.now + 235, cc: 0.5, aFive: 0.1))
+        await controller.tick(now: F.now + 240)
+        #expect(rig.holds == [first, second])
+        rig.setUsage(Self.noCandidateUsage(writtenAt: F.now + 295, aFive: 0.1))
+        await controller.tick(now: F.now + 300)
+        #expect(rig.holds == [first, second, second])
+        #expect(rig.submitted.isEmpty)
+    }
+
+    /// 어떤 제출 뒤에도 보류 에피소드가 끝나 같은 서명을 다시 쓴다.
+    @Test func submissionEndsHoldEpisode() async {
+        let rig = Self.noCandidateRig()
+        let controller = rig.controller()
+        rig.setUsage(Self.noCandidateUsage(writtenAt: F.now - 5))
+        await controller.tick(now: F.now)
+        // a 가 하한 아래로 내려와 차용한다.
+        rig.setUsage(Self.noCandidateUsage(writtenAt: F.now + 55, aFive: 0.1))
+        await controller.tick(now: F.now + 60)
+        #expect(Self.borrowDonors(rig) == ["a"])
+        rig.setUsage(Self.noCandidateUsage(writtenAt: F.now + 115))
+        await controller.tick(now: F.now + 120)
+        #expect(rig.holds.count == 2)
+        #expect(rig.holds.allSatisfy { $0.accounts == Self.noCandidateAccounts })
+    }
+
+    @Test func waitedGroupIsLeaseWaitAndOwnGroupIsExcluded() async {
+        let rig = Self.rig(accounts: [F.ccAccount, F.account("a"), F.account("b")])
+        rig.setWaits([BorrowLiveWait(account: "b", configDir: nil)])
+        rig.setUsage(Self.usage([("cc", Self.ccOrg, 1.0, 0.3), ("a", Self.ccOrg, 0.1, 0.1), ("b", "waited", 0.1, 0.1)]))
+        await rig.controller().tick(now: F.now)
+        #expect(rig.submitted.isEmpty)
+        #expect(rig.holds == [BorrowHoldRow(stage: "borrow", reason: "no_candidate",
+                                            accounts: ["cc": "not_unattended", "a": "excluded_group",
+                                                       "b": "lease_wait"])])
+    }
+
+    /// 판독을 모르는 동안 한 행이고, cc 행이 돌아왔다가 다시 모르면 새 행이다.
+    @Test func usageUnknownEpisode() async {
+        let rig = Self.rig()
+        let controller = rig.controller()
+        rig.setUsage(nil)
+        await controller.tick(now: F.now)
+        await controller.tick(now: F.now + 30)
+        // 파일은 있으나 cc 행이 없다.
+        rig.setUsage(Self.usage(writtenAt: F.now + 55, [("d1", Self.donorOrg, 0.2, 0.2)]))
+        await controller.tick(now: F.now + 60)
+        let unknown = BorrowHoldRow(stage: "borrow", reason: "usage_unknown")
+        #expect(rig.holds == [unknown])
+        rig.setUsage(Self.usage(writtenAt: F.now + 85, [("cc", Self.ccOrg, 0.5, 0.3), ("d1", Self.donorOrg, 0.2, 0.2)]))
+        await controller.tick(now: F.now + 90)
+        #expect(rig.holds == [unknown])
+        rig.setUsage(nil)
+        await controller.tick(now: F.now + 120)
+        #expect(rig.holds == [unknown, unknown])
+        #expect(rig.submitted.isEmpty)
+    }
+
+    /// 한 발행만 홈 확인 문턱 이상이면 확인이 아직 서지 않았다.
+    @Test func singlePublicationAboveConfirmIsUnconfirmed() async {
+        let rig = Self.rig()
+        rig.setUsage(Self.usage([("cc", Self.ccOrg, 0.92, 0.3), ("d1", Self.donorOrg, 0.2, 0.2)]))
+        await rig.controller().tick(now: F.now)
+        #expect(rig.submitted.isEmpty)
+        #expect(rig.holds == [BorrowHoldRow(stage: "borrow", reason: "trigger_unconfirmed")])
+    }
+
+    /// `none` 기록 뒤 체류 안에서 확인된 트리거는 체류에 막힌다.
+    @Test func confirmedTriggerInsideDwellIsHeld() async {
+        let rig = Self.rig(.valid(Self.record(.none, written: F.now - 100)))
+        let controller = rig.controller()
+        rig.setUsage(Self.confirmingUsage(F.now - 65))
+        await controller.tick(now: F.now - 60)
+        rig.setUsage(Self.confirmingUsage(F.now - 5))
+        await controller.tick(now: F.now)
+        #expect(rig.submitted.isEmpty)
+        #expect(rig.holds.last == BorrowHoldRow(stage: "borrow", reason: "trigger_dwell"))
+    }
+
+    /// 트리거가 섰는데 레인 잠금이 잡혀 있다. 잠금 탐침 도우미가 아니라 차용 판단이 쓴다.
+    @Test func lockBusyAfterTriggerIsHeld() async {
+        let rig = Self.rig()
+        rig.setLockHeld(true)
+        rig.setUsage(Self.usage([("cc", Self.ccOrg, 1.0, 0.3), ("d1", Self.donorOrg, 0.2, 0.2)]))
+        let controller = rig.controller()
+        await controller.tick(now: F.now)
+        await controller.tick(now: F.now + 30)
+        #expect(rig.submitted.isEmpty)
+        #expect(rig.holds == [BorrowHoldRow(stage: "borrow", reason: "lock_busy")])
+    }
+
+    @Test(arguments: ["flag", "interlock"])
+    func closedGateWritesNoHold(cause: String) async {
+        let rig = Self.rig()
+        if cause == "flag" { rig.setEnabled(false) } else { rig.setInventory([F.account("cc"), F.account("d1")]) }
+        let controller = rig.controller()
+        rig.setUsage(Self.usage([("cc", Self.ccOrg, 1.0, 0.3), ("d1", Self.donorOrg, 0.2, 0.2)]))
+        rig.setLockHeld(true)
+        await controller.tick(now: F.now)
+        rig.setUsage(nil)
+        await controller.tick(now: F.now + 30)
+        #expect(rig.holds.isEmpty)
+    }
+
+    /// 체인 표지 아래 판독을 모르면 체인 단계의 행이다.
+    @Test func chainMarkerWithUnknownUsageIsChainHold() async {
+        let rig = Self.steadyRig(home: Self.pendingFive, donorFive: 1.0)
+        rig.setOutcome(Self.returnStarted)
+        let controller = rig.controller()
+        await controller.tick(now: F.now)
+        #expect(await controller.chainMarker != nil)
+        rig.setRecord(.valid(Self.record(.borrowed(.steady)).revertedToNone(at: F.now + 60)))
+        rig.setUsage(nil)
+        await controller.tick(now: F.now + 61)
+        #expect(rig.holds == [BorrowHoldRow(stage: "chain", reason: "usage_unknown")])
+    }
+
+    /// 차용 중 체인 탐색이 비면 체인 단계의 후보 없음이다. 지금 기증자는 행에 없다. 강제가 풀린 틱이나 기록이
+    /// 바뀐 틱 뒤에는 같은 서명도 다시 쓴다.
+    @Test func steadyChainSearchWithoutCandidateIsChainHold() async {
+        let rig = Self.steadyRig(home: Self.pendingFive, donorFive: 1.0, accounts: [F.ccAccount, F.account("d1")])
+        let controller = rig.controller()
+        await controller.tick(now: F.now)
+        let row = BorrowHoldRow(stage: "chain", reason: "no_candidate", accounts: ["cc": "not_unattended"])
+        #expect(rig.holds == [row])
+        await controller.tick(now: F.now + 30)
+        #expect(rig.holds == [row])
+
+        // 강제가 풀렸다가 다시 선다.
+        rig.setUsage(Self.usage(writtenAt: F.now + 55, [("cc", Self.donorOrg, 0.3, 0.3),
+                                                        ("d1", Self.donorOrg, 0.2, 0.3)]))
+        await controller.tick(now: F.now + 60)
+        rig.setUsage(Self.usage(writtenAt: F.now + 85, [("cc", Self.donorOrg, 0.3, 0.3),
+                                                        ("d1", Self.donorOrg, 1.0, 0.3)]))
+        await controller.tick(now: F.now + 90)
+        #expect(rig.holds == [row, row])
+
+        // 기록이 바뀌었다.
+        rig.setRecord(.valid(Self.record(.borrowed(.steady), since: F.now - 4000, home: Self.pendingFive, nonce: "n2")))
+        await controller.tick(now: F.now + 120)
+        #expect(rig.holds == [row, row, row])
+        #expect(rig.submitted.isEmpty)
     }
 
     // MARK: 반환의 발행 단계
@@ -797,8 +1048,10 @@ import Testing
 
     /// 한 번의 위상. 트래커는 60초마다 쓸고 쓸기마다 폭 0–6초가 더해진다. 발행은 60초 간격이고 그 시각까지의
     /// 마지막 쓸기를 싣는다 — 관측→발행 지연은 두 타이머의 상대 위상이라 0–60초에 폭이 더해진 값이다.
-    /// 틱은 주기마다 돈다.
-    private static func latencyTrial(_ rng: inout SplitMix64, high: Double) async -> LatencyTrial {
+    /// 틱은 주기마다 돈다. 같은 창 인스턴스의 리셋 시각은 발행마다 ±1초 안에서 흔들린다 — 흔들림은 따로 난수를
+    /// 써서 위상 집합을 바꾸지 않는다.
+    private static func latencyTrial(_ rng: inout SplitMix64, jitter: inout SplitMix64,
+                                     high: Double) async -> LatencyTrial {
         let base = F.now
         let period = Double(PublishSchedule.intervalSeconds)
         let tick = Double(BorrowPolicyConfig.tickPeriodSeconds)
@@ -811,6 +1064,7 @@ import Testing
         let sweeps = (0..<count).map { sweepPhase + period * Double($0) + rng.uniform(6) }
         let publishes = (0..<count).map { (publishPhase + period * Double($0)).rounded(.down) }
         let carried: [Int?] = publishes.map { w in sweeps.lastIndex { $0 <= w } }
+        let resetJitter = (0..<count).map { _ in jitter.uniform(2) - 1 }
 
         let rig = Self.rig()
         let controller = rig.controller()
@@ -826,7 +1080,9 @@ import Testing
             let observed = sweeps[j]
             let u = observed >= crossing ? high : 0.5
             let seen = Double(base) + observed
-            func window(_ value: Double) -> BorrowUsageWindow { F.window(value, observed: seen, resets: farReset) }
+            func window(_ value: Double) -> BorrowUsageWindow {
+                F.window(value, observed: seen, resets: farReset + resetJitter[k])
+            }
             rig.setUsage(F.snapshot(writtenAt: base + Int64(publishes[k]), [
                 F.row("cc", org: Self.ccOrg, five: window(u), seven: window(0.3)),
                 F.row("d1", org: Self.donorOrg, five: window(0.2), seven: window(0.2)),
@@ -853,8 +1109,9 @@ import Testing
     @Test(.offPool, arguments: [(0.95, 240.0, UInt64(0x0B0B_0B0B)), (1.0, 180.0, UInt64(0x1A1A_1A1A))])
     func detectionLatencyStaysUnderTargetAcrossPhases(high: Double, target: Double, seed: UInt64) async {
         var rng = SplitMix64(state: seed)
+        var jitter = SplitMix64(state: ~seed)
         var trials: [LatencyTrial] = []
-        for _ in 0..<1000 { trials.append(await Self.latencyTrial(&rng, high: high)) }
+        for _ in 0..<1000 { trials.append(await Self.latencyTrial(&rng, jitter: &jitter, high: high)) }
         #expect(trials.allSatisfy { $0.latency != nil })
         let healthy = trials.filter { !$0.echo && !$0.unknownSample }
         let worstHealthy = healthy.compactMap(\.latency).max() ?? .infinity
