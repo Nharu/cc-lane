@@ -649,6 +649,16 @@ enum BorrowPolicyFixture {
     /// 예약된 cc 행.
     static var ccAccount: InventoryAccount { account("cc", reserved: true, unattended: .disabled) }
 
+    /// 주어진 원인들로 판정불가인 센서스. 센 프로세스는 없다.
+    static func undeterminable(_ configDir: String, _ causes: [UndeterminedReason]) -> DirLiveness {
+        .undeterminable(resolvedPath: configDir, counted: .empty, causes: causes)
+    }
+
+    /// 프로세스 하나를 귀속하지 못한 원인. pid 와 이미지 이름은 행에 실리지 않아야 한다.
+    static func process(_ cause: UndeterminedCause) -> UndeterminedReason {
+        .process(UndeterminedProcess(pid: 4242, imageName: "claude", cause: cause))
+    }
+
     /// 판독을 `usage.json` 바이트로 되돌린다. 없는 값은 키를 빼서 쓴다.
     static func encode(_ snapshot: BorrowUsageSnapshot) -> Data {
         func window(_ value: BorrowUsageWindow?) -> Any {
@@ -753,6 +763,17 @@ final class BorrowControllerRig: @unchecked Sendable {
 
     func events(_ name: String) -> [AuditEvent] { audit.recorded().filter { $0.event == name } }
 
+    /// 쓰인 보류 행을 차례대로.
+    var holds: [BorrowHoldRow] { events(BorrowController.Event.hold).map(BorrowHoldRow.init) }
+
+    /// 차용 제출 행의 `tier`.
+    var submittedTiers: [String?] {
+        events(BorrowController.Event.submitted).map { event in
+            guard case .string(let tier) = event.fields["tier"] else { return nil }
+            return tier
+        }
+    }
+
     /// 이 가짜 한 벌로 배선. 잠금 탐침을 바꾸면 그것을 쓴다.
     func wiring(lock probe: (any BorrowLockProbing)? = nil) -> BorrowControllerWiring {
         BorrowControllerWiring(usage: Usage(rig: self), inventory: Inventory(rig: self), flag: Flag(rig: self),
@@ -826,5 +847,40 @@ final class BorrowControllerRig: @unchecked Sendable {
             }
             return rig.with { rig.queuedOutcomes.isEmpty ? rig.outcomeValue : rig.queuedOutcomes.removeFirst() }
         }
+    }
+}
+
+/// 보류 감사 행 하나를 문자열 필드로 읽은 것. 없는 필드는 `nil` 이다.
+struct BorrowHoldRow: Equatable, CustomStringConvertible {
+    var stage: String?
+    var reason: String?
+    var accounts: [String: String]?
+    var censusCauses: [String]?
+
+    init(stage: String?, reason: String?, accounts: [String: String]? = nil, censusCauses: [String]? = nil) {
+        self.stage = stage
+        self.reason = reason
+        self.accounts = accounts
+        self.censusCauses = censusCauses
+    }
+
+    init(_ event: AuditEvent) {
+        func string(_ value: AuditValue?) -> String? {
+            guard case .string(let text) = value else { return nil }
+            return text
+        }
+        stage = string(event.fields["stage"])
+        reason = string(event.fields["reason"])
+        if case .object(let object) = event.fields["accounts"] {
+            accounts = object.compactMapValues { string($0) }
+        }
+        if case .array(let values) = event.fields["census_causes"] {
+            censusCauses = values.compactMap { string($0) }
+        }
+    }
+
+    var description: String {
+        "\(stage ?? "-")/\(reason ?? "-") \(accounts?.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" } ?? []) "
+            + "\(censusCauses ?? [])"
     }
 }

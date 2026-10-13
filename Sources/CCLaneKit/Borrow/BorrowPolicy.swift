@@ -14,10 +14,20 @@ package enum BorrowPolicyConfig {
     /// 반환 체류와 재차용 체류(초).
     static let dwellSeconds: Int64 = 1800
 
-    /// 두 발행 확인의 문턱.
-    static let confirmThreshold = 0.9
+    /// 홈 트리거의 두 발행 확인 문턱.
+    static let homeConfirm = BorrowThreshold(fiveHour: 0.9, sevenDay: 0.9)
+    /// 기증자 경보의 두 발행 확인 문턱. 주간은 후보 하한과 같아, 하한 바로 아래로 들어온 기증자가 곧바로
+    /// 경보를 확인하지 않는다.
+    static let donorAlarmConfirm = BorrowThreshold(fiveHour: 0.9, sevenDay: 0.95)
+    /// 기증 후보의 하한. 이 값 미만이어야 여유가 있다.
+    static let candidateFloor = BorrowThreshold(fiveHour: 0.7, sevenDay: 0.95)
+    /// 반환 조건의 홈 하한. 홈 트리거 이하라 반환 직후 다시 트리거하지 않는다.
+    static let returnFloor = BorrowThreshold(fiveHour: 0.7, sevenDay: 0.9)
     /// 단발 트리거의 문턱.
     static let saturationThreshold = 1.0
+    /// 두 발행 확인에서 같은 창 인스턴스로 보는 리셋 시각 차(초). 같은 인스턴스의 리셋은 발행마다 1초 미만으로
+    /// 흔들리고, 다른 인스턴스는 창 길이 이상 떨어져 있다.
+    static let resetToleranceSeconds: Double = 120
 
     /// 파일이 적은 발행 주기 `I` 에서 지평 `3 × I`. `I` 가 없거나 0 이하면 모른다.
     static func horizon(interval: Int64?) -> Int64? {
@@ -37,12 +47,17 @@ enum BorrowWindowKind: CaseIterable, Sendable, Hashable {
         case .sevenDay: return .sevenDay
         }
     }
+}
 
-    /// 후보와 반환의 하한. 이 값 미만이어야 여유가 있다.
-    var floor: Double {
-        switch self {
-        case .fiveHour: return 0.7
-        case .sevenDay: return 0.9
+/// 창 종류마다의 문턱 한 벌.
+struct BorrowThreshold: Sendable, Equatable {
+    let fiveHour: Double
+    let sevenDay: Double
+
+    func value(_ kind: BorrowWindowKind) -> Double {
+        switch kind {
+        case .fiveHour: return fiveHour
+        case .sevenDay: return sevenDay
         }
     }
 }
@@ -111,7 +126,10 @@ struct BorrowTriggerHistory: Sendable, Equatable {
     /// - 지켜보는 행에 아는 창이 하나도 없으면 확인도 리셋도 하지 않는다.
     /// - 조직이 바뀌면 쥔 표본을 버린다.
     /// - 아는 표본은 트리거 여부와 무관하게 다음 A 가 된다.
-    mutating func observe(_ snapshot: BorrowUsageSnapshot?, row: BorrowUsageRow?, now: Int64) -> BorrowTriggerOutcome {
+    ///
+    /// `confirm` 은 두 발행 확인의 문턱이다. 홈 트리거와 기증자 경보가 다르므로 기본값을 두지 않는다.
+    mutating func observe(_ snapshot: BorrowUsageSnapshot?, row: BorrowUsageRow?, now: Int64,
+                          confirm: BorrowThreshold) -> BorrowTriggerOutcome {
         guard let snapshot, let horizon = BorrowPolicy.freshHorizon(snapshot, now: now),
               let writtenAt = snapshot.writtenAtEpoch
         else {
@@ -137,7 +155,8 @@ struct BorrowTriggerHistory: Sendable, Equatable {
         if let previous = held {
             for kind in BorrowWindowKind.allCases {
                 guard let a = previous.windows[kind], let b = sample.windows[kind],
-                      BorrowPolicy.confirms(a: a, b: b, previous: previous, current: sample, horizon: horizon)
+                      BorrowPolicy.confirms(a: a, b: b, previous: previous, current: sample, horizon: horizon,
+                                            threshold: confirm.value(kind))
                 else { continue }
                 outcome.confirmed[kind] = b.resetsAtEpoch
             }
@@ -152,6 +171,50 @@ struct BorrowTriggerHistory: Sendable, Equatable {
 struct BorrowLiveWait: Sendable, Equatable {
     let account: String?
     let configDir: String?
+}
+
+/// 후보에서 빠진 계정의 사유. 계정마다 처음 걸린 검사 하나이며, 원시값이 감사 행에 그대로 실린다.
+enum BorrowCandidateToken: String, Sendable, Equatable, CaseIterable {
+    case notUnattended = "not_unattended"
+    case reserved
+    case refusedDwell = "refused_dwell"
+    case windowUnknown = "window_unknown"
+    case fiveHourFloor = "five_hour_floor"
+    case sevenDayFloor = "seven_day_floor"
+    case excludedGroup = "excluded_group"
+    case leaseWait = "lease_wait"
+    case leased
+    case leaseTableUndecidable = "lease_table_undecidable"
+    case censusLive = "census_live"
+    case censusUndeterminable = "census_undeterminable"
+}
+
+/// 후보에서 뺄 그룹을 원인별로. `own` 은 cc 의 현재 조직 그룹과 홈 조직 그룹, `waited` 는 살아 있는
+/// 대기가 지명한 그룹이다.
+struct BorrowExcludedGroups: Sendable, Equatable {
+    var own: Set<String> = []
+    var waited: Set<String> = []
+
+    /// 그룹이 빠지는 사유. 둘 다면 `own` 이 먼저다.
+    func token(for group: String) -> BorrowCandidateToken? {
+        if own.contains(group) { return .excludedGroup }
+        if waited.contains(group) { return .leaseWait }
+        return nil
+    }
+}
+
+/// 거른 결과 — 순위 목록과, 걸린 계정마다의 토큰.
+struct BorrowCandidateScreen: Sendable, Equatable {
+    let ranked: [InventoryAccount]
+    let tokens: [String: BorrowCandidateToken]
+}
+
+/// 후보 선택의 결과. `chosen` 이 없으면 모든 인벤토리 계정이 토큰을 갖는다. `censusCauses` 는 센서스
+/// 판정불가 원인의 이름을 정렬하고 중복을 뺀 것이다.
+struct BorrowCandidateSelection: Sendable, Equatable {
+    let chosen: InventoryAccount?
+    let tokens: [String: BorrowCandidateToken]
+    let censusCauses: [String]
 }
 
 /// 차용 중 홈의 실시간 창. 모르면 `nil`.
@@ -233,15 +296,15 @@ enum BorrowPolicy {
         return BorrowSample(writtenAtEpoch: writtenAt, orgHash: row.orgHash, windows: windows)
     }
 
-    /// 두 발행 확인의 여섯 조건.
+    /// 두 발행 확인의 여섯 조건. `threshold` 는 지켜보는 행의 역할과 창 종류가 정한다.
     static func confirms(a: BorrowKnownWindow, b: BorrowKnownWindow, previous: BorrowSample, current: BorrowSample,
-                         horizon: Int64) -> Bool {
-        guard a.utilization >= BorrowPolicyConfig.confirmThreshold,
-              b.utilization >= BorrowPolicyConfig.confirmThreshold,
+                         horizon: Int64, threshold: Double) -> Bool {
+        guard a.utilization >= threshold,
+              b.utilization >= threshold,
               current.writtenAtEpoch > previous.writtenAtEpoch,
               b.observedAtEpoch > a.observedAtEpoch,
               let orgA = previous.orgHash, let orgB = current.orgHash, orgA == orgB,
-              a.resetsAtEpoch == b.resetsAtEpoch,
+              abs(a.resetsAtEpoch - b.resetsAtEpoch) <= BorrowPolicyConfig.resetToleranceSeconds,
               current.writtenAtEpoch - previous.writtenAtEpoch <= horizon
         else { return false }
         return true
@@ -259,14 +322,14 @@ enum BorrowPolicy {
     ///
     /// 대기가 지명한 그룹은 대기가 겨냥한 인벤토리 계정의 그룹이다. 그 계정의 행이 없으면 계정 단위다.
     static func excludedGroups(snapshot: BorrowUsageSnapshot, laneConfigDir: String?, homeOrg: String?,
-                               waits: [BorrowLiveWait], inventory: [InventoryAccount]) -> Set<String> {
-        var groups: Set<String> = []
+                               waits: [BorrowLiveWait], inventory: [InventoryAccount]) -> BorrowExcludedGroups {
+        var groups = BorrowExcludedGroups()
         if let cc = snapshot.ccRow(laneConfigDir: laneConfigDir) {
-            groups.insert(groupKey(orgHash: cc.orgHash, id: cc.id ?? LaneID.cc.rawValue))
+            groups.own.insert(groupKey(orgHash: cc.orgHash, id: cc.id ?? LaneID.cc.rawValue))
         }
-        if let homeOrg { groups.insert(groupKey(orgHash: homeOrg, id: LaneID.cc.rawValue)) }
+        if let homeOrg { groups.own.insert(groupKey(orgHash: homeOrg, id: LaneID.cc.rawValue)) }
         for account in inventory where waits.contains(where: { targets($0, id: account.id, configDir: account.configDir) }) {
-            groups.insert(groupKey(orgHash: snapshot.row(id: account.id)?.orgHash, id: account.id))
+            groups.waited.insert(groupKey(orgHash: snapshot.row(id: account.id)?.orgHash, id: account.id))
         }
         return groups
     }
@@ -281,38 +344,108 @@ enum BorrowPolicy {
         waits.contains { wait in group.contains { targets(wait, id: $0.id, configDir: $0.configDir) } }
     }
 
-    /// 후보를 순위대로. 잠금 아래 판정(`admit`)과 센서스는 비싸므로 여기서 하지 않는다 — 호출자가 이
-    /// 순서대로 하나씩 평가해 처음 통과한 행을 쓴다.
+    /// 후보를 순위대로 거르고, 걸린 계정마다 처음 걸린 검사의 토큰을 단다. 잠금 아래 판정(`admit`)과
+    /// 센서스는 비싸므로 여기서 하지 않는다 — `firstPassing` 이 이 순서대로 하나씩 평가한다.
     ///
-    /// 무인 켜짐·예약 아님, 두 창을 지평 안에서 앎, 두 창이 하한 미만, 제외 그룹·제외 id 가 아님.
+    /// 검사 순서: 무인 켜짐, 예약 아님, 제외 id 아님, 두 창을 지평 안에서 앎, 5시간 하한 미만, 주간 하한
+    /// 미만, 제외 그룹 아님. 파일이 신선하지 않으면 모든 계정이 창을 모른다.
     /// 순위는 `min(1 − u5, 1 − u7)` 이 큰 순, 같으면 id 순이다.
-    static func rankedCandidates(inventory: [InventoryAccount], snapshot: BorrowUsageSnapshot, now: Int64,
-                                 excludedGroups: Set<String>, excludedIDs: Set<String>) -> [InventoryAccount] {
-        guard let horizon = freshHorizon(snapshot, now: now) else { return [] }
+    static func screenCandidates(inventory: [InventoryAccount], snapshot: BorrowUsageSnapshot, now: Int64,
+                                 excludedGroups: BorrowExcludedGroups, excludedIDs: Set<String>) -> BorrowCandidateScreen {
+        var tokens: [String: BorrowCandidateToken] = [:]
+        guard let horizon = freshHorizon(snapshot, now: now) else {
+            for account in inventory where tokens[account.id] == nil { tokens[account.id] = .windowUnknown }
+            return BorrowCandidateScreen(ranked: [], tokens: tokens)
+        }
         var ranked: [(account: InventoryAccount, headroom: Double)] = []
         for account in inventory {
-            guard account.unattended == .enabled, !account.interactiveReserved, !excludedIDs.contains(account.id),
-                  let row = snapshot.row(id: account.id),
-                  let five = known(row.fiveHour, now: now, horizon: horizon),
-                  let seven = known(row.sevenDay, now: now, horizon: horizon),
-                  five.utilization < BorrowWindowKind.fiveHour.floor,
-                  seven.utilization < BorrowWindowKind.sevenDay.floor,
-                  !excludedGroups.contains(groupKey(orgHash: row.orgHash, id: account.id))
-            else { continue }
-            ranked.append((account, min(1 - five.utilization, 1 - seven.utilization)))
+            let token: BorrowCandidateToken
+            if account.unattended != .enabled {
+                token = .notUnattended
+            } else if account.interactiveReserved {
+                token = .reserved
+            } else if excludedIDs.contains(account.id) {
+                token = .refusedDwell
+            } else if let row = snapshot.row(id: account.id),
+                      let five = known(row.fiveHour, now: now, horizon: horizon),
+                      let seven = known(row.sevenDay, now: now, horizon: horizon) {
+                if five.utilization >= BorrowPolicyConfig.candidateFloor.fiveHour {
+                    token = .fiveHourFloor
+                } else if seven.utilization >= BorrowPolicyConfig.candidateFloor.sevenDay {
+                    token = .sevenDayFloor
+                } else if let excluded = excludedGroups.token(for: groupKey(orgHash: row.orgHash, id: account.id)) {
+                    token = excluded
+                } else {
+                    ranked.append((account, min(1 - five.utilization, 1 - seven.utilization)))
+                    continue
+                }
+            } else {
+                token = .windowUnknown
+            }
+            if tokens[account.id] == nil { tokens[account.id] = token }
         }
         ranked.sort { lhs, rhs in
             if lhs.headroom != rhs.headroom { return lhs.headroom > rhs.headroom }
             return lhs.account.id < rhs.account.id
         }
-        return ranked.map(\.account)
+        return BorrowCandidateScreen(ranked: ranked.map(\.account), tokens: tokens)
     }
 
-    /// 순위 목록에서 처음으로 잠금 아래 판정과 센서스를 함께 통과한 후보. 센서스는 `.idle` 만
-    /// 통과한다 — `.live` 와 `.undeterminable` 은 뺀다. 판정은 순서대로 하나씩 하고 통과하면 멈춘다.
-    static func firstPassing(_ ranked: [InventoryAccount], admits: (InventoryAccount) -> Bool,
-                             census: (InventoryAccount) -> DirLiveness) -> InventoryAccount? {
-        ranked.first { admits($0) && census($0).isProvenIdle }
+    /// 순위 목록에서 처음으로 임대 판정과 센서스를 함께 통과한 후보. `lease` 는 걸리면 그 토큰을, 통과하면
+    /// `nil` 을 돌려준다. 센서스는 `.idle` 만 통과한다 — `.live` 와 `.undeterminable` 은 뺀다. 판정은
+    /// 순서대로 하나씩 하고 통과하면 멈추므로, 고른 계정 뒤 순위의 계정은 토큰을 얻지 않는다.
+    static func firstPassing(_ screen: BorrowCandidateScreen, lease: (InventoryAccount) -> BorrowCandidateToken?,
+                             census: (InventoryAccount) -> DirLiveness) -> BorrowCandidateSelection {
+        var tokens = screen.tokens
+        var causes: Set<String> = []
+        for account in screen.ranked {
+            if let token = lease(account) {
+                tokens[account.id] = token
+                continue
+            }
+            switch census(account) {
+            case .idle:
+                return BorrowCandidateSelection(chosen: account, tokens: tokens, censusCauses: causes.sorted())
+            case .live:
+                tokens[account.id] = .censusLive
+            case .undeterminable(_, _, let reasons):
+                tokens[account.id] = .censusUndeterminable
+                causes.formUnion(censusCauses(reasons))
+            }
+        }
+        return BorrowCandidateSelection(chosen: nil, tokens: tokens, censusCauses: causes.sorted())
+    }
+
+    /// 센서스 판정불가 원인의 이름. pid·이미지 이름·errno 는 싣지 않는다. 원인이 없으면 센서스를 쓸 수
+    /// 없었다는 이름 하나다.
+    static func censusCauses(_ reasons: [UndeterminedReason]) -> [String] {
+        guard !reasons.isEmpty else { return ["census_unavailable"] }
+        return reasons.map { reason in
+            switch reason {
+            case .processTableUnreadable: return "process_table_unreadable"
+            case .process(let process): return causeName(process.cause)
+            case .queryNotAbsolute: return "query_not_absolute"
+            case .queryNonexistent: return "query_nonexistent"
+            case .queryUnresolvable: return "query_unresolvable"
+            }
+        }
+    }
+
+    private static func causeName(_ cause: UndeterminedCause) -> String {
+        switch cause {
+        case .exitedDuringRead: return "exited_during_read"
+        case .kernelEntryUnreadable: return "kernel_entry_unreadable"
+        case .identityUnreadable: return "identity_unreadable"
+        case .environmentDenied: return "environment_denied"
+        case .argumentsDenied: return "arguments_denied"
+        case .argumentAreaUnreadable: return "argument_area_unreadable"
+        case .environmentHidden: return "environment_hidden"
+        case .argumentAreaMalformed: return "argument_area_malformed"
+        case .relativeConfigDir: return "relative_config_dir"
+        case .conflictingDuplicate: return "conflicting_duplicate"
+        case .undecodableValue: return "undecodable_value"
+        case .resolutionFailed: return "resolution_failed"
+        }
     }
 
     /// 지켜보는 행. 기록이 없거나 `none` 이면 cc 행, `borrowed` 면 인벤토리 id 로 찾은 기증자 행이다.
@@ -370,15 +503,16 @@ enum BorrowPolicy {
         }
         guard let kind, let resets = reading(record.homeWindows, kind).resetsAtEpoch else {
             let below = BorrowWindowKind.allCases.allSatisfy { kind in
-                live.utilization(kind).map { $0 < kind.floor } ?? false
+                live.utilization(kind).map { $0 < BorrowPolicyConfig.returnFloor.value(kind) } ?? false
             }
             return BorrowReturnConditions(resetPassed: true, homeBelow: below, dwellMet: dwellMet)
         }
         let resetPassed = resets <= now
         let homeBelow = BorrowWindowKind.allCases.allSatisfy { kind in
-            if let utilization = live.utilization(kind) { return utilization < kind.floor }
+            let floor = BorrowPolicyConfig.returnFloor.value(kind)
+            if let utilization = live.utilization(kind) { return utilization < floor }
             let recorded = reading(record.homeWindows, kind)
-            if let bp = recorded.utilizationBP, Double(bp) / 10_000 < kind.floor { return true }
+            if let bp = recorded.utilizationBP, Double(bp) / 10_000 < floor { return true }
             if let resets = recorded.resetsAtEpoch, resets <= now { return true }
             return false
         }
