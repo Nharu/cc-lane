@@ -57,6 +57,11 @@ package struct UsageEnvironment: Sendable, Equatable {
     /// 사용량 파일이 사는 디렉터리.
     package var usageDirectory: URL { usageFile.deletingLastPathComponent() }
 
+    /// 사람이 쓴 리셋권 기록. 인벤토리와 같은 디렉터리에 산다 — 둘 다 사람이 손으로 고치는 설정이다.
+    package var resetPassFile: URL {
+        inventory.inventoryDirectory.appendingPathComponent(ResetPassRecord.fileName)
+    }
+
     package static let usageFileName = "usage.json"
     /// 홈 아래 트래커 plist 의 기본 자리. `fleet.sh` 의 `TRACKER_PLIST` 기본값과 같은 철자다.
     package static let defaultTrackerPlistRelativePath = "Library/Preferences/HamedElfayome.Claude-Usage.plist"

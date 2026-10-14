@@ -10,6 +10,13 @@ protocol MenuActions: AnyObject {
     func openNotificationSettings()
     /// 걸린 래치 하나를 사람이 확인하고 푼다. 확인 대화상자를 거친다.
     func releaseLatch(incident: UUID)
+    /// 리셋권 메뉴를 쓸 수 있는가. 기록 경로를 풀지 못했으면 거짓이다.
+    var resetPassMenuEnabled: Bool { get }
+    /// 만료 시각과 종류를 묻는 대화상자를 거쳐 리셋권을 적는다.
+    func addResetPass(account: String)
+    func useResetPass(account: String, passID: String)
+    func setResetPassKind(passID: String, kind: ResetPassKind)
+    func removeResetPass(passID: String)
     func quit()
 }
 
@@ -59,6 +66,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
     private let tickQueue = DispatchQueue(label: "cc-lane.app.tick")
     private let borrowQueue = DispatchQueue(label: "cc-lane.app.borrow")
     private let configQueue = DispatchQueue(label: "cc-lane.app.config-watch")
+    /// 리셋권 기록 쓰기. 잠금을 기다릴 수 있으므로 메인에서 하지 않는다.
+    private let resetPassQueue = DispatchQueue(label: "cc-lane.app.reset-pass")
 
     private var daemonLock: DaemonLock?
     private var auditLog: AuditLog?
@@ -93,7 +102,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
         self.tickWork = TickWork(
             reader: UsageSnapshotReader(path: paths.usageFile),
             keychain: keychain,
-            keychainAccount: paths.keychainAccount)
+            keychainAccount: paths.keychainAccount,
+            resetPassFile: paths.resetPassFile)
         self.engineState = EngineState(
             notifications: NotificationGate(authorizer: UserNotificationAuthorizer(),
                                             poster: UserNotificationPoster()))
@@ -526,6 +536,94 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
                 MainActor.assumeIsolated { self?.latchReleased(result, incident: incident) }
             }
         }
+    }
+
+    var resetPassMenuEnabled: Bool { ResetPassPresentation.menuEnabled(resetPassFile: paths.resetPassFile) }
+
+    /// 날짜 선택기와 종류 팝업(기본 모름)을 담은 대화상자를 거쳐 적는다.
+    func addResetPass(account: String) {
+        guard resetPassMenuEnabled else { return }
+        NSApp.activate()
+        let picker = NSDatePicker()
+        picker.datePickerStyle = .textFieldAndStepper
+        picker.datePickerElements = [.yearMonthDay, .hourMinute]
+        picker.minDate = Date()
+        picker.dateValue = Calendar.autoupdatingCurrent.startOfDay(for: Date().addingTimeInterval(7 * 86_400))
+        let kinds: [ResetPassKind] = [.unknown, .fiveHour, .sevenDay]
+        let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+        popup.addItems(withTitles: kinds.map(ResetPassPresentation.kindText))
+        popup.selectItem(at: 0)
+        let stack = NSStackView(views: [picker, popup])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.frame = NSRect(x: 0, y: 0, width: 260, height: 60)
+        let alert = NSAlert()
+        alert.messageText = "\(account) 리셋권 추가"
+        alert.informativeText = "만료 시각과 종류를 고르세요. 종류를 모름으로 두면 \(ResetPassCommandCore.unknownKindNotice)."
+        alert.accessoryView = stack
+        alert.addButton(withTitle: "추가")
+        alert.addButton(withTitle: "취소")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let expires = Int64(picker.dateValue.timeIntervalSince1970.rounded(.down))
+        let kind = kinds[max(popup.indexOfSelectedItem, 0)]
+        writeResetPass("추가") { store, now in
+            try store.add(account: account, kind: kind, expiresAtEpoch: expires, note: nil, now: now)
+        }
+    }
+
+    func useResetPass(account: String, passID: String) {
+        writeResetPass("사용 표시") { store, now in
+            try store.use(account: account, passID: passID, kind: nil, now: now)
+        }
+    }
+
+    func setResetPassKind(passID: String, kind: ResetPassKind) {
+        writeResetPass("종류 지정") { store, now in
+            try store.setKind(passID: passID, kind: kind, now: now)
+        }
+    }
+
+    func removeResetPass(passID: String) {
+        guard resetPassMenuEnabled else { return }
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.messageText = "리셋권 \(passID) 를 삭제할까요?"
+        alert.informativeText = "잘못 적은 리셋권만 삭제하세요. 쓴 리셋권은 삭제하지 말고 사용 표시하세요."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "삭제")
+        alert.addButton(withTitle: "취소")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        writeResetPass("삭제") { store, now in
+            try store.remove(passID: passID, now: now)
+        }
+    }
+
+    /// 리셋권 기록 쓰기를 전용 큐에서 한다. 결과는 다음 틱이 보이고, 실패만 대화상자로 알린다.
+    private func writeResetPass(_ action: String,
+                                _ write: @escaping @Sendable (ResetPassStore, Int64) throws -> Void) {
+        guard let file = paths.resetPassFile else { return }
+        resetPassQueue.async { [weak self] in
+            let now = Int64(Date().timeIntervalSince1970.rounded(.down))
+            do {
+                try write(ResetPassStore(file: file), now)
+            } catch {
+                let reason = String(describing: error)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { self?.resetPassWriteFailed(action, reason: reason) }
+                }
+            }
+        }
+    }
+
+    private func resetPassWriteFailed(_ action: String, reason: String) {
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.messageText = "리셋권 \(action)에 실패했습니다"
+        alert.informativeText = reason
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "확인")
+        alert.runModal()
     }
 
     func quit() {

@@ -45,6 +45,13 @@ import Foundation
                   "observed_at_epoch": 1799999940,
                   "source": "tracker"
                 }
+              },
+              "reset_passes": {
+                "held": [],
+                "reserve": {
+                  "five_hour": 0,
+                  "seven_day": 0
+                }
               }
             },
             {
@@ -57,6 +64,13 @@ import Foundation
               "windows": {
                 "five_hour": null,
                 "seven_day": null
+              },
+              "reset_passes": {
+                "held": [],
+                "reserve": {
+                  "five_hour": 0,
+                  "seven_day": 0
+                }
               }
             }
           ]
@@ -75,7 +89,8 @@ import Foundation
         let fixture = try standard()
         let report = try fixture.publisher().publishOnce(now: UsageFixture.now)
         #expect(try text(fixture) == golden(fixture))
-        #expect(report == UsagePublishReport(trackerStatus: "ok", accountCount: 2, observedAccountCount: 1))
+        #expect(report == UsagePublishReport(trackerStatus: "ok", accountCount: 2, observedAccountCount: 1,
+                                             resetPassStatus: .absent))
     }
 
     @Test func republishingSameInputIsByteIdentical() throws {
@@ -98,9 +113,86 @@ import Foundation
               case .present(.object(let windows)) = account.get("windows"),
               case .present(.object(let window)) = windows.get("five_hour")
         else { Issue.record("계정 모양이 다르다"); return }
-        #expect(account.keys == ["id", "config_dir", "org_hash", "login", "status", "exhausted_until_epoch", "windows"])
+        #expect(account.keys == ["id", "config_dir", "org_hash", "login", "status", "exhausted_until_epoch", "windows",
+                                 "reset_passes"])
         #expect(windows.keys == ["five_hour", "seven_day"])
         #expect(window.keys == ["utilization", "resets_at_epoch", "observed_at_epoch", "source"])
+        guard case .present(.object(let resetPasses)) = account.get("reset_passes"),
+              case .present(.object(let reserve)) = resetPasses.get("reserve")
+        else { Issue.record("reset_passes 모양이 다르다"); return }
+        #expect(resetPasses.keys == ["held", "reserve"])
+        #expect(reserve.keys == ["five_hour", "seven_day"])
+    }
+
+    // MARK: - 리셋권 기록 세 상태
+
+    /// 기록이 없으면 모든 계정이 보유 없음·예비 0 이다 — 위 골든이 그 바이트다.
+    @Test func absentResetPassRecordPublishesEmptySummaries() throws {
+        let fixture = try standard()
+        let report = try fixture.publisher().publishOnce(now: UsageFixture.now)
+        #expect(report.resetPassStatus == .absent)
+        #expect(try text(fixture) == golden(fixture))
+    }
+
+    /// 손상된 기록은 발행을 막지 않는다. 모든 계정의 `reset_passes` 만 `null` 이다.
+    @Test func corruptResetPassRecordPublishesNullAndSucceeds() throws {
+        let fixture = try standard()
+        try Data("{\"schema\": \"cc-lane-reset-passes v1\", \"passes\": [".utf8)
+            .write(to: fixture.environment.resetPassFile)
+        let report = try fixture.publisher().publishOnce(now: UsageFixture.now)
+        #expect(report == UsagePublishReport(trackerStatus: "ok", accountCount: 2, observedAccountCount: 1,
+                                             resetPassStatus: .unreadable))
+        let expected = golden(fixture).replacingOccurrences(of: """
+              "reset_passes": {
+                "held": [],
+                "reserve": {
+                  "five_hour": 0,
+                  "seven_day": 0
+                }
+              }
+        """, with: """
+              "reset_passes": null
+        """)
+        #expect(try text(fixture) == expected)
+        #expect(try text(fixture).components(separatedBy: "\"reset_passes\": null").count == 3)
+    }
+
+    /// 검사를 통과하지 못한 기록도 판독 실패다 — 깨진 항목 하나를 건너뛰고 공개하지 않는다.
+    @Test func invalidResetPassRecordIsUnreadable() throws {
+        let fixture = try standard()
+        try Data("{\"schema\": \"cc-lane-reset-passes v1\", \"passes\": [{\"id\": \"rp-1\"}]}\n".utf8)
+            .write(to: fixture.environment.resetPassFile)
+        let report = try fixture.publisher().publishOnce(now: UsageFixture.now)
+        #expect(report.resetPassStatus == .unreadable)
+        #expect(try text(fixture).contains("\"reset_passes\": null"))
+    }
+
+    @Test func heldPassCoveringTheWindowPublishesItsUtilization() throws {
+        let fixture = try standard()
+        let record = """
+        {"schema": "cc-lane-reset-passes v1", "passes": [
+          {"id": "rp-0000000b", "account": "work", "kind": "seven_day", "expires_at_epoch": 1802592000,
+           "added_at_epoch": 1799900000, "used_at_epoch": null, "note": null}]}
+        """
+        try Data(record.utf8).write(to: fixture.environment.resetPassFile)
+        let report = try fixture.publisher().publishOnce(now: UsageFixture.now)
+        #expect(report.resetPassStatus == .read)
+        let written = try text(fixture)
+        #expect(written.contains("""
+                  "reset_passes": {
+                    "held": [
+                      {
+                        "id": "rp-0000000b",
+                        "kind": "seven_day",
+                        "expires_at_epoch": 1802592000
+                      }
+                    ],
+                    "reserve": {
+                      "five_hour": 0,
+                      "seven_day": 0.45
+                    }
+                  }
+            """))
     }
 
     // MARK: - 원자적 기록
@@ -208,7 +300,8 @@ import Foundation
         let fixture = try UsageFixture(trash: trash)
         try fixture.writeTracker("[\(UsageFixture.profile())]")
         let report = try fixture.publisher().publishOnce(now: UsageFixture.now)
-        #expect(report == UsagePublishReport(trackerStatus: "ok", accountCount: 0, observedAccountCount: 0))
+        #expect(report == UsagePublishReport(trackerStatus: "ok", accountCount: 0, observedAccountCount: 0,
+                                             resetPassStatus: .absent))
         guard case .object(let envelope) = try CanonJSON.parse(try #require(try fixture.usageBytes())) else {
             Issue.record("봉투가 객체가 아니다"); return
         }

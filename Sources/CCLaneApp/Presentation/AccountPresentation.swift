@@ -1,4 +1,5 @@
 import Foundation
+import CCLaneKit
 
 /// 드롭다운의 계정 행 하나.
 struct AccountRow: Identifiable, Equatable, Sendable {
@@ -11,6 +12,11 @@ struct AccountRow: Identifiable, Equatable, Sendable {
     let showsInMenuBar: Bool
     /// 이 계정을 우선순위에 올린 레인.
     let lanes: [String]
+    /// 리셋권 요약 줄. 보유가 없거나 기록이 없으면 `nil`, 기록을 읽지 못했으면 그 사실이다.
+    var resetPassLine: String? = nil
+    var resetPassBadges: [ResetPassBadge] = []
+    /// 보유 리셋권, 만료가 이른 순. 카드의 리셋권 메뉴가 쓴다.
+    var resetPassesHeld: [ResetPass] = []
 }
 
 /// 사용률 단계. 제목과 드롭다운의 게이지가 같은 문턱을 쓴다.
@@ -106,13 +112,30 @@ enum AccountPresentation {
         usage.accountIDs.union(config.pooledSlugs).sorted()
     }
 
-    static func rows(usage: UsageSnapshot, config: PolicyConfig) -> [AccountRow] {
-        accountIDs(usage: usage, config: config).map { id in
-            AccountRow(id: id,
-                       usage: usage.usage(for: id),
-                       isMonitorOnly: config.isMonitorOnly(id),
-                       showsInMenuBar: config.showsInMenuBar(id),
-                       lanes: config.lanes(containing: id))
+    /// `resetPasses` 가 `nil` 이면 기록을 읽지 않은 것이고 리셋권 칸은 비어 있다. `now` 는 epoch 초다.
+    static func rows(usage: UsageSnapshot, config: PolicyConfig, resetPasses: ResetPassRead? = nil, now: Int64 = 0,
+                     calendar: Calendar = .autoupdatingCurrent) -> [AccountRow] {
+        var record: ResetPassRecord?
+        var alerts: [ResetPassAlert] = []
+        if case .present(let present)? = resetPasses {
+            record = present
+            alerts = ResetPassPresentation.alerts(record: present, usage: usage, now: now, calendar: calendar)
+        }
+        return accountIDs(usage: usage, config: config).map { id in
+            var row = AccountRow(id: id,
+                                 usage: usage.usage(for: id),
+                                 isMonitorOnly: config.isMonitorOnly(id),
+                                 showsInMenuBar: config.showsInMenuBar(id),
+                                 lanes: config.lanes(containing: id))
+            if case .unreadable? = resetPasses {
+                row.resetPassLine = ResetPassPresentation.unreadableLine
+            } else if let record {
+                let held = record.held(account: id, now: now)
+                row.resetPassesHeld = held
+                row.resetPassLine = ResetPassPresentation.summaryLine(held: held, now: now, calendar: calendar)
+                row.resetPassBadges = ResetPassPresentation.badges(account: id, alerts: alerts)
+            }
+            return row
         }
     }
 

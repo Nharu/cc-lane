@@ -1,0 +1,68 @@
+{
+  "schema": "cc-lane-reset-passes v1",
+  "passes": [
+    {
+      "id": "rp-0000000a",
+      "account": "work",
+      "kind": "unknown",
+      "expires_at_epoch": 1800043200,
+      "added_at_epoch": 1799900000,
+      "used_at_epoch": null,
+      "note": null
+    },
+    {
+      "id": "rp-0000000b",
+      "account": "work",
+      "kind": "seven_day",
+      "expires_at_epoch": 1802592000,
+      "added_at_epoch": 1799900000,
+      "used_at_epoch": null,
+      "note": null
+    },
+    {
+      "id": "rp-0000000c",
+      "account": "busy",
+      "kind": "five_hour",
+      "expires_at_epoch": 1801209600,
+      "added_at_epoch": 1799900000,
+      "used_at_epoch": null,
+      "note": null
+    },
+    {
+      "id": "rp-0000000d",
+      "account": "late",
+      "kind": "seven_day",
+      "expires_at_epoch": 1800003600,
+      "added_at_epoch": 1799900000,
+      "used_at_epoch": null,
+      "note": null
+    },
+    {
+      "id": "rp-0000000e",
+      "account": "full",
+      "kind": "seven_day",
+      "expires_at_epoch": 1800864000,
+      "added_at_epoch": 1799900000,
+      "used_at_epoch": null,
+      "note": null
+    },
+    {
+      "id": "rp-0000000f",
+      "account": "work",
+      "kind": "seven_day",
+      "expires_at_epoch": 1802000000,
+      "added_at_epoch": 1799900000,
+      "used_at_epoch": 1799950000,
+      "note": null
+    },
+    {
+      "id": "rp-00000010",
+      "account": "late",
+      "kind": "seven_day",
+      "expires_at_epoch": 1799990000,
+      "added_at_epoch": 1799900000,
+      "used_at_epoch": null,
+      "note": null
+    }
+  ]
+}
