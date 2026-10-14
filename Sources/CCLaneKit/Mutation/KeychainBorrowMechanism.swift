@@ -341,13 +341,46 @@ final class KeychainBorrowMechanism: MutationMechanism {
         return transition(target.lane, before: start.phase, after: record)
     }
 
-    /// 홈 사본의 `claudeAiOauth` 를 cc 에 넣고 레인 문서·바인딩을 홈으로 돌린다.
+    /// 홈 사본의 `claudeAiOauth` 를 cc 에 넣고 레인 문서·바인딩을 홈으로 돌린다. cc 쓰기는 레인 CLI 의
+    /// 갱신 잠금 아래에서 하고, 잠금이 쥐어져 있으면 쓰지 않고 단계 실패로 끝난다.
     private func reinject(_ parked: Data, parking: KeychainSlot, into current: Data, target: LaneTarget,
                           home: AccountSlug) async throws {
         let restored = KeychainRebindMechanism.injectingOAuth(from: try object(parked, slot: parking),
                                                               into: try object(current, slot: target.liveSlot))
-        try await write(Self.encode(restored), to: target.liveSlot)
+        try await withLaneRefreshLock(target) {
+            try await write(Self.encode(restored), to: target.liveSlot)
+        }
         try rebindDocument(target, to: home)
+    }
+
+    /// 레인 CLI 의 갱신 잠금 두 디렉터리를 CLI 와 같은 순서로 쥔 채 `body` 를 한다. 새 잠금은 설정
+    /// 디렉터리 안의 `.oauth_refresh.lock`, 옛 잠금은 그 디렉터리 실경로 뒤에 `.lock` 을 붙인 것이다. CLI 의
+    /// 비교 후 저장은 이 잠금 안에서 일어나므로 저장이 `body` 의 쓰기를 걸칠 수 없다. 해제는 `body` 의 성공·
+    /// 실패와 무관하게 옛 잠금 → 새 잠금 순으로 한다. 자기가 만들지 않은 잠금은 지우지도 인계하지도 않는다.
+    private func withLaneRefreshLock(_ target: LaneTarget, _ body: () async throws -> Void) async throws {
+        let fresh = URL(fileURLWithPath: target.configDir, isDirectory: true)
+            .appendingPathComponent(".oauth_refresh.lock").path
+        let legacy = Self.realPath(target.configDir) + ".lock"
+        try Self.takeLock(fresh)
+        defer { _ = rmdir(fresh) }
+        try Self.takeLock(legacy)
+        defer { _ = rmdir(legacy) }
+        try await body()
+    }
+
+    /// 잠금 디렉터리를 만든다. 문자열에 경로를 싣지 않는다.
+    private static func takeLock(_ path: String) throws {
+        guard mkdir(path, 0o700) != 0 else { return }
+        let reason = errno == EEXIST ? "레인 CLI 갱신 잠금이 쥐어져 있다" : "레인 CLI 갱신 잠금을 만들 수 없다"
+        throw MutationFault.borrowStepFailed(.step(.other(reason)))
+    }
+
+    /// POSIX 실경로. 얻지 못하면 주어진 경로다 — 레인 CLI 가 옛 잠금 경로를 정하는 방식과 같다.
+    /// Foundation 의 심볼릭 링크 풀이는 `/private` 접두를 지워 실경로와 달라지므로 쓰지 않는다.
+    private static func realPath(_ path: String) -> String {
+        guard let resolved = realpath(path, nil) else { return path }
+        defer { free(resolved) }
+        return String(cString: resolved)
     }
 
     // MARK: - 진행
@@ -378,16 +411,16 @@ final class KeychainBorrowMechanism: MutationMechanism {
         case .settleReturning(let record):
             // 기증자 정숙의 기준 시각은 기록 시각이다 — 재주입이 cc 에 쓴 뒤에 찍힌다. 고정되는 것은 기준
             // 시각뿐이고 cc·홈 사본·기증자 슬롯은 판정마다 새로 읽으므로, 기증자 슬롯이 바뀌면 판정도 바뀐다.
-            // 정숙 단계가 묻는 것은 「기록 시각 전에 레인 CLI 가 기증자 grant 의 만기 갱신을 시작했을 수
-            // 있는가」다. 설치된 CLI 는 갱신 잠금을 쥔 뒤 슬롯을 다시 읽고 그 값으로 갱신하므로, 기록 시각 뒤에
-            // 시작된 갱신은 재주입된 홈 grant 를 갱신한다. 기록 시각 전에 시작된 만기 갱신은 그 출발 세대가
-            // 레인 CLI 의 갱신 창(`LoginJudgePolicy.cliRefreshWindow`, 정숙 여유 이하임을 시험이 고정한다) 안에
-            // 있었으므로, 그 세대와 그것의 사본인 기증자 슬롯은 기록 시각 뒤 여유 안에 만료돼 이 단계에서
-            // 걸린다 — 결과 저장이 재주입 쓰기의 앞이든 뒤든 같다. 그 뒤 기증자 레인이 같은 리프레시 토큰으로
-            // 갱신하면 새 기증자 슬롯은 cc 의 grant 와 같은 grant 라 기증자 갈래가 잡는다. 남는 것은 만기가
-            // 아닌 401 갱신의 경합과, 기증자 레인의 재로그인으로 기증자 슬롯이 새로 발급된 경우이며 둘 다 로컬
-            // 판독으로는 홈과 가를 수 없는 잔여다. 이 기준은 설치된 CLI 의 다시 읽기에 기대므로, CLI 가 그것을
-            // 그만두면 기준을 지금으로 되돌려야 한다.
+            // 설치된 CLI 는 갱신 잠금을 쥔 뒤 슬롯을 다시 읽어 쥔 access 토큰과 다르면 갱신을 버리고, 결과
+            // 저장은 보낸 리프레시 토큰이 아직 슬롯에 있을 때만 한다. 재주입 쓰기는 그 잠금 아래에서 하므로
+            // 저장이 재주입 쓰기를 걸칠 수 없다. 저장이 재주입 앞이면 재주입이 덮어 홈 grant 갈래로 끝나고,
+            // 재주입 뒤에 시작된 갱신은 재주입된 홈 grant 를 받아들인다. 기록 시각 전에 시작된 만기 갱신은 그
+            // 출발 세대가 레인 CLI 의 갱신 창(`LoginJudgePolicy.cliRefreshWindow`, 정숙 여유 이하임을 시험이
+            // 고정한다) 안에 있었으므로, 그 세대와 그것의 사본인 기증자 슬롯은 기록 시각 뒤 여유 안에 만료돼
+            // 정숙 단계에서 걸린다. 남는 것은 잠금 인계 경로(cc-lane 의 쓰기가 7.5초 넘게 멈춰 CLI 가 잠금을
+            // 인계한 경우)와 옛 빌드의 재주입이 남긴 묶인 기록, 모델 밖 쓰기 주체, 오래된 CLI 프로세스이며 로컬
+            // 판독으로는 홈과 가를 수 없다. 이 기준은 설치된 CLI 의 재판독·비교 후 저장과 갱신 잠금 규약에
+            // 기대므로 CLI 를 올리면 다시 잰다.
             let reading = try await laneReading(record, target: target, anchor: record.writtenAtEpoch)
             var next: BorrowRecord
             switch BorrowRecovery.returningSettle(reading, attempt: record.attempt) {

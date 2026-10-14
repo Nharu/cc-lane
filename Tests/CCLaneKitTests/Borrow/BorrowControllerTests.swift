@@ -95,6 +95,19 @@ import Testing
         #expect(rig.submitted.count == 5)
     }
 
+    /// 레인 CLI 갱신 잠금에 막힌 재주입은 분쟁이 아니라 단계 실패라 감속하지 않고, 다음 틱이 바로 다시
+    /// 제출한다.
+    @Test func lockedReinjectStepFailureIsNotBackedOff() async {
+        let rig = Self.rig(.valid(Self.record(.returning(.reinject))))
+        rig.setOutcome(.fault(.borrowStepFailed(.step(.other("레인 CLI 갱신 잠금이 쥐어져 있다")))))
+        let controller = rig.controller()
+        await controller.tick(now: F.now)
+        await controller.tick(now: F.now + 1)
+        await controller.tick(now: F.now + 2)
+        #expect(rig.submitted.count == 3)
+        #expect(rig.intents.allSatisfy { $0 == .reconcileBorrow(lane: .cc) })
+    }
+
     /// 기록이 바뀌면 키가 바뀌어 감속이 새 판정을 막지 않는다.
     @Test(arguments: ["written", "phase", "nonce"])
     func recordChangeLiftsTheBackoff(change: String) async {

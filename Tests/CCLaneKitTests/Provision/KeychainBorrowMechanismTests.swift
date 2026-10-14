@@ -822,6 +822,118 @@ struct BorrowFixture {
         #expect(try await fx.run(.reconcileBorrow(lane: .cc)).after == BorrowPhase.none)
     }
 
+    // MARK: - 재주입의 갱신 잠금
+
+    private static let lockHeld = MutationFault.borrowStepFailed(.step(.other("레인 CLI 갱신 잠금이 쥐어져 있다")))
+
+    enum HeldLock: String, CaseIterable, Sendable { case fresh, legacy }
+
+    /// 레인 CLI 갱신 잠금의 두 자리 — 레인 설정 디렉터리 안의 새 잠금과, 그 실경로 뒤에 `.lock` 을 붙인
+    /// 옛 잠금. 옛 잠금은 픽스처 루트 안, 레인 디렉터리 옆에 생긴다.
+    private static func refreshLocks(_ fx: BorrowFixture) -> (fresh: URL, legacy: URL) {
+        let fresh = URL(fileURLWithPath: fx.laneDirectory, isDirectory: true).appendingPathComponent(".oauth_refresh.lock")
+        let real = realpath(fx.laneDirectory, nil).map { pointer -> String in
+            defer { free(pointer) }
+            return String(cString: pointer)
+        } ?? fx.laneDirectory
+        return (fresh, URL(fileURLWithPath: real + ".lock"))
+    }
+
+    private static func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+
+    private static func laneWrites(_ fx: BorrowFixture) async -> Int {
+        await fx.keychain.writtenSlots.filter { $0 == fx.liveSlot }.count
+    }
+
+    /// U12(가)(나) — 잠금 하나가 이미 쥐어져 있으면 반환의 재주입은 레인 슬롯을 쓰지 않고 단계 실패로
+    /// 끝나며, 기록은 `returning/reinject` 에 남는다. 미리 있던 잠금은 그대로이고 이 쪽이 잡은 잠금은
+    /// 풀려 있다. 잠금이 치워지면 다음 진행이 재주입을 마치고 정착으로 간다.
+    @Test(arguments: HeldLock.allCases)
+    func heldRefreshLockFailsTheReturnReinjectWithoutWriting(_ held: HeldLock) async throws {
+        let fx = try BorrowFixture(trash: trash)
+        try await fx.borrow()
+        let locks = Self.refreshLocks(fx)
+        let planted = held == .fresh ? locks.fresh : locks.legacy
+        try FileManager.default.createDirectory(at: planted, withIntermediateDirectories: false)
+        let laneBytes = await fx.keychain.peek(fx.liveSlot)
+        let laneWrites = await Self.laneWrites(fx)
+
+        await #expect(throws: Self.lockHeld) { _ = try await fx.run(.unborrow(lane: .cc)) }
+        #expect(fx.phase == .returning(.reinject))
+        #expect(await Self.laneWrites(fx) == laneWrites)
+        #expect(await fx.keychain.peek(fx.liveSlot) == laneBytes)
+        #expect(try fx.documentUuid() == "uuid-donor")
+        #expect(Self.exists(planted))
+        if held == .legacy { #expect(!Self.exists(locks.fresh)) }
+
+        try FileManager.default.removeItem(at: planted)
+        fx.clock.advance(BorrowRecovery.quietSeconds)
+        #expect(try await fx.run(.reconcileBorrow(lane: .cc)).after == .returning(.settle))
+        #expect(try await fx.access(fx.liveSlot) == "home-acc")
+        #expect(try fx.documentUuid() == "uuid-home")
+        #expect(!Self.exists(locks.fresh) && !Self.exists(locks.legacy))
+    }
+
+    /// U12(가)(나) — 중단 표의 재주입도 잠금이 쥐어져 있으면 쓰지 않는 단계 실패이고, 기록은 `intent/inject`
+    /// 에 남는다. 잠금이 치워지면 다음 진행이 홈을 다시 넣는다.
+    @Test func heldRefreshLockFailsTheAbortReinjectWithoutWriting() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        fx.records.failWrite(attempt: 4)
+        await #expect(throws: BorrowMechanismError.recordWriteFailed) { try await fx.borrow() }
+        #expect(fx.phase == .intent(.inject))
+        #expect(try await fx.access(fx.liveSlot) == "donor-acc")
+        let locks = Self.refreshLocks(fx)
+        try FileManager.default.createDirectory(at: locks.fresh, withIntermediateDirectories: false)
+        fx.clock.advance(BorrowRecovery.quietSeconds)
+        let laneWrites = await Self.laneWrites(fx)
+
+        await #expect(throws: Self.lockHeld) { _ = try await fx.run(.reconcileBorrow(lane: .cc)) }
+        #expect(fx.phase == .intent(.inject))
+        #expect(await Self.laneWrites(fx) == laneWrites)
+        #expect(try await fx.access(fx.liveSlot) == "donor-acc")
+        #expect(Self.exists(locks.fresh) && !Self.exists(locks.legacy))
+
+        try FileManager.default.removeItem(at: locks.fresh)
+        #expect(try await fx.run(.reconcileBorrow(lane: .cc)).after == .returning(.settle))
+        #expect(try await fx.access(fx.liveSlot) == "home-acc")
+        #expect(!Self.exists(locks.fresh) && !Self.exists(locks.legacy))
+    }
+
+    /// U12(다) — 성공한 재주입 뒤에도, 레인 쓰기가 실패한 재주입 뒤에도 잠금 두 디렉터리가 남지 않는다.
+    @Test func refreshLocksAreReleasedAfterSuccessAndAfterAFailedLaneWrite() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        try await fx.borrow()
+        #expect(try await fx.run(.unborrow(lane: .cc)).after == .returning(.settle))
+        let locks = Self.refreshLocks(fx)
+        #expect(!Self.exists(locks.fresh) && !Self.exists(locks.legacy))
+
+        let failing = try BorrowFixture(trash: trash)
+        try await failing.borrow()
+        let base = await failing.keychain.totalWriteAttempts
+        await failing.keychain.failWrite(attempt: base + 2)
+        await #expect(throws: BorrowMechanismError.self) { _ = try await failing.run(.unborrow(lane: .cc)) }
+        #expect(failing.phase == .returning(.reinject))
+        let failingLocks = Self.refreshLocks(failing)
+        #expect(!Self.exists(failingLocks.fresh) && !Self.exists(failingLocks.legacy))
+    }
+
+    /// U12(마) — 잠금은 파일 연산이라 `security` 실행을 더하지 않는다. 잠금에 막힌 반환은 막히지 않은
+    /// 반환보다 레인 쓰기 하나(저장과 되읽기)만큼만 덜 띄운다.
+    @Test func refreshLockAddsNoKeychainSpawn() async throws {
+        let open = try BorrowFixture(trash: trash)
+        try await open.borrow()
+        await open.keychain.resetSpawnCount()
+        _ = try await open.run(.unborrow(lane: .cc))
+        let openSpawns = await open.keychain.spawnCount
+
+        let locked = try BorrowFixture(trash: trash)
+        try await locked.borrow()
+        try FileManager.default.createDirectory(at: Self.refreshLocks(locked).fresh, withIntermediateDirectories: false)
+        await locked.keychain.resetSpawnCount()
+        await #expect(throws: Self.lockHeld) { _ = try await locked.run(.unborrow(lane: .cc)) }
+        #expect(await locked.keychain.spawnCount == openSpawns - 2)
+    }
+
     /// U10 — 기록 인코딩과 전이에 심은 토큰의 부분 문자열·만료 숫자·계정 uuid·이메일이 없다.
     @Test func rotatedSettleLeavesNoCredentialTraceInRecordsOrTransitions() async throws {
         let fx = try BorrowFixture(trash: trash)

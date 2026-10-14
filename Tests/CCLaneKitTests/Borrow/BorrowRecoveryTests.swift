@@ -388,7 +388,9 @@ import Testing
             .homeUnproven(.parkedNotLive))
         add("홈 사본 빈 객체", lane(p: Data(#"{"claudeAiOauth":{}}"#.utf8)), .homeUnproven(.parkedNotLive))
         // 이름 붙인 잔여 거짓 양성 — 기증자 계보 grant 가 홈 문서 뒤에 있고 기증자가 기준 뒤 여유 넘게 새로
-        // 발급된 grant 를 쥐면(401 경합이나 재로그인), 로컬 판독으로는 홈과 가를 수 없어 회전된 홈으로 읽힌다.
+        // 발급된 grant 를 쥐면, 로컬 판독으로는 홈과 가를 수 없어 회전된 홈으로 읽힌다. 이 칸이 나타내는 것은
+        // 모델 밖 쓰기 주체가 남긴 grant 와, 갱신 잠금이 막지 못하는 남은 경로(잠금 인계, 옛 빌드의 재주입이
+        // 남긴 묶인 기록)다. 재주입과 레인 CLI 갱신의 경합으로 이 칸에 들어오는 길은 재주입의 갱신 잠금이 막는다.
         add("잔여 거짓 양성 — 기증자 계보와 새로 발급된 기증자",
             lane(c: donorRotatedLive, s: live("donor-acc-N", "donor-ref-N", in: 28_800)), .home(.rotation))
         // 기증자 슬롯은 판정마다 새로 읽힌다. 기증자 레인이 cc 의 기증자 계보 grant 와 같은 리프레시 토큰으로
