@@ -15,7 +15,7 @@ package struct ResetPassHeld: Equatable, Sendable {
 /// - 덮는 리셋권이 있고 w 가 알려져 있으면 w 의 `utilization` 을 [0, 1] 로 자른 값이다.
 /// - 덮는 리셋권이 있는데 w 가 null 이면 `nil`(JSON `null`)이다.
 ///
-/// 임대 예약(sigma)은 넣지 않는다 — 넣으면 발행된 값과 라우터가 다시 계산한 값이 임대 유무에 따라 갈린다.
+/// 임대 예약(sigma)은 넣지 않는다 — 발행값이 임대 상태와 무관하게 이 계정의 창과 보유 리셋권만으로 정해지게 하기 위해서다.
 package struct ResetPassSummary: Equatable, Sendable {
     package let held: [ResetPassHeld]
     package let reserveFiveHour: Double?
