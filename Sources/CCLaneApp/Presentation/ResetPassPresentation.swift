@@ -40,12 +40,13 @@ enum ResetPassPresentation {
     /// 리셋권 메뉴를 쓸 수 있는가. 기록 경로를 풀지 못했으면 쓰지 않는다.
     static func menuEnabled(resetPassFile: URL?) -> Bool { resetPassFile != nil }
 
-    /// 종류의 표시 이름. 라우터가 세지 않는 종류는 그 사실을 함께 적는다.
+    /// 종류의 표시 이름. 사람이 고르는 두 종류는 Resets 화면의 칸 이름 그대로고, 라우터가 세지 않는 종류는
+    /// 그 사실을 함께 적는다.
     static func kindText(_ kind: ResetPassKind) -> String {
         switch kind {
-        case .fiveHour: return "5시간"
+        case .both: return "전체 초기화"
+        case .fiveHour: return "5시간 초기화"
         case .sevenDay: return "주간"
-        case .both: return "5시간\u{00B7}주간"
         case .unknown: return "모름(라우터 미반영)"
         case .other(let raw): return "\(raw)(라우터 미반영)"
         }

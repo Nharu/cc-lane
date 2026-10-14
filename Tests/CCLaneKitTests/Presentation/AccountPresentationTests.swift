@@ -75,7 +75,7 @@ import Foundation
                                             resetPasses: .present(ResetPassRecord(passes: [later, soon])),
                                             now: epoch, calendar: Self.calendar)
         let a = rows.first { $0.id == "a" }
-        #expect(a?.resetPassLine == "리셋권 2장 \u{00B7} 다음 만료 10/11 10:00 (D-1) \u{00B7} 5시간")
+        #expect(a?.resetPassLine == "리셋권 2장 \u{00B7} 다음 만료 10/11 10:00 (D-1) \u{00B7} 5시간 초기화")
         #expect(a?.resetPassBadges == [.pressNow, .expiringSoon])
         #expect(a?.resetPassesHeld.map(\.id) == ["rp-00000001", "rp-00000002"])
         let b = rows.first { $0.id == "b" }

@@ -918,7 +918,7 @@ struct ResetPassMenu: View {
     let row: AccountRow
     let actions: any MenuActions
 
-    private static let kinds: [ResetPassKind] = [.unknown, .fiveHour, .sevenDay]
+    private static let kinds: [ResetPassKind] = [.both, .fiveHour]
 
     var body: some View {
         Menu("리셋권") {
