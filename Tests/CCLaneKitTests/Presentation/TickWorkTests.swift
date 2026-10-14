@@ -29,8 +29,34 @@ private actor RecordingLockProbe: KeychainLockProbe {
         KeychainStores.accountSlot(slug: slug, account: "fixture")!.service
     }
 
-    private func work(_ keychain: RecordingLockProbe, usagePath: URL? = nil) -> TickWork {
-        TickWork(reader: UsageSnapshotReader(path: usagePath), keychain: keychain, keychainAccount: "fixture")
+    private func work(_ keychain: RecordingLockProbe, usagePath: URL? = nil, resetPassFile: URL? = nil) -> TickWork {
+        TickWork(reader: UsageSnapshotReader(path: usagePath), keychain: keychain, keychainAccount: "fixture",
+                 resetPassFile: resetPassFile)
+    }
+
+    /// 리셋권 기록은 틱마다 읽혀 결과에 실린다. 없음과 판독 실패를 가르고, 경로가 없으면 읽지 않는다.
+    @Test func resetPassRecordRidesTheTick() async throws {
+        let dir = try presentationTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent(ResetPassRecord.fileName)
+        let keychain = RecordingLockProbe(answers: [:])
+
+        #expect(await work(keychain).run(knownSlugs: [], now: Self.now).resetPasses == nil)
+        #expect(await work(keychain, resetPassFile: file).run(knownSlugs: [], now: Self.now).resetPasses == .absent)
+
+        try ResetPassStore(file: file).add(account: "a", kind: .sevenDay, expiresAtEpoch: 1_800_100_000, note: nil,
+                                           now: 1_800_000_000)
+        guard case .present(let record)? = await work(keychain, resetPassFile: file)
+            .run(knownSlugs: [], now: Self.now).resetPasses else {
+            Issue.record("기록이 실리지 않았다"); return
+        }
+        #expect(record.passes.map(\.account) == ["a"])
+
+        try Data("{".utf8).write(to: file)
+        guard case .unreadable? = await work(keychain, resetPassFile: file)
+            .run(knownSlugs: [], now: Self.now).resetPasses else {
+            Issue.record("판독 실패가 실리지 않았다"); return
+        }
     }
 
     @Test func tickTouchesNoCredentialBytes() async {

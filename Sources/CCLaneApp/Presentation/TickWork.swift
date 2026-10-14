@@ -15,9 +15,11 @@ enum KeychainLockDisplay: String, Equatable, Sendable {
 struct TickResult: Equatable, Sendable {
     let usage: UsageSnapshot
     let keychain: KeychainLockDisplay
+    /// 리셋권 기록 판독. 기록 경로를 풀지 못해 읽지 않았으면 `nil`.
+    var resetPasses: ResetPassRead? = nil
 }
 
-/// 틱 한 번의 일. **API 호출 0, 자식 프로세스 0** — 사용량 파일을 읽고, keychain 잠금 상태를
+/// 틱 한 번의 일. **API 호출 0, 자식 프로세스 0** — 사용량 파일과 리셋권 기록을 읽고, keychain 잠금 상태를
 /// 프롬프트 없이 in-process 로 묻는 것이 전부다.
 ///
 /// 자격증명 바이트는 만지지 않는다. 받는 keychain 은 잠금 탐침 타입이라 부를 수 있는 것이 탐침
@@ -27,12 +29,16 @@ struct TickWork: Sendable {
     let keychain: any KeychainLockProbe
     /// 계정 슬롯의 account 속성.
     let keychainAccount: String
+    /// 리셋권 기록 파일. `nil` 이면 읽지 않는다.
+    let resetPassFile: URL?
 
     /// `knownSlugs` 는 직전까지 알려진 계정(config 우선순위 등)이다. 이번 판독의 계정과 합쳐 탐침한다.
     func run(knownSlugs: Set<String>, now: Date) async -> TickResult {
         let usage = reader.read(now: now)
         let slugs = usage.accountIDs.union(knownSlugs).sorted()
-        return TickResult(usage: usage, keychain: await probe(slugs: slugs))
+        // 잠금 없이 읽는다 — 쓰기는 원자 교체라 반쯤 쓴 파일을 보지 않는다.
+        let resetPasses = resetPassFile.map { ResetPassStore(file: $0).read() }
+        return TickResult(usage: usage, keychain: await probe(slugs: slugs), resetPasses: resetPasses)
     }
 
     /// 계정 슬롯은 모두 같은 keychain 파일에 있으므로 확정 답 하나로 충분하다. 슬롯이 없는 계정은

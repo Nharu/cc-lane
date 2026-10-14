@@ -59,6 +59,8 @@ struct UsageAccount: Equatable, Sendable {
     let status: String?
     let fiveHour: UsageWindow?
     let sevenDay: UsageWindow?
+    /// 그 계정의 리셋권 요약. 기록을 읽지 못했으면 `nil` 이고 JSON `null` 로 실린다.
+    let resetPasses: ResetPassSummary?
 
     /// 소진된 창 가운데 리셋 시각을 아는 것의 가장 늦은 리셋. 그런 창이 없으면 `nil`.
     var exhaustedUntil: UsageWindow? {
@@ -112,6 +114,23 @@ struct UsageDocument: Equatable, Sendable {
         windows.set("five_hour", window(account.fiveHour))
         windows.set("seven_day", window(account.sevenDay))
         object.set("windows", .object(windows))
+        object.set("reset_passes", account.resetPasses.map(resetPasses) ?? .null)
+        return .object(object)
+    }
+
+    private static func resetPasses(_ summary: ResetPassSummary) -> JSONValue {
+        var object = JSONObject()
+        object.set("held", .array(summary.held.map { held in
+            var pass = JSONObject()
+            pass.set("id", .mint(held.id))
+            pass.set("kind", .mint(held.kind.rawValue))
+            pass.set("expires_at_epoch", .mint(held.expiresAtEpoch))
+            return .object(pass)
+        }))
+        var reserve = JSONObject()
+        reserve.set("five_hour", summary.reserveFiveHour.flatMap(number) ?? .null)
+        reserve.set("seven_day", summary.reserveSevenDay.flatMap(number) ?? .null)
+        object.set("reserve", .object(reserve))
         return .object(object)
     }
 

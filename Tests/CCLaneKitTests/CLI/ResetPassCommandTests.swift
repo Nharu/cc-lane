@@ -1,0 +1,201 @@
+import Foundation
+import Testing
+@testable import CCLaneKit
+
+/// `cc-lane reset-pass` 동사. 코어를 직접 부르고, 기록·인벤토리는 임시 홈 아래에 있다.
+///
+/// 시간대는 UTC 가 아닌 고정 시간대(서울, 일광 절약 없음)를 주입한다 — 호스트 시간대와 무관하게 날짜만 준
+/// 만료가 그 시간대의 00:00 인지 단언한다.
+@Suite struct ResetPassCommandTests {
+    private let trash = FixtureTrash()
+    private static let now: Int64 = 1_800_000_000
+    private static let seoul = TimeZone(identifier: "Asia/Seoul")!
+
+    /// 부를 때마다 `rp-00000001` 부터 차례로 낸다.
+    private final class Counter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var next = 0
+        func id() -> String {
+            lock.withLock {
+                next += 1
+                return "rp-" + String(format: "%08x", next)
+            }
+        }
+    }
+
+    private func setUp() throws -> (UsageFixture, ResetPassCommandCore) {
+        let fixture = try UsageFixture(trash: trash)
+        let work = try fixture.account("work", org: UsageFixture.orgA)
+        let busy = try fixture.account("busy", org: UsageFixture.orgB)
+        try fixture.writeInventory([("work", work), ("busy", busy)])
+        let counter = Counter()
+        let store = ResetPassStore(file: fixture.environment.resetPassFile, makeID: { counter.id() })
+        return (fixture, ResetPassCommandCore(environment: fixture.environment, store: store,
+                                              timeZone: Self.seoul, now: Self.now))
+    }
+
+    private func passes(_ fixture: UsageFixture) throws -> [ResetPass] {
+        guard case .present(let record) = ResetPassStore(file: fixture.environment.resetPassFile).read() else {
+            Issue.record("기록을 읽지 못했다"); return []
+        }
+        return record.passes
+    }
+
+    private func recordLine(_ fixture: UsageFixture) -> String {
+        "기록: \(fixture.environment.resetPassFile.path)"
+    }
+
+    // MARK: - add
+
+    @Test func addWithoutKindPrintsNoticeAndRecordPath() throws {
+        let (fixture, core) = try setUp()
+        let report = core.run(["add", "work", "--expires", "2027-02-01"])
+        #expect(report == ResetPassCommandReport(exit: 0, out: [
+            "추가: rp-00000001 work unknown 만료 2027-02-01 00:00",
+            ResetPassCommandCore.unknownKindNotice,
+            recordLine(fixture),
+        ], err: []))
+        // 서울의 2027-02-01 00:00 은 UTC 2027-01-31 15:00 이다.
+        #expect(try passes(fixture) == [
+            ResetPass(id: "rp-00000001", account: "work", kind: .unknown, expiresAtEpoch: 1_801_407_600,
+                      addedAtEpoch: Self.now, usedAtEpoch: nil, note: nil),
+        ])
+        #expect(fixture.environment.resetPassFile.path.hasPrefix("/"))
+    }
+
+    @Test func addWithKindAndISOTimeHasNoNotice() throws {
+        let (fixture, core) = try setUp()
+        let report = core.run(["add", "busy", "--expires", "2027-02-01T12:00:00Z", "--kind", "five_hour",
+                               "--note", "메일로 받음"])
+        #expect(report.exit == 0)
+        #expect(report.out == ["추가: rp-00000001 busy five_hour 만료 2027-02-01 21:00", recordLine(fixture)])
+        #expect(try passes(fixture).first?.expiresAtEpoch == 1_801_483_200)
+        #expect(try passes(fixture).first?.note == "메일로 받음")
+    }
+
+    @Test func expiryParsing() {
+        #expect(ResetPassCommandCore.parseExpiry("2027-02-01", timeZone: Self.seoul) == 1_801_407_600)
+        #expect(ResetPassCommandCore.parseExpiry("2027-02-01", timeZone: TimeZone(identifier: "UTC")!)
+                == 1_801_440_000)
+        #expect(ResetPassCommandCore.parseExpiry("2027-02-01T09:00:00+09:00", timeZone: Self.seoul)
+                == 1_801_440_000)
+        #expect(ResetPassCommandCore.parseExpiry("2027-02-01T00:00:00.750Z", timeZone: Self.seoul)
+                == 1_801_440_000)
+        for bad in ["2027-02-30", "2027-2-01", "27-02-01", "2027-02-01T00:00:00", "내일", ""] {
+            #expect(ResetPassCommandCore.parseExpiry(bad, timeZone: Self.seoul) == nil, "\(bad)")
+        }
+    }
+
+    // MARK: - use
+
+    @Test func useChoosesTheEarliestHeldPassAndKindNarrows() throws {
+        let (fixture, core) = try setUp()
+        #expect(core.run(["add", "work", "--expires", "2027-03-01", "--kind", "seven_day"]).exit == 0)
+        #expect(core.run(["add", "work", "--expires", "2027-02-01", "--kind", "five_hour"]).exit == 0)
+        #expect(core.run(["add", "work", "--expires", "2027-02-15", "--kind", "seven_day"]).exit == 0)
+
+        let narrowed = core.run(["use", "work", "--kind", "seven_day"])
+        #expect(narrowed.exit == 0)
+        #expect(narrowed.out.first == "사용 표시: rp-00000003 work seven_day 만료 2027-02-15 00:00")
+        let earliest = core.run(["use", "work"])
+        #expect(earliest.out.first == "사용 표시: rp-00000002 work five_hour 만료 2027-02-01 00:00")
+        #expect(earliest.out.last == recordLine(fixture))
+
+        let byID = core.run(["use", "work", "--pass", "rp-00000001"])
+        #expect(byID.exit == 0)
+        #expect(try passes(fixture).allSatisfy { $0.usedAtEpoch == Self.now })
+
+        let none = core.run(["use", "work"])
+        #expect(none == ResetPassCommandReport(exit: 1, out: [], err: ["cc-lane: 거부: no-held-pass work"]))
+    }
+
+    @Test func useRefusesAnotherAccountsPass() throws {
+        let (_, core) = try setUp()
+        #expect(core.run(["add", "work", "--expires", "2027-02-01"]).exit == 0)
+        #expect(core.run(["use", "busy", "--pass", "rp-00000001"]) == ResetPassCommandReport(
+            exit: 1, out: [], err: ["cc-lane: 거부: pass-account-mismatch rp-00000001 busy"]))
+    }
+
+    // MARK: - set-kind · remove · list
+
+    @Test func setKindRemoveAndList() throws {
+        let (fixture, core) = try setUp()
+        #expect(core.run(["add", "work", "--expires", "2027-02-01"]).exit == 0)
+        #expect(core.run(["add", "busy", "--expires", "2027-01-20", "--kind", "seven_day"]).exit == 0)
+
+        #expect(core.run(["set-kind", "rp-00000001", "seven_day"]) == ResetPassCommandReport(
+            exit: 0, out: ["종류 지정: rp-00000001 work seven_day", recordLine(fixture)], err: []))
+
+        #expect(core.run(["list"]) == ResetPassCommandReport(exit: 0, out: [
+            "rp-00000002 busy seven_day 만료 2027-01-20 00:00 보유",
+            "rp-00000001 work seven_day 만료 2027-02-01 00:00 보유",
+            recordLine(fixture),
+        ], err: []))
+        #expect(core.run(["list", "work"]).out == [
+            "rp-00000001 work seven_day 만료 2027-02-01 00:00 보유",
+            recordLine(fixture),
+        ])
+
+        #expect(core.run(["remove", "rp-00000002"]) == ResetPassCommandReport(
+            exit: 0, out: ["삭제: rp-00000002 busy", recordLine(fixture)], err: []))
+        #expect(core.run(["list", "busy"]).out == ["리셋권 없음", recordLine(fixture)])
+        #expect(core.run(["remove", "rp-00000002"]) == ResetPassCommandReport(
+            exit: 1, out: [], err: ["cc-lane: 거부: unknown-pass rp-00000002"]))
+    }
+
+    @Test func listWithoutRecordIsEmpty() throws {
+        let (fixture, core) = try setUp()
+        #expect(core.run(["list"]) == ResetPassCommandReport(
+            exit: 0, out: ["리셋권 없음", recordLine(fixture)], err: []))
+    }
+
+    @Test func corruptRecordIsRefused() throws {
+        let (fixture, core) = try setUp()
+        try Data("{".utf8).write(to: fixture.environment.resetPassFile)
+        let listed = core.run(["list"])
+        #expect(listed.exit == 1)
+        #expect(listed.err == ["cc-lane: 거부: record-unreadable \(fixture.environment.resetPassFile.path)"])
+        #expect(core.run(["add", "work", "--expires", "2027-02-01"]).exit == 1)
+        #expect(try Data(contentsOf: fixture.environment.resetPassFile) == Data("{".utf8))
+    }
+
+    // MARK: - 사용법
+
+    @Test func usageErrorsExitTwoAndWriteNothing() throws {
+        let (fixture, core) = try setUp()
+        let cases: [[String]] = [
+            [],
+            ["bogus"],
+            ["add", "work"],
+            ["add", "--expires", "2027-02-01"],
+            ["add", "work", "--expires", "2027-02-30"],
+            ["add", "work", "--expires", "2027-02-01", "--kind", "both"],
+            ["add", "work", "--expires", "2027-02-01", "--kind", "unknown", "--kind", "seven_day"],
+            ["add", "work", "--expires", "2027-02-01", "--colour", "red"],
+            ["add", "work", "--expires"],
+            ["add", "nobody", "--expires", "2027-02-01"],
+            ["add", "work", "--expires", "2027-01-01"],
+            ["use"],
+            ["use", "work", "busy"],
+            ["use", "work", "--kind", "bogus"],
+            ["set-kind", "rp-00000001"],
+            ["set-kind", "rp-00000001", "both"],
+            ["remove"],
+            ["list", "work", "busy"],
+            ["list", "nobody"],
+            ["help", "extra"],
+        ]
+        for arguments in cases {
+            let report = core.run(arguments)
+            #expect(report.exit == 2, "\(arguments)")
+            #expect(report.out.isEmpty, "\(arguments)")
+            #expect(report.err.last == ResetPassCommandCore.usage, "\(arguments)")
+        }
+        #expect(!FileManager.default.fileExists(atPath: fixture.environment.resetPassFile.path))
+    }
+
+    @Test func helpPrintsUsage() throws {
+        let (_, core) = try setUp()
+        #expect(core.run(["help"]) == ResetPassCommandReport(exit: 0, out: [ResetPassCommandCore.usage], err: []))
+    }
+}

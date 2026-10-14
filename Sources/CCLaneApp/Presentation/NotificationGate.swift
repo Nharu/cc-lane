@@ -19,7 +19,8 @@ protocol NotificationAuthorizing: Sendable {
     func requestAuthorization() async -> Bool
 }
 
-/// 배너 하나. `identifier` 는 `borrow.<사유>.<키>` 꼴이다.
+/// 배너 하나. `identifier` 는 `borrow.<사유>.<키>` 꼴이고, 리셋권 알림은 `resetpass.press.<리셋권 id>.<창>.<그 창
+/// 리셋 epoch>` 와 `resetpass.expiry.<리셋권 id>` 꼴이다.
 struct NotificationContent: Equatable, Sendable {
     let identifier: String
     let title: String
@@ -42,12 +43,14 @@ enum MeaningfulMoment: Equatable, Sendable {
     case warningThreshold
     /// 권한이 미결정인 채 차용 사건이 났다.
     case borrowEvent
+    /// 리셋권을 지금 누를 때이거나 리셋권 만료가 가깝다.
+    case resetPass
 }
 
 /// 알림 권한의 상태기계와 배너 게시.
 ///
 /// 규칙은 셋이다. 기동 시에는 **상태만** 확인하고 요청하지 않는다. 요청은 첫 의미 있는 순간
-/// (경고 임계 첫 도달이나 첫 차용 사건)에 앱이 먼저 왜 필요한지 보여 준 뒤, 사용자가 그 안내에 응할 때만 한다.
+/// (경고 임계 첫 도달, 첫 차용 사건, 첫 리셋권 알림)에 앱이 먼저 왜 필요한지 보여 준 뒤, 사용자가 그 안내에 응할 때만 한다.
 /// 거부되면 고정 배너를 띄운다 — 알림만으로 전달되는 치명 상태가 없도록, 경고를 받지 못한다는
 /// 사실 자체를 드롭다운이 계속 보여 준다.
 ///
@@ -70,6 +73,7 @@ final class NotificationGate {
     static let deniedBannerText = "알림이 꺼져 있어 스왑 전에 경고받지 못합니다"
     static let primingText = "사용량이 경고 임계에 닿았습니다. 스왑 전에 경고를 받으려면 알림을 허용하십시오."
     static let borrowPrimingText = "차용 상태가 바뀌었습니다. 차용과 반환을 배너로 받으려면 알림을 허용하십시오."
+    static let resetPassPrimingText = "리셋권을 누르거나 쓸 때가 왔습니다. 리셋권 알림을 배너로 받으려면 알림을 허용하십시오."
     /// 시스템 설정의 알림 패널.
     static let settingsDeepLink = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!
 
@@ -89,7 +93,11 @@ final class NotificationGate {
 
     /// 드롭다운의 권한 안내 문구. 안내를 연 계기에 따라 다르다.
     var primingMessage: String {
-        primingMoment == .borrowEvent ? Self.borrowPrimingText : Self.primingText
+        switch primingMoment {
+        case .borrowEvent: return Self.borrowPrimingText
+        case .resetPass: return Self.resetPassPrimingText
+        case .warningThreshold, nil: return Self.primingText
+        }
     }
 
     /// 기동 시 확인. 상태만 읽고 요청하지 않는다.

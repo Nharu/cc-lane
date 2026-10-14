@@ -62,13 +62,21 @@ final class EngineState {
     private var displayPinned = false
     /// 틱 보고의 사상과 배너 원장. 앱 메모리에만 있다.
     private var borrowPresentation = BorrowPresentation()
+    /// 마지막 틱의 리셋권 기록 판독. 기록 경로를 풀지 못했거나 틱 전이면 `nil`.
+    private(set) var resetPasses: ResetPassRead?
+    /// 이미 낸 리셋권 알림 식별자. 앱 메모리에만 있고, 권한을 받기 전에 조건이 선 알림도 여기 적혀 다시 나가지 않는다.
+    private(set) var resetPassLedger: Set<String> = []
     let notifications: NotificationGate
 
     init(notifications: NotificationGate) {
         self.notifications = notifications
     }
 
-    var rows: [AccountRow] { AccountPresentation.rows(usage: usage, config: config) }
+    /// 리셋권 칸은 마지막 틱 시각으로 판정한다 — 틱 사이에 배지가 바뀌면 알림 장부와 어긋난다.
+    var rows: [AccountRow] {
+        AccountPresentation.rows(usage: usage, config: config, resetPasses: resetPasses,
+                                 now: Self.epochSeconds(lastTickAt ?? Date()))
+    }
 
     /// 폭 판정과 접근성 설정 없이 만든 제목. 상태 내보내기와 시험이 쓴다 — 그리는 쪽은 아래 메서드로
     /// 자기가 잰 값을 넘긴다.
@@ -140,6 +148,25 @@ final class EngineState {
             }
         }
         if reachedWarning { notifications.meaningfulMomentReached() }
+        resetPasses = result.resetPasses
+        presentResetPassAlerts(at: now)
+    }
+
+    /// 조건이 선 리셋권 알림 가운데 장부에 없는 것을 장부에 적고 배너로 보낸다. 게시되지 않은 것은 다시 보내지 않는다.
+    private func presentResetPassAlerts(at now: Date, calendar: Calendar = .autoupdatingCurrent) {
+        guard case .present(let record)? = resetPasses else { return }
+        let fresh = ResetPassPresentation.alerts(record: record, usage: usage, now: Self.epochSeconds(now),
+                                                 calendar: calendar)
+            .map(\.content)
+            .filter { !resetPassLedger.contains($0.identifier) }
+        guard !fresh.isEmpty else { return }
+        resetPassLedger.formUnion(fresh.map(\.identifier))
+        notifications.meaningfulMomentReached(.resetPass)
+        enqueueBanners(fresh)
+    }
+
+    private static func epochSeconds(_ date: Date) -> Int64 {
+        Int64(date.timeIntervalSince1970.rounded(.down))
     }
 
     /// 자동 스왑 스위치. Kit 해석기의 판정이고, 해석할 수 없으면 꺼짐이며 설정 문제로 보인다.
@@ -209,7 +236,11 @@ final class EngineState {
         if schedulerNotices.count > Self.schedulerNoticeLimit {
             schedulerNotices.removeFirst(schedulerNotices.count - Self.schedulerNoticeLimit)
         }
-        let banners = texts.compactMap(\.banner)
+        enqueueBanners(texts.compactMap(\.banner))
+    }
+
+    /// 배너 묶음을 앞 전달 뒤에 잇는다.
+    private func enqueueBanners(_ banners: [NotificationContent]) {
         guard !banners.isEmpty else { return }
         let previous = bannerChain
         let notifications = notifications
@@ -267,6 +298,7 @@ final class EngineState {
         let scene = fixture.scene(now: now)
         usage = scene.usage
         config = scene.config
+        resetPasses = nil
         borrow = scene.borrow
         menuNotices = scene.notices
         schedulerNotices = []

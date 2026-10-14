@@ -110,6 +110,20 @@ private actor RecordingPoster: NotificationPosting {
         #expect(gate.primingMoment == .warningThreshold)
         #expect(NotificationGate.primingText != NotificationGate.borrowPrimingText)
     }
+
+    /// 리셋권 알림이 안내를 열면 리셋권 문구다. 요청은 여기서 하지 않는다.
+    @Test func resetPassMomentHasItsOwnPrimingText() async {
+        let authorizer = RecordingAuthorizer(status: .notDetermined)
+        let gate = NotificationGate(authorizer: authorizer)
+        await gate.checkAtLaunch()
+        gate.meaningfulMomentReached(.resetPass)
+        #expect(gate.phase == .priming)
+        #expect(gate.primingMoment == .resetPass)
+        #expect(gate.primingMessage == NotificationGate.resetPassPrimingText)
+        #expect(Set([NotificationGate.primingText, NotificationGate.borrowPrimingText,
+                     NotificationGate.resetPassPrimingText]).count == 3)
+        #expect(await authorizer.requests == 0)
+    }
     /// 거부 상태로 기동하면 고정 배너가 켜지고, 요청은 한 번도 하지 않는다.
     @Test func deniedAtLaunchShowsBannerWithoutRequesting() async {
         let authorizer = RecordingAuthorizer(status: .denied)
