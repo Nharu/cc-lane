@@ -220,13 +220,23 @@ package actor MutationCoordinator {
             // 변형 태스크를 **코디네이터 큐 위에서** 만든다. 격리된 문맥에서 만든 태스크는 첫 조각이
             // 이 큐로 곧장 enqueue되어 협력 풀을 거치지 않는다 — 풀이 포화돼도 변형 시작이 밀리지
             // 않는다. 큐 블록 안에서 격리를 단언하려면 런타임의 `checkIsolated`가 필요해 macOS 15부터다.
+            //
+            // 변형 태스크는 스텝 실행기를 선호한다. 게이트 파킹·디바운스·축약은 continuation으로
+            // 기다리는데, 실행기 선호가 없는 태스크의 continuation 재개는 코디네이터 격리와 무관하게
+            // 먼저 협력 풀로 enqueue된다 — 풀이 포화되면 앞 변형이 hand-off를 마쳐도 파킹된 변형이
+            // 풀이 풀릴 때까지 깨어나지 못한다. 선호가 있으면 재개가 그 실행기로 곧장 가서 코디네이터
+            // 큐로 넘어간다. `Task(executorPreference:)`로 띄우지 않는 이유는 그 태스크가 코디네이터
+            // 격리를 물려받지 못해 첫 조각이 다른 큐에서 시작하고, 제출 순서가 큐 도착 순서로 보장되지
+            // 않기 때문이다.
             queue.async {
                 _ = self.assumeIsolated { coordinator in
                     Task {
                         // 격리된 매개변수를 캡처해야 태스크가 코디네이터 격리를 물려받는다.
                         _ = coordinator
-                        let outcome = await coordinator.run(request, id: id, box: box, allowDebounce: true)
-                        box.fulfill(outcome)
+                        await withTaskExecutorPreference(StepExecutor()) {
+                            let outcome = await coordinator.run(request, id: id, box: box, allowDebounce: true)
+                            box.fulfill(outcome)
+                        }
                     }
                 }
             }
@@ -876,7 +886,8 @@ package actor MutationCoordinator {
     }
 
     /// 받은 잡을 자기 직렬 큐에서 돌리는 태스크 실행기. 이것을 선호하는 스텝 태스크는 시작과 재개가
-    /// 협력 풀을 거치지 않는다.
+    /// 협력 풀을 거치지 않는다. 변형 태스크도 continuation 재개가 풀을 거치지 않도록 이것을 선호한다 —
+    /// 변형 태스크의 본문은 코디네이터 격리라 이 큐에서 도는 것은 재개 홉뿐이다.
     @available(macOS 15, *)
     private final class StepExecutor: TaskExecutor {
         private let queue = DispatchQueue(label: "cc-lane.coordinator.step")
