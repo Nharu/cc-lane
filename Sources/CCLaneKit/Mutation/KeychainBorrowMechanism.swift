@@ -376,12 +376,18 @@ final class KeychainBorrowMechanism: MutationMechanism {
                 return transition(lane, before: record.phase, after: next)
             }
         case .settleReturning(let record):
-            // 기증자 정숙의 기준은 기록 시각이다 — 재주입이 cc 에 쓴 뒤에 찍힌다.
-            // 판정이 늦게 돌아도(앱 꺼짐·잠자기·감속) 이 기준으로 결과가 같다. 설치된 CLI 는 갱신 직전에
-            // 슬롯을 다시 읽고, 보낸 리프레시 토큰이 슬롯에 그대로 남아 있을 때만 결과를 저장한다. 그래서 기록
-            // 시각 뒤 cc 에 기증자 계보 grant 가 내려앉으려면 갱신이 기록 시각 전에 시작됐어야 하고, 그 grant 와
-            // 기증자 사본은 기록 시각 뒤 여유 안에 만료돼 정숙 단계에서 걸린다. CLI 가 이 다시 읽기를 그만두면
-            // 기준을 지금으로 되돌려야 한다.
+            // 기증자 정숙의 기준 시각은 기록 시각이다 — 재주입이 cc 에 쓴 뒤에 찍힌다. 고정되는 것은 기준
+            // 시각뿐이고 cc·홈 사본·기증자 슬롯은 판정마다 새로 읽으므로, 기증자 슬롯이 바뀌면 판정도 바뀐다.
+            // 정숙 단계가 묻는 것은 「기록 시각 전에 레인 CLI 가 기증자 grant 의 만기 갱신을 시작했을 수
+            // 있는가」다. 설치된 CLI 는 갱신 잠금을 쥔 뒤 슬롯을 다시 읽고 그 값으로 갱신하므로, 기록 시각 뒤에
+            // 시작된 갱신은 재주입된 홈 grant 를 갱신한다. 기록 시각 전에 시작된 만기 갱신은 그 출발 세대가
+            // 레인 CLI 의 갱신 창(`LoginJudgePolicy.cliRefreshWindow`, 정숙 여유 이하임을 시험이 고정한다) 안에
+            // 있었으므로, 그 세대와 그것의 사본인 기증자 슬롯은 기록 시각 뒤 여유 안에 만료돼 이 단계에서
+            // 걸린다 — 결과 저장이 재주입 쓰기의 앞이든 뒤든 같다. 그 뒤 기증자 레인이 같은 리프레시 토큰으로
+            // 갱신하면 새 기증자 슬롯은 cc 의 grant 와 같은 grant 라 기증자 갈래가 잡는다. 남는 것은 만기가
+            // 아닌 401 갱신의 경합과, 기증자 레인의 재로그인으로 기증자 슬롯이 새로 발급된 경우이며 둘 다 로컬
+            // 판독으로는 홈과 가를 수 없는 잔여다. 이 기준은 설치된 CLI 의 다시 읽기에 기대므로, CLI 가 그것을
+            // 그만두면 기준을 지금으로 되돌려야 한다.
             let reading = try await laneReading(record, target: target, anchor: record.writtenAtEpoch)
             var next: BorrowRecord
             switch BorrowRecovery.returningSettle(reading, attempt: record.attempt) {

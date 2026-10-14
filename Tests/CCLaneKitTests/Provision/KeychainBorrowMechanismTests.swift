@@ -629,6 +629,27 @@ struct BorrowFixture {
         #expect(fx.phase == .returning(.settle))
     }
 
+    /// 기증자 정숙으로 막힌 기증자 계보 grant 는 기증자 레인이 같은 리프레시 토큰으로 갱신해 기증자 슬롯이
+    /// 바뀌어도 홈으로 풀리지 않는다 — 새 기증자 슬롯과 같은 grant 라 되쓰기로 가고 볼트 홈 슬롯은 그대로다.
+    @Test func donorLineageGrantIsNotReleasedByADonorLaneRefresh() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        try await fx.borrow()
+        fx.clock.advance(3_300)
+        _ = try await fx.run(.unborrow(lane: .cc))
+        await fx.keychain.plant(Self.donorRotated, in: fx.liveSlot)
+        fx.clock.advance(BorrowRecovery.settleSeconds)
+        await #expect(throws: Self.disputed(.returning(.settle))) { _ = try await fx.run(.reconcileBorrow(lane: .cc)) }
+
+        await fx.keychain.plant(Data(BorrowFixture.credential(
+            access: "donor-acc-10", refresh: "donor-ref-9", expiresAt: (BorrowFixture.epoch + 40_000) * 1000).utf8),
+                                in: fx.donorSlot)
+        let parked = await fx.keychain.peek(fx.parkingSlot)
+        let settled = try await fx.run(.reconcileBorrow(lane: .cc))
+        #expect(settled.after == .returning(.writeback))
+        #expect(await fx.keychain.peek(fx.parkingSlot) == parked)
+        #expect(fx.publisher.publishCount == 0)
+    }
+
     /// U5(가) — 홈 문서 뒤의 회전된 홈은 기증자 슬롯에 되쓰지 않는다.
     @Test func writeBackRefusesARotatedHomeBehindAHomeDocument() async throws {
         let fx = try BorrowFixture(trash: trash)

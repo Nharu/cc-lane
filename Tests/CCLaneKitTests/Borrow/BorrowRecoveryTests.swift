@@ -391,6 +391,10 @@ import Testing
         // 발급된 grant 를 쥐면(401 경합이나 재로그인), 로컬 판독으로는 홈과 가를 수 없어 회전된 홈으로 읽힌다.
         add("잔여 거짓 양성 — 기증자 계보와 새로 발급된 기증자",
             lane(c: donorRotatedLive, s: live("donor-acc-N", "donor-ref-N", in: 28_800)), .home(.rotation))
+        // 기증자 슬롯은 판정마다 새로 읽힌다. 기증자 레인이 cc 의 기증자 계보 grant 와 같은 리프레시 토큰으로
+        // 갱신하면 새 기증자 슬롯은 그 grant 와 같은 grant 라 기증자 갈래가 잡는다.
+        add("기증자 계보와 같은 리프레시로 갱신된 기증자",
+            lane(c: donorRotatedLive, s: live("donor-acc-10", "donor-ref-9", in: 28_800)), .donor)
         return cells
     }()
 
@@ -401,6 +405,12 @@ import Testing
 
     @Test func lineageCellsAreUnique() {
         #expect(Set(Self.lineageCells.map(\.name)).count == Self.lineageCells.count)
+    }
+
+    /// 기증자 정숙 단계는 레인 CLI 의 만기 갱신 창이 정숙 여유 안에 든다는 데 기댄다 — 기준 시각 전에
+    /// 시작된 만기 갱신의 출발 세대는 기준 시각 뒤 그 창 안에 만료되므로 여유가 그것을 잡는다.
+    @Test func cliRefreshWindowFitsInsideTheQuietMargin() {
+        #expect(LoginJudgePolicy.cliRefreshWindow <= .seconds(BorrowRecovery.outgoingMarginSeconds))
     }
 
     // MARK: - 되쓰기 가드 (U5)
