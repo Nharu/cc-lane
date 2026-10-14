@@ -841,65 +841,143 @@ struct BorrowFixture {
 
     private static func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
 
-    private static func laneWrites(_ fx: BorrowFixture) async -> Int {
-        await fx.keychain.writtenSlots.filter { $0 == fx.liveSlot }.count
+    /// 재주입이 갱신 잠금을 쥐려는 네 진입.
+    enum LockedEntry: String, CaseIterable, Sendable {
+        /// `borrowed/settle` 에서 시작하는 반환.
+        case returnStart
+        /// 레인 쓰기가 실패해 `returning/reinject` 에 남은 반환의 재개.
+        case resume
+        /// 기증자 슬롯을 비우기 전에 멈춘 `intent/inject` — 중단 표의 `reinjectHome`.
+        case abortInject
+        /// 기증자 슬롯을 비운 뒤 멈춘 `intent/empty` — 중단 표의 `writeBackThenReinject`.
+        case abortEmpty
     }
 
-    /// U12(가)(나) — 잠금 하나가 이미 쥐어져 있으면 반환의 재주입은 레인 슬롯을 쓰지 않고 단계 실패로
-    /// 끝나며, 기록은 `returning/reinject` 에 남는다. 미리 있던 잠금은 그대로이고 이 쪽이 잡은 잠금은
-    /// 풀려 있다. 잠금이 치워지면 다음 진행이 재주입을 마치고 정착으로 간다.
-    @Test(arguments: HeldLock.allCases)
-    func heldRefreshLockFailsTheReturnReinjectWithoutWriting(_ held: HeldLock) async throws {
+    /// 진입의 기록을 만든다. 반환 시작이 아니면 정숙 창을 넘겨 다음 진행이 판독하게 한다.
+    private func enter(_ entry: LockedEntry, _ fx: BorrowFixture) async throws {
+        switch entry {
+        case .returnStart:
+            try await fx.borrow()
+        case .resume:
+            try await fx.borrow()
+            let base = await fx.keychain.totalWriteAttempts
+            await fx.keychain.failWrite(attempt: base + 2)
+            await #expect(throws: BorrowMechanismError.self) { _ = try await fx.run(.unborrow(lane: .cc)) }
+            #expect(fx.phase == .returning(.reinject))
+        case .abortInject:
+            fx.records.failWrite(attempt: 4)
+            await #expect(throws: BorrowMechanismError.recordWriteFailed) { try await fx.borrow() }
+            #expect(fx.phase == .intent(.inject))
+        case .abortEmpty:
+            fx.records.failWrite(attempt: 5)
+            await #expect(throws: BorrowMechanismError.recordWriteFailed) { try await fx.borrow() }
+            #expect(fx.phase == .intent(.empty))
+        }
+        if entry != .returnStart { fx.clock.advance(BorrowRecovery.quietSeconds) }
+    }
+
+    /// 진입을 한 번 진행한다 — 반환 시작은 `unborrow`, 나머지는 `reconcileBorrow` 다.
+    private func advance(_ entry: LockedEntry, _ fx: BorrowFixture) async throws -> BorrowTransition {
+        try await fx.run(entry == .returnStart ? .unborrow(lane: .cc) : .reconcileBorrow(lane: .cc))
+    }
+
+    private static func writtenAt(_ fx: BorrowFixture) -> Int64? {
+        guard case .valid(let record) = fx.records.read() else { return nil }
+        return record.writtenAtEpoch
+    }
+
+    /// U12(가)(나) — 잠금 하나가 이미 쥐어져 있으면 네 진입 모두 키체인에 아무것도 쓰지 않고 단계 실패로
+    /// 끝나며, 기록은 `returning/writeback` 에 놓인다. 미리 있던 잠금은 그대로이고 이 쪽이 잡은 잠금은
+    /// 풀려 있다. 이미 그 단계인 기록에서 다시 막히면 기록을 쓰지 않아 기록 시각이 그대로다. 잠금이
+    /// 치워지면 다음 진행이 되쓰기부터 다시 해 재주입을 마치고 정착으로 간다.
+    @Test(arguments: LockedEntry.allCases, HeldLock.allCases)
+    func heldRefreshLockLeavesTheRecordAtWritebackWithoutWriting(_ entry: LockedEntry,
+                                                                 _ held: HeldLock) async throws {
         let fx = try BorrowFixture(trash: trash)
-        try await fx.borrow()
+        try await enter(entry, fx)
         let locks = Self.refreshLocks(fx)
         let planted = held == .fresh ? locks.fresh : locks.legacy
         try FileManager.default.createDirectory(at: planted, withIntermediateDirectories: false)
         let laneBytes = await fx.keychain.peek(fx.liveSlot)
-        let laneWrites = await Self.laneWrites(fx)
+        let donorBytes = await fx.keychain.peek(fx.donorSlot)
+        let keychainWrites = await fx.keychain.totalWriteAttempts
 
-        await #expect(throws: Self.lockHeld) { _ = try await fx.run(.unborrow(lane: .cc)) }
-        #expect(fx.phase == .returning(.reinject))
-        #expect(await Self.laneWrites(fx) == laneWrites)
+        await #expect(throws: Self.lockHeld) { _ = try await advance(entry, fx) }
+        #expect(fx.phase == .returning(.writeback))
+        #expect(await fx.keychain.totalWriteAttempts == keychainWrites)
         #expect(await fx.keychain.peek(fx.liveSlot) == laneBytes)
+        #expect(await fx.keychain.peek(fx.donorSlot) == donorBytes)
         #expect(try fx.documentUuid() == "uuid-donor")
         #expect(Self.exists(planted))
-        if held == .legacy { #expect(!Self.exists(locks.fresh)) }
+        #expect(held == .fresh || !Self.exists(locks.fresh))
+
+        fx.clock.advance(BorrowRecovery.quietSeconds)
+        let recordWrites = fx.records.writeAttempts
+        let stamped = Self.writtenAt(fx)
+        await #expect(throws: Self.lockHeld) { _ = try await fx.run(.reconcileBorrow(lane: .cc)) }
+        #expect(fx.records.writeAttempts == recordWrites)
+        #expect(Self.writtenAt(fx) == stamped)
+        #expect(await fx.keychain.totalWriteAttempts == keychainWrites)
 
         try FileManager.default.removeItem(at: planted)
         fx.clock.advance(BorrowRecovery.quietSeconds)
         #expect(try await fx.run(.reconcileBorrow(lane: .cc)).after == .returning(.settle))
         #expect(try await fx.access(fx.liveSlot) == "home-acc")
+        #expect(try await fx.access(fx.donorSlot) == "donor-acc")
         #expect(try fx.documentUuid() == "uuid-home")
         #expect(!Self.exists(locks.fresh) && !Self.exists(locks.legacy))
     }
 
-    /// U12(가)(나) — 중단 표의 재주입도 잠금이 쥐어져 있으면 쓰지 않는 단계 실패이고, 기록은 `intent/inject`
-    /// 에 남는다. 잠금이 치워지면 다음 진행이 홈을 다시 넣는다.
-    @Test func heldRefreshLockFailsTheAbortReinjectWithoutWriting() async throws {
+    /// U12(바) — 잠금이 쥐어진 동안 레인 CLI 가 회전된 기증자 grant 를 레인 슬롯에 저장해도, 잠금이
+    /// 치워진 뒤의 진행은 그것을 기증자 슬롯에 되쓰고 홈을 다시 넣어 분쟁 없이 `none` 까지 간다.
+    @Test(arguments: LockedEntry.allCases)
+    func donorRotationWhileTheLockIsHeldIsWrittenBackThenSettles(_ entry: LockedEntry) async throws {
         let fx = try BorrowFixture(trash: trash)
-        fx.records.failWrite(attempt: 4)
-        await #expect(throws: BorrowMechanismError.recordWriteFailed) { try await fx.borrow() }
-        #expect(fx.phase == .intent(.inject))
-        #expect(try await fx.access(fx.liveSlot) == "donor-acc")
+        try await enter(entry, fx)
         let locks = Self.refreshLocks(fx)
         try FileManager.default.createDirectory(at: locks.fresh, withIntermediateDirectories: false)
-        fx.clock.advance(BorrowRecovery.quietSeconds)
-        let laneWrites = await Self.laneWrites(fx)
+        await #expect(throws: Self.lockHeld) { _ = try await advance(entry, fx) }
+        #expect(fx.phase == .returning(.writeback))
 
-        await #expect(throws: Self.lockHeld) { _ = try await fx.run(.reconcileBorrow(lane: .cc)) }
-        #expect(fx.phase == .intent(.inject))
-        #expect(await Self.laneWrites(fx) == laneWrites)
-        #expect(try await fx.access(fx.liveSlot) == "donor-acc")
-        #expect(Self.exists(locks.fresh) && !Self.exists(locks.legacy))
-
+        await fx.keychain.plant(Self.donorRotated, in: fx.liveSlot)
         try FileManager.default.removeItem(at: locks.fresh)
+        fx.clock.advance(BorrowRecovery.quietSeconds)
         #expect(try await fx.run(.reconcileBorrow(lane: .cc)).after == .returning(.settle))
+        #expect(try await fx.access(fx.donorSlot) == "donor-acc-9")
         #expect(try await fx.access(fx.liveSlot) == "home-acc")
+        fx.clock.advance(BorrowRecovery.settleSeconds)
+        #expect(try await fx.run(.reconcileBorrow(lane: .cc)).after == .returning(.publish))
+        #expect(try await fx.run(.reconcileBorrow(lane: .cc)).after == BorrowPhase.none)
+        #expect(try await fx.access(fx.donorSlot) == "donor-acc-9")
         #expect(!Self.exists(locks.fresh) && !Self.exists(locks.legacy))
     }
 
-    /// U12(다) — 성공한 재주입 뒤에도, 레인 쓰기가 실패한 재주입 뒤에도 잠금 두 디렉터리가 남지 않는다.
+    /// U12(바) — 레인 문서가 아직 홈인 `intent/inject`(차용 정방향이 레인 슬롯만 쓰고 멈춘 경우)에서 같은
+    /// 순서는 되쓰기 가드를 지나지 못해 분쟁이고, 기증자 슬롯에 쓰지 않는다.
+    @Test func donorRotationBehindAHomeDocumentAfterAHeldLockIsADispute() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        try await enter(.abortInject, fx)
+        Self.pointDocument(fx.documentURL, to: "uuid-home")
+        let locks = Self.refreshLocks(fx)
+        try FileManager.default.createDirectory(at: locks.fresh, withIntermediateDirectories: false)
+        await #expect(throws: Self.lockHeld) { _ = try await fx.run(.reconcileBorrow(lane: .cc)) }
+        #expect(fx.phase == .returning(.writeback))
+
+        await fx.keychain.plant(Self.donorRotated, in: fx.liveSlot)
+        try FileManager.default.removeItem(at: locks.fresh)
+        fx.clock.advance(BorrowRecovery.quietSeconds)
+        let donorBytes = await fx.keychain.peek(fx.donorSlot)
+        let donorWrites = await fx.keychain.writtenSlots.filter { $0 == fx.donorSlot }.count
+        await #expect(throws: Self.disputed(.returning(.writeback))) {
+            _ = try await fx.run(.reconcileBorrow(lane: .cc))
+        }
+        #expect(await fx.keychain.writtenSlots.filter { $0 == fx.donorSlot }.count == donorWrites)
+        #expect(await fx.keychain.peek(fx.donorSlot) == donorBytes)
+        #expect(!Self.exists(locks.fresh) && !Self.exists(locks.legacy))
+    }
+
+    /// U12(다) — 성공한 재주입 뒤에도, 레인 쓰기가 실패한 재주입 뒤에도, 잠금 안의 분쟁 뒤에도 잠금 두
+    /// 디렉터리가 남지 않는다.
     @Test func refreshLocksAreReleasedAfterSuccessAndAfterAFailedLaneWrite() async throws {
         let fx = try BorrowFixture(trash: trash)
         try await fx.borrow()
@@ -915,23 +993,31 @@ struct BorrowFixture {
         #expect(failing.phase == .returning(.reinject))
         let failingLocks = Self.refreshLocks(failing)
         #expect(!Self.exists(failingLocks.fresh) && !Self.exists(failingLocks.legacy))
+
+        let disputed = try BorrowFixture(trash: trash)
+        try await disputed.borrow()
+        await disputed.keychain.plant(try #require(await disputed.keychain.peek(disputed.parkingSlot)),
+                                      in: disputed.liveSlot)
+        await #expect(throws: Self.disputed(.borrowed(.settle))) { _ = try await disputed.run(.unborrow(lane: .cc)) }
+        let disputedLocks = Self.refreshLocks(disputed)
+        #expect(!Self.exists(disputedLocks.fresh) && !Self.exists(disputedLocks.legacy))
     }
 
-    /// U12(마) — 잠금은 파일 연산이라 `security` 실행을 더하지 않는다. 잠금에 막힌 반환은 막히지 않은
-    /// 반환보다 레인 쓰기 하나(저장과 되읽기)만큼만 덜 띄운다.
+    /// U12(마) — 잠금은 파일 연산이라 `security` 실행을 더하지 않는다. 잠금에 막힌 반환은 홈 사본 판독
+    /// 하나만 띄운다 — 되쓰기의 판독과 쓰기부터 잠금 안이다.
     @Test func refreshLockAddsNoKeychainSpawn() async throws {
         let open = try BorrowFixture(trash: trash)
         try await open.borrow()
         await open.keychain.resetSpawnCount()
         _ = try await open.run(.unborrow(lane: .cc))
-        let openSpawns = await open.keychain.spawnCount
+        #expect(await open.keychain.spawnCount == 8)
 
         let locked = try BorrowFixture(trash: trash)
         try await locked.borrow()
         try FileManager.default.createDirectory(at: Self.refreshLocks(locked).fresh, withIntermediateDirectories: false)
         await locked.keychain.resetSpawnCount()
         await #expect(throws: Self.lockHeld) { _ = try await locked.run(.unborrow(lane: .cc)) }
-        #expect(await locked.keychain.spawnCount == openSpawns - 2)
+        #expect(await locked.keychain.spawnCount == 1)
     }
 
     /// U10 — 기록 인코딩과 전이에 심은 토큰의 부분 문자열·만료 숫자·계정 uuid·이메일이 없다.

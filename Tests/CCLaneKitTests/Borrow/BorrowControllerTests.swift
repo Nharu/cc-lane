@@ -95,10 +95,10 @@ import Testing
         #expect(rig.submitted.count == 5)
     }
 
-    /// 레인 CLI 갱신 잠금에 막힌 재주입은 분쟁이 아니라 단계 실패라 감속하지 않고, 다음 틱이 바로 다시
-    /// 제출한다.
+    /// 레인 CLI 갱신 잠금에 막힌 재주입은 분쟁이 아니라 단계 실패라 감속하지 않고, 기록이 놓이는
+    /// `returning/writeback` 에서 다음 틱이 바로 다시 제출한다.
     @Test func lockedReinjectStepFailureIsNotBackedOff() async {
-        let rig = Self.rig(.valid(Self.record(.returning(.reinject))))
+        let rig = Self.rig(.valid(Self.record(.returning(.writeback))))
         rig.setOutcome(.fault(.borrowStepFailed(.step(.other("레인 CLI 갱신 잠금이 쥐어져 있다")))))
         let controller = rig.controller()
         await controller.tick(now: F.now)
