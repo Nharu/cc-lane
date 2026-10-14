@@ -15,6 +15,9 @@ struct BorrowPresentation {
     static let wiringUnavailableID = "wiringUnavailable"
     /// 기록 손상 최근 알림의 id. 손상 기록에는 nonce 가 없다.
     static let recordCorruptID = "recordCorrupt"
+    /// 정체 조건 표시의 문면. 기간·계정·원인은 싣지 않는다.
+    static let stalledTitle = "차용 정체"
+    static let stalledBody = "차용 단계가 오래 진행되지 않아 다음 차용이 막혀 있습니다"
 
     /// 사건 하나.
     struct Event: Equatable, Sendable {
@@ -146,6 +149,9 @@ struct BorrowPresentation {
         if report.publishOverdue {
             oneShot(.publishOverdue, id: "publishOverdue.\(key)", title: "반환이 확인되지 않음",
                     body: "사용량 발행기(LaunchAgent)가 도는지 확인하세요", banner: true)
+        }
+        if report.stalled {
+            condition(.stalled, id: "stalled.\(key)", title: Self.stalledTitle, body: Self.stalledBody, banner: false)
         }
 
         standing = stood

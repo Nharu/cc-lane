@@ -278,24 +278,214 @@ import Testing
     // MARK: - R6 정착 확인
 
     @Test func borrowedSettleVerdicts() {
-        #expect(BorrowRecovery.borrowedSettle(c: Self.donor, p: Self.home) == .steady)
-        #expect(BorrowRecovery.borrowedSettle(c: Self.donorRotated, p: Self.home) == .steady)
-        #expect(BorrowRecovery.borrowedSettle(c: Self.home, p: Self.home) == .dispute(.lane))
-        #expect(BorrowRecovery.borrowedSettle(c: Self.homeRefreshed, p: Self.home) == .dispute(.lane))
+        // 차용 중 레인 문서는 기증자의 것이다.
+        let verdict = { (c: Data) in
+            BorrowRecovery.borrowedSettle(Self.lane(c: c, p: Self.home, s: Self.empty, docs: Self.donorDocs))
+        }
+        #expect(verdict(Self.donor) == .steady)
+        #expect(verdict(Self.donorRotated) == .steady)
+        #expect(verdict(Self.home) == .dispute(.lane))
+        #expect(verdict(Self.homeRefreshed) == .dispute(.lane))
     }
 
     @Test func returningSettleVerdicts() {
+        // 반환 뒤 레인 문서는 홈의 것이다.
         let verdict = { (c: Data, attempt: Int64) in
-            BorrowRecovery.returningSettle(c: c, p: Self.home, s: Self.donor, attempt: attempt)
+            BorrowRecovery.returningSettle(Self.lane(c: c, p: Self.home, s: Self.donor), attempt: attempt)
         }
         #expect(verdict(Self.home, 0) == .publish)
         #expect(verdict(Self.homeRefreshed, 0) == .publish)
         #expect(verdict(Self.donor, 0) == .writeback(attempt: 1))
         #expect(verdict(Self.donor, 1) == .writeback(attempt: 2))
         #expect(verdict(Self.donor, 2) == .dispute(.lane))
-        // 회전된 홈 grant 와 회전된 기증자 grant 는 어느 쪽과도 같은 grant 가 아니다.
-        #expect(verdict(Self.homeRotated, 0) == .dispute(.lane))
-        #expect(verdict(Self.donorRotated, 0) == .dispute(.lane))
+        #expect(verdict(Self.stranger, 0) == .dispute(.lane))
+        // 회전된 grant 는 어느 쪽과도 같은 grant 가 아니다. 홈 계보 회전은 계보 조건을 모두 통과하면 발행이고,
+        // 기증자 계보 회전은 기증자가 기준 시각 뒤 여유 안에 만료되므로 분쟁이다.
+        let quiet = { (c: Data) in
+            BorrowRecovery.returningSettle(Self.lane(c: c), attempt: 0)
+        }
+        #expect(quiet(Self.rotatedLive) == .publish)
+        #expect(quiet(Self.donorRotated) == .dispute(.lane))
+        #expect(BorrowRecovery.returningSettle(Self.lane(c: Self.donorRotatedLive, s: Self.donorExpiring),
+                                               attempt: 0) == .dispute(.lane))
+        // 옛 회전 상수(만료 1)는 홈 사본보다 새롭지 않다.
+        #expect(BorrowRecovery.returningSettle(Self.lane(c: Self.homeRotated), attempt: 0) == .dispute(.lane))
+    }
+
+    // MARK: - 계보 판정 (U11)
+
+    /// 기준 시각. 기증자 정숙과 만료 시각은 이것에서 잰다.
+    private static let anchor = BorrowFixture.epoch
+
+    private static func live(_ access: String, _ refresh: String, in seconds: Int64) -> Data {
+        Data(BorrowFixture.credential(access: access, refresh: refresh, expiresAt: (anchor + seconds) * 1000).utf8)
+    }
+
+    /// 홈 사본 — 기준 뒤 한 시간에 만료된다.
+    private static let parkedLive = live("home-acc", "home-ref", in: 3_600)
+    /// 회전된 홈 — 두 토큰이 모두 새 값이고 홈 사본보다 늦게 만료된다.
+    private static let rotatedLive = live("home-acc-R", "home-ref-R", in: 28_800)
+    /// 기준 뒤 여유(600초)보다 늦게 만료되는 기증자.
+    private static let donorQuiet = live("donor-acc", "donor-ref", in: 3_600)
+    /// 기준 뒤 여유 안에 만료되는 기증자.
+    private static let donorExpiring = live("donor-acc", "donor-ref", in: 300)
+    /// 레인 CLI 가 회전시킨 기증자 계보 grant.
+    private static let donorRotatedLive = live("donor-acc-9", "donor-ref-9", in: 28_800)
+    private static let homeDocs = ("uuid-home", "uuid-home")
+    private static let donorDocs = ("uuid-donor", "uuid-donor")
+
+    private static func lane(c: Data = rotatedLive, p: Data = parkedLive, s: Data = donorQuiet,
+                             docs: (String, String) = homeDocs, home: String = "uuid-home",
+                             donor: String = "uuid-donor") -> BorrowRecovery.LaneReading {
+        BorrowRecovery.LaneReading(c: c, p: p, s: s, laneUuidBefore: docs.0, laneUuidAfter: docs.1,
+                                   homeUuid: home, donorUuid: donor, anchorEpoch: anchor)
+    }
+
+    struct LineageCell: Sendable, CustomTestStringConvertible {
+        let name: String
+        let reading: BorrowRecovery.LaneReading
+        let expected: BorrowRecovery.Lineage
+        var testDescription: String { name }
+    }
+
+    static let lineageCells: [LineageCell] = {
+        var cells: [LineageCell] = []
+        func add(_ name: String, _ reading: BorrowRecovery.LaneReading, _ expected: BorrowRecovery.Lineage) {
+            cells.append(LineageCell(name: name, reading: reading, expected: expected))
+        }
+        // 모든 조건이 통과하는 구석만 회전된 홈이다.
+        add("모두 통과", lane(), .home(.rotation))
+        // 기존 grant 일치 두 갈래가 먼저 돈다.
+        add("홈 사본과 같은 grant", lane(c: parkedLive), .home(.grant))
+        add("홈 사본과 같은 grant·기증자 문서", lane(c: parkedLive, docs: donorDocs), .home(.grant))
+        add("기증자와 같은 grant", lane(c: donorQuiet), .donor)
+        add("기증자 빈 봉투면 기증자 갈래를 건너뜀", lane(c: empty, s: empty), .homeUnproven(.laneNotLive))
+        // 문서 축.
+        add("문서 기증자", lane(docs: donorDocs), .notHome)
+        add("문서 다른 계정", lane(docs: ("uuid-other", "uuid-other")), .notHome)
+        add("문서 빈 값", lane(docs: ("", "")), .notHome)
+        add("문서 두 읽기 사이 바뀜", lane(docs: ("uuid-home", "uuid-other")), .homeUnproven(.documentMoved))
+        add("문서 두 읽기 사이 홈이 됨", lane(docs: ("uuid-donor", "uuid-home")), .homeUnproven(.documentMoved))
+        add("홈 사본 uuid 빈 값", lane(home: ""), .notHome)
+        // 홈과 기증자가 같은 계정.
+        add("홈=기증자", lane(donor: "uuid-home"), .homeUnproven(.aliasedAccounts))
+        // 기증자 축.
+        add("기증자 여유 초과 만료", lane(s: live("donor-acc", "donor-ref", in: 601)), .home(.rotation))
+        add("기증자 여유 경계", lane(s: live("donor-acc", "donor-ref", in: 600)), .homeUnproven(.donorNotQuiet))
+        add("기증자 여유 이하 만료", lane(s: donorExpiring), .homeUnproven(.donorNotQuiet))
+        add("기증자 빈 봉투", lane(s: empty), .homeUnproven(.donorNotQuiet))
+        add("기증자 죽음", lane(s: Data(BorrowFixture.credential(access: "", refresh: "", expiresAt: 0).utf8)),
+            .homeUnproven(.donorNotQuiet))
+        // cc 축.
+        add("cc 홈 사본보다 오래됨", lane(c: live("home-acc-R", "home-ref-R", in: 1_800)), .homeUnproven(.notNewer))
+        add("cc 홈 사본과 같은 만료", lane(c: live("home-acc-R", "home-ref-R", in: 3_600)), .homeUnproven(.notNewer))
+        add("cc 죽음", lane(c: Data(BorrowFixture.credential(access: "", refresh: "", expiresAt: 0).utf8)),
+            .homeUnproven(.laneNotLive))
+        add("cc idp 토큰", lane(c: Data(#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"r","expiresAt":\#((anchor + 28_800) * 1000),"idpRefreshToken":"i"}}"#.utf8)),
+            .homeUnproven(.laneNotLive))
+        // 홈 사본 축.
+        add("홈 사본 죽음", lane(p: Data(BorrowFixture.credential(access: "", refresh: "", expiresAt: 0).utf8)),
+            .homeUnproven(.parkedNotLive))
+        add("홈 사본 빈 객체", lane(p: Data(#"{"claudeAiOauth":{}}"#.utf8)), .homeUnproven(.parkedNotLive))
+        // 이름 붙인 잔여 거짓 양성 — 기증자 계보 grant 가 홈 문서 뒤에 있고 기증자가 기준 뒤 여유 넘게 새로
+        // 발급된 grant 를 쥐면(401 경합이나 재로그인), 로컬 판독으로는 홈과 가를 수 없어 회전된 홈으로 읽힌다.
+        add("잔여 거짓 양성 — 기증자 계보와 새로 발급된 기증자",
+            lane(c: donorRotatedLive, s: live("donor-acc-N", "donor-ref-N", in: 28_800)), .home(.rotation))
+        return cells
+    }()
+
+    @Test(arguments: lineageCells)
+    func lineageCell(_ cell: LineageCell) {
+        #expect(BorrowRecovery.lineage(cell.reading) == cell.expected)
+    }
+
+    @Test func lineageCellsAreUnique() {
+        #expect(Set(Self.lineageCells.map(\.name)).count == Self.lineageCells.count)
+    }
+
+    // MARK: - 되쓰기 가드 (U5)
+
+    @Test func writeBackAllowedTable() {
+        let allowed = { (reading: BorrowRecovery.LaneReading) in BorrowRecovery.writeBackAllowed(reading) }
+        // (가) 기증자 문서 뒤에서 홈 사본과 같은 grant 가 아니면 쓴다 — 갱신된 기증자 grant.
+        #expect(allowed(Self.lane(c: Self.donorRotatedLive, s: Self.empty, docs: Self.donorDocs)))
+        #expect(allowed(Self.lane(c: Self.donorRefreshed, p: Self.home, s: Self.empty, docs: Self.donorDocs)))
+        // (가) 의 거절 — cc 가 홈 사본과 같은 grant.
+        #expect(!allowed(Self.lane(c: Self.parkedLive, s: Self.empty, docs: Self.donorDocs)))
+        // 홈 문서 뒤의 회전된 홈은 기증자 슬롯에 쓰지 않는다.
+        #expect(!allowed(Self.lane(c: Self.rotatedLive, s: Self.empty)))
+        #expect(!allowed(Self.lane(c: Self.rotatedLive, s: Self.donorQuiet)))
+        // 다른 계정 문서와 낯선 grant.
+        #expect(!allowed(Self.lane(c: Self.stranger, s: Self.empty, docs: ("uuid-other", "uuid-other"))))
+        // (나) 정착이 부른 재시도 — 홈 문서 뒤에서 cc 가 기증자와 같은 grant.
+        #expect(allowed(Self.lane(c: Self.donorQuiet, s: Self.donorQuiet)))
+        #expect(allowed(Self.lane(c: Self.donorRefreshed, p: Self.home, s: Self.donor)))
+        // (나) 의 거절 — 기증자 슬롯이 빈 봉투.
+        #expect(!allowed(Self.lane(c: Self.empty, s: Self.empty)))
+        // 두 문서 읽기 사이에 기증자에서 홈으로 바뀌면 (가) 가 아니다.
+        #expect(!allowed(Self.lane(c: Self.donorRotatedLive, s: Self.empty, docs: ("uuid-donor", "uuid-home"))))
+        // 빈 uuid 와 같은 계정.
+        #expect(!allowed(Self.lane(c: Self.donorRotatedLive, s: Self.empty, docs: ("", ""), donor: "")))
+        #expect(!allowed(Self.lane(c: Self.donorRotatedLive, s: Self.empty, docs: Self.donorDocs, home: "")))
+        #expect(!allowed(Self.lane(c: Self.donorQuiet, s: Self.donorQuiet, home: "uuid-home", donor: "uuid-home")))
+    }
+
+    // MARK: - 정체 (U9)
+
+    @Test(arguments: BorrowPhase.allPhases)
+    func stalledByPhaseAndBoundary(phase: BorrowPhase) {
+        var record = BorrowRecordTests.record(phase)
+        record.writtenAtEpoch = Self.anchor
+        record.notBeforeEpoch = nil
+        let progressing: Bool
+        switch phase {
+        case .intent, .borrowed(.settle), .returning(.writeback), .returning(.reinject), .returning(.settle):
+            progressing = true
+        case .none, .borrowed(.steady), .returning(.publish):
+            progressing = false
+        }
+        #expect(!BorrowRecovery.stalled(record, now: Self.anchor + 600))
+        #expect(BorrowRecovery.stalled(record, now: Self.anchor + 601) == progressing)
+        // 정착 기한이 있으면 그 뒤부터 잰다.
+        record.notBeforeEpoch = Self.anchor + BorrowRecovery.settleSeconds
+        #expect(!BorrowRecovery.stalled(record, now: Self.anchor + 660))
+        #expect(BorrowRecovery.stalled(record, now: Self.anchor + 661) == progressing)
+    }
+
+    // MARK: - 지금 형식의 기록 (U2)
+
+    /// 새 빌드 이전에 쓰인 `returning/settle` 기록이 형식 변경 없이 그대로 읽힌다.
+    @Test func currentFormatRecordLiteralDecodes() {
+        let literal = """
+            {
+              "schema": "cc-lane-borrow v1",
+              "state": "returning",
+              "lane_config_dir": "/fixture/.claude-cc",
+              "donor": {"id": "u1", "config_dir": "/fixture/.claude-u1",
+                        "group": [{"id": "u1", "config_dir": "/fixture/.claude-u1"}]},
+              "trigger_window": "five_hour",
+              "home_windows": {"five_hour": {"utilization_bp": 9800, "resets_at_epoch": 1790420000},
+                               "seven_day": {"utilization_bp": null, "resets_at_epoch": null}},
+              "since_epoch": 1790416800,
+              "nonce": "7f3c9a1e5b2d4c6f8091a2b3c4d5e6f7",
+              "written_at_epoch": 1790420000,
+              "home": "work",
+              "stage": "returning/settle",
+              "not_before_epoch": 1790420060,
+              "attempt": 0
+            }
+            """
+        let expected = BorrowRecord(
+            phase: .returning(.settle), laneConfigDir: "/fixture/.claude-cc",
+            donor: BorrowRecordDonor(id: "u1", configDir: "/fixture/.claude-u1",
+                                     group: [BorrowGroupMember(id: "u1", configDir: "/fixture/.claude-u1")]),
+            triggerWindow: .fiveHour,
+            homeWindows: BorrowHomeWindows(
+                fiveHour: BorrowWindowReading(utilizationBP: 9_800, resetsAtEpoch: 1_790_420_000),
+                sevenDay: .unknown),
+            home: "work", sinceEpoch: 1_790_416_800, nonce: "7f3c9a1e5b2d4c6f8091a2b3c4d5e6f7",
+            writtenAtEpoch: 1_790_420_000, notBeforeEpoch: 1_790_420_060, attempt: 0)
+        #expect(BorrowRecordCodec.decode(Data(literal.utf8)) == .valid(expected))
     }
 
     @Test func borrowedSettleWaitsForTheDeadlineThenSteadies() async throws {
@@ -324,17 +514,31 @@ import Testing
         #expect(fx.phase == .borrowed(.settle))
     }
 
-    /// 반환 정착 뒤 cc 가 회전된 grant 면(홈이든 기증자든) 분쟁이고 기록은 남는다.
-    @Test(arguments: [("home-acc-3", "home-ref-3"), ("donor-acc-9", "donor-ref-9")])
-    func rotatedGrantAfterReturnIsADispute(access: String, refresh: String) async throws {
+    /// 반환 정착 뒤 cc 가 회전된 기증자 계보 grant 면 분쟁이고 기록은 남는다. 기증자 슬롯의 사본이 기록
+    /// 시각 뒤 여유 안에 만료되므로 레인 CLI 가 기증자 grant 를 갱신했을 수 있다.
+    @Test func rotatedGrantAfterReturnIsADispute() async throws {
         let fx = try BorrowFixture(trash: trash)
         try await fx.borrow()
+        fx.clock.advance(3_300)
         _ = try await fx.run(.unborrow(lane: .cc))
-        await fx.keychain.plant(Data(BorrowFixture.credential(access: access, refresh: refresh, expiresAt: 1).utf8),
+        await fx.keychain.plant(Data(BorrowFixture.credential(
+            access: "donor-acc-9", refresh: "donor-ref-9", expiresAt: (BorrowFixture.epoch + 28_800) * 1000).utf8),
                                 in: fx.liveSlot)
         fx.clock.advance(BorrowRecovery.settleSeconds)
         await #expect(throws: MutationFault.self) { _ = try await fx.run(.reconcileBorrow(lane: .cc)) }
         #expect(fx.phase == .returning(.settle))
+    }
+
+    /// 반환 정착 뒤 cc 가 회전된 홈 grant 면 발행으로 간다.
+    @Test func rotatedHomeGrantAfterReturnPublishes() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        try await fx.borrow()
+        _ = try await fx.run(.unborrow(lane: .cc))
+        await fx.keychain.plant(Data(BorrowFixture.credential(
+            access: "home-acc-3", refresh: "home-ref-3", expiresAt: (BorrowFixture.epoch + 28_800) * 1000).utf8),
+                                in: fx.liveSlot)
+        fx.clock.advance(BorrowRecovery.settleSeconds)
+        #expect(try await fx.run(.reconcileBorrow(lane: .cc)).after == .returning(.publish))
     }
 
     /// cc 가 기증자 grant 로 돌아가면 되쓰기부터 다시 하고, 세 번째에 기록을 둔 채 분쟁이다.

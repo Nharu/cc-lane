@@ -139,6 +139,91 @@ enum BorrowRecovery {
         }
     }
 
+    // MARK: - 계보 판정
+
+    /// 계보 판정의 재료. 모두 이번 판정을 위해 새로 읽은 값이다.
+    struct LaneReading: Sendable {
+        /// 레인 cc 슬롯.
+        let c: Data
+        /// 홈 파킹 슬롯.
+        let p: Data
+        /// 기증자 슬롯.
+        let s: Data
+        /// `c` 를 읽기 전과 마지막 슬롯을 읽은 뒤의 레인 문서 계정 uuid. 읽지 못하면 "".
+        let laneUuidBefore: String
+        let laneUuidAfter: String
+        /// 볼트의 홈·기증자 문서 사본 계정 uuid. 읽지 못하면 "".
+        let homeUuid: String
+        let donorUuid: String
+        /// 자리마다 정한 기준 시각(epoch 초). 기증자 정숙의 기준이다.
+        let anchorEpoch: Int64
+    }
+
+    /// 홈으로 인정한 근거.
+    enum HomeProof: Equatable, Sendable {
+        /// 홈 사본과 같은 grant.
+        case grant
+        /// 회전된 홈 — 계보 조건을 모두 통과했다.
+        case rotation
+    }
+
+    /// 홈 문서 뒤의 grant 를 홈으로 인정하지 못한 이유.
+    enum RotationGap: Equatable, Sendable {
+        /// 두 문서 읽기 사이에 레인 문서의 계정이 바뀌었다.
+        case documentMoved
+        /// 홈과 기증자가 같은 계정이다.
+        case aliasedAccounts
+        /// cc 가 살아 있지 않다.
+        case laneNotLive
+        /// 홈 사본이 살아 있지 않다.
+        case parkedNotLive
+        /// cc 가 홈 사본보다 늦게 만료되지 않는다.
+        case notNewer
+        /// 기증자 슬롯이 살아 있지 않거나 기준 시각 뒤 여유 안에 만료된다.
+        case donorNotQuiet
+    }
+
+    enum Lineage: Equatable, Sendable {
+        case home(HomeProof)
+        case donor
+        /// 레인 문서가 홈 계정이 아니다.
+        case notHome
+        case homeUnproven(RotationGap)
+    }
+
+    /// cc 의 grant 가 어느 계정의 계보인지. 처음 맞는 단계가 이긴다 — 기존 grant 일치 두 갈래가 먼저 돌고,
+    /// 둘 다 아닐 때만 계보 조건을 본다. 만료 시각은 가린 투영으로만 읽는다.
+    static func lineage(_ r: LaneReading) -> Lineage {
+        if sameOrMatch(r.c, r.p) { return .home(.grant) }
+        if !isEmptyEnvelope(r.s), sameOrMatch(r.c, r.s) { return .donor }
+        if r.laneUuidBefore != r.laneUuidAfter { return .homeUnproven(.documentMoved) }
+        if r.laneUuidAfter.isEmpty || r.laneUuidAfter != r.homeUuid { return .notHome }
+        if r.homeUuid == r.donorUuid { return .homeUnproven(.aliasedAccounts) }
+        guard let lane = liveExpiry(r.c) else { return .homeUnproven(.laneNotLive) }
+        guard let parked = liveExpiry(r.p) else { return .homeUnproven(.parkedNotLive) }
+        if lane <= parked { return .homeUnproven(.notNewer) }
+        guard let donor = liveExpiry(r.s), donor > (r.anchorEpoch + outgoingMarginSeconds) * 1000 else {
+            return .homeUnproven(.donorNotQuiet)
+        }
+        return .home(.rotation)
+    }
+
+    /// 되쓰기의 기증자 증명. (가) 레인 문서가 두 번 읽어 모두 기증자이고 cc 가 홈 사본과 같은 grant 가
+    /// 아니거나, (나) 레인 문서가 홈이고 기증자 슬롯이 빈 봉투가 아니며 cc 가 그것과 같은 grant 일 때만
+    /// 참이다. 두 갈래 모두 홈과 기증자 uuid 가 비어 있지 않고 서로 달라야 한다. 기준 시각은 쓰지 않는다.
+    static func writeBackAllowed(_ r: LaneReading) -> Bool {
+        guard !r.homeUuid.isEmpty, !r.donorUuid.isEmpty, r.homeUuid != r.donorUuid else { return false }
+        if r.laneUuidBefore == r.donorUuid, r.laneUuidAfter == r.donorUuid, !sameOrMatch(r.c, r.p) {
+            return true
+        }
+        return r.laneUuidAfter == r.homeUuid && !isEmptyEnvelope(r.s) && sameOrMatch(r.c, r.s)
+    }
+
+    private static func liveExpiry(_ blob: Data) -> Int64? {
+        guard case .live(let credential) = LoginCredentialProjection.project(blob) else { return nil }
+        return credential.expiresAt
+    }
+
     // MARK: - 정착 확인
 
     enum BorrowedSettleVerdict: Equatable {
@@ -146,9 +231,16 @@ enum BorrowRecovery {
         case dispute(BorrowSlotRole)
     }
 
-    /// `borrowed/settle` 기한 뒤. cc 가 홈 grant 로 돌아가 있으면 누군가 레인을 되돌린 것이다.
-    static func borrowedSettle(c: Data, p: Data) -> BorrowedSettleVerdict {
-        sameOrMatch(c, p) ? .dispute(.lane) : .steady
+    /// `borrowed/settle` 기한 뒤. cc 가 홈 계보로 돌아가 있거나 홈 문서 뒤에서 계보가 확정되지 않으면 누군가
+    /// 레인을 되돌린 것이다. 홈과 기증자가 같은 계정이면 문서가 계보를 말하지 못하므로 같은 grant 만 본다.
+    static func borrowedSettle(_ r: LaneReading) -> BorrowedSettleVerdict {
+        switch lineage(r) {
+        case .home, .homeUnproven(.documentMoved), .homeUnproven(.laneNotLive), .homeUnproven(.parkedNotLive),
+             .homeUnproven(.notNewer), .homeUnproven(.donorNotQuiet):
+            return .dispute(.lane)
+        case .donor, .notHome, .homeUnproven(.aliasedAccounts):
+            return .steady
+        }
     }
 
     enum ReturningSettleVerdict: Equatable {
@@ -158,13 +250,39 @@ enum BorrowRecovery {
         case dispute(BorrowSlotRole)
     }
 
-    /// `returning/settle` 기한 뒤. cc 가 홈이면 발행으로, 기증자 grant 로 돌아가 있으면 되쓰기부터 다시,
-    /// 둘 다 아니면 분쟁이다. 되돌이가 한도에 이르면 기록을 둔 채 분쟁이다.
-    static func returningSettle(c: Data, p: Data, s: Data, attempt: Int64) -> ReturningSettleVerdict {
-        if sameOrMatch(c, p) { return .publish }
-        guard sameOrMatch(c, s) else { return .dispute(.lane) }
-        let next = attempt + 1
-        return next >= attemptLimit ? .dispute(.lane) : .writeback(attempt: next)
+    /// `returning/settle` 기한 뒤. cc 가 홈 계보면 발행으로, 기증자 grant 로 돌아가 있으면 되쓰기부터 다시,
+    /// 그 밖은 분쟁이다. 되돌이가 한도에 이르면 기록을 둔 채 분쟁이다.
+    static func returningSettle(_ r: LaneReading, attempt: Int64) -> ReturningSettleVerdict {
+        switch lineage(r) {
+        case .home:
+            return .publish
+        case .donor:
+            let next = attempt + 1
+            return next >= attemptLimit ? .dispute(.lane) : .writeback(attempt: next)
+        case .notHome, .homeUnproven:
+            return .dispute(.lane)
+        }
+    }
+
+    // MARK: - 정체
+
+    /// 진행 단계의 기록이 기록 시각(정착 기한이 있으면 그 뒤) 뒤 600초 넘게 바뀌지 않았는지. 발행 대기는
+    /// 따로 다뤄지므로 들지 않는다.
+    static let stallSeconds: Int64 = 600
+
+    static func stalled(_ record: BorrowRecord, now: Int64) -> Bool {
+        switch record.phase {
+        case .intent, .borrowed(.settle), .returning(.writeback), .returning(.reinject), .returning(.settle):
+            break
+        case .none, .borrowed(.steady), .returning(.publish):
+            return false
+        }
+        return now - stallBase(record) > stallSeconds
+    }
+
+    /// 정체 나이를 재는 기준 시각.
+    static func stallBase(_ record: BorrowRecord) -> Int64 {
+        max(record.writtenAtEpoch, record.notBeforeEpoch ?? record.writtenAtEpoch)
     }
 
     // MARK: - 의도별 갈래

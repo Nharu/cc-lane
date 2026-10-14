@@ -323,6 +323,48 @@ import Testing
         #expect(files.count >= 6)
     }
 
+    /// 회전된 홈 grant 가 정착해 볼트 홈 슬롯을 갱신하는 경로. 계보 판독과 판정, 전이·기록·파일 어디에도
+    /// 토큰 카나리나 그 조각이 없다.
+    @Test func rotatedHomeSettleHoldsNoCanary() async throws {
+        let trash = FixtureTrash()
+        func grant(_ index: Int, in seconds: Int64) -> Data {
+            Data(BorrowFixture.credential(access: F.accessCanary(index), refresh: F.refreshCanary(index),
+                                          expiresAt: (BorrowFixture.epoch + seconds) * 1000).utf8)
+        }
+        let tokens = [50, 51, 52].flatMap { [F.accessCanary($0), F.refreshCanary($0)] }
+        let fx = try BorrowFixture(trash: trash, homeBlob: String(decoding: grant(50, in: 3_600), as: UTF8.self))
+        await fx.keychain.plant(grant(51, in: 3_600), in: fx.donorSlot)
+
+        var seen: [Any] = []
+        seen.append(try await fx.borrow())
+        seen.append(try await fx.run(.unborrow(lane: .cc)))
+        await fx.keychain.plant(grant(52, in: 28_800), in: fx.liveSlot)
+        fx.clock.advance(BorrowRecovery.settleSeconds)
+        let reading = BorrowRecovery.LaneReading(
+            c: grant(52, in: 28_800), p: grant(50, in: 3_600), s: grant(51, in: 3_600),
+            laneUuidBefore: "uuid-home", laneUuidAfter: "uuid-home", homeUuid: "uuid-home", donorUuid: "uuid-donor",
+            anchorEpoch: BorrowFixture.epoch)
+        seen.append(reading)
+        seen.append(BorrowRecovery.lineage(reading))
+        seen.append(BorrowRecovery.returningSettle(reading, attempt: 0))
+        seen.append(try await fx.run(.reconcileBorrow(lane: .cc)))
+        #expect(await fx.keychain.peek(fx.parkingSlot).map { loginContainsCanary(String(decoding: $0, as: UTF8.self),
+                                                                                    [F.accessCanary(52)]) } == true)
+        seen.append(try await fx.run(.reconcileBorrow(lane: .cc)))
+        seen.append(fx.records.writes)
+
+        for value in seen {
+            var texts = Self.renderings(value)
+            loginCollectStrings(value, into: &texts)
+            for text in texts {
+                #expect(!loginContainsCanary(text, tokens), "정착 경로에 카나리가 남았다: \(text.prefix(80))")
+            }
+        }
+        for text in fx.fileTexts() {
+            #expect(!loginContainsCanary(text, tokens), "파일에 카나리가 남았다: \(text.prefix(80))")
+        }
+    }
+
     @Test func deadlineAndWedgePathsHoldNoCanary() async {
         let clock = LoginTestClock()
         let later = clock.milliseconds + 2 * 3600 * 1000

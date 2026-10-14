@@ -191,6 +191,50 @@ import Testing
         #expect(report.out.contains("기증자: 없음"))
     }
 
+    /// 기록 시각만 바꾼 진행 단계 기록.
+    private static func written(_ phase: BorrowPhase, at epoch: Int64, notBefore: Int64? = nil) -> BorrowRecordRead {
+        guard case .valid(let record) = Self.record(phase) else { return .corrupt }
+        return .valid(BorrowRecord(phase: record.phase, laneConfigDir: record.laneConfigDir, donor: record.donor,
+                                   triggerWindow: record.triggerWindow, homeWindows: record.homeWindows,
+                                   home: record.home, sinceEpoch: record.sinceEpoch, nonce: record.nonce,
+                                   writtenAtEpoch: epoch, notBeforeEpoch: notBefore, attempt: 0))
+    }
+
+    /// 정체면 여섯 줄 뒤에 한 줄이 붙고, 분은 기록 시각에서 센다. 종료 코드는 0 이다.
+    @Test func stalledRecordAppendsOneLine() {
+        let report = Self.rig(record: Self.written(.returning(.settle), at: F.now - 1_500)).core.status()
+        #expect(report.exit == 0)
+        #expect(report.out.count == 7)
+        #expect(report.out.last == "정체: returning/settle 에서 25분째 진행되지 않아 다음 차용이 막혀 있다")
+        #expect(report.out.first == "단계: returning/settle")
+    }
+
+    /// 정체 경계는 600초를 넘을 때다. 정착 기한이 있으면 그 기한부터 센다. 발행 대기는 정체가 아니다.
+    @Test func statusStaysSixLinesWhenNotStalled() {
+        let cases: [BorrowRecordRead] = [
+            Self.written(.returning(.settle), at: F.now - 600),
+            Self.written(.borrowed(.settle), at: F.now - 1_000, notBefore: F.now - 500),
+            Self.written(.returning(.publish), at: F.now - 9_000),
+            Self.written(.borrowed(.steady), at: F.now - 9_000),
+        ]
+        for read in cases {
+            #expect(Self.rig(record: read).core.status().out.count == 6)
+        }
+        #expect(Self.rig(record: Self.written(.returning(.settle), at: F.now - 601)).core.status().out.count == 7)
+    }
+
+    /// CLI 동사는 컨트롤러의 감속을 거치지 않고 부를 때마다 바로 판정한다. 분쟁 토큰과 종료 코드는 그대로다.
+    @Test func verbsReconcileEveryCallDespiteDisputes() async {
+        let rig = Self.rig(record: Self.record(.returning(.settle)), respond: { _ in Self.disputed })
+        for _ in 0..<3 {
+            let report = await rig.core.returnBorrow()
+            #expect(report.exit == 3)
+            #expect(report.err == [BorrowCommandCore.refusalLine("slot_disputed")])
+        }
+        #expect(rig.submitter.requests.count == 3)
+        #expect(rig.submitter.requests.allSatisfy { Self.isReconcile($0.intent) })
+    }
+
     // MARK: 복구 선행
 
     static let inProgress: [BorrowPhase] = BorrowPhase.Intent.allCases.map(BorrowPhase.intent)
