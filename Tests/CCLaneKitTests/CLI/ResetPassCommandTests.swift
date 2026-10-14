@@ -47,23 +47,32 @@ import Testing
 
     // MARK: - add
 
-    @Test func addWithoutKindPrintsNoticeAndRecordPath() throws {
+    @Test func addBothPrintsPassAndRecordPath() throws {
         let (fixture, core) = try setUp()
-        let report = core.run(["add", "work", "--expires", "2027-02-01"])
+        let report = core.run(["add", "work", "--expires", "2027-02-01", "--kind", "both"])
         #expect(report == ResetPassCommandReport(exit: 0, out: [
-            "추가: rp-00000001 work unknown 만료 2027-02-01 00:00",
-            ResetPassCommandCore.unknownKindNotice,
+            "추가: rp-00000001 work both 만료 2027-02-01 00:00",
             recordLine(fixture),
         ], err: []))
         // 서울의 2027-02-01 00:00 은 UTC 2027-01-31 15:00 이다.
         #expect(try passes(fixture) == [
-            ResetPass(id: "rp-00000001", account: "work", kind: .unknown, expiresAtEpoch: 1_801_407_600,
+            ResetPass(id: "rp-00000001", account: "work", kind: .both, expiresAtEpoch: 1_801_407_600,
                       addedAtEpoch: Self.now, usedAtEpoch: nil, note: nil),
         ])
         #expect(fixture.environment.resetPassFile.path.hasPrefix("/"))
     }
 
-    @Test func addWithKindAndISOTimeHasNoNotice() throws {
+    @Test func addWithoutKindIsUsageError() throws {
+        let (fixture, core) = try setUp()
+        let report = core.run(["add", "work", "--expires", "2027-02-01"])
+        #expect(report == ResetPassCommandReport(exit: 2, out: [], err: [
+            "cc-lane: add 는 --kind 가 필요하다 (both 또는 five_hour)",
+            ResetPassCommandCore.usage,
+        ]))
+        #expect(!FileManager.default.fileExists(atPath: fixture.environment.resetPassFile.path))
+    }
+
+    @Test func addWithFiveHourAndISOTime() throws {
         let (fixture, core) = try setUp()
         let report = core.run(["add", "busy", "--expires", "2027-02-01T12:00:00Z", "--kind", "five_hour",
                                "--note", "메일로 받음"])
@@ -90,13 +99,13 @@ import Testing
 
     @Test func useChoosesTheEarliestHeldPassAndKindNarrows() throws {
         let (fixture, core) = try setUp()
-        #expect(core.run(["add", "work", "--expires", "2027-03-01", "--kind", "seven_day"]).exit == 0)
+        #expect(core.run(["add", "work", "--expires", "2027-03-01", "--kind", "both"]).exit == 0)
         #expect(core.run(["add", "work", "--expires", "2027-02-01", "--kind", "five_hour"]).exit == 0)
-        #expect(core.run(["add", "work", "--expires", "2027-02-15", "--kind", "seven_day"]).exit == 0)
+        #expect(core.run(["add", "work", "--expires", "2027-02-15", "--kind", "both"]).exit == 0)
 
-        let narrowed = core.run(["use", "work", "--kind", "seven_day"])
+        let narrowed = core.run(["use", "work", "--kind", "both"])
         #expect(narrowed.exit == 0)
-        #expect(narrowed.out.first == "사용 표시: rp-00000003 work seven_day 만료 2027-02-15 00:00")
+        #expect(narrowed.out.first == "사용 표시: rp-00000003 work both 만료 2027-02-15 00:00")
         let earliest = core.run(["use", "work"])
         #expect(earliest.out.first == "사용 표시: rp-00000002 work five_hour 만료 2027-02-01 00:00")
         #expect(earliest.out.last == recordLine(fixture))
@@ -111,28 +120,72 @@ import Testing
 
     @Test func useRefusesAnotherAccountsPass() throws {
         let (_, core) = try setUp()
-        #expect(core.run(["add", "work", "--expires", "2027-02-01"]).exit == 0)
+        #expect(core.run(["add", "work", "--expires", "2027-02-01", "--kind", "both"]).exit == 0)
         #expect(core.run(["use", "busy", "--pass", "rp-00000001"]) == ResetPassCommandReport(
             exit: 1, out: [], err: ["cc-lane: 거부: pass-account-mismatch rp-00000001 busy"]))
+    }
+
+    /// 입력에서 빠진 종류는 세 자리 모두에서 같은 문면으로 거부되고, 기록은 바뀌지 않는다.
+    @Test func retiredKindsAreRefusedEverywhere() throws {
+        let (fixture, core) = try setUp()
+        #expect(core.run(["add", "work", "--expires", "2027-02-01", "--kind", "five_hour"]).exit == 0)
+        let before = try Data(contentsOf: fixture.environment.resetPassFile)
+        let cases: [([String], String)] = [
+            (["use", "work", "--kind", "seven_day"], "seven_day"),
+            (["set-kind", "rp-00000001", "unknown"], "unknown"),
+            (["add", "work", "--expires", "2027-02-01", "--kind", "seven_day"], "seven_day"),
+        ]
+        for (arguments, value) in cases {
+            #expect(core.run(arguments) == ResetPassCommandReport(exit: 2, out: [], err: [
+                "cc-lane: 종류는 both·five_hour 가운데 하나다: \(value)",
+                ResetPassCommandCore.usage,
+            ]), "\(arguments)")
+        }
+        #expect(try Data(contentsOf: fixture.environment.resetPassFile) == before)
+    }
+
+    /// 옛 바이너리가 적은 `unknown` 리셋권도 두 종류 가운데 하나로 고칠 수 있다.
+    @Test func setKindFixesARecordedUnknownPass() throws {
+        let (fixture, core) = try setUp()
+        try Data("""
+            {
+              "schema": "cc-lane-reset-passes v1",
+              "passes": [
+                {
+                  "id": "rp-0000000a",
+                  "account": "work",
+                  "kind": "unknown",
+                  "expires_at_epoch": 1801407600,
+                  "added_at_epoch": 1799900000,
+                  "used_at_epoch": null,
+                  "note": null
+                }
+              ]
+            }
+
+            """.utf8).write(to: fixture.environment.resetPassFile)
+        #expect(core.run(["set-kind", "rp-0000000a", "both"]) == ResetPassCommandReport(
+            exit: 0, out: ["종류 지정: rp-0000000a work both", recordLine(fixture)], err: []))
+        #expect(try passes(fixture).map(\.kind) == [.both])
     }
 
     // MARK: - set-kind · remove · list
 
     @Test func setKindRemoveAndList() throws {
         let (fixture, core) = try setUp()
-        #expect(core.run(["add", "work", "--expires", "2027-02-01"]).exit == 0)
-        #expect(core.run(["add", "busy", "--expires", "2027-01-20", "--kind", "seven_day"]).exit == 0)
+        #expect(core.run(["add", "work", "--expires", "2027-02-01", "--kind", "five_hour"]).exit == 0)
+        #expect(core.run(["add", "busy", "--expires", "2027-01-20", "--kind", "both"]).exit == 0)
 
-        #expect(core.run(["set-kind", "rp-00000001", "seven_day"]) == ResetPassCommandReport(
-            exit: 0, out: ["종류 지정: rp-00000001 work seven_day", recordLine(fixture)], err: []))
+        #expect(core.run(["set-kind", "rp-00000001", "both"]) == ResetPassCommandReport(
+            exit: 0, out: ["종류 지정: rp-00000001 work both", recordLine(fixture)], err: []))
 
         #expect(core.run(["list"]) == ResetPassCommandReport(exit: 0, out: [
-            "rp-00000002 busy seven_day 만료 2027-01-20 00:00 보유",
-            "rp-00000001 work seven_day 만료 2027-02-01 00:00 보유",
+            "rp-00000002 busy both 만료 2027-01-20 00:00 보유",
+            "rp-00000001 work both 만료 2027-02-01 00:00 보유",
             recordLine(fixture),
         ], err: []))
         #expect(core.run(["list", "work"]).out == [
-            "rp-00000001 work seven_day 만료 2027-02-01 00:00 보유",
+            "rp-00000001 work both 만료 2027-02-01 00:00 보유",
             recordLine(fixture),
         ])
 
@@ -155,7 +208,7 @@ import Testing
         let listed = core.run(["list"])
         #expect(listed.exit == 1)
         #expect(listed.err == ["cc-lane: 거부: record-unreadable \(fixture.environment.resetPassFile.path)"])
-        #expect(core.run(["add", "work", "--expires", "2027-02-01"]).exit == 1)
+        #expect(core.run(["add", "work", "--expires", "2027-02-01", "--kind", "both"]).exit == 1)
         #expect(try Data(contentsOf: fixture.environment.resetPassFile) == Data("{".utf8))
     }
 
@@ -167,19 +220,20 @@ import Testing
             [],
             ["bogus"],
             ["add", "work"],
-            ["add", "--expires", "2027-02-01"],
-            ["add", "work", "--expires", "2027-02-30"],
-            ["add", "work", "--expires", "2027-02-01", "--kind", "both"],
-            ["add", "work", "--expires", "2027-02-01", "--kind", "unknown", "--kind", "seven_day"],
-            ["add", "work", "--expires", "2027-02-01", "--colour", "red"],
+            ["add", "work", "--expires", "2027-02-01"],
+            ["add", "--expires", "2027-02-01", "--kind", "both"],
+            ["add", "work", "--expires", "2027-02-30", "--kind", "both"],
+            ["add", "work", "--expires", "2027-02-01", "--kind", "unknown"],
+            ["add", "work", "--expires", "2027-02-01", "--kind", "both", "--kind", "five_hour"],
+            ["add", "work", "--expires", "2027-02-01", "--kind", "both", "--colour", "red"],
             ["add", "work", "--expires"],
-            ["add", "nobody", "--expires", "2027-02-01"],
-            ["add", "work", "--expires", "2027-01-01"],
+            ["add", "nobody", "--expires", "2027-02-01", "--kind", "both"],
+            ["add", "work", "--expires", "2027-01-01", "--kind", "both"],
             ["use"],
             ["use", "work", "busy"],
             ["use", "work", "--kind", "bogus"],
             ["set-kind", "rp-00000001"],
-            ["set-kind", "rp-00000001", "both"],
+            ["set-kind", "rp-00000001", "seven_day"],
             ["remove"],
             ["list", "work", "busy"],
             ["list", "nobody"],

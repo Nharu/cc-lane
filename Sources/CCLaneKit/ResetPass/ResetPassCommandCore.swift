@@ -23,22 +23,20 @@ package struct ResetPassCommandCore: Sendable {
 
     package static let usage = """
         사용법:
-          cc-lane reset-pass add <계정 id> --expires <YYYY-MM-DD|ISO8601> [--kind five_hour|seven_day|unknown] [--note <메모>]
-          cc-lane reset-pass use <계정 id> [--pass <리셋권 id>] [--kind <종류>]
-          cc-lane reset-pass set-kind <리셋권 id> <종류>
+          cc-lane reset-pass add <계정 id> --expires <YYYY-MM-DD|ISO8601> --kind both|five_hour [--note <메모>]
+          cc-lane reset-pass use <계정 id> [--pass <리셋권 id>] [--kind both|five_hour]
+          cc-lane reset-pass set-kind <리셋권 id> both|five_hour
           cc-lane reset-pass remove <리셋권 id>
           cc-lane reset-pass list [<계정 id>]
 
         리셋권은 설정 > 사용량 > Resets 에 보이는 무료 리셋 한 장이다. add 는 받은 리셋권을 적고, use 는 누른 뒤
-        사용 표시를 한다 — 리셋권을 고르지 않으면 그 계정의 보유 리셋권 가운데 만료가 가장 이른 것이다. 종류를
-        모르면 unknown 으로 두고 나중에 set-kind 로 정한다. 날짜만 준 만료는 이 기기 시간대의 그날 00:00 이다.
-        쓰는 동사와 list 는 기록 파일 경로를 보인다.
+        사용 표시를 한다 — 리셋권을 고르지 않으면 그 계정의 보유 리셋권 가운데 만료가 가장 이른 것이다. 종류는
+        Resets 화면의 칸 이름대로 고른다: both 는 「전체 초기화」, five_hour 는 「5시간 초기화」다. 옛 seven_day·
+        unknown 리셋권은 use --pass 나 use 로 사용 표시하고, set-kind 로 두 종류 가운데 하나로 고칠 수 있다.
+        날짜만 준 만료는 이 기기 시간대의 그날 00:00 이다. 쓰는 동사와 list 는 기록 파일 경로를 보인다.
 
         종료 코드: 0 성공 · 1 거부 · 2 사용법·환경 오류
         """
-
-    /// `--kind` 없이 추가한 리셋권의 안내.
-    package static let unknownKindNotice = "종류를 정할 때까지 라우터가 이 리셋권을 세지 않습니다"
 
     let environment: UsageEnvironment
     let store: ResetPassStore
@@ -71,7 +69,10 @@ package struct ResetPassCommandCore: Sendable {
             case "add":
                 let parsed = try Arguments.parse(rest, valued: ["--expires", "--kind", "--note"], positional: 1...1)
                 guard let expires = parsed.values["--expires"] else { throw .usage("add 는 --expires 가 필요하다") }
-                return try add(account: parsed.positional[0], expires: expires, kind: parsed.values["--kind"],
+                guard let kind = parsed.values["--kind"] else {
+                    throw .usage("add 는 --kind 가 필요하다 (both 또는 five_hour)")
+                }
+                return try add(account: parsed.positional[0], expires: expires, kind: kind,
                                note: parsed.values["--note"])
             case "use":
                 let parsed = try Arguments.parse(rest, valued: ["--pass", "--kind"], positional: 1...1)
@@ -99,9 +100,9 @@ package struct ResetPassCommandCore: Sendable {
 
     // MARK: 동사
 
-    private func add(account: String, expires: String, kind: String?,
+    private func add(account: String, expires: String, kind: String,
                      note: String?) throws(ResetPassCommandError) -> ResetPassCommandReport {
-        let parsedKind = try kind.map(Self.inputKind) ?? .unknown
+        let parsedKind = try Self.inputKind(kind)
         guard let expiresAt = Self.parseExpiry(expires, timeZone: timeZone) else {
             throw .usage("--expires 는 YYYY-MM-DD 나 시간대가 있는 ISO8601 시각이어야 한다: \(expires)")
         }
@@ -113,10 +114,10 @@ package struct ResetPassCommandCore: Sendable {
         } catch {
             throw .refused(render(error))
         }
-        var out = ["추가: \(pass.id) \(pass.account) \(pass.kind.rawValue) 만료 \(timestamp(pass.expiresAtEpoch))"]
-        if kind == nil { out.append(Self.unknownKindNotice) }
-        out.append(recordLine)
-        return ResetPassCommandReport(exit: Code.success, out: out, err: [])
+        return ResetPassCommandReport(exit: Code.success, out: [
+            "추가: \(pass.id) \(pass.account) \(pass.kind.rawValue) 만료 \(timestamp(pass.expiresAtEpoch))",
+            recordLine,
+        ], err: [])
     }
 
     private func use(account: String, passID: String?,
@@ -213,7 +214,7 @@ package struct ResetPassCommandCore: Sendable {
 
     private static func inputKind(_ raw: String) throws(ResetPassCommandError) -> ResetPassKind {
         guard let kind = ResetPassKind(input: raw) else {
-            throw .usage("종류는 five_hour·seven_day·unknown 가운데 하나다: \(raw)")
+            throw .usage("종류는 both·five_hour 가운데 하나다: \(raw)")
         }
         return kind
     }

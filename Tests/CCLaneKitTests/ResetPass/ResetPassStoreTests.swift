@@ -179,7 +179,7 @@ import Darwin
 
     // MARK: - 앱-4: 모르는 값의 보존
 
-    /// 손으로 넣은 모르는 종류(`both`·`bogus`)와 모르는 필드가 다른 리셋권의 `use`·`set-kind` 뒤에도 바이트
+    /// 손으로 넣은 종류(`both`·`bogus`)와 모르는 필드가 다른 리셋권의 `use`·`set-kind` 뒤에도 바이트
     /// 그대로 남는다. 원본을 정준 모양으로 써 두고, 바뀐 두 줄만 다른 기대 바이트와 비교한다.
     @Test func unknownKindsAndFieldsSurviveOtherWrites() throws {
         let store = store(try directory())
@@ -240,6 +240,41 @@ import Darwin
         #expect(try text(store) == expected)
         let passes = try record(store).passes
         #expect(passes.map(\.kind) == [.sevenDay, .both, .other("bogus")])
+    }
+
+    /// 입력에서 빠진 종류도 기록에서는 다섯 경우가 모두 읽히고, 다른 리셋권을 쓴 뒤에도 같은 문자열로 남는다.
+    @Test func everyRecordedKindReadsAndRewrites() throws {
+        let store = store(try directory())
+        let raws = ["five_hour", "seven_day", "unknown", "both", "bogus"]
+        let passes = raws.enumerated().map { index, raw in
+            """
+                {
+                  "id": "rp-0000000\(index + 1)",
+                  "account": "work",
+                  "kind": "\(raw)",
+                  "expires_at_epoch": \(Self.now + Self.day * Int64(index + 1)),
+                  "added_at_epoch": 1799900000,
+                  "used_at_epoch": null,
+                  "note": null
+                }
+            """
+        }
+        try Data("""
+        {
+          "schema": "cc-lane-reset-passes v1",
+          "passes": [
+        \(passes.joined(separator: ",\n"))
+          ]
+        }
+
+        """.utf8).write(to: store.file)
+        #expect(try record(store).passes.map(\.kind) == [.fiveHour, .sevenDay, .unknown, .both, .other("bogus")])
+
+        try store.use(account: "work", passID: "rp-00000001", kind: nil, now: Self.now)
+
+        #expect(try record(store).passes.map(\.kind.rawValue) == raws)
+        let written = try text(store)
+        for raw in raws { #expect(written.contains("\"kind\": \"\(raw)\""), "\(raw)") }
     }
 
     // MARK: - 90일 정리

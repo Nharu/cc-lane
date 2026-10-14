@@ -17,12 +17,19 @@ import Foundation
         #expect(ResetPassKind(raw: String(repeating: "a", count: 32)) != nil)
     }
 
-    @Test func inputAcceptsOnlyThreeKinds() {
+    /// 옛 기록의 종류는 입력에서 빠져도 그대로 읽히고 같은 문자열로 다시 쓰인다.
+    @Test func recordedKindsRoundTrip() {
+        for raw in ["five_hour", "seven_day", "unknown", "both", "bogus"] {
+            #expect(ResetPassKind(raw: raw)?.rawValue == raw, "\(raw)")
+        }
+    }
+
+    @Test func inputAcceptsOnlyBothAndFiveHour() {
+        #expect(ResetPassKind(input: "both") == .both)
         #expect(ResetPassKind(input: "five_hour") == .fiveHour)
-        #expect(ResetPassKind(input: "seven_day") == .sevenDay)
-        #expect(ResetPassKind(input: "unknown") == .unknown)
-        #expect(ResetPassKind(input: "both") == nil)
-        #expect(ResetPassKind(input: "bogus") == nil)
+        for rejected in ["seven_day", "unknown", "", "BOTH", "Five_hour", "bogus"] {
+            #expect(ResetPassKind(input: rejected) == nil, "\(rejected)")
+        }
     }
 
     @Test func coveredWindows() {
