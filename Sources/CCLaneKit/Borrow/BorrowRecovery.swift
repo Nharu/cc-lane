@@ -193,6 +193,7 @@ enum BorrowRecovery {
 
     /// cc 의 grant 가 어느 계정의 계보인지. 처음 맞는 단계가 이긴다 — 기존 grant 일치 두 갈래가 먼저 돌고,
     /// 둘 다 아닐 때만 계보 조건을 본다. 만료 시각은 가린 투영으로만 읽는다.
+    /// 기증자 정숙 단계는 기준 시각 전에 레인 CLI 가 기증자 grant 의 만기 갱신을 시작했을 수 없음을 묻는다.
     static func lineage(_ r: LaneReading) -> Lineage {
         if sameOrMatch(r.c, r.p) { return .home(.grant) }
         if !isEmptyEnvelope(r.s), sameOrMatch(r.c, r.s) { return .donor }

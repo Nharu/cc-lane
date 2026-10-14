@@ -377,6 +377,11 @@ final class KeychainBorrowMechanism: MutationMechanism {
             }
         case .settleReturning(let record):
             // 기증자 정숙의 기준은 기록 시각이다 — 재주입이 cc 에 쓴 뒤에 찍힌다.
+            // 판정이 늦게 돌아도(앱 꺼짐·잠자기·감속) 이 기준으로 결과가 같다. 설치된 CLI 는 갱신 직전에
+            // 슬롯을 다시 읽고, 보낸 리프레시 토큰이 슬롯에 그대로 남아 있을 때만 결과를 저장한다. 그래서 기록
+            // 시각 뒤 cc 에 기증자 계보 grant 가 내려앉으려면 갱신이 기록 시각 전에 시작됐어야 하고, 그 grant 와
+            // 기증자 사본은 기록 시각 뒤 여유 안에 만료돼 정숙 단계에서 걸린다. CLI 가 이 다시 읽기를 그만두면
+            // 기준을 지금으로 되돌려야 한다.
             let reading = try await laneReading(record, target: target, anchor: record.writtenAtEpoch)
             var next: BorrowRecord
             switch BorrowRecovery.returningSettle(reading, attempt: record.attempt) {
