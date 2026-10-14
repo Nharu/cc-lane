@@ -16,6 +16,9 @@ struct RouterLease: Equatable, Sendable {
     /// **축자 문자열이다.** 빈 문자열일 수 있고, 그런 기록은 어느 디렉터리도 겨냥하지 않는다.
     let configDir: String
     let holders: [Holder]
+    /// 이 기록을 읽은 바로 그 파일의 수정 시각(epoch 초). 라우터는 임대를 언제나 임시 파일 뒤 이름 바꾸기로
+    /// 쓰므로 마지막 쓰기 시각이다. 일반 파일이 아니라 재지 못했으면 `nil` 이고, 그런 `grant` 는 견디지 않는다.
+    let modifiedAtEpoch: Int64?
 
     struct Holder: Equatable, Sendable {
         /// `pid_t` 로 옮길 수 없는 정수면 `nil` — 죽음을 증명할 근거가 없으므로 살아 있는 쪽으로 읽힌다.
@@ -46,6 +49,21 @@ enum RouterLeaseVerdict: Equatable, Sendable {
     /// 살아 있는 임대나 대기 예약이 그 디렉터리를 겨냥한다.
     case refusedLiveLease(run: String, lineage: String, kind: String)
     case refusedUndecidable(RouterLeaseFault)
+}
+
+/// 기증 후보 그룹을 겨냥한 살아 있는 임대의 분류.
+enum RouterLeaseClassification: Equatable, Sendable {
+    /// 그룹을 겨냥한 살아 있는 기록이 없다.
+    case free
+    /// 살아 있는 기록이 모두 `grant` 이고 모두 경계보다 엄격히 먼저 쓰였다. `members` 는 그 `grant` 를 쥔
+    /// (계정 id, 기록의 `config_dir`) 짝이다.
+    case agedGrants(members: [BorrowGroupMember])
+    /// 경계 이후에 쓰였거나 수정 시각을 모르는 `grant` 가 있다. 경계가 없으면 `grant` 하나로 이것이다.
+    case youngGrant
+    /// 살아 있는 대기 예약이 있다.
+    case liveWait
+    /// 표를 판정할 수 없거나, 종류가 `grant` 도 `wait` 도 아닌 살아 있는 기록이 있다.
+    case undecidable
 }
 
 /// cc-cmds 라우터가 쓰는 기기 전역 임대 표를 **읽기 전용으로** 읽는다.
@@ -92,24 +110,67 @@ struct RouterLeaseTable: Sendable {
     /// 겨냥의 단위는 계정 id 와 디렉터리 둘이다. 라우터는 계정으로 부여하고 디렉터리는 축자로 적으므로,
     /// 한쪽만 보면 다른 철자의 디렉터리나 다른 계정 이름으로 같은 자리를 겨냥한 임대를 놓친다.
     /// 판정할 때마다 표를 새로 읽는다 — 호출자가 기록을 쓴 **뒤에** 읽어야 양쪽이 서로를 본다.
-    func admit(group: [BorrowGroupMember]) -> RouterLeaseVerdict {
+    ///
+    /// 경계 `bound` 가 있으면(2단 기증자) 견딜 수 있는 `grant` 만 통과한다 — 종류가 `grant` 이고, 수정 시각을
+    /// 알고 그것이 경계보다 엄격히 이르며, 그 기록의 (계정 id, `config_dir`) 가 `holders`(틱의 센서스가 idle 로
+    /// 확인한 구성원) 안의 짝과 같다. 입장의 그룹은 컨트롤러가 센서스한 그룹보다 넓을 수 있으므로 그 집합
+    /// 밖의 구성원이 쥔 `grant` 는 나이와 상관없이 거부한다. 경계가 없으면 살아 있는 기록 하나로 거부한다.
+    func admit(group: [BorrowGroupMember], toleratingGrantsWrittenBy bound: Int64? = nil,
+               heldBy holders: [BorrowGroupMember] = []) -> RouterLeaseVerdict {
         switch read() {
         case .undecidable(let fault):
             return .refusedUndecidable(fault)
         case .table(let leases):
-            let ids = Set(group.map(\.id))
-            let directories = group.map { URL(fileURLWithPath: $0.configDir) }
-            for lease in leases where Self.isLive(lease, probe: probe) {
-                let accountHit = ids.contains(lease.account)
-                let directoryHit = !lease.configDir.isEmpty
-                    && directories.contains { LeaseDirectoryMatch.isSameDirectory(lease.configDir, $0) }
-                if accountHit || directoryHit {
-                    return .refusedLiveLease(run: lease.runID, lineage: lease.lineage, kind: lease.kind)
-                }
+            for lease in targeting(group, in: leases)
+            where !Self.tolerates(lease, bound: bound, holders: holders) {
+                return .refusedLiveLease(run: lease.runID, lineage: lease.lineage, kind: lease.kind)
             }
             return .allow
         }
     }
+
+    /// 그룹을 겨냥한 살아 있는 기록을 분류한다. 겨냥의 규칙은 ``admit(group:toleratingGrantsWrittenBy:heldBy:)``
+    /// 와 같고, 판정할 때마다 표를 새로 읽는다. 경계 비교는 엄격하다 — 수정 시각은 초 단위로 내림되므로
+    /// 경계와 같은 시각은 경계 이후의 쓰기일 수 있다.
+    func classify(group: [BorrowGroupMember], toleratingGrantsWrittenBy bound: Int64?) -> RouterLeaseClassification {
+        switch read() {
+        case .undecidable:
+            return .undecidable
+        case .table(let leases):
+            let targeted = targeting(group, in: leases)
+            if targeted.contains(where: { !Self.isGrant($0) && !Self.isWait($0) }) { return .undecidable }
+            if targeted.contains(where: Self.isWait) { return .liveWait }
+            if targeted.isEmpty { return .free }
+            guard let bound, targeted.allSatisfy({ ($0.modifiedAtEpoch ?? bound) < bound }) else { return .youngGrant }
+            let members = Set(targeted.map { BorrowGroupMember(id: $0.account, configDir: $0.configDir) })
+            return .agedGrants(members: members.sorted { ($0.id, $0.configDir) < ($1.id, $1.configDir) })
+        }
+    }
+
+    /// 그룹의 어느 구성원이든 계정 id 나 디렉터리로 겨냥한 살아 있는 기록. 표의 순서를 지킨다.
+    private func targeting(_ group: [BorrowGroupMember], in leases: [RouterLease]) -> [RouterLease] {
+        let ids = Set(group.map(\.id))
+        let directories = group.map { URL(fileURLWithPath: $0.configDir) }
+        return leases.filter { lease in
+            guard Self.isLive(lease, probe: probe) else { return false }
+            let accountHit = ids.contains(lease.account)
+            let directoryHit = !lease.configDir.isEmpty
+                && directories.contains { LeaseDirectoryMatch.isSameDirectory(lease.configDir, $0) }
+            return accountHit || directoryHit
+        }
+    }
+
+    /// 경계 아래 입장이 견디는 기록인가. 경계가 없으면 어느 기록도 견디지 않는다.
+    private static func tolerates(_ lease: RouterLease, bound: Int64?, holders: [BorrowGroupMember]) -> Bool {
+        guard let bound, isGrant(lease), let modified = lease.modifiedAtEpoch, modified < bound else { return false }
+        return holders.contains { holder in
+            holder.id == lease.account && !lease.configDir.isEmpty
+                && LeaseDirectoryMatch.isSameDirectory(lease.configDir, URL(fileURLWithPath: holder.configDir))
+        }
+    }
+
+    private static func isGrant(_ lease: RouterLease) -> Bool { lease.kind == "grant" }
+    private static func isWait(_ lease: RouterLease) -> Bool { lease.kind == "wait" }
 
     /// 보유자 하나라도 살아 있으면 산다. 보유자 하나의 판정은 ``LeaseLiveness`` 다.
     static func isLive(_ lease: RouterLease, probe: any ProcessProbing) -> Bool {
@@ -152,7 +213,9 @@ struct RouterLeaseTable: Sendable {
                 if let boot = bootEpoch(), let modified = Self.modificationEpoch(entry), modified < boot { continue }
                 return .undecidable(.entryUnreadable(path: entry.path))
             }
-            switch Self.validate(value, key: key) {
+            // 수정 시각은 파싱이 끝난 **뒤에** 잰다. 그 사이의 교체는 파일을 더 젊게 보이게 할 뿐이고, 읽기 전에
+            // 재면 오래된 시각이 새 내용과 짝지어질 수 있다.
+            switch Self.validate(value, key: key, modifiedAtEpoch: Self.modificationEpoch(entry)) {
             case .valid(let lease):
                 leases.append(lease)
             case .invalid(let why):
@@ -193,8 +256,9 @@ struct RouterLeaseTable: Sendable {
         case invalid(String)
     }
 
-    /// 라우터 `rt_lease_why` 와 같은 순서로 같은 사유 토큰을 낸다. `key` 는 파일 이름에서 `.lease` 를 뗀 것이다.
-    static func validate(_ value: JSONValue, key: String) -> RecordCheck {
+    /// 라우터 `rt_lease_why` 와 같은 순서로 같은 사유 토큰을 낸다. `key` 는 파일 이름에서 `.lease` 를 뗀 것이고,
+    /// `modifiedAtEpoch` 는 그 값을 읽은 파일의 수정 시각이다.
+    static func validate(_ value: JSONValue, key: String, modifiedAtEpoch: Int64?) -> RecordCheck {
         guard case .object(let object) = value else { return .invalid("not-object") }
         guard let schema = InventoryValidator.string(object, "schema"),
               InventoryValidator.scalars(schema) == InventoryValidator.scalars(Self.schema)
@@ -242,7 +306,7 @@ struct RouterLeaseTable: Sendable {
             else { return .invalid("grant-fields") }
         }
         return .valid(RouterLease(runID: run, lineage: lineage, kind: kind, account: account, configDir: configDir,
-                                  holders: holders))
+                                  holders: holders, modifiedAtEpoch: modifiedAtEpoch))
     }
 
     private static func nonEmpty(_ object: JSONObject, _ key: String) -> String? {

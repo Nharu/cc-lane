@@ -255,6 +255,59 @@ import Testing
         #expect(Self.borrowDonors(rig) == ["u6"])
     }
 
+    // MARK: 묵은 grant 단
+
+    /// 임대 없는 계정이 없어 d1 만 남은 판독. d1 은 grant 를 쥐고 있다.
+    private static func agedGrantRig(writtenAt: Int64) -> BorrowControllerRig {
+        let rig = Self.rig()
+        rig.grantLease("d1", writtenAt: writtenAt)
+        rig.setUsage(Self.usage([("cc", Self.ccOrg, 1.0, 0.3), ("d1", Self.donorOrg, 0.2, 0.2)]))
+        return rig
+    }
+
+    @Test func agedGrantDonorIsBorrowedOnSecondTier() async throws {
+        let rig = Self.agedGrantRig(writtenAt: F.now - 301)
+        await rig.controller().tick(now: F.now)
+        let request = try #require(rig.submitted.first)
+        guard case .borrow(_, let donor) = request.intent else { Issue.record("차용 의도 기대"); return }
+        #expect(donor.id == "d1")
+        #expect(donor.toleratedGrantsWrittenBy == F.now - BorrowPolicyConfig.leaseGrantMinAgeSeconds)
+        #expect(donor.toleratedGrantHolders == [BorrowGroupMember(id: "d1", configDir: "/acct/d1")])
+        #expect(rig.submittedTiers == ["aged_grants"])
+    }
+
+    @Test func leaseFreeDonorCarriesNoToleratedGrants() async throws {
+        let rig = Self.rig()
+        rig.setUsage(Self.usage([("cc", Self.ccOrg, 1.0, 0.3), ("d1", Self.donorOrg, 0.2, 0.2)]))
+        await rig.controller().tick(now: F.now)
+        guard case .borrow(_, let donor)? = rig.intents.first else { Issue.record("차용 의도 기대"); return }
+        #expect(donor.toleratedGrantsWrittenBy == nil && donor.toleratedGrantHolders.isEmpty)
+        #expect(rig.submittedTiers == ["lease_free"])
+    }
+
+    @Test func youngGrantLeavesNoCandidate() async {
+        let rig = Self.agedGrantRig(writtenAt: F.now - 299)
+        await rig.controller().tick(now: F.now)
+        #expect(rig.submitted.isEmpty)
+        #expect(rig.holds == [BorrowHoldRow(stage: "borrow", reason: "no_candidate",
+                                            accounts: ["cc": "not_unattended", "d1": "lease_grant_young"])])
+    }
+
+    /// 구성원 디렉터리가 쓰이는 중이거나, grant 가 인벤토리와 다른 디렉터리를 가리키면 받지 않는다.
+    @Test(arguments: [true, false])
+    func busyGrantHolderLeavesNoCandidate(censusLive: Bool) async {
+        let rig = Self.agedGrantRig(writtenAt: F.now - 301)
+        if censusLive {
+            rig.setCensus("/acct/d1", .live(resolvedPath: "/acct/d1", counted: DirUsage(bySpelling: [.defaulted: [7]])))
+        } else {
+            rig.grantLease("d1", writtenAt: F.now - 301, configDir: "/acct/elsewhere")
+        }
+        await rig.controller().tick(now: F.now)
+        #expect(rig.submitted.isEmpty)
+        #expect(rig.holds == [BorrowHoldRow(stage: "borrow", reason: "no_candidate",
+                                            accounts: ["cc": "not_unattended", "d1": "lease_member_busy"])])
+    }
+
     // MARK: 보류 행
 
     /// cc 가 포화했고 후보가 모두 걸린 판독. `a` 는 5시간, `b` 는 주간 하한에 걸린다.
@@ -272,7 +325,7 @@ import Testing
     }
 
     private static let noCandidateAccounts = ["cc": "not_unattended", "a": "five_hour_floor", "b": "seven_day_floor",
-                                              "c": "leased", "d": "census_undeterminable"]
+                                              "c": "lease_wait", "d": "census_undeterminable"]
 
     @Test func noCandidateWritesOneRowPerEpisode() async {
         let rig = Self.noCandidateRig()
@@ -297,7 +350,7 @@ import Testing
         rig.setUsage(Self.noCandidateUsage(writtenAt: F.now + 175, aFive: 0.1))
         await controller.tick(now: F.now + 180)
         var changed = Self.noCandidateAccounts
-        changed["a"] = "leased"
+        changed["a"] = "lease_wait"
         let second = BorrowHoldRow(stage: "borrow", reason: "no_candidate", accounts: changed,
                                    censusCauses: ["query_nonexistent"])
         #expect(rig.holds == [first, second])
@@ -1307,17 +1360,23 @@ extension BorrowControllerTests {
 
     /// 접기 전 앱 팩토리의 모양: 차용만의 조정자 하나와 그 레인 잠금. 차용 의도는 주 메커니즘 자리를 쓰지
     /// 않으므로 그 자리에는 부르지 않는 가짜를 둔다.
-    private static func borrowOnlyCoordinator(_ inputs: CoreInputs) throws -> MutationCoordinator {
+    private static func liveSlot(_ inputs: CoreInputs) throws -> KeychainSlot {
         let account = LoginKeychainAccount(environmentUser: nil, systemUserName: NSUserName()).name
-        let slot = try #require(BorrowAssembly.slot(configDir: try inputs.env.laneConfigRoot("cc").path,
-                                                    account: account))
+        return try #require(BorrowAssembly.slot(configDir: try inputs.env.laneConfigRoot("cc").path, account: account))
+    }
+
+    private static func borrowOnlyCoordinator(
+        _ inputs: CoreInputs, keychain: InMemoryKeychain = InMemoryKeychain(),
+        clock: @escaping @Sendable () -> Int64 = { BorrowAssembly.epochSeconds(Date()) }
+    ) throws -> MutationCoordinator {
+        let account = LoginKeychainAccount(environmentUser: nil, systemUserName: NSUserName()).name
         let wiring = BorrowAssembly.wiring(
-            env: inputs.env, store: InMemoryKeychain(), liveSlot: slot, account: account,
+            env: inputs.env, store: keychain, liveSlot: try liveSlot(inputs), account: account,
             usageEnvironment: inputs.usage, records: borrowRecords(inputs),
             usage: BorrowUsageFile(url: inputs.usage.usageFile),
             inventory: BorrowInventoryFile(environment: inputs.usage.inventory),
             homeOrg: BorrowVaultHomeOrg(layout: inputs.env.vault), leaseTable: BorrowAssembly.leaseTable(inputs.usage),
-            clock: { BorrowAssembly.epochSeconds(Date()) })
+            clock: clock)
         return MutationCoordinator.production(env: inputs.env, laneLock: try LaneLock(vaultDirectory: inputs.env.vaultRoot),
                                               mechanism: FakeMutationMechanism(), audit: InMemoryAuditLog(),
                                               borrow: wiring)
@@ -1346,5 +1405,49 @@ extension BorrowControllerTests {
             #expect(viaCore == viaBorrowOnly, "\(request.intent)")
             #expect(Self.borrowRecords(shared).read() == Self.borrowRecords(separate).read(), "\(request.intent)")
         }
+    }
+
+    /// 묵은 grant 그룹을 기증자로 한 `intent/admit` 이 남은 채 앱이 다시 떴다. 실제 차용 조립 위의 컨트롤러는
+    /// 그 기록을 복구 의도로 내고, 기록은 `none` 이 되며, 키체인은 그대로이고 입장은 다시 돌지 않는다.
+    @Test func leftoverAdmitOfAgedGrantGroupIsReconciledWithoutAdmission() async throws {
+        let inputs = try coreInputs()
+        let slot = try Self.liveSlot(inputs)
+        let payload = Data("{\"claudeAiOauth\":{\"accessToken\":\"home\"}}".utf8)
+        let keychain = InMemoryKeychain(seed: [slot: payload])
+        let coordinator = try Self.borrowOnlyCoordinator(inputs, keychain: keychain, clock: { F.now })
+
+        let leases = inputs.usage.inventory.leasesDirectory
+        try FileManager.default.createDirectory(at: leases, withIntermediateDirectories: true)
+        let lease = leases.appendingPathComponent(RouterLeaseTable.key(run: "run-1", lineage: "S2") + ".lease")
+        try Data((InventoryFixture.leaseRecord(run: "run-1", lineage: "S2", configDir: "/acct/d1",
+                                               holders: [(501, InventoryFixture.fingerprint)], account: "d1")
+                  + "\n").utf8).write(to: lease)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSince1970: TimeInterval(F.now - 400))], ofItemAtPath: lease.path)
+
+        let records = Self.borrowRecords(inputs)
+        let leftover = BorrowRecord(
+            phase: .intent(.admit), laneConfigDir: try inputs.env.laneConfigRoot("cc").path,
+            donor: BorrowRecordDonor(id: "d1", configDir: "/acct/d1", group: Self.donorGroup),
+            triggerWindow: .fiveHour, homeWindows: .unknown, home: "home", sinceEpoch: F.now - 100, nonce: "n1",
+            writtenAtEpoch: F.now - 100, notBeforeEpoch: nil, attempt: 0)
+        try records.write(leftover)
+
+        let rig = Self.rig()
+        rig.grantLease("d1", writtenAt: F.now - 400)
+        rig.setUsage(Self.usage([("cc", Self.ccOrg, 1.0, 0.3), ("d1", Self.donorOrg, 0.2, 0.2)]))
+        let w = rig.wiring()
+        let controller = BorrowController(wiring: BorrowControllerWiring(
+            usage: w.usage, inventory: w.inventory, flag: w.flag, records: records, pool: w.pool,
+            tracker: w.tracker, census: w.census, leases: w.leases, homeOrg: w.homeOrg, lock: w.lock,
+            submitter: GateReportingSubmitter(coordinator: coordinator, gate: nil), audit: w.audit, clock: w.clock))
+
+        await controller.tick(now: F.now)
+        let submitted = rig.events(BorrowController.Event.submitted)
+        #expect(submitted.map { $0.fields["intent"] } == [.string("reconcile_borrow")])
+        guard case .valid(let left) = records.read() else { Issue.record("기록이 있어야 한다"); return }
+        #expect(left.phase == .none && left.donor == nil)
+        #expect(left.nonce == "n1", "새 입장이 돌았다면 새 nonce 다")
+        #expect(try await keychain.read(slot) == payload)
     }
 }

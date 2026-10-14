@@ -47,13 +47,25 @@ package struct BorrowDonor: Sendable, Equatable {
     package let configDir: String
     package let triggerWindow: BorrowTriggerWindow
     package let homeWindows: BorrowHomeWindows
+    /// 2단 기증자의 허용 경계(epoch 초, 틱 시작 − 300). 입장의 임대 재판독은 이 시각보다 엄격히 먼저 쓰인
+    /// `grant` 만 견딘다. 1단과 수동 경로는 `nil` 이고 그러면 살아 있는 임대 하나로 거부한다.
+    ///
+    /// **메모리에만 산다.** 이 형은 직렬화되지 않고 기록의 기증자는 입장이 따로 만들므로, 재시작이 경계를
+    /// 되살려 다른 결정에 적용할 길이 없다.
+    package let toleratedGrantsWrittenBy: Int64?
+    /// 틱의 센서스가 idle 로 확인한 `grant` 보유 구성원(계정 id 와 인벤토리 디렉터리). 입장은 이 집합 밖의
+    /// 구성원이 쥔 `grant` 를 견디지 않는다.
+    package let toleratedGrantHolders: [BorrowGroupMember]
 
     package init(id: String, configDir: String, triggerWindow: BorrowTriggerWindow,
-                 homeWindows: BorrowHomeWindows) {
+                 homeWindows: BorrowHomeWindows, toleratedGrantsWrittenBy: Int64? = nil,
+                 toleratedGrantHolders: [BorrowGroupMember] = []) {
         self.id = id
         self.configDir = configDir
         self.triggerWindow = triggerWindow
         self.homeWindows = homeWindows
+        self.toleratedGrantsWrittenBy = toleratedGrantsWrittenBy
+        self.toleratedGrantHolders = toleratedGrantHolders
     }
 }
 

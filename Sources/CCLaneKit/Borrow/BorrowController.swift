@@ -36,8 +36,8 @@ protocol BorrowCensusSource: Sendable {
 
 /// 라우터 임대 표의 읽기 전용 판정.
 protocol BorrowLeaseSource: Sendable {
-    /// 그 그룹의 어느 구성원도 살아 있는 임대가 겨냥하지 않으면 참. 표를 판정할 수 없으면 거짓이다.
-    func admits(group: [BorrowGroupMember]) -> Bool
+    /// 그 그룹의 구성원을 겨냥한 살아 있는 임대의 분류. 경계는 2단이 견딜 `grant` 의 쓰기 시각 상한이다.
+    func classify(group: [BorrowGroupMember], toleratingGrantsWrittenBy bound: Int64?) -> RouterLeaseClassification
     /// 살아 있는 대기 예약. 표를 판정할 수 없으면 `nil`.
     func liveWaits() -> [BorrowLiveWait]?
 }
@@ -429,6 +429,10 @@ package actor BorrowController {
         let inventory: [InventoryAccount]
         let usage: BorrowUsageSnapshot?
         let laneConfigDir: String?
+
+        /// 2단이 견딜 `grant` 의 쓰기 시각 상한. 틱 시작에 고정된 `now` 에서 재므로 어떤 센서스보다 앞이고,
+        /// 입장이 아무리 늦어도 이 값은 움직이지 않는다.
+        var leaseBound: Int64 { now - BorrowPolicyConfig.leaseGrantMinAgeSeconds }
     }
 
     private func blockReason(enabled: Bool, gateOpen: Bool) -> BlockReason? {
@@ -496,8 +500,12 @@ package actor BorrowController {
             return
         }
         guard let window = chainMarker?.triggerWindow ?? trigger.triggerWindow else { return }
+        // 2단에서 고른 후보만 경계와 센서스 idle 구성원을 싣는다.
+        let tolerated = selection.toleratedHolders
         let donor = BorrowPolicy.donor(candidate, triggerWindow: window, snapshot: usage,
-                                       laneConfigDir: reading.laneConfigDir, now: reading.now)
+                                       laneConfigDir: reading.laneConfigDir, now: reading.now,
+                                       toleratingGrantsWrittenBy: tolerated == nil ? nil : reading.leaseBound,
+                                       toleratedGrantHolders: tolerated ?? [])
         let chained = chainMarker != nil
         chainMarker = nil
         let outcome = await submit(.borrow(lane: .cc, donor: donor), key: .borrow(.cc), wiring: wiring,
@@ -541,7 +549,8 @@ package actor BorrowController {
         return nil
     }
 
-    /// 순위대로 하나씩 임대 표와 센서스를 보고 처음 통과한 후보와, 걸린 계정마다의 토큰.
+    /// 순위대로 두 단으로 임대 표와 센서스를 보고 처음 통과한 후보와, 걸린 계정마다의 토큰. 새 차용과 체인
+    /// 탐색이 같은 경계로 이 함수를 부른다.
     private func firstCandidate(usage: BorrowUsageSnapshot, reading: Reading, homeOrg: String?,
                                 excludedIDs: Set<String>, wiring: BorrowControllerWiring) -> BorrowCandidateSelection {
         let waits = wiring.leases.liveWaits()
@@ -550,13 +559,13 @@ package actor BorrowController {
                                                    inventory: reading.inventory)
         let screen = BorrowPolicy.screenCandidates(inventory: reading.inventory, snapshot: usage, now: reading.now,
                                                    excludedGroups: excluded, excludedIDs: excludedIDs)
-        return BorrowPolicy.firstPassing(screen, lease: { account in
+        let bound = reading.leaseBound
+        return BorrowPolicy.firstPassing(screen, inventory: reading.inventory, lease: { account in
             // 표를 판정할 수 없으면 후보는 빠진다.
-            guard waits != nil else { return .leaseTableUndecidable }
-            let admitted = wiring.leases.admits(group: Self.group(of: account, usage: usage,
-                                                                 inventory: reading.inventory))
-            return admitted ? nil : .leased
-        }, census: { wiring.census.liveness(of: $0.configDir) })
+            guard waits != nil else { return .undecidable }
+            return wiring.leases.classify(group: Self.group(of: account, usage: usage, inventory: reading.inventory),
+                                          toleratingGrantsWrittenBy: bound)
+        }, census: { wiring.census.liveness(of: $0) })
     }
 
     /// 후보와 같은 조직 그룹의 인벤토리 계정. 조직을 모르면 그 계정 하나다.
@@ -708,7 +717,7 @@ package actor BorrowController {
         ]
         if case .borrow(_, let donor) = intent {
             fields["donor"] = .string(donor.id)
-            fields["tier"] = .string("lease_free")
+            fields["tier"] = .string(donor.toleratedGrantsWrittenBy == nil ? "lease_free" : "aged_grants")
         }
         audit.append(event: Event.submitted, actor: .scheduler, fields: fields)
         return outcome

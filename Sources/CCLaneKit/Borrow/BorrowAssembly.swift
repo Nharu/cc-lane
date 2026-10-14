@@ -154,15 +154,12 @@ struct BorrowProcessCensus: BorrowCensusSource {
     }
 }
 
-/// 라우터 임대 표의 읽기 전용 판정. 표를 판정할 수 없으면 허락하지 않고 대기도 모른다.
+/// 라우터 임대 표의 읽기 전용 판정. 표를 판정할 수 없으면 분류는 판정 불가이고 대기도 모른다.
 struct BorrowRouterLeases: BorrowLeaseSource {
     let table: RouterLeaseTable
 
-    func admits(group: [BorrowGroupMember]) -> Bool {
-        switch table.admit(group: group) {
-        case .allow: return true
-        case .refusedLiveLease, .refusedUndecidable: return false
-        }
+    func classify(group: [BorrowGroupMember], toleratingGrantsWrittenBy bound: Int64?) -> RouterLeaseClassification {
+        table.classify(group: group, toleratingGrantsWrittenBy: bound)
     }
 
     func liveWaits() -> [BorrowLiveWait]? {

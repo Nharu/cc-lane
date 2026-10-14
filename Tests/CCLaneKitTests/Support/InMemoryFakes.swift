@@ -709,6 +709,7 @@ final class BorrowControllerRig: @unchecked Sendable {
     private var trackerValue: [TrackerRow] = []
     private var censusValue: [String: DirLiveness] = [:]
     private var refusedValue: Set<String> = []
+    private var grantsValue: [String: (writtenAt: Int64, configDir: String?)] = [:]
     private var waitsValue: [BorrowLiveWait]? = []
     private var homeOrgValue: String? = "home-org"
     private var lockHeldValue = false
@@ -738,7 +739,13 @@ final class BorrowControllerRig: @unchecked Sendable {
     func setPool(_ pool: PoolFile?) { with { poolValue = pool } }
     func setTracker(_ rows: [TrackerRow]) { with { trackerValue = rows } }
     func setCensus(_ configDir: String, _ liveness: DirLiveness) { with { censusValue[configDir] = liveness } }
+    /// 그 계정을 겨냥한 살아 있는 대기 예약을 둔다 — 그 계정의 그룹은 어느 단에서도 받지 않는다.
     func refuseAdmit(_ id: String) { with { _ = refusedValue.insert(id) } }
+    /// 그 계정이 `writtenAt` 에 쓰인 살아 있는 `grant` 를 쥐게 한다. `configDir` 은 임대 기록의 디렉터리이고,
+    /// 없으면 그 구성원의 인벤토리 디렉터리다.
+    func grantLease(_ id: String, writtenAt: Int64, configDir: String? = nil) {
+        with { grantsValue[id] = (writtenAt, configDir) }
+    }
     func setWaits(_ waits: [BorrowLiveWait]?) { with { waitsValue = waits } }
     func setHomeOrg(_ org: String?) { with { homeOrgValue = org } }
     func setLockHeld(_ held: Bool) { with { lockHeldValue = held } }
@@ -815,8 +822,18 @@ final class BorrowControllerRig: @unchecked Sendable {
     }
     private struct Leases: BorrowLeaseSource {
         let rig: BorrowControllerRig
-        func admits(group: [BorrowGroupMember]) -> Bool {
-            rig.with { group.allSatisfy { !rig.refusedValue.contains($0.id) } }
+        func classify(group: [BorrowGroupMember], toleratingGrantsWrittenBy bound: Int64?) -> RouterLeaseClassification {
+            rig.with {
+                if group.contains(where: { rig.refusedValue.contains($0.id) }) { return .liveWait }
+                let grants = group.compactMap { member in
+                    rig.grantsValue[member.id].map { (member: member, grant: $0) }
+                }
+                if grants.isEmpty { return .free }
+                guard let bound, grants.allSatisfy({ $0.grant.writtenAt < bound }) else { return .youngGrant }
+                return .agedGrants(members: grants.map {
+                    BorrowGroupMember(id: $0.member.id, configDir: $0.grant.configDir ?? $0.member.configDir)
+                })
+            }
         }
         func liveWaits() -> [BorrowLiveWait]? { rig.with { rig.waitsValue } }
     }
