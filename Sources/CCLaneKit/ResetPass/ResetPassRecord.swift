@@ -8,9 +8,9 @@ package enum ResetPassWindow: String, CaseIterable, Sendable {
 
 /// 리셋권의 창 종류.
 ///
-/// 리셋 한 장은 5시간 창이나 주간 창 가운데 하나만 채운다. 사람이 누르는 순간 종류를 모를 수 있으므로
-/// `unknown` 을 두고, 그 리셋권은 어느 창도 덮지 않는다 — 틀린 추측이 엉뚱한 창에 예비 공급을 세는 것보다
-/// 아무것도 세지 않는 편이 안전한 쪽의 오류다. `both` 는 계약에만 정의하고 입력으로는 받지 않는다.
+/// Resets 화면은 칸마다 종류를 보인다 — 「전체 초기화」(`both`)는 두 창을, 「5시간 초기화」(`five_hour`)는
+/// 5시간 창을 채운다. 그래서 사람이 적는 종류는 이 둘뿐이다. `seven_day`·`unknown` 은 옛 기록을 읽고
+/// 다시 쓰기 위해서만 남고, `unknown` 리셋권은 어느 창도 덮지 않는다.
 /// 모르는 문자열은 그대로 품고 다시 쓴다 — 새 바이너리가 쓴 값을 옛 바이너리가 지우지 않게.
 package enum ResetPassKind: Equatable, Hashable, Sendable {
     case fiveHour
@@ -32,12 +32,11 @@ package enum ResetPassKind: Equatable, Hashable, Sendable {
         }
     }
 
-    /// 사람이 입력할 수 있는 종류에서. `five_hour`·`seven_day`·`unknown` 만 받는다.
+    /// 사람이 입력할 수 있는 종류에서. `both`·`five_hour` 만 받는다.
     package init?(input: String) {
         switch input {
+        case "both": self = .both
         case "five_hour": self = .fiveHour
-        case "seven_day": self = .sevenDay
-        case "unknown": self = .unknown
         default: return nil
         }
     }

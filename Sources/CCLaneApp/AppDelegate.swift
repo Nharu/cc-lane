@@ -42,6 +42,20 @@ private enum LaneSlot {
     }
 }
 
+/// 리셋권 추가 대화상자의 종류 팝업 대상. 자리표시 항목(0번)이 골라져 있는 동안 「추가」 버튼을 끈다.
+@MainActor
+private final class KindSelection: NSObject {
+    private let addButton: NSButton
+
+    init(addButton: NSButton) {
+        self.addButton = addButton
+    }
+
+    @objc func changed(_ sender: NSPopUpButton) {
+        addButton.isEnabled = sender.indexOfSelectedItem > 0
+    }
+}
+
 /// 엔진·타이머·`EngineState` 의 **유일한 생성 지점이자 소유자.**
 ///
 /// 메뉴바 씬의 내용은 메뉴가 열릴 때만 만들어지고 닫힐 때 헐리므로, 거기서 만든 것은 수명이
@@ -540,7 +554,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
 
     var resetPassMenuEnabled: Bool { ResetPassPresentation.menuEnabled(resetPassFile: paths.resetPassFile) }
 
-    /// 날짜 선택기와 종류 팝업(기본 모름)을 담은 대화상자를 거쳐 적는다.
+    /// 날짜 선택기와 종류 팝업을 담은 대화상자를 거쳐 적는다. 팝업은 자리표시 항목으로 열리고, 종류를 고르기
+    /// 전에는 「추가」 버튼이 눌리지 않는다 — `NSPopUpButton` 은 선택 없음 상태를 그리지 못한다.
     func addResetPass(account: String) {
         guard resetPassMenuEnabled else { return }
         NSApp.activate()
@@ -549,9 +564,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
         picker.datePickerElements = [.yearMonthDay, .hourMinute]
         picker.minDate = Date()
         picker.dateValue = Calendar.autoupdatingCurrent.startOfDay(for: Date().addingTimeInterval(7 * 86_400))
-        let kinds: [ResetPassKind] = [.unknown, .fiveHour, .sevenDay]
+        let kinds: [ResetPassKind] = [.both, .fiveHour]
         let popup = NSPopUpButton(frame: .zero, pullsDown: false)
-        popup.addItems(withTitles: kinds.map(ResetPassPresentation.kindText))
+        popup.addItems(withTitles: ["종류를 고르세요"] + kinds.map(ResetPassPresentation.kindText))
         popup.selectItem(at: 0)
         let stack = NSStackView(views: [picker, popup])
         stack.orientation = .vertical
@@ -560,13 +575,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
         stack.frame = NSRect(x: 0, y: 0, width: 260, height: 60)
         let alert = NSAlert()
         alert.messageText = "\(account) 리셋권 추가"
-        alert.informativeText = "만료 시각과 종류를 고르세요. 종류를 모름으로 두면 \(ResetPassCommandCore.unknownKindNotice)."
+        alert.informativeText = "만료 시각과 Resets 화면의 칸 이름(전체 초기화·5시간 초기화)을 고르세요."
         alert.accessoryView = stack
-        alert.addButton(withTitle: "추가")
+        let addButton = alert.addButton(withTitle: "추가")
         alert.addButton(withTitle: "취소")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        addButton.isEnabled = false
+        let selection = KindSelection(addButton: addButton)
+        popup.target = selection
+        popup.action = #selector(KindSelection.changed(_:))
+        let response = withExtendedLifetime(selection) { alert.runModal() }
+        guard response == .alertFirstButtonReturn else { return }
+        let index = popup.indexOfSelectedItem - 1
+        guard kinds.indices.contains(index) else { return }
         let expires = Int64(picker.dateValue.timeIntervalSince1970.rounded(.down))
-        let kind = kinds[max(popup.indexOfSelectedItem, 0)]
+        let kind = kinds[index]
         writeResetPass("추가") { store, now in
             try store.add(account: account, kind: kind, expiresAtEpoch: expires, note: nil, now: now)
         }

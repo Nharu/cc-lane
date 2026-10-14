@@ -176,7 +176,14 @@ import Foundation
                                                   calendar: Self.utc)
                 == "리셋권 1장 \u{00B7} 다음 만료 01/25 08:00 (D-10) \u{00B7} 주간")
         #expect(ResetPassPresentation.summaryLine(held: [], now: Self.now, calendar: Self.utc) == nil)
-        #expect(ResetPassPresentation.kindText(.both) == "5시간\u{00B7}주간")
+    }
+
+    /// 사람이 고르는 두 종류는 Resets 화면의 칸 이름이고, 옛 기록의 종류는 지금 표시를 유지한다.
+    @Test func kindText() {
+        #expect(ResetPassPresentation.kindText(.both) == "전체 초기화")
+        #expect(ResetPassPresentation.kindText(.fiveHour) == "5시간 초기화")
+        #expect(ResetPassPresentation.kindText(.sevenDay) == "주간")
+        #expect(ResetPassPresentation.kindText(.unknown) == "모름(라우터 미반영)")
         #expect(ResetPassPresentation.kindText(.other("bogus")) == "bogus(라우터 미반영)")
     }
 
