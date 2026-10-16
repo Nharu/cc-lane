@@ -22,6 +22,9 @@ package struct ObservationReportCore: Sendable {
 
     /// 리셋 직전 관측이 이보다 낡으면 판정에서 뺀다(초).
     static let staleSeconds: Double = 1800
+    /// W7 산출이 리셋보다 이만큼 넘게 앞서면 판정에서 뺀다(초). W7 은 리셋 6시간 전의 예측이고, 그 경계에서
+    /// 6시간 넘게 물러난 예측은 남은 시간을 길게 잡아 작게 나오므로 리셋 6시간 전 예측과 섞어 셀 수 없다.
+    static let w7StaleSeconds: Double = 43_200
     /// 「처음 낮아진 발행」을 찾는 범위(사용 표시 기준, 초).
     static let dropLookBehind: Int64 = 1800
     static let dropLookAhead: Int64 = 3600
@@ -44,7 +47,7 @@ package struct ObservationReportCore: Sendable {
             return ObservationReport(exitCode: 1, out: [], err: ["cc-lane: 거부: 주간 리셋 대조 행을 읽지 못했다(\(file.path))"])
         }
         var out: [String] = []
-        var judged = 0, atLeast = 0, missingW7 = 0, zeroW7 = 0, stale = 0
+        var judged = 0, atLeast = 0, missingW7 = 0, zeroW7 = 0, staleW7 = 0, stale = 0
         for row in rows {
             let members = row.members.isEmpty ? "(구성 계정 없음)" : row.members.joined(separator: ", ")
             var parts = ["구성 계정 \(members)", "리셋 \(time(row.resetAt))"]
@@ -66,6 +69,11 @@ package struct ObservationReportCore: Sendable {
                 // `leftover_bp ≥ 0` 은 늘 참이라 판정력이 없다.
                 zeroW7 += 1
                 parts.append("W7 이상 판정 제외(W7 0)")
+            } else if row.resetAt - Double(row.w7At ?? Int64.min) > Self.w7StaleSeconds {
+                // 경계 직전 줄의 주간 창이 `known` 이 아니면 관측 로그 판독은 더 앞선 예측으로 물러나고, 그 나이를
+                // 제한하지 않는다. 산출 시각이 없는 W7 도 나이를 알 수 없으므로 여기서 뺀다.
+                staleW7 += 1
+                parts.append("W7 이상 판정 제외(W7 낡음)")
             } else if let observed = row.leftoverObservedAt, row.leftoverBp != nil,
                       row.resetAt - observed <= Self.staleSeconds {
                 judged += 1
@@ -81,7 +89,7 @@ package struct ObservationReportCore: Sendable {
         if rows.isEmpty {
             out.append("기록 없음")
         } else {
-            out.append("판정 가능한 \(judged)번 중 \(atLeast)번이 W7 이상 (W7 기록 없음 \(missingW7), W7 0 \(zeroW7), 관측 낡음 \(stale))")
+            out.append("판정 가능한 \(judged)번 중 \(atLeast)번이 W7 이상 (W7 기록 없음 \(missingW7), W7 0 \(zeroW7), W7 낡음 \(staleW7), 관측 낡음 \(stale))")
         }
         return ObservationReport(exitCode: 0, out: out + sources(), err: [])
     }
