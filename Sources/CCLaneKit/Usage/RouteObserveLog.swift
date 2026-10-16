@@ -71,7 +71,9 @@ struct RouteObserveLog: Sendable {
     /// 리셋 `R` 의 W7: 그 그룹 항목의 `resets_at` 이 `R` 과 같은 리셋이고 `u7_bp` 가 있으며 `at ≤ R − 6시간` 인
     /// 줄 가운데 가장 늦은 것. 라우터 줄의 `resets_at` 은 몇 시간 앞선 문서에서 온 값이라 비트 단위로 같지 않으므로,
     /// 같은 리셋인지는 `WeeklyResetRecorder.sameReset` 으로 가른다. `u7_bp` 가 null 인 항목은 주간 창이 `known` 이
-    /// 아니어서 라우터가 W7 을 계산하지 않고 기본값 0 을 실은 것이라 예측이 아니다.
+    /// 아니어서 라우터가 W7 을 계산하지 않고 기본값 0 을 실은 것이라 예측이 아니다. `exhausted` 창의 0 은 참값이지만
+    /// 줄만으로는 `unknown` 과 가를 수 없어 함께 건너뛴다. 그래서 더 앞선 줄로 물러날 수 있고 여기서는 그 나이를
+    /// 제한하지 않는다 — 너무 앞선 W7 은 w7-report 가 「W7 낡음」으로 판정에서 뺀다.
     static func lastW7(_ lines: [RouteObserveLine], group: String, resetAt: Double)
         -> (w7Bp: Int64, at: Int64, kind: String?)? {
         var found: (w7Bp: Int64, at: Int64, kind: String?)?

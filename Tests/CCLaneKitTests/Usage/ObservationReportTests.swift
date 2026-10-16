@@ -25,8 +25,9 @@ import Foundation
 
     // MARK: - w7-report
 
-    private static func row(members: [String], leftover: Int64, observedAgo: Int64, w7: Int64?) -> String {
-        let w7Fields = w7.map { "\"w7_bp\":\($0),\"w7_at\":\(reset - 21_600),\"w7_kind\":\"implement\"" }
+    private static func row(members: [String], leftover: Int64, observedAgo: Int64, w7: Int64?,
+                            w7Ago: Int64 = 21_600) -> String {
+        let w7Fields = w7.map { "\"w7_bp\":\($0),\"w7_at\":\(reset - w7Ago),\"w7_kind\":\"implement\"" }
             ?? "\"w7_bp\":null,\"w7_at\":null,\"w7_kind\":null"
         let list = members.map { "\"\($0)\"" }.joined(separator: ",")
         return "{\"schema\":\"cc-lane-weekly-reset v1\",\"group\":\"org:5f3c\",\"reset_at\":\(reset),"
@@ -42,6 +43,8 @@ import Foundation
             + Self.row(members: ["u5"], leftover: 3000, observedAgo: 1801, w7: 900)
             + Self.row(members: ["u6"], leftover: 3000, observedAgo: 60, w7: 0)
             + Self.row(members: ["u7"], leftover: 3000, observedAgo: 1801, w7: 0)
+            + Self.row(members: ["u8"], leftover: 5400, observedAgo: 60, w7: 1250, w7Ago: 43_201)
+            + Self.row(members: ["u9"], leftover: 5400, observedAgo: 60, w7: 1250, w7Ago: 43_200)
             + "broken\n"
         try FileManager.default.createDirectory(at: fixture.weeklyResetsFile.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)
@@ -63,7 +66,11 @@ import Foundation
                 + "리셋 직전 잔여 30.00% (2026-10-20 11:59 관측) · W7 이상 판정 제외(W7 0)",
             "구성 계정 u7 · 리셋 2026-10-20 12:00 · W7 0.00% (2026-10-20 06:00 산출) · "
                 + "리셋 직전 잔여 30.00% (2026-10-20 11:29 관측) · W7 이상 판정 제외(W7 0)",
-            "판정 가능한 2번 중 1번이 W7 이상 (W7 기록 없음 1, W7 0 2, 관측 낡음 1)",
+            "구성 계정 u8 · 리셋 2026-10-20 12:00 · W7 12.50% (2026-10-19 23:59 산출) · "
+                + "리셋 직전 잔여 54.00% (2026-10-20 11:59 관측) · W7 이상 판정 제외(W7 낡음)",
+            "구성 계정 u9 · 리셋 2026-10-20 12:00 · W7 12.50% (2026-10-20 00:00 산출) · "
+                + "리셋 직전 잔여 54.00% (2026-10-20 11:59 관측) · W7 이상 예",
+            "판정 가능한 3번 중 2번이 W7 이상 (W7 기록 없음 1, W7 0 2, W7 낡음 1, 관측 낡음 1)",
         ] + sources(fixture))
         #expect(!report.out.joined().contains("5f3c"))
     }

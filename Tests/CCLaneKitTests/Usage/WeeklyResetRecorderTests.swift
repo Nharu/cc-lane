@@ -155,6 +155,38 @@ import Foundation
         #expect(row.w7Kind == "implement")
     }
 
+    /// `u7_bp` 가 있는 줄의 0 은 라우터가 계산한 예측이라 그대로 고른다.
+    @Test func w7KeepsAComputedZero() throws {
+        let fixture = try UsageFixture(trash: trash)
+        let boundary = Int64(Self.reset) - 21_600
+        var log = try UsageFixture.routeObserveContract()
+        log.append(Data(("{\"schema\":\"cc-cmds-route-observe v1\",\"at\":\(boundary),\"run_id\":\"r\",\"lineage\":\"I3\","
+            + "\"event\":\"first\",\"kind\":\"review\",\"verdict\":\"WAIT\",\"basis\":null,\"op\":\"none\","
+            + "\"account\":null,\"group\":\"org:5f3c\",\"groups\":[{\"group\":\"org:5f3c\",\"w7_bp\":0,"
+            + "\"u7_bp\":9900,\"sigma7_bp\":0,\"resets_at\":1792497600}]}\n").utf8))
+        try fixture.writeRouteObserve(log)
+        try previous(fixture, [Self.single])
+        try fixture.publisher().publishOnce(now: Self.now)
+        let row = try #require(WeeklyResetRow.parse(try Data(contentsOf: fixture.weeklyResetsFile)).first)
+        #expect(row.w7Bp == 0)
+        #expect(row.w7At == boundary)
+        #expect(row.w7Kind == "review")
+    }
+
+    /// 경계 안의 줄이 모두 `u7_bp` 가 null 이면 W7 은 없다.
+    @Test func w7IsNullWhenNoLineHasU7() throws {
+        let fixture = try UsageFixture(trash: trash)
+        let boundary = Int64(Self.reset) - 21_600
+        try fixture.writeRouteObserve(Data(("{\"schema\":\"cc-cmds-route-observe v1\",\"at\":\(boundary),\"run_id\":\"r\","
+            + "\"lineage\":\"I3\",\"event\":\"first\",\"kind\":\"review\",\"verdict\":\"WAIT\",\"basis\":null,"
+            + "\"op\":\"none\",\"account\":null,\"group\":\"org:5f3c\",\"groups\":[{\"group\":\"org:5f3c\","
+            + "\"w7_bp\":0,\"u7_bp\":null,\"sigma7_bp\":0,\"resets_at\":1792497600}]}\n").utf8))
+        try previous(fixture, [Self.single])
+        try fixture.publisher().publishOnce(now: Self.now)
+        let text = try #require(try rows(fixture).first)
+        #expect(text.hasSuffix(",\"w7_bp\":null,\"w7_at\":null,\"w7_kind\":null}"))
+    }
+
     @Test func missingObserveLogLeavesW7Null() throws {
         let fixture = try UsageFixture(trash: trash)
         try previous(fixture, [Self.single])
