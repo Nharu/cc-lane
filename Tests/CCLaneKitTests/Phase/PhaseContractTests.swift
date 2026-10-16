@@ -45,7 +45,7 @@ import Testing
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    private func temporaryDirectory() throws -> URL {
+    private func scratchDirectory() throws -> URL {
         let url = trash.track(testTemporaryRoot.appendingPathComponent("cc-lane-phase-contract-\(UUID().uuidString)"))
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
@@ -57,7 +57,7 @@ import Testing
     }
 
     @Test func writerBytesEqualTheBurstFixture() throws {
-        let store = PhaseStore(file: try temporaryDirectory().appendingPathComponent("phase.json"))
+        let store = PhaseStore(file: try scratchDirectory().appendingPathComponent("phase.json"))
         let core = PhaseCommandCore(store: store, timeZone: TimeZone(identifier: "Asia/Seoul")!, now: Self.burstNow)
         #expect(core.run(["burst", "--for", "8h"]).exit == 0)
         #expect(try Data(contentsOf: store.file) == (try Self.fixture("phase-burst.json")))
@@ -67,7 +67,7 @@ import Testing
         let lines = String(decoding: try Self.fixture("phase-reader-cases.jsonl"), as: UTF8.self)
             .split(separator: "\n")
         #expect(lines.count >= 20)
-        let directory = try temporaryDirectory()
+        let directory = try scratchDirectory()
         for line in lines {
             let readerCase = try JSONDecoder().decode(ReaderCase.self, from: Data(line.utf8))
             let file = directory.appendingPathComponent("\(readerCase.name)/phase.json")
