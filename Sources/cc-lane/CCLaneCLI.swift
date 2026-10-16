@@ -15,6 +15,7 @@ struct CCLaneCLI {
             Console.err(AccountCommands.usage)
             Console.err(BorrowCommands.usage)
             Console.err(ResetPassCommands.usage)
+            Console.err(PhaseCommands.usage)
             Console.err(PublishAgentCommands.usage)
             code = .usage
         case "--version":
@@ -24,6 +25,7 @@ struct CCLaneCLI {
             Console.out(AccountCommands.usage)
             Console.out(BorrowCommands.usage)
             Console.out(ResetPassCommands.usage)
+            Console.out(PhaseCommands.usage)
             Console.out(PublishAgentCommands.usage)
             code = .success
         case "account":
@@ -45,6 +47,14 @@ struct CCLaneCLI {
             }
         case "reset-pass":
             code = ResetPassCommands.run(Array(arguments.dropFirst())) { () throws(UsageEnvironmentError) in
+                let environment = ProcessInfo.processInfo.environment
+                return try UsageEnvironment.resolve(
+                    home: environment["HOME"],
+                    xdgConfigHome: environment["XDG_CONFIG_HOME"],
+                    xdgStateHome: environment["XDG_STATE_HOME"])
+            }
+        case "phase":
+            code = PhaseCommands.run(Array(arguments.dropFirst())) { () throws(UsageEnvironmentError) in
                 let environment = ProcessInfo.processInfo.environment
                 return try UsageEnvironment.resolve(
                     home: environment["HOME"],
@@ -83,6 +93,7 @@ struct CCLaneCLI {
             Console.err(AccountCommands.usage)
             Console.err(BorrowCommands.usage)
             Console.err(ResetPassCommands.usage)
+            Console.err(PhaseCommands.usage)
             Console.err(PublishAgentCommands.usage)
             code = .usage
         }
