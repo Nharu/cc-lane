@@ -68,12 +68,15 @@ struct RouteObserveLog: Sendable {
 
     // MARK: - 질의
 
-    /// 리셋 `R` 의 W7: 그 그룹 항목의 `resets_at` 이 `R` 이고 `at ≤ R − 6시간` 인 줄 가운데 가장 늦은 것.
+    /// 리셋 `R` 의 W7: 그 그룹 항목의 `resets_at` 이 `R` 과 같은 리셋이고 `at ≤ R − 6시간` 인 줄 가운데 가장
+    /// 늦은 것. 라우터 줄의 `resets_at` 은 몇 시간 앞선 문서에서 온 값이라 비트 단위로 같지 않으므로, 같은 리셋인지는
+    /// `WeeklyResetRecorder.sameReset` 으로 가른다.
     static func lastW7(_ lines: [RouteObserveLine], group: String, resetAt: Double)
         -> (w7Bp: Int64, at: Int64, kind: String?)? {
         var found: (w7Bp: Int64, at: Int64, kind: String?)?
         for line in lines where Double(line.at) <= resetAt - Double(w7LeadSeconds) {
-            guard let item = line.groups.first(where: { $0.group == group }), item.resetsAt == resetAt,
+            guard let item = line.groups.first(where: { $0.group == group }), let itemReset = item.resetsAt,
+                  WeeklyResetRecorder.sameReset(itemReset, resetAt),
                   let w7 = item.w7Bp
             else { continue }
             if found == nil || line.at >= found!.at { found = (w7, line.at, line.kind) }

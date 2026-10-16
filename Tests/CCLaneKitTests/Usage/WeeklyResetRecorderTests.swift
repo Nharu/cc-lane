@@ -40,6 +40,52 @@ import Foundation
         #expect(try rows(fixture) == [expected])
     }
 
+    /// 같은 리셋의 시각은 발행마다 1초 미만으로 흔들린다. 라우터 줄의 정수 `resets_at` 과도 맞고, 다음 발행의
+    /// 흔들린 R 은 같은 리셋이라 행이 더 생기지 않으며, 처음 쓴 R 이 행 키로 남는다.
+    @Test func jitteredResetMatchesRouterLineAndDoesNotDuplicate() throws {
+        let fixture = try UsageFixture(trash: trash)
+        try fixture.writeRouteObserve(try UsageFixture.routeObserveContract())
+        try fixture.writeUsage(UsageFixture.usageDocument(writtenAt: Int64(Self.reset) - 30, accounts: [
+            UsageFixture.usageAccount("u1", orgHash: "5f3c", weekly: "0.46", resetsAt: Self.reset + 0.4,
+                                      observedAt: Self.reset - 60),
+        ]))
+        try fixture.publisher().publishOnce(now: Self.now)
+        try fixture.writeUsage(UsageFixture.usageDocument(writtenAt: Int64(Self.reset) - 30, accounts: [
+            UsageFixture.usageAccount("u1", orgHash: "5f3c", weekly: "0.46", resetsAt: Self.reset - 0.7,
+                                      observedAt: Self.reset - 60),
+        ]))
+        try fixture.publisher().publishOnce(now: Self.now.addingTimeInterval(60))
+        let written = WeeklyResetRow.parse(try Data(contentsOf: fixture.weeklyResetsFile))
+        #expect(written.count == 1)
+        #expect(written.first?.resetAt == Self.reset + 0.4)
+        #expect(written.first?.w7Bp == 1180)
+        #expect(written.first?.w7At == 1_792_109_400)
+    }
+
+    /// 한 주 뒤의 리셋은 다른 리셋이다. 새 행이 붙고, 앞선 리셋의 라우터 줄은 그 행의 W7 이 되지 않는다.
+    @Test func resetAWeekLaterIsANewRow() throws {
+        let fixture = try UsageFixture(trash: trash)
+        try fixture.writeRouteObserve(try UsageFixture.routeObserveContract())
+        try previous(fixture, [Self.single])
+        try fixture.publisher().publishOnce(now: Self.now)
+        let next = Self.reset + 604_800
+        try fixture.writeUsage(UsageFixture.usageDocument(writtenAt: Int64(next) - 30, accounts: [
+            UsageFixture.usageAccount("u1", orgHash: "5f3c", weekly: "0.3", resetsAt: next, observedAt: next - 60),
+        ]))
+        try fixture.publisher().publishOnce(now: Date(timeIntervalSince1970: next + 30))
+        let written = WeeklyResetRow.parse(try Data(contentsOf: fixture.weeklyResetsFile))
+        #expect(written.map(\.resetAt) == [Self.reset, next])
+        #expect(written.last?.w7Bp == nil)
+    }
+
+    /// 같은 리셋의 경계는 두 발행 확인의 허용 오차(120초)다.
+    @Test func sameResetUsesTheTwoPublishTolerance() {
+        #expect(WeeklyResetRecorder.sameReset(Self.reset, Self.reset + 0.4))
+        #expect(WeeklyResetRecorder.sameReset(Self.reset, Self.reset - 120))
+        #expect(!WeeklyResetRecorder.sameReset(Self.reset, Self.reset + 121))
+        #expect(!WeeklyResetRecorder.sameReset(Self.reset, Self.reset + 604_800))
+    }
+
     @Test func resetNotYetPassedWritesNothing() throws {
         let fixture = try UsageFixture(trash: trash)
         try previous(fixture, [Self.single])

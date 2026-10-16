@@ -4,7 +4,7 @@ import Foundation
 ///
 /// 발행기가 usage.json 을 바꿔 쓰기 전에 같은 잠금 아래에서 직전 문서를 읽어 두고, 쓰기가 끝난 뒤 이 기록자를
 /// 부른다. 직전 문서의 그룹 주간 창 `resets_at`(R)이 이번 발행 시각 이하이고 행 파일에 `(group, R)` 행이
-/// 아직 없으면 한 행을 덧붙인다. 리셋 직전 잔여는 그 직전 문서에서, W7 은 라우터 관측 로그에서 읽는다 —
+/// 아직 없으면 한 행을 덧붙인다. R 이 같은지는 허용 오차로 가른다(`sameReset`). 리셋 직전 잔여는 그 직전 문서에서, W7 은 라우터 관측 로그에서 읽는다 —
 /// cc-lane 은 W7 을 다시 계산하지 않는다. 관측 로그는 쓸 행이 있을 때만 읽는다.
 ///
 /// 그룹은 라우터와 같은 규칙이다 — 조직 해시가 있으면 `org:<hash>`, 없으면 `acct:<id>`. 그룹의 주간 창은
@@ -79,7 +79,7 @@ struct WeeklyResetRecorder: Sendable {
             return ["주간 리셋 대조 행 파일을 읽지 못했다(\(rowsFile.path))"]
         }
         let fresh = candidates.filter { due in
-            !existing.contains { $0.group == due.group && $0.resetAt == due.resetAt }
+            !existing.contains { $0.group == due.group && Self.sameReset($0.resetAt, due.resetAt) }
         }
         guard !fresh.isEmpty else { return [] }
         let lines = observeLog.read()
@@ -114,6 +114,13 @@ struct WeeklyResetRecorder: Sendable {
         object.set("w7_at", w7.map { .mint($0.at) } ?? .null)
         object.set("w7_kind", w7?.kind.map { .mint($0) } ?? .null)
         return object
+    }
+
+    /// 두 리셋 시각이 같은 주간 리셋인가. 리셋 시각은 발행마다 추적기에서 다시 읽혀 같은 리셋도 1초 미만으로
+    /// 흔들리고, 다른 리셋은 한 주 떨어져 있으므로 두 발행 확인과 같은 허용 오차로 가른다. 이미 행이 있으면 그 행의
+    /// `reset_at` 이 그 리셋의 키로 남는다.
+    static func sameReset(_ a: Double, _ b: Double) -> Bool {
+        abs(a - b) <= BorrowPolicyConfig.resetToleranceSeconds
     }
 
     /// 행 파일에 이미 있는 `(group, reset_at)`. 깨진 줄은 건너뛴다.
