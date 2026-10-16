@@ -136,6 +136,25 @@ import Foundation
         #expect(row.w7Kind == "review")
     }
 
+    /// 그 그룹 항목의 `u7_bp` 가 null 인 줄은 라우터가 W7 을 계산하지 않고 0 을 실은 것이다. 경계 안 가장 늦은
+    /// 줄이어도 건너뛰고, 그 앞의 `u7_bp` 가 있는 줄을 고른다.
+    @Test func w7SkipsALaterLineWithoutU7() throws {
+        let fixture = try UsageFixture(trash: trash)
+        let boundary = Int64(Self.reset) - 21_600
+        var log = try UsageFixture.routeObserveContract()
+        log.append(Data(("{\"schema\":\"cc-cmds-route-observe v1\",\"at\":\(boundary),\"run_id\":\"r\",\"lineage\":\"I3\","
+            + "\"event\":\"first\",\"kind\":\"review\",\"verdict\":\"WAIT\",\"basis\":null,\"op\":\"none\","
+            + "\"account\":null,\"group\":\"org:5f3c\",\"groups\":[{\"group\":\"org:5f3c\",\"w7_bp\":0,"
+            + "\"u7_bp\":null,\"sigma7_bp\":0,\"resets_at\":1792497600}]}\n").utf8))
+        try fixture.writeRouteObserve(log)
+        try previous(fixture, [Self.single])
+        try fixture.publisher().publishOnce(now: Self.now)
+        let row = try #require(WeeklyResetRow.parse(try Data(contentsOf: fixture.weeklyResetsFile)).first)
+        #expect(row.w7Bp == 1180)
+        #expect(row.w7At == 1_792_109_400)
+        #expect(row.w7Kind == "implement")
+    }
+
     @Test func missingObserveLogLeavesW7Null() throws {
         let fixture = try UsageFixture(trash: trash)
         try previous(fixture, [Self.single])

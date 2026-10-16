@@ -40,6 +40,8 @@ import Foundation
             + Self.row(members: ["u3"], leftover: 1000, observedAgo: 1800, w7: 1250)
             + Self.row(members: ["u4"], leftover: 3000, observedAgo: 60, w7: nil)
             + Self.row(members: ["u5"], leftover: 3000, observedAgo: 1801, w7: 900)
+            + Self.row(members: ["u6"], leftover: 3000, observedAgo: 60, w7: 0)
+            + Self.row(members: ["u7"], leftover: 3000, observedAgo: 1801, w7: 0)
             + "broken\n"
         try FileManager.default.createDirectory(at: fixture.weeklyResetsFile.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)
@@ -57,7 +59,11 @@ import Foundation
                 + "리셋 직전 잔여 30.00% (2026-10-20 11:59 관측) · W7 이상 판정 제외(W7 기록 없음)",
             "구성 계정 u5 · 리셋 2026-10-20 12:00 · W7 9.00% (2026-10-20 06:00 산출) · "
                 + "리셋 직전 잔여 30.00% (2026-10-20 11:29 관측) · W7 이상 판정 제외(관측 낡음)",
-            "판정 가능한 2번 중 1번이 W7 이상 (W7 기록 없음 1, 관측 낡음 1)",
+            "구성 계정 u6 · 리셋 2026-10-20 12:00 · W7 0.00% (2026-10-20 06:00 산출) · "
+                + "리셋 직전 잔여 30.00% (2026-10-20 11:59 관측) · W7 이상 판정 제외(W7 0)",
+            "구성 계정 u7 · 리셋 2026-10-20 12:00 · W7 0.00% (2026-10-20 06:00 산출) · "
+                + "리셋 직전 잔여 30.00% (2026-10-20 11:29 관측) · W7 이상 판정 제외(W7 0)",
+            "판정 가능한 2번 중 1번이 W7 이상 (W7 기록 없음 1, W7 0 2, 관측 낡음 1)",
         ] + sources(fixture))
         #expect(!report.out.joined().contains("5f3c"))
     }

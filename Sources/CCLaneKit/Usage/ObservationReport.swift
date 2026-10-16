@@ -44,7 +44,7 @@ package struct ObservationReportCore: Sendable {
             return ObservationReport(exitCode: 1, out: [], err: ["cc-lane: 거부: 주간 리셋 대조 행을 읽지 못했다(\(file.path))"])
         }
         var out: [String] = []
-        var judged = 0, atLeast = 0, missingW7 = 0, stale = 0
+        var judged = 0, atLeast = 0, missingW7 = 0, zeroW7 = 0, stale = 0
         for row in rows {
             let members = row.members.isEmpty ? "(구성 계정 없음)" : row.members.joined(separator: ", ")
             var parts = ["구성 계정 \(members)", "리셋 \(time(row.resetAt))"]
@@ -61,6 +61,11 @@ package struct ObservationReportCore: Sendable {
             if row.w7Bp == nil {
                 missingW7 += 1
                 parts.append("W7 이상 판정 제외(W7 기록 없음)")
+            } else if row.w7Bp == 0 {
+                // 라우터는 비용표에 양의 5시간 비용이 없을 때도 W7 을 계산하지 않고 0 을 내며, 예측 0 이라 해도
+                // `leftover_bp ≥ 0` 은 늘 참이라 판정력이 없다.
+                zeroW7 += 1
+                parts.append("W7 이상 판정 제외(W7 0)")
             } else if let observed = row.leftoverObservedAt, row.leftoverBp != nil,
                       row.resetAt - observed <= Self.staleSeconds {
                 judged += 1
@@ -76,7 +81,7 @@ package struct ObservationReportCore: Sendable {
         if rows.isEmpty {
             out.append("기록 없음")
         } else {
-            out.append("판정 가능한 \(judged)번 중 \(atLeast)번이 W7 이상 (W7 기록 없음 \(missingW7), 관측 낡음 \(stale))")
+            out.append("판정 가능한 \(judged)번 중 \(atLeast)번이 W7 이상 (W7 기록 없음 \(missingW7), W7 0 \(zeroW7), 관측 낡음 \(stale))")
         }
         return ObservationReport(exitCode: 0, out: out + sources(), err: [])
     }
