@@ -1058,6 +1058,98 @@ struct BorrowFixture {
         #expect(await locked.keychain.spawnCount == 1)
     }
 
+    // MARK: - 갱신 잠금의 보유자 표지와 회수
+
+    /// 잠금 안의 판독 훅이 읽은 표지들.
+    private final class MarkLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var marks: [String?] = []
+        func append(_ mark: String?) { lock.lock(); marks.append(mark); lock.unlock() }
+        var all: [String?] { lock.lock(); defer { lock.unlock() }; return marks }
+    }
+
+    private static func holderMark(_ url: URL) -> String? {
+        var buffer = [UInt8](repeating: 0, count: 64)
+        let size = getxattr(url.path, KeychainBorrowMechanism.lockHolderAttribute, &buffer, buffer.count, 0,
+                            XATTR_NOFOLLOW)
+        guard size > 0 else { return nil }
+        return String(decoding: buffer.prefix(size), as: UTF8.self)
+    }
+
+    /// 표지를 단 잠금 디렉터리를 미리 만든다 — 그 보유자가 쥔 채 남긴 잠금이다.
+    private static func plantLock(_ url: URL, holder: String) throws {
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        let value = Array(holder.utf8)
+        #expect(setxattr(url.path, KeychainBorrowMechanism.lockHolderAttribute, value, value.count, 0,
+                         XATTR_NOFOLLOW) == 0)
+    }
+
+    private static func ownStart() throws -> Int64 {
+        try #require(SystemProcessProbe().startEpochSecond(of: getpid()))
+    }
+
+    /// 쥔 동안 두 잠금 디렉터리 모두 이 프로세스의 pid 와 시작 시각을 표지로 지닌다.
+    @Test func heldRefreshLocksCarryThisProcessAsHolder() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        try await fx.borrow()
+        let locks = Self.refreshLocks(fx)
+        let log = MarkLog()
+        let seen = await fx.keychain.reads(of: fx.liveSlot)
+        await fx.keychain.onRead(fx.liveSlot, occurrence: seen + 1, .init(run: {
+            log.append(Self.holderMark(locks.fresh))
+            log.append(Self.holderMark(locks.legacy))
+        }))
+        #expect(try await fx.run(.unborrow(lane: .cc)).after == .returning(.settle))
+        let own = "\(getpid()) \(try Self.ownStart())"
+        #expect(log.all == [own, own])
+        #expect(!Self.exists(locks.fresh) && !Self.exists(locks.legacy))
+    }
+
+    /// 보유자가 죽은 cc-lane 의 잠금(같은 pid 지만 시작 시각이 다른 재사용)은 다음 보유 직전에 회수되고
+    /// 반환이 끝난다.
+    @Test(arguments: HeldLock.allCases)
+    func aDeadHoldersRefreshLockIsReclaimed(_ held: HeldLock) async throws {
+        let fx = try BorrowFixture(trash: trash)
+        try await fx.borrow()
+        let locks = Self.refreshLocks(fx)
+        try Self.plantLock(held == .fresh ? locks.fresh : locks.legacy,
+                           holder: "\(getpid()) \(try Self.ownStart() - 1)")
+
+        #expect(try await fx.run(.unborrow(lane: .cc)).after == .returning(.settle))
+        #expect(try fx.binding()?.slug == "work")
+        #expect(try await fx.access(fx.liveSlot) == "home-acc")
+        #expect(!Self.exists(locks.fresh) && !Self.exists(locks.legacy))
+    }
+
+    /// 보유자가 살아 있는 잠금은 회수하지 않는다 — 키체인에 쓰지 않고 기록은 되쓰기 단계에 놓인다.
+    @Test(arguments: HeldLock.allCases)
+    func aLiveHoldersRefreshLockIsNotReclaimed(_ held: HeldLock) async throws {
+        let fx = try BorrowFixture(trash: trash)
+        try await fx.borrow()
+        let locks = Self.refreshLocks(fx)
+        let planted = held == .fresh ? locks.fresh : locks.legacy
+        try Self.plantLock(planted, holder: "\(getpid()) \(try Self.ownStart())")
+        let keychainWrites = await fx.keychain.totalWriteAttempts
+
+        await #expect(throws: Self.lockHeld) { _ = try await fx.run(.unborrow(lane: .cc)) }
+        #expect(fx.phase == .returning(.writeback))
+        #expect(await fx.keychain.totalWriteAttempts == keychainWrites)
+        #expect(Self.exists(planted))
+        #expect(held == .fresh || !Self.exists(locks.fresh))
+    }
+
+    /// 보유자 생존 판정은 죽음이 증명될 때만 거짓이다.
+    @Test func lockHolderLivenessNeedsProofOfDeath() {
+        let probe = FakeProcessProbe(alive: [41, 42], starts: [41: 1_000])
+        #expect(!KeychainBorrowMechanism.lockHolderIsLive("40 1000", probe: probe))
+        #expect(KeychainBorrowMechanism.lockHolderIsLive("41 1000", probe: probe))
+        #expect(!KeychainBorrowMechanism.lockHolderIsLive("41 999", probe: probe))
+        #expect(KeychainBorrowMechanism.lockHolderIsLive("42 1000", probe: probe))
+        for unparsable in ["", "41", "x 1000", "41 x", "41 1000 7", "41  1000", "0 1000", "-3 1000"] {
+            #expect(KeychainBorrowMechanism.lockHolderIsLive(unparsable, probe: probe), "\(unparsable)")
+        }
+    }
+
     /// U10 — 기록 인코딩과 전이에 심은 토큰의 부분 문자열·만료 숫자·계정 uuid·이메일이 없다.
     @Test func rotatedSettleLeavesNoCredentialTraceInRecordsOrTransitions() async throws {
         let fx = try BorrowFixture(trash: trash)

@@ -381,6 +381,14 @@ final class KeychainBorrowMechanism: MutationMechanism {
     /// `body` 의 성공·실패·분쟁과 무관하게 옛 잠금 → 새 잠금 순으로 한다. 어느 잠금이든 얻지 못하면 이미 잡은
     /// 잠금을 푼 뒤 `whenHeld`(키체인을 쓰지 않는 기록 이동)를 하고 단계 실패로 끝난다. 자기가 만들지 않은
     /// 잠금은 지우지도 인계하지도 않는다.
+    ///
+    /// cc-lane 이 만든 잠금 디렉터리에는 보유자 표지(``lockHolderAttribute`` 확장 속성, 값은 pid 와 그
+    /// 프로세스의 시작 epoch 초)를 단다. 디렉터리 안에 파일을 두지 않으므로 레인 CLI 의 `rmdir` 인계는 그대로
+    /// 동작하고, 확장 속성은 mtime 을 바꾸지 않아 CLI 의 오래됨 판정도 그대로다. 각 잠금을 쥐기 직전, 그
+    /// 경로에 표지가 있고 보유자의 죽음이 증명되면(``lockHolderIsLive``) 지운다 — 판단 근거는 나이가 아니라
+    /// 보유자의 죽음이고, 표지가 없거나 해석할 수 없는 잠금은 건드리지 않는다. 같은 레인의 차용 변형은 조정자의
+    /// 레인 락 안에서만 돌므로 두 cc-lane 프로세스가 같은 잠금을 함께 회수하지 않는다. 남는 경우는 표지를 달기
+    /// 전 순간의 죽음과 레인 CLI 가 쥔 채 죽은 잠금이며, 이것은 지금처럼 CLI 의 다음 갱신이 인계한다.
     private func withLaneRefreshLock(_ target: LaneTarget, whenHeld: () throws -> Void,
                                      _ body: () async throws -> Void) async throws {
         let fresh = URL(fileURLWithPath: target.configDir, isDirectory: true)
@@ -402,9 +410,60 @@ final class KeychainBorrowMechanism: MutationMechanism {
 
     /// 잠금 디렉터리를 만든다. 얻지 못하면 던질 단계 실패를 돌려준다. 문자열에 경로를 싣지 않는다.
     private static func takeLock(_ path: String) -> MutationFault? {
-        guard mkdir(path, 0o700) != 0 else { return nil }
+        reclaimIfHolderDied(path)
+        guard mkdir(path, 0o700) != 0 else {
+            markHolder(path)
+            return nil
+        }
         let reason = errno == EEXIST ? "레인 CLI 갱신 잠금이 쥐어져 있다" : "레인 CLI 갱신 잠금을 만들 수 없다"
         return .borrowStepFailed(.step(.other(reason)))
+    }
+
+    /// cc-lane 이 만든 갱신 잠금의 보유자 표지 — 잠금 디렉터리의 확장 속성 이름.
+    static let lockHolderAttribute = "cc-lane.app.refresh-lock-holder"
+
+    /// 표지의 보유자가 살아 있는지. 죽었다고 판정하는 것은 pid 가 없거나, 시작 시각을 알 수 있고 표지의
+    /// 것과 다를 때(pid 재사용)뿐이다. 표지를 해석할 수 없거나 시작 시각을 모르면 살아 있다 — 죽음을 증명할
+    /// 근거가 없고, 틀리는 방향이 「쥐어진 잠금 아래에서 레인 슬롯을 씀」이다.
+    static func lockHolderIsLive(_ mark: String, probe: any ProcessProbing) -> Bool {
+        let fields = mark.split(separator: " ", omittingEmptySubsequences: false)
+        guard fields.count == 2, let pid = pid_t(fields[0]), pid > 0, let started = Int64(fields[1]) else {
+            return true
+        }
+        guard probe.isAlive(pid) else { return false }
+        guard let actual = probe.startEpochSecond(of: pid) else { return true }
+        return actual == started
+    }
+
+    /// 쥔 잠금에 이 프로세스를 보유자로 적는다. 실패해도 잠금은 쥔 것이므로 그대로 간다 — 그 잠금만 회수
+    /// 대상이 되지 못한다.
+    private static func markHolder(_ path: String) {
+        let pid = getpid()
+        guard let started = SystemProcessProbe().startEpochSecond(of: pid) else { return }
+        let value = Array("\(pid) \(started)".utf8)
+        _ = setxattr(path, lockHolderAttribute, value, value.count, 0, XATTR_NOFOLLOW)
+    }
+
+    /// 경로의 보유자 표지. 디렉터리가 없거나 표지가 없으면 `nil`.
+    private static func holderMark(_ path: String) -> String? {
+        var buffer = [UInt8](repeating: 0, count: 64)
+        let size = getxattr(path, lockHolderAttribute, &buffer, buffer.count, 0, XATTR_NOFOLLOW)
+        guard size > 0 else { return nil }
+        return String(decoding: buffer.prefix(size), as: UTF8.self)
+    }
+
+    /// 보유자가 죽은 cc-lane 의 잠금을 지운다. 확인과 지우기 사이에 디렉터리가 바뀌었으면(inode·표지)
+    /// 아무것도 하지 않는다. 비어 있지 않은 디렉터리는 `rmdir` 이 지우지 않는다.
+    private static func reclaimIfHolderDied(_ path: String) {
+        var before = stat()
+        guard lstat(path, &before) == 0, before.st_mode & S_IFMT == S_IFDIR,
+              let mark = holderMark(path), !lockHolderIsLive(mark, probe: SystemProcessProbe())
+        else { return }
+        var again = stat()
+        guard lstat(path, &again) == 0, again.st_dev == before.st_dev, again.st_ino == before.st_ino,
+              holderMark(path) == mark
+        else { return }
+        _ = rmdir(path)
     }
 
     /// POSIX 실경로. 얻지 못하면 주어진 경로다 — 레인 CLI 가 옛 잠금 경로를 정하는 방식과 같다.
