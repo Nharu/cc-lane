@@ -730,7 +730,7 @@ struct NoticeRow: View {
         case .exhausted: return ("hourglass", MenuTokens.orange)
         case .safeIdle: return ("pause.circle.fill", MenuTokens.orange)
         case .refused: return ("hand.raised.fill", .secondary)
-        case .slotDisposition, .publishOverdue: return ("exclamationmark.triangle.fill", MenuTokens.orange)
+        case .slotDisposition, .publishOverdue, .stalled: return ("exclamationmark.triangle.fill", MenuTokens.orange)
         case .recordCorrupt: return ("xmark.octagon.fill", MenuTokens.red)
         case .wiringUnavailable: return ("bolt.slash.fill", .secondary)
         case .swapApplied: return ("arrow.left.arrow.right.circle.fill", .accentColor)

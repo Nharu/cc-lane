@@ -51,6 +51,8 @@ struct MenuNotice: Identifiable, Equatable, Sendable {
         case refused
         case slotDisposition
         case publishOverdue
+        /// 차용 기록이 진행 단계에서 오래 바뀌지 않아 다음 차용이 막혀 있다.
+        case stalled
         case recordCorrupt
         case wiringUnavailable
         // 대화형 레인의 알림. 배정은 `SchedulerNoticePresentation` 이 한다.
@@ -289,6 +291,7 @@ enum MenuFixture: String, CaseIterable, Equatable, Sendable {
         case .refused: text = ("차용 거부", "\(donor) 키체인 접근이 거부되었습니다")
         case .slotDisposition: text = ("슬롯 대조", "기증 슬롯이 바깥에서 바뀌어 처분했습니다")
         case .publishOverdue: text = ("반환이 확인되지 않음", "사용량 발행기(LaunchAgent)가 도는지 확인하세요")
+        case .stalled: text = (BorrowPresentation.stalledTitle, BorrowPresentation.stalledBody)
         case .recordCorrupt: text = ("차용 기록 손상", "기록을 읽지 못해 차용을 판단하지 않습니다")
         case .wiringUnavailable: text = ("차용 배선 불가", "입력을 쓸 수 없어 차용이 꺼져 있습니다")
         case .swapApplied: text = ("자동 스왑", "cc 가 u1 에서 u2 로 옮겼습니다")

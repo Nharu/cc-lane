@@ -43,6 +43,114 @@ import Testing
         return rig
     }
 
+    // MARK: 분쟁 감속
+
+    private static let disputed = MutationOutcome.fault(.borrowSlotDisputed(
+        BorrowDisputeReport(lane: .cc, phase: .returning(.settle), slot: .lane)))
+
+    /// 같은 기록의 분쟁은 60초부터 배로 늘려 30분에서 멈추고, 그 뒤로도 30분마다 판정한다. 기다리는 틱은
+    /// 탐침도 제출도 감사 행도 없다.
+    @Test func disputesBackOffDoublingToTheCap() async {
+        let rig = Self.rig(.valid(Self.record(.returning(.settle))))
+        rig.setOutcome(Self.disputed)
+        let controller = rig.controller()
+        var at = F.now
+        await controller.tick(now: at)
+        #expect(rig.submitted.count == 1)
+        for (n, gap) in [60, 120, 240, 480, 960, 1800, 1800, 1800].enumerated() {
+            await controller.tick(now: at + Int64(gap) - 1)
+            #expect(rig.submitted.count == n + 1, "간격 \(gap) 전")
+            #expect(rig.events(BorrowController.Event.submitted).count == n + 1)
+            at += Int64(gap)
+            await controller.tick(now: at)
+            #expect(rig.submitted.count == n + 2, "간격 \(gap)")
+        }
+    }
+
+    /// 기다리는 동안 잠금이 잡혀 있어도 탐침하지 않으므로 잠금 건너뜀이 보고되지 않는다.
+    @Test func backedOffTickDoesNotProbeTheLock() async throws {
+        let rig = Self.rig(.valid(Self.record(.returning(.settle))))
+        rig.setOutcome(Self.disputed)
+        let controller = rig.controller()
+        await controller.tick(now: F.now)
+        rig.setLockHeld(true)
+        #expect(try await !Self.tickReport(controller, now: F.now + 30).lockBusySkipped)
+        #expect(try await Self.tickReport(controller, now: F.now + 60).lockBusySkipped)
+    }
+
+    /// 분쟁이 아닌 결과는 감속을 지워, 다음 분쟁은 다시 60초부터 센다.
+    @Test func otherOutcomeClearsTheBackoff() async {
+        let rig = Self.rig(.valid(Self.record(.returning(.settle))))
+        rig.queueOutcomes([Self.disputed, Self.disputed, .fault(.borrowStepFailed(.recheckMismatch)), Self.disputed])
+        let controller = rig.controller()
+        await controller.tick(now: F.now)
+        await controller.tick(now: F.now + 60)
+        await controller.tick(now: F.now + 180)
+        #expect(rig.submitted.count == 3)
+        await controller.tick(now: F.now + 181)
+        #expect(rig.submitted.count == 4)
+        await controller.tick(now: F.now + 240)
+        #expect(rig.submitted.count == 4)
+        await controller.tick(now: F.now + 241)
+        #expect(rig.submitted.count == 5)
+    }
+
+    /// 레인 CLI 갱신 잠금에 막힌 재주입은 분쟁이 아니라 단계 실패라 감속하지 않고, 기록이 놓이는
+    /// `returning/writeback` 에서 다음 틱이 바로 다시 제출한다.
+    @Test func lockedReinjectStepFailureIsNotBackedOff() async {
+        let rig = Self.rig(.valid(Self.record(.returning(.writeback))))
+        rig.setOutcome(.fault(.borrowStepFailed(.step(.other("레인 CLI 갱신 잠금이 쥐어져 있다")))))
+        let controller = rig.controller()
+        await controller.tick(now: F.now)
+        await controller.tick(now: F.now + 1)
+        await controller.tick(now: F.now + 2)
+        #expect(rig.submitted.count == 3)
+        #expect(rig.intents.allSatisfy { $0 == .reconcileBorrow(lane: .cc) })
+    }
+
+    /// 기록이 바뀌면 키가 바뀌어 감속이 새 판정을 막지 않는다.
+    @Test(arguments: ["written", "phase", "nonce"])
+    func recordChangeLiftsTheBackoff(change: String) async {
+        let rig = Self.rig(.valid(Self.record(.returning(.settle))))
+        rig.setOutcome(Self.disputed)
+        let controller = rig.controller()
+        await controller.tick(now: F.now)
+        switch change {
+        case "written": rig.setRecord(.valid(Self.record(.returning(.settle), written: F.now - 50)))
+        case "phase": rig.setRecord(.valid(Self.record(.returning(.reinject))))
+        default: rig.setRecord(.valid(Self.record(.returning(.settle), nonce: "n2")))
+        }
+        await controller.tick(now: F.now + 1)
+        #expect(rig.submitted.count == 2)
+    }
+
+    /// 기록 없는 고아 차용 바인딩의 분쟁도 감속한다.
+    @Test func orphanDisputeBacksOff() async {
+        let rig = Self.rig(.valid(Self.record(.none)))
+        rig.setPool(PoolFile(accounts: [], bindings: [PoolFile.Binding(lane: "cc", slug: "d1", generation: 3)]))
+        rig.setOutcome(Self.disputed)
+        let controller = rig.controller()
+        await controller.tick(now: F.now)
+        await controller.tick(now: F.now + 59)
+        #expect(rig.submitted.count == 1)
+        await controller.tick(now: F.now + 60)
+        #expect(rig.submitted.count == 2)
+    }
+
+    /// 감속은 메모리에만 있다 — 다시 만든 컨트롤러는 한 번 바로 판정한다.
+    @Test func restartedControllerJudgesOnceRightAway() async {
+        let rig = Self.rig(.valid(Self.record(.returning(.settle))))
+        rig.setOutcome(Self.disputed)
+        await rig.controller().tick(now: F.now)
+        await rig.controller().tick(now: F.now + 1)
+        #expect(rig.submitted.count == 2)
+    }
+
+    @Test func backoffIntervals() {
+        #expect((1...9).map(BorrowController.backoffSeconds(after:)) == [60, 120, 240, 480, 960, 1800, 1800, 1800, 1800])
+        #expect(BorrowController.backoffSeconds(after: 10_000) == 1800)
+    }
+
     // MARK: 기록 갈래
 
     @Test func corruptRecordBlocksOnceAndSubmitsNothing() async {
@@ -1006,6 +1114,22 @@ import Testing
         #expect(rig.events(BorrowController.Event.returnWaitingPublish).count == 1)
         rig.setRecord(.valid(Self.record(.returning(.publish), written: stamp).revertedToNone(at: stamp + 250)))
         #expect(try await !Self.tickReport(controller, now: stamp + 260).publishOverdue)
+    }
+
+    /// 진행 단계의 기록이 600초를 넘게 바뀌지 않으면 매 틱 참이다. 발행 대기와 차용 중은 정체가 아니다.
+    @Test func reportStalledFollowsRecordAge() async throws {
+        let stamp = F.now
+        let rig = Self.rig(.valid(Self.record(.intent(.inject), written: stamp)))
+        rig.setOutcome(Self.disputed)
+        let controller = rig.controller()
+        #expect(try await !Self.tickReport(controller, now: stamp + 600).stalled)
+        #expect(try await Self.tickReport(controller, now: stamp + 601).stalled)
+        rig.setRecord(.valid(Self.record(.returning(.publish), written: stamp)))
+        #expect(try await !Self.tickReport(controller, now: stamp + 9_000).stalled)
+        rig.setRecord(.valid(Self.record(.borrowed(.steady), written: stamp)))
+        #expect(try await !Self.tickReport(controller, now: stamp + 9_000).stalled)
+        rig.setRecord(.corrupt)
+        #expect(try await !Self.tickReport(controller, now: stamp + 9_000).stalled)
     }
 
     @Test func reportMarksLockBusySkip() async throws {

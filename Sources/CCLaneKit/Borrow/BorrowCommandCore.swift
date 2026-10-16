@@ -119,14 +119,25 @@ package struct BorrowCommandCore: Sendable {
         let reset = status.homeResetsAtEpoch.map { epoch in
             "\(Self.timestamp(epoch))" + (status.homeResetWindow.map { " (\($0.rawValue))" } ?? "")
         }
-        return BorrowCommandReport(exit: Code.success, out: [
+        var out = [
             "단계: \(stage)",
             "기증자: \(status.donorID ?? "없음")",
             "시작: \(status.sinceEpoch.map(Self.timestamp) ?? "—")",
             "홈 리셋: \(reset ?? "—")",
             "플래그: \(status.enabled ? "켜짐" : "꺼짐")",
             "인터록: \(status.interlockOpen ? "열림" : "닫힘")",
-        ], err: [])
+        ]
+        if let line = stallLine() { out.append(line) }
+        return BorrowCommandReport(exit: Code.success, out: out, err: [])
+    }
+
+    /// 정체일 때만 덧붙는 줄. 분은 기록 시각에서만 계산한다.
+    private func stallLine() -> String? {
+        guard case .valid(let record) = records.read() else { return nil }
+        let now = clock()
+        guard BorrowRecovery.stalled(record, now: now) else { return nil }
+        let minutes = (now - BorrowRecovery.stallBase(record)) / 60
+        return "정체: \(record.phase.stageName) 에서 \(minutes)분째 진행되지 않아 다음 차용이 막혀 있다"
     }
 
     /// `<id>` 의 문제는 잠금 없이, 복구보다 먼저 사용법 오류로 끝낸다. 사용량의 문제는 플래그 확인 뒤 거부다.

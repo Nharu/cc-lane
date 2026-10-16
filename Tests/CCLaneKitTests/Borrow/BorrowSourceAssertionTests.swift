@@ -59,6 +59,17 @@ import Testing
         }
     }
 
+    /// 차용 메커니즘은 grant 일치를 직접 부르지 않는다 — 계보 판정이나 되쓰기 가드를 거친다.
+    @Test func borrowMechanismDoesNotCallGrantMatchDirectly() throws {
+        let url = packageRootDirectory().appendingPathComponent("Sources/CCLaneKit/Mutation/KeychainBorrowMechanism.swift")
+        let text = try String(contentsOf: url, encoding: .utf8)
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        #expect(lines.count > 100)
+        for (number, line) in lines.enumerated() where !Self.isComment(line) && line.contains("sameOrMatch") {
+            Issue.record("KeychainBorrowMechanism.swift:\(number + 1) 에 sameOrMatch")
+        }
+    }
+
     /// 스캐너가 금지 문면을 실제로 잡는다.
     @Test func scannerCatchesTheBans() {
         #expect("        Task.sleep(for: x)".contains(Self.codeBans[0].1))

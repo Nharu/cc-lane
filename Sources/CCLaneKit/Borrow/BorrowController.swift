@@ -142,6 +142,8 @@ package struct BorrowTickReport: Equatable, Sendable {
     package let submitted: Submitted?
     /// 기록이 `returning/publish` 에 머문 시간이 발행 지평을 넘었다. 매 틱 다시 판정한다.
     package let publishOverdue: Bool
+    /// 틱 끝의 기록이 진행 단계에서 정체 시간을 넘게 바뀌지 않았다. 매 틱 기록 시각에서 다시 판정한다.
+    package let stalled: Bool
     package let lockBusySkipped: Bool
     package let homeResetsAtEpoch: Int64?
     /// `.fiveHour` 나 `.sevenDay` 만.
@@ -152,7 +154,7 @@ package struct BorrowTickReport: Equatable, Sendable {
     package init(recordAtEnd: BorrowRecordRead, blocked: BorrowController.BlockReason?, newBorrowTriggerStood: Bool,
                  steadyHold: SteadyHold?, donorFiveHour: BorrowWindowReading?, submitted: Submitted?,
                  publishOverdue: Bool, lockBusySkipped: Bool, homeResetsAtEpoch: Int64?,
-                 homeResetWindow: BorrowTriggerWindow?, interactiveAccountID: String?) {
+                 homeResetWindow: BorrowTriggerWindow?, interactiveAccountID: String?, stalled: Bool = false) {
         self.recordAtEnd = recordAtEnd
         self.blocked = blocked
         self.newBorrowTriggerStood = newBorrowTriggerStood
@@ -164,6 +166,7 @@ package struct BorrowTickReport: Equatable, Sendable {
         self.homeResetsAtEpoch = homeResetsAtEpoch
         self.homeResetWindow = homeResetWindow
         self.interactiveAccountID = interactiveAccountID
+        self.stalled = stalled
     }
 
     /// 기록의 홈 창에서 리셋 시각을 고른다. 트리거 창이 5시간·7일이면 그 창, 수동·거부면 리셋을 아는 둘 중
@@ -271,6 +274,14 @@ package actor BorrowController {
     private var notes = TickNotes()
     /// 끝난 틱이 남긴 보고. `takeTickReport()` 가 꺼내면 비운다.
     private var lastReport: BorrowTickReport?
+    /// 같은 기록에 대한 연속 분쟁과 다음 재판정 시각. 재시작에 사라져 한 번 바로 판정한다.
+    private var backoff: Backoff?
+
+    private struct Backoff {
+        let key: String
+        let count: Int
+        let retryAt: Int64
+    }
 
     private struct TickNotes {
         var usage: BorrowUsageSnapshot?
@@ -341,7 +352,8 @@ package actor BorrowController {
             steadyHold: notes.steadyHold, donorFiveHour: donorFiveHour, submitted: notes.submitted,
             publishOverdue: publishOverdue, lockBusySkipped: notes.lockBusySkipped,
             homeResetsAtEpoch: reset?.epoch, homeResetWindow: reset?.window,
-            interactiveAccountID: inventory?.first { $0.interactiveReserved }?.id)
+            interactiveAccountID: inventory?.first { $0.interactiveReserved }?.id,
+            stalled: record.map { BorrowRecovery.stalled($0, now: now) } ?? false)
     }
 
     /// 잠자기에서 깨어났다. 트리거 이력을 지운다.
@@ -400,8 +412,7 @@ package actor BorrowController {
             switch HomeAdoption.pairing(record: read, pool: pool, lane: .cc) {
             case .orphanBorrowBinding:
                 observeWatched(nil, reading: reading)
-                guard lockFree(wiring) else { return }
-                await submit(.reconcileBorrow(lane: .cc), key: .reconcileBorrow(.cc), wiring: wiring)
+                await reconcile(backoffKey: Self.orphanBackoffKey, now: now, wiring: wiring)
             case .corrupt:
                 observeWatched(nil, reading: reading)
                 noteBlocked(.recordCorrupt)
@@ -411,8 +422,8 @@ package actor BorrowController {
             }
         case .abort, .settleBorrowed, .settleReturning, .continueReturn:
             observeWatched(nil, reading: reading)
-            guard lockFree(wiring) else { return }
-            await submit(.reconcileBorrow(lane: .cc), key: .reconcileBorrow(.cc), wiring: wiring)
+            await reconcile(backoffKey: record.map(Self.backoffKey) ?? Self.orphanBackoffKey, now: now,
+                            wiring: wiring)
         case .publish(let held):
             observeWatched(nil, reading: reading)
             await publishStep(held, reading: reading, wiring: wiring)
@@ -700,6 +711,37 @@ package actor BorrowController {
             return false
         case .free: return true
         }
+    }
+
+    /// 단계 복구 제출. 같은 기록의 분쟁 뒤 다음 재판정 시각 전이면 탐침도 제출도 하지 않는다 — 그 틱에는
+    /// 키체인 읽기도 감사 행도 없다. 분쟁이면 간격을 배로 늘리고, 그 밖의 결과는 감속을 지운다.
+    private func reconcile(backoffKey key: String, now: Int64, wiring: BorrowControllerWiring) async {
+        if let backoff, backoff.key == key, now < backoff.retryAt { return }
+        guard lockFree(wiring) else { return }
+        let outcome = await submit(.reconcileBorrow(lane: .cc), key: .reconcileBorrow(.cc), wiring: wiring)
+        guard case .fault(.borrowSlotDisputed) = outcome else {
+            backoff = nil
+            return
+        }
+        let count = backoff.flatMap { $0.key == key ? $0.count : nil }.map { $0 + 1 } ?? 1
+        backoff = Backoff(key: key, count: count, retryAt: now + Self.backoffSeconds(after: count))
+    }
+
+    /// 감속 상한(초).
+    static let backoffCapSeconds: Int64 = 1800
+
+    /// n 번째 연속 분쟁 뒤의 간격. 60초에서 배로 늘려 상한에서 멈추고, 횟수로 멈추지는 않는다.
+    static func backoffSeconds(after count: Int) -> Int64 {
+        let doublings = min(max(count - 1, 0), 5)
+        return min(60 << Int64(doublings), backoffCapSeconds)
+    }
+
+    /// 기록 없는 고아 분쟁의 감속 키.
+    static let orphanBackoffKey = "orphan"
+
+    /// 기록이 어떤 식으로든 바뀌면 키가 바뀐다.
+    static func backoffKey(_ record: BorrowRecord) -> String {
+        "\(record.nonce)|\(record.phase.stageName)|\(record.writtenAtEpoch)"
     }
 
     /// 호출자가 먼저 `lockFree` 로 탐침한다. 감사 행을 쓴 뒤 결과를 돌려준다.

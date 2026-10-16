@@ -179,6 +179,14 @@ final class KeychainBorrowMechanism: MutationMechanism {
         guard let laneDocument = try? LaneDocumentIO.read(target.documentURL) else {
             throw withdraw(record, .laneUnbound)
         }
+        // 반환의 되쓰기 가드가 요구하는 계정 구별을 여기서 먼저 요구한다 — 통과하지 못하는 쌍은 차용할 수는
+        // 있어도 반환할 수 없다. 볼트 사본은 아래에서 이 두 문서로 뜨므로 가드가 볼 홈·기증자 uuid 가 이 값이다.
+        let laneAccount = LaneDocumentIO.accountUuid(of: laneDocument)
+        guard !laneAccount.isEmpty else { throw withdraw(record, .laneUnbound) }
+        let donorAccount = LaneDocumentIO.accountUuid(of: donorDocument)
+        guard !donorAccount.isEmpty, donorAccount != laneAccount else {
+            throw withdraw(record, .donorIneligible)
+        }
         record = advanced(record, to: .intent(.park))
         do { try records.write(record) } catch { throw MutationFault.borrowRefused(.recordWriteFailed) }
 
@@ -262,7 +270,9 @@ final class KeychainBorrowMechanism: MutationMechanism {
         }
     }
 
-    /// `returning/writeback` → `reinject` → `settle`.
+    /// `returning/writeback` → `reinject` → `settle`. 되쓰기부터 레인 슬롯 쓰기까지를 레인 CLI 의 갱신 잠금
+    /// 한 번의 보유 안에서 한다 — 잠금이 쥐어진 동안 갱신 중인 grant 를 기증자 슬롯에 되쓰지 않고, 잠금 전에
+    /// 끝난 저장은 되쓰기가 기증자 슬롯에 옮긴 뒤 덮는다.
     private func returnFromWriteback(_ start: BorrowRecord, target: LaneTarget) async throws -> BorrowTransition {
         var record = start
         let donorSlot = slotOfDonor(try donorDirectory(record))
@@ -270,36 +280,45 @@ final class KeychainBorrowMechanism: MutationMechanism {
         let parking = VaultSlotNaming.accountSlot(slug: homeSlug, account: target.liveSlot.account)
         // 반환 변형 안에서 파킹 슬롯은 재주입 전까지 쓰이지 않으므로 한 번 읽어 되쓰기 확인과 재주입이 함께 쓴다.
         let parked = try await read(parking)
-        var written = try await writeBack(&record, target: target, donorSlot: donorSlot, parked: parked)
-        // 덮기 전 재판독 — 그사이 cc 가 갱신됐으면 그 사본을 한 번 더 되쓴다.
-        var current = try await read(target.liveSlot)
-        if !BorrowRecovery.sameOAuth(current, written) {
-            written = try await writeBack(&record, target: target, donorSlot: donorSlot, parked: parked)
-            current = try await read(target.liveSlot)
-            guard BorrowRecovery.sameOAuth(current, written) else {
-                throw MutationFault.borrowStepFailed(.recheckMismatch)
+        try await withLaneRefreshLock(target, whenHeld: { try holdAtWriteback(start) }) {
+            var written = try await writeBack(&record, target: target, donorSlot: donorSlot, parked: parked)
+            // 덮기 전 재판독 — 그사이 cc 가 갱신됐으면 그 사본을 한 번 더 되쓴다.
+            var current = try await read(target.liveSlot)
+            if !BorrowRecovery.sameOAuth(current, written) {
+                written = try await writeBack(&record, target: target, donorSlot: donorSlot, parked: parked)
+                current = try await read(target.liveSlot)
+                guard BorrowRecovery.sameOAuth(current, written) else {
+                    throw MutationFault.borrowStepFailed(.recheckMismatch)
+                }
             }
+            record = advanced(record, to: .returning(.reinject))
+            try writeRecord(record)
+            try await reinjectLaneSlot(parked, parking: parking, into: current, target: target)
         }
-        record = advanced(record, to: .returning(.reinject))
-        try writeRecord(record)
-        try await reinject(parked, parking: parking, into: current, target: target, home: homeSlug)
+        try rebindDocument(target, to: homeSlug)
         record = settling(record, to: .returning(.settle))
         try writeRecord(record)
         return transition(target.lane, before: start.phase, after: record)
     }
 
-    /// cc 의 `claudeAiOauth` 를 기증자 슬롯에 되쓰고 쓴 블롭을 돌려준다. cc 에 grant 가 없거나 cc 가 이미
-    /// 파킹된 홈 사본(`parked`)이면 쓰지 않고 분쟁이다.
+    /// cc 의 `claudeAiOauth` 를 기증자 슬롯에 되쓰고 쓴 블롭을 돌려준다. cc 에 grant 가 없거나 cc 가
+    /// 기증자의 것이라는 증명이 없으면 쓰지 않고 분쟁이다. 홈 사본(`parked`)은 새로 읽지 않는다.
     private func writeBack(_ record: inout BorrowRecord, target: LaneTarget,
                            donorSlot: KeychainSlot, parked: Data) async throws -> Data {
+        let before = laneUuid(target)
         let current = try await read(target.liveSlot)
         let donorBlob = try await read(donorSlot)
+        let after = laneUuid(target)
         guard LoginCredentialProjection.projectGrant(current) != nil else {
             throw MutationFault.borrowSlotDisputed(BorrowDisputeReport(lane: target.lane, phase: record.phase,
                                                                        slot: .lane))
         }
-        // 이미 돌아온 홈 사본을 기증자 슬롯에 쓰지 않는다 — 기증자의 refresh 토큰을 덮게 된다.
-        if BorrowRecovery.sameOrMatch(current, parked) {
+        // 홈 계보의 grant 를 기증자 슬롯에 쓰지 않는다 — 기증자의 refresh 토큰을 덮게 된다.
+        let reading = BorrowRecovery.LaneReading(
+            c: current, p: parked, s: donorBlob, laneUuidBefore: before, laneUuidAfter: after,
+            homeUuid: snapshotUuid(try homeSlug(record)), donorUuid: snapshotUuid(try donorSlug(record)),
+            anchorEpoch: 0)
+        guard BorrowRecovery.writeBackAllowed(reading) else {
             throw MutationFault.borrowSlotDisputed(BorrowDisputeReport(lane: target.lane, phase: record.phase,
                                                                        slot: .lane))
         }
@@ -312,22 +331,25 @@ final class KeychainBorrowMechanism: MutationMechanism {
     }
 
     /// 크래시가 `returning/reinject` 에 남긴 반환을 이어 간다. cc 가 아직 기증자 grant 면 다시 넣고,
-    /// 이미 홈이면 문서·바인딩만 마저 하고, 둘 다 아니면 쓰지 않고 분쟁이다.
+    /// 홈 계보면 문서·바인딩만 마저 하고, 그 밖은 쓰지 않고 분쟁이다. 기증자 정숙의 기준은 지금이다 —
+    /// 크래시 난 프로세스가 cc 에 언제 썼는지 묶어 주는 기록 시각이 없다. 재주입이 갱신 잠금을 얻지 못하면
+    /// 기록을 되쓰기 단계로 옮긴다.
     private func resumeReinject(_ start: BorrowRecord, target: LaneTarget) async throws -> BorrowTransition {
         var record = start
-        let donorSlot = slotOfDonor(try donorDirectory(record))
         let homeSlug = try homeSlug(record)
         let parking = VaultSlotNaming.accountSlot(slug: homeSlug, account: target.liveSlot.account)
-        let current = try await read(target.liveSlot)
-        let donorBlob = try await read(donorSlot)
-        let parked = try await read(parking)
-        if BorrowRecovery.sameOrMatch(current, parked) {
+        let reading = try await laneReading(record, target: target, anchor: now())
+        switch BorrowRecovery.lineage(reading) {
+        case .home:
             try rebindDocument(target, to: homeSlug)
-        } else if BorrowRecovery.sameOrMatch(current, donorBlob) {
-            record = advanced(record, to: .returning(.reinject))
-            try writeRecord(record)
-            try await reinject(parked, parking: parking, into: current, target: target, home: homeSlug)
-        } else {
+        case .donor:
+            try await withLaneRefreshLock(target, whenHeld: { try holdAtWriteback(start) }) {
+                record = advanced(record, to: .returning(.reinject))
+                try writeRecord(record)
+                try await reinjectLaneSlot(reading.p, parking: parking, into: reading.c, target: target)
+            }
+            try rebindDocument(target, to: homeSlug)
+        case .notHome, .homeUnproven:
             throw MutationFault.borrowSlotDisputed(BorrowDisputeReport(lane: target.lane, phase: start.phase,
                                                                        slot: .lane))
         }
@@ -336,13 +358,120 @@ final class KeychainBorrowMechanism: MutationMechanism {
         return transition(target.lane, before: start.phase, after: record)
     }
 
-    /// 홈 사본의 `claudeAiOauth` 를 cc 에 넣고 레인 문서·바인딩을 홈으로 돌린다.
-    private func reinject(_ parked: Data, parking: KeychainSlot, into current: Data, target: LaneTarget,
-                          home: AccountSlug) async throws {
+    /// 홈 사본의 `claudeAiOauth` 를 cc 에 넣는다. 레인 CLI 의 갱신 잠금을 쥔 안에서 부르고, 레인 문서·바인딩은
+    /// 잠금을 푼 뒤 호출자가 홈으로 돌린다.
+    private func reinjectLaneSlot(_ parked: Data, parking: KeychainSlot, into current: Data,
+                                  target: LaneTarget) async throws {
         let restored = KeychainRebindMechanism.injectingOAuth(from: try object(parked, slot: parking),
                                                               into: try object(current, slot: target.liveSlot))
         try await write(Self.encode(restored), to: target.liveSlot)
-        try rebindDocument(target, to: home)
+    }
+
+    /// 재주입이 갱신 잠금을 얻지 못했을 때 기록을 `returning/writeback` 에 둔다. 잠금이 쥐어진 동안 레인 CLI 가
+    /// 회전된 기증자 grant 를 저장했을 수 있으므로, 다음 시도는 그것을 기증자 슬롯에 되쓴 뒤 재주입한다. 이미
+    /// 그 단계면 다시 쓰지 않아 잠금이 남는 동안 기록 시각이 그대로다.
+    private func holdAtWriteback(_ record: BorrowRecord) throws {
+        guard record.phase != .returning(.writeback) else { return }
+        try writeRecord(advanced(record, to: .returning(.writeback)))
+    }
+
+    /// 레인 CLI 의 갱신 잠금 두 디렉터리를 CLI 와 같은 순서로 쥔 채 `body` 를 한다. 새 잠금은 설정
+    /// 디렉터리 안의 `.oauth_refresh.lock`, 옛 잠금은 그 디렉터리 실경로 뒤에 `.lock` 을 붙인 것이다. CLI 의
+    /// 비교 후 저장은 이 잠금 안에서 일어나므로 저장이 `body` 의 판독과 쓰기 사이에 끼지 못한다. 해제는
+    /// `body` 의 성공·실패·분쟁과 무관하게 옛 잠금 → 새 잠금 순으로 한다. 어느 잠금이든 얻지 못하면 이미 잡은
+    /// 잠금을 푼 뒤 `whenHeld`(키체인을 쓰지 않는 기록 이동)를 하고 단계 실패로 끝난다. 자기가 만들지 않은
+    /// 잠금은 지우지도 인계하지도 않는다.
+    ///
+    /// cc-lane 이 만든 잠금 디렉터리에는 보유자 표지(``lockHolderAttribute`` 확장 속성, 값은 pid 와 그
+    /// 프로세스의 시작 epoch 초)를 단다. 디렉터리 안에 파일을 두지 않으므로 레인 CLI 의 `rmdir` 인계는 그대로
+    /// 동작하고, 확장 속성은 mtime 을 바꾸지 않아 CLI 의 오래됨 판정도 그대로다. 각 잠금을 쥐기 직전, 그
+    /// 경로에 표지가 있고 보유자의 죽음이 증명되면(``lockHolderIsLive``) 지운다 — 판단 근거는 나이가 아니라
+    /// 보유자의 죽음이고, 표지가 없거나 해석할 수 없는 잠금은 건드리지 않는다. 같은 레인의 차용 변형은 조정자의
+    /// 레인 락 안에서만 돌므로 두 cc-lane 프로세스가 같은 잠금을 함께 회수하지 않는다. 남는 경우는 표지를 달기
+    /// 전 순간의 죽음과 레인 CLI 가 쥔 채 죽은 잠금이며, 이것은 지금처럼 CLI 의 다음 갱신이 인계한다.
+    private func withLaneRefreshLock(_ target: LaneTarget, whenHeld: () throws -> Void,
+                                     _ body: () async throws -> Void) async throws {
+        let fresh = URL(fileURLWithPath: target.configDir, isDirectory: true)
+            .appendingPathComponent(".oauth_refresh.lock").path
+        let legacy = Self.realPath(target.configDir) + ".lock"
+        if let refused = Self.takeLock(fresh) {
+            try whenHeld()
+            throw refused
+        }
+        if let refused = Self.takeLock(legacy) {
+            _ = rmdir(fresh)
+            try whenHeld()
+            throw refused
+        }
+        defer { _ = rmdir(fresh) }
+        defer { _ = rmdir(legacy) }
+        try await body()
+    }
+
+    /// 잠금 디렉터리를 만든다. 얻지 못하면 던질 단계 실패를 돌려준다. 문자열에 경로를 싣지 않는다.
+    private static func takeLock(_ path: String) -> MutationFault? {
+        reclaimIfHolderDied(path)
+        guard mkdir(path, 0o700) != 0 else {
+            markHolder(path)
+            return nil
+        }
+        let reason = errno == EEXIST ? "레인 CLI 갱신 잠금이 쥐어져 있다" : "레인 CLI 갱신 잠금을 만들 수 없다"
+        return .borrowStepFailed(.step(.other(reason)))
+    }
+
+    /// cc-lane 이 만든 갱신 잠금의 보유자 표지 — 잠금 디렉터리의 확장 속성 이름.
+    static let lockHolderAttribute = "cc-lane.app.refresh-lock-holder"
+
+    /// 표지의 보유자가 살아 있는지. 죽었다고 판정하는 것은 pid 가 없거나, 시작 시각을 알 수 있고 표지의
+    /// 것과 다를 때(pid 재사용)뿐이다. 표지를 해석할 수 없거나 시작 시각을 모르면 살아 있다 — 죽음을 증명할
+    /// 근거가 없고, 틀리는 방향이 「쥐어진 잠금 아래에서 레인 슬롯을 씀」이다.
+    static func lockHolderIsLive(_ mark: String, probe: any ProcessProbing) -> Bool {
+        let fields = mark.split(separator: " ", omittingEmptySubsequences: false)
+        guard fields.count == 2, let pid = pid_t(fields[0]), pid > 0, let started = Int64(fields[1]) else {
+            return true
+        }
+        guard probe.isAlive(pid) else { return false }
+        guard let actual = probe.startEpochSecond(of: pid) else { return true }
+        return actual == started
+    }
+
+    /// 쥔 잠금에 이 프로세스를 보유자로 적는다. 실패해도 잠금은 쥔 것이므로 그대로 간다 — 그 잠금만 회수
+    /// 대상이 되지 못한다.
+    private static func markHolder(_ path: String) {
+        let pid = getpid()
+        guard let started = SystemProcessProbe().startEpochSecond(of: pid) else { return }
+        let value = Array("\(pid) \(started)".utf8)
+        _ = setxattr(path, lockHolderAttribute, value, value.count, 0, XATTR_NOFOLLOW)
+    }
+
+    /// 경로의 보유자 표지. 디렉터리가 없거나 표지가 없으면 `nil`.
+    private static func holderMark(_ path: String) -> String? {
+        var buffer = [UInt8](repeating: 0, count: 64)
+        let size = getxattr(path, lockHolderAttribute, &buffer, buffer.count, 0, XATTR_NOFOLLOW)
+        guard size > 0 else { return nil }
+        return String(decoding: buffer.prefix(size), as: UTF8.self)
+    }
+
+    /// 보유자가 죽은 cc-lane 의 잠금을 지운다. 확인과 지우기 사이에 디렉터리가 바뀌었으면(inode·표지)
+    /// 아무것도 하지 않는다. 비어 있지 않은 디렉터리는 `rmdir` 이 지우지 않는다.
+    private static func reclaimIfHolderDied(_ path: String) {
+        var before = stat()
+        guard lstat(path, &before) == 0, before.st_mode & S_IFMT == S_IFDIR,
+              let mark = holderMark(path), !lockHolderIsLive(mark, probe: SystemProcessProbe())
+        else { return }
+        var again = stat()
+        guard lstat(path, &again) == 0, again.st_dev == before.st_dev, again.st_ino == before.st_ino,
+              holderMark(path) == mark
+        else { return }
+        _ = rmdir(path)
+    }
+
+    /// POSIX 실경로. 얻지 못하면 주어진 경로다 — 레인 CLI 가 옛 잠금 경로를 정하는 방식과 같다.
+    /// Foundation 의 심볼릭 링크 풀이는 `/private` 접두를 지워 실경로와 달라지므로 쓰지 않는다.
+    private static func realPath(_ path: String) -> String {
+        guard let resolved = realpath(path, nil) else { return path }
+        defer { free(resolved) }
+        return String(cString: resolved)
     }
 
     // MARK: - 진행
@@ -360,10 +489,8 @@ final class KeychainBorrowMechanism: MutationMechanism {
         case .abort(let record, let stage):
             return try await runAbort(record, stage: stage, target: target)
         case .settleBorrowed(let record):
-            let homeSlug = try homeSlug(record)
-            let current = try await read(target.liveSlot)
-            let parked = try await read(VaultSlotNaming.accountSlot(slug: homeSlug, account: target.liveSlot.account))
-            switch BorrowRecovery.borrowedSettle(c: current, p: parked) {
+            let reading = try await laneReading(record, target: target, anchor: at)
+            switch BorrowRecovery.borrowedSettle(reading) {
             case .dispute(let slot):
                 throw MutationFault.borrowSlotDisputed(BorrowDisputeReport(lane: lane, phase: record.phase, slot: slot))
             case .steady:
@@ -373,15 +500,27 @@ final class KeychainBorrowMechanism: MutationMechanism {
                 return transition(lane, before: record.phase, after: next)
             }
         case .settleReturning(let record):
-            let homeSlug = try homeSlug(record)
-            let current = try await read(target.liveSlot)
-            let parked = try await read(VaultSlotNaming.accountSlot(slug: homeSlug, account: target.liveSlot.account))
-            let donorBlob = try await read(slotOfDonor(try donorDirectory(record)))
+            // 기증자 정숙의 기준 시각은 기록 시각이다 — 재주입이 cc 에 쓴 뒤에 찍힌다. 고정되는 것은 기준
+            // 시각뿐이고 cc·홈 사본·기증자 슬롯은 판정마다 새로 읽으므로, 기증자 슬롯이 바뀌면 판정도 바뀐다.
+            // 설치된 CLI 는 갱신 잠금을 쥔 뒤 슬롯을 다시 읽어 쥔 access 토큰과 다르면 갱신을 버리고, 결과
+            // 저장은 보낸 리프레시 토큰이 아직 슬롯에 있을 때만 한다. 재주입 쓰기는 그 잠금 아래에서 하므로
+            // 저장이 재주입 쓰기를 걸칠 수 없다. 반환 경로는 되쓰기의 판독과 덮기 전 재판독도 같은 보유 안이라,
+            // 잠금 전에 끝난 저장은 기증자 슬롯에 옮겨진 뒤 덮이고, 잠금을 얻지 못하면 기록이 되쓰기 단계에 남아
+            // 다음 시도가 그 저장을 되쓴다. 재개·중단 경로는 판정의 판독이 잠금 밖이라 판독과 잠금 사이에 끝난
+            // 저장 위에는 홈을 쓴다. 재주입 뒤에 시작된 갱신은 재주입된 홈 grant 를 받아들인다. 기록 시각 전에
+            // 시작된 만기 갱신은 그 출발 세대가 레인 CLI 의 갱신 창(`LoginJudgePolicy.cliRefreshWindow`, 정숙
+            // 여유 이하임을 시험이 고정한다) 안에 있었으므로, 그 세대와 그것의 사본인 기증자 슬롯은 기록 시각 뒤
+            // 여유 안에 만료돼 정숙 단계에서 걸린다. 남는 것은 잠금 인계 경로(cc-lane 의 보유가 7.5초 넘게 멈춰
+            // CLI 가 잠금을 인계한 경우)와 옛 빌드의 재주입이 남긴 묶인 기록, 모델 밖 쓰기 주체, 오래된 CLI
+            // 프로세스이며 로컬 판독으로는 홈과 가를 수 없다. 이 기준은 설치된 CLI 의 재판독·비교 후 저장과 갱신
+            // 잠금 규약에 기대므로 CLI 를 올리면 다시 잰다.
+            let reading = try await laneReading(record, target: target, anchor: record.writtenAtEpoch)
             var next: BorrowRecord
-            switch BorrowRecovery.returningSettle(c: current, p: parked, s: donorBlob, attempt: record.attempt) {
+            switch BorrowRecovery.returningSettle(reading, attempt: record.attempt) {
             case .dispute(let slot):
                 throw MutationFault.borrowSlotDisputed(BorrowDisputeReport(lane: lane, phase: record.phase, slot: slot))
             case .publish:
+                try await refreshParking(reading, home: try homeSlug(record), target: target)
                 next = advanced(record, to: .returning(.publish))
             case .writeback(let attempt):
                 next = advanced(record, to: .returning(.writeback))
@@ -432,6 +571,53 @@ final class KeychainBorrowMechanism: MutationMechanism {
         }
     }
 
+    // MARK: - 계보 판독
+
+    /// 계보 판정의 재료를 새로 읽는다. 레인 문서 → cc → 홈 사본 → 기증자 → 레인 문서 순이다. 문서 읽기는
+    /// 파일 읽기라 키체인 실행 수를 늘리지 않는다.
+    private func laneReading(_ record: BorrowRecord, target: LaneTarget,
+                             anchor: Int64) async throws -> BorrowRecovery.LaneReading {
+        let homeSlug = try homeSlug(record)
+        let donorSlug = try donorSlug(record)
+        let donorSlot = slotOfDonor(try donorDirectory(record))
+        let parking = VaultSlotNaming.accountSlot(slug: homeSlug, account: target.liveSlot.account)
+        let before = laneUuid(target)
+        let current = try await read(target.liveSlot)
+        let parked = try await read(parking)
+        let donorBlob = try await read(donorSlot)
+        let after = laneUuid(target)
+        return BorrowRecovery.LaneReading(c: current, p: parked, s: donorBlob, laneUuidBefore: before,
+                                          laneUuidAfter: after, homeUuid: snapshotUuid(homeSlug),
+                                          donorUuid: snapshotUuid(donorSlug), anchorEpoch: anchor)
+    }
+
+    /// 레인 문서의 계정 uuid. 읽지 못하면 "".
+    private func laneUuid(_ target: LaneTarget) -> String {
+        guard let document = try? document(target) else { return "" }
+        return LaneDocumentIO.accountUuid(of: document)
+    }
+
+    /// 볼트 문서 사본의 계정 uuid. 읽지 못하면 "".
+    private func snapshotUuid(_ slug: AccountSlug) -> String {
+        guard let snapshot = try? store.load(slug: slug) else { return "" }
+        return Self.accountUuid(of: snapshot)
+    }
+
+    /// 홈으로 확정된 cc 의 `claudeAiOauth` 만 볼트 홈 슬롯에 옮긴다. 바이트로 같으면 건너뛴다 — 크래시 뒤
+    /// 재실행의 멱등점이다. 쓴 뒤 cc 를 다시 읽어 판정 때와 다르면 기록을 쓰지 않고 단계를 유지한다.
+    private func refreshParking(_ reading: BorrowRecovery.LaneReading, home: AccountSlug,
+                                target: LaneTarget) async throws {
+        guard !BorrowRecovery.sameOAuth(reading.c, reading.p) else { return }
+        let parking = VaultSlotNaming.accountSlot(slug: home, account: target.liveSlot.account)
+        let refreshed = KeychainRebindMechanism.injectingOAuth(from: try object(reading.c, slot: target.liveSlot),
+                                                               into: try object(reading.p, slot: parking))
+        try await write(Self.encode(refreshed), to: parking)
+        let recheck = try await read(target.liveSlot)
+        guard BorrowRecovery.sameOAuth(recheck, reading.c) else {
+            throw MutationFault.borrowStepFailed(.recheckMismatch)
+        }
+    }
+
     // MARK: - 중단 표 실행
 
     /// 기록의 `intent/*` 단계로 중단 표를 실행한다. 판독은 홈 사본부터 한다.
@@ -467,12 +653,18 @@ final class KeychainBorrowMechanism: MutationMechanism {
             return BorrowTransition(lane: target.lane, before: record.phase, after: .none,
                                     donorID: record.donor?.id, notBeforeEpoch: nil)
         case .reinjectHome:
-            try await reinject(parked, parking: parking, into: current, target: target, home: homeSlug)
+            try await withLaneRefreshLock(target, whenHeld: { try holdAtWriteback(record) }) {
+                try await reinjectLaneSlot(parked, parking: parking, into: current, target: target)
+            }
+            try rebindDocument(target, to: homeSlug)
         case .writeBackThenReinject:
             let restoredDonor = KeychainRebindMechanism.injectingOAuth(
                 from: try object(current, slot: target.liveSlot), into: try object(donorBlob, slot: donorSlot))
-            try await write(Self.encode(restoredDonor), to: donorSlot)
-            try await reinject(parked, parking: parking, into: current, target: target, home: homeSlug)
+            try await withLaneRefreshLock(target, whenHeld: { try holdAtWriteback(record) }) {
+                try await write(Self.encode(restoredDonor), to: donorSlot)
+                try await reinjectLaneSlot(parked, parking: parking, into: current, target: target)
+            }
+            try rebindDocument(target, to: homeSlug)
         case .dispute(let slot):
             throw MutationFault.borrowSlotDisputed(BorrowDisputeReport(lane: target.lane, phase: record.phase,
                                                                        slot: slot))

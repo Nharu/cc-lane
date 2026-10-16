@@ -21,11 +21,11 @@ import Foundation
                                donorFiveHour: BorrowWindowReading? = nil, submitted: BorrowTickReport.Submitted? = nil,
                                publishOverdue: Bool = false, resetsAt: Int64? = nil,
                                resetWindow: BorrowTriggerWindow? = nil,
-                               interactive: String? = "cc") -> BorrowTickReport {
+                               interactive: String? = "cc", stalled: Bool = false) -> BorrowTickReport {
         BorrowTickReport(recordAtEnd: read, blocked: blocked, newBorrowTriggerStood: trigger, steadyHold: hold,
                          donorFiveHour: donorFiveHour, submitted: submitted, publishOverdue: publishOverdue,
                          lockBusySkipped: false, homeResetsAtEpoch: resetsAt, homeResetWindow: resetWindow,
-                         interactiveAccountID: interactive)
+                         interactiveAccountID: interactive, stalled: stalled)
     }
 
     private static func borrowIntent(_ donor: String) -> MutationIntent {
@@ -212,6 +212,37 @@ import Foundation
         #expect(Self.ids(overdue) == ["publishOverdue.n1"])
         #expect(overdue.events[0].notice.kind == .publishOverdue)
         #expect(presentation.ingest(Self.report(returning, publishOverdue: true), now: Self.now).events.isEmpty)
+    }
+
+    /// 정체는 배너 없는 조건 알림이라 정체인 동안만 최근 알림에 남는다. 문면에 기간·계정·원인이 없다.
+    /// 기존 일회성 분쟁 배너는 그대로다.
+    @Test func stalledIsAConditionWhileItStands() {
+        var presentation = BorrowPresentation()
+        let settling = BorrowRecordRead.valid(Self.record(.returning(.settle)))
+        let dispute = MutationOutcome.fault(.borrowSlotDisputed(
+            BorrowDisputeReport(lane: .cc, phase: .returning(.settle), slot: .lane)))
+        let first = presentation.ingest(Self.report(settling, submitted: Self.submitted(dispute), stalled: true),
+                                        now: Self.now)
+        #expect(Self.ids(first) == ["slotDisposition.n1", "stalled.n1"])
+        let stalled = first.events[1]
+        #expect(stalled.notice.kind == .stalled)
+        #expect(stalled.isCondition)
+        #expect(stalled.banner == nil)
+        #expect(stalled.notice.title == "차용 정체")
+        for needle in ["n1", "u3", "uuid", "@", "분"] {
+            #expect(!(stalled.notice.body ?? "").contains(needle), "\(needle)")
+        }
+        #expect(presentation.settle(first.events, unposted: [], now: Self.now).map(\.id).contains("stalled.n1"))
+
+        let still = presentation.ingest(Self.report(settling, stalled: true), now: Self.now.addingTimeInterval(30))
+        #expect(still.events.isEmpty)
+        #expect(presentation.settle([], unposted: [], now: Self.now.addingTimeInterval(30)).map(\.id)
+            .contains("stalled.n1"))
+
+        let moved = presentation.ingest(Self.report(settling), now: Self.now.addingTimeInterval(60))
+        #expect(moved.events.isEmpty)
+        #expect(!presentation.settle([], unposted: [], now: Self.now.addingTimeInterval(60)).map(\.id)
+            .contains("stalled.n1"))
     }
 
     /// 기록 손상은 배너 없는 조건 알림이고 표시는 차용 없음이다.
