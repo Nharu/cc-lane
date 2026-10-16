@@ -62,7 +62,28 @@ package struct UsageEnvironment: Sendable, Equatable {
         inventory.inventoryDirectory.appendingPathComponent(ResetPassRecord.fileName)
     }
 
+    /// 계정별 창 값의 상시 이력. 하루 파일(`<UTC 날짜>.jsonl`)이 이 디렉터리에 쌓인다.
+    var usageHistoryDirectory: URL {
+        usageDirectory.appendingPathComponent(Self.usageHistoryDirectoryName, isDirectory: true)
+    }
+
+    /// 주간 리셋 대조 행. 그룹마다 리셋 한 번에 한 줄이고 정리하지 않는다.
+    var weeklyResetsFile: URL {
+        usageDirectory.appendingPathComponent(Self.weeklyResetsFileName)
+    }
+
+    /// cc-cmds 라우터의 관측 로그. 임대 표 디렉터리의 형제 `observe/` 에 있다. 읽기만 한다.
+    var routeObserveFile: URL {
+        inventory.leasesDirectory.deletingLastPathComponent()
+            .appendingPathComponent(Self.routeObserveDirectoryName, isDirectory: true)
+            .appendingPathComponent(Self.routeObserveFileName)
+    }
+
     package static let usageFileName = "usage.json"
+    static let usageHistoryDirectoryName = "usage-history"
+    static let weeklyResetsFileName = "weekly-resets.jsonl"
+    static let routeObserveDirectoryName = "observe"
+    static let routeObserveFileName = "route.jsonl"
     /// 홈 아래 트래커 plist 의 기본 자리. `fleet.sh` 의 `TRACKER_PLIST` 기본값과 같은 철자다.
     package static let defaultTrackerPlistRelativePath = "Library/Preferences/HamedElfayome.Claude-Usage.plist"
 }

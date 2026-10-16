@@ -24,6 +24,8 @@ package struct UsagePublishReport: Equatable, Sendable {
     package let observedAccountCount: Int
     /// 리셋권 기록 판독 상태.
     package let resetPassStatus: ResetPassRecordStatus
+    /// 사용량 이력·주간 리셋 대조 행의 실패. 경로와 사유 토큰만 싣고, 발행의 성공을 바꾸지 않는다.
+    package var sideWarnings: [String] = []
 }
 
 /// 발행 때 리셋권 기록을 읽은 결과.
@@ -48,6 +50,10 @@ package enum ResetPassRecordStatus: String, Equatable, Sendable {
 ///
 /// 기록은 같은 디렉터리 락 파일의 `flock` 아래에서 원자적으로 한다(임시 파일 → rename, 모드 600).
 /// 동시에 뜬 두 발행기가 서로의 파일을 반쯤 덮지 않게, 그리고 판독기가 옛 파일이나 새 파일만 보게.
+///
+/// 같은 잠금 안에서 쓰기가 끝난 뒤 사용량 이력(``UsageHistory``)과 주간 리셋 대조 행(``WeeklyResetRecorder``)을
+/// 덧붙인다. 대조 행이 쓰는 직전 문서는 바꿔 쓰기 전에 읽는다. 두 부수 기록의 실패는 보고의 경고 줄로만 남고
+/// 발행의 성공과 usage.json 바이트를 바꾸지 않는다.
 package struct UsagePublisher: Sendable {
     let environment: UsageEnvironment
     /// 발행 주기(초). 봉투의 `publish_interval_s` 로 실린다.
@@ -90,12 +96,13 @@ package struct UsagePublisher: Sendable {
         let document = Self.document(accounts: accounts, tracker: tracker, resetPasses: resetPasses,
                                      nowSeconds: nowSeconds, publishIntervalSeconds: publishIntervalSeconds,
                                      login: login)
-        try write(document.bytes)
+        let warnings = try write(document)
         return UsagePublishReport(
             trackerStatus: tracker.status.rawValue,
             accountCount: document.accounts.count,
             observedAccountCount: document.accounts.filter(\.isObserved).count,
-            resetPassStatus: resetPassStatus)
+            resetPassStatus: resetPassStatus,
+            sideWarnings: warnings)
     }
 
     /// 인벤토리 계정과 트래커 판독에서 문서로. 신원 판독 외에는 I/O 가 없다.
@@ -162,7 +169,9 @@ package struct UsagePublisher: Sendable {
         }
     }
 
-    private func write(_ bytes: Data) throws(UsagePublishError) {
+    /// 잠금 아래에서 직전 문서를 읽고, usage.json 을 바꿔 쓴 뒤, 이력과 대조 행을 덧붙인다. 돌려주는 것은
+    /// 부수 기록의 경고 줄이다. usage.json 쓰기가 실패하면 던지고 부수 기록은 하지 않는다.
+    private func write(_ document: UsageDocument) throws(UsagePublishError) -> [String] {
         let directory = environment.usageDirectory
         do {
             try StoreIO.ensureDirectory(at: directory)
@@ -176,13 +185,18 @@ package struct UsagePublisher: Sendable {
         try acquire(fd, path: lockPath)
         defer { _ = flock(fd, LOCK_UN) }
         let file = environment.usageFile
+        let previous = WeeklyResetRecorder.previousDocument(at: file)
         do {
-            try StoreIO.writeAtomic(bytes, to: file, permissions: .ownerReadWrite)
+            try StoreIO.writeAtomic(document.bytes, to: file, permissions: .ownerReadWrite)
         } catch let error as StoreError {
             throw .store(path: file.path, error)
         } catch {
             throw .store(path: file.path, .writeFailed(errno: EIO))
         }
+        let history = UsageHistory(directory: environment.usageHistoryDirectory)
+        let recorder = WeeklyResetRecorder(rowsFile: environment.weeklyResetsFile,
+                                           observeLog: RouteObserveLog(file: environment.routeObserveFile))
+        return history.append(document: document) + recorder.record(previous: previous, now: document.writtenAtEpoch)
     }
 
     private func acquire(_ fd: Int32, path: String) throws(UsagePublishError) {

@@ -48,6 +48,7 @@ import Foundation
     /// 스캔이 반드시 읽어야 하는 파일. 하나라도 없으면 스캔 배선이 끊긴 것이다.
     private static let requiredUsageFiles: Set<String> = [
         "UsageLogin.swift", "UsagePublisher.swift", "TrackerIngest.swift", "BoundedFileRead.swift",
+        "UsageHistory.swift", "WeeklyResetRecorder.swift", "RouteObserveLog.swift", "ObservationReport.swift",
     ]
 
     /// 부분 문자열로 찾는 금지 낱말.
@@ -100,7 +101,7 @@ import Foundation
         #expect(Self.requiredUsageFiles.isSubset(of: names),
                 "스캔이 읽지 못한 파일: \(Self.requiredUsageFiles.subtracting(names).sorted())")
         #expect(names.contains("UsageCommands.swift"))
-        #expect(sources.count >= 6, "사용량 소스를 다 찾지 못했다 — 스캔 배선이 끊겼다: \(sources.count)")
+        #expect(sources.count >= 11, "사용량 소스를 다 찾지 못했다 — 스캔 배선이 끊겼다: \(sources.count)")
         #expect(sources.allSatisfy { !$0.text.isEmpty })
     }
 

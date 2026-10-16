@@ -137,6 +137,68 @@ struct UsageFixture {
         try writeTracker("[" + Self.contractProfiles.joined(separator: ", ") + "]")
     }
 
+    // MARK: - 이력·대조 행·관측 로그
+
+    var historyDirectory: URL { environment.usageHistoryDirectory }
+    var weeklyResetsFile: URL { environment.weeklyResetsFile }
+    var routeObserveFile: URL { environment.routeObserveFile }
+
+    /// 관측 로그 계약 픽스처의 바이트.
+    static func routeObserveContract() throws -> Data {
+        try Data(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/UsageContract/route-observe.jsonl"))
+    }
+
+    /// 라우터 관측 로그 자리에 바이트를 쓴다.
+    func writeRouteObserve(_ bytes: Data) throws {
+        try FileManager.default.createDirectory(at: routeObserveFile.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try bytes.write(to: routeObserveFile)
+    }
+
+    /// usage.json 자리에 손으로 쓴 직전 문서를 둔다.
+    func writeUsage(_ text: String) throws {
+        try FileManager.default.createDirectory(at: usageFile.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try Data(text.utf8).write(to: usageFile)
+    }
+
+    /// 직전 usage.json 의 계정 한 항목. 주간 창만 싣는다.
+    static func usageAccount(_ id: String, orgHash: String?, weekly: String?, resetsAt: Double,
+                             observedAt: Double) -> String {
+        let org = orgHash.map { "\"\($0)\"" } ?? "null"
+        let window = weekly.map {
+            "{\"utilization\": \($0), \"resets_at_epoch\": \(token(resetsAt)), "
+                + "\"observed_at_epoch\": \(token(observedAt)), \"source\": \"tracker\"}"
+        } ?? "null"
+        return "{\"id\": \"\(id)\", \"config_dir\": \"/fixture/\(id)\", \"org_hash\": \(org), "
+            + "\"windows\": {\"five_hour\": null, \"seven_day\": \(window)}}"
+    }
+
+    static func usageDocument(writtenAt: Int64, accounts: [String]) -> String {
+        "{\"schema\": \"cc-lane-usage v1\", \"written_at_epoch\": \(writtenAt), \"publish_interval_s\": 60, "
+            + "\"accounts\": [\(accounts.joined(separator: ", "))]}\n"
+    }
+
+    /// 이력 디렉터리의 날짜 파일에 원시 바이트를 쓴다.
+    func writeHistory(day: UTCDay, _ text: String) throws {
+        try FileManager.default.createDirectory(at: historyDirectory, withIntermediateDirectories: true)
+        try Data(text.utf8).write(to: historyDirectory.appendingPathComponent(day.fileName))
+    }
+
+    /// 리셋권 기록을 쓴다.
+    func writeResetPasses(_ passes: [ResetPass]) throws {
+        var draft = ResetPassDraft.empty()
+        draft.passes = passes.map(\.object)
+        try FileManager.default.createDirectory(at: environment.resetPassFile.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try Data(CanonJSON.encode(draft.root, .pretty)).write(to: environment.resetPassFile)
+    }
+
+    private static func token(_ value: Double) -> String {
+        value == value.rounded() ? String(Int64(value)) : String(value)
+    }
+
     private static func cocoaToken(_ epoch: Double) -> String {
         let value = cocoa(epoch)
         return value == value.rounded() ? String(Int64(value)) : String(value)

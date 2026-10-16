@@ -93,6 +93,13 @@ import Foundation
                                              resetPassStatus: .absent))
     }
 
+    /// 이력과 대조 행이 멀쩡히 쓰이면 보고에 경고가 없다.
+    @Test func cleanPublishCarriesNoSideWarnings() throws {
+        let fixture = try standard()
+        let report = try fixture.publisher().publishOnce(now: UsageFixture.now)
+        #expect(report.sideWarnings.isEmpty)
+    }
+
     @Test func republishingSameInputIsByteIdentical() throws {
         let fixture = try standard()
         try fixture.publisher().publishOnce(now: UsageFixture.now)
@@ -205,7 +212,7 @@ import Foundation
         try fixture.publisher().publishOnce(now: UsageFixture.now)
         #expect(try text(fixture) == golden(fixture))
         let entries = try FileManager.default.contentsOfDirectory(atPath: fixture.environment.usageDirectory.path)
-        #expect(entries.sorted() == [".usage.json.lock", "usage.json"])
+        #expect(entries.sorted() == [".usage.json.lock", "usage-history", "usage.json"])
         #expect(try fixture.inventory.permissions(fixture.usageFile.path) == 0o600)
     }
 
