@@ -25,6 +25,13 @@ enum UsageCommands {
                 return .success
             case "publish":
                 trackerPlist = try parsePublish(Array(arguments.dropFirst()))
+            case "w7-report":
+                try CommandLineParsing.parse(Array(arguments.dropFirst()), valued: [], flags: []).none()
+                return observe(environment: environment) { $0.w7Report() }
+            case "pass-trace":
+                let id = try parsePassTrace(Array(arguments.dropFirst()))
+                let now = Int64(Date().timeIntervalSince1970.rounded(.down))
+                return observe(environment: environment) { $0.passTrace(id: id, now: now) }
             default:
                 throw UsageError(message: "모르는 하위 명령: usage \(verb)")
             }
@@ -65,6 +72,10 @@ enum UsageCommands {
         }
         Console.out("usage.json 발행: tracker=\(report.trackerStatus) accounts=\(report.accountCount) "
                     + "observed=\(report.observedAccountCount)")
+        // 이력·대조 행의 실패는 종료 코드를 바꾸지 않는다 — usage.json 은 멀쩡히 발행됐다.
+        for warning in report.sideWarnings {
+            Console.err("cc-lane: 경고: \(warning)")
+        }
         // 리셋권 기록 결함은 종료 코드를 바꾸지 않는다 — 사용량 창은 멀쩡히 발행됐다.
         if report.resetPassStatus == .unreadable {
             Console.err("cc-lane: 경고: 리셋권 기록 판독 실패(\(resolved.resetPassFile.path)) — "
@@ -86,6 +97,31 @@ enum UsageCommands {
             throw UsageError(message: "--tracker-plist 는 절대 경로여야 한다")
         }
         return trackerPlist
+    }
+
+    /// `pass-trace` 의 인자. 위치 인자로 리셋권 id 를 하나까지 받는다.
+    static func parsePassTrace(_ rest: [String]) throws(UsageError) -> String? {
+        let parsed = try CommandLineParsing.parse(rest, valued: [], flags: [])
+        guard parsed.positionals.count <= 1 else {
+            throw UsageError(message: "위치 인자가 너무 많다: \(parsed.positionals.dropFirst().joined(separator: " "))")
+        }
+        return parsed.positionals.first
+    }
+
+    /// 대조 명령 한 번. 환경을 해석해 코어를 부르고 줄을 낸다. 읽기만 한다.
+    static func observe(environment: (_ trackerPlist: String?) throws(UsageEnvironmentError) -> UsageEnvironment,
+                        _ body: (ObservationReportCore) -> ObservationReport) -> ExitCode {
+        let resolved: UsageEnvironment
+        do throws(UsageEnvironmentError) {
+            resolved = try environment(nil)
+        } catch {
+            Console.err("cc-lane: 환경 오류: \(render(error))")
+            return .refused
+        }
+        let report = body(ObservationReportCore(environment: resolved, timeZone: .current))
+        for line in report.out { Console.out(line) }
+        for line in report.err { Console.err(line) }
+        return ExitCode(rawValue: report.exitCode) ?? .refused
     }
 
     // MARK: 표현

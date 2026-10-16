@@ -39,6 +39,8 @@ enum AccountCommands {
                                    [--interactive-reserved true|false] [--label <이름>]
           cc-lane account retire <id>
           cc-lane usage publish [--tracker-plist <절대 경로>]
+          cc-lane usage w7-report
+          cc-lane usage pass-trace [<리셋권 id>]
           cc-lane usage help
           cc-lane --version
 
@@ -48,6 +50,9 @@ enum AccountCommands {
         retire 는 draining 계정만 받고, 인벤토리 항목만 뺀다. 디렉터리와 키체인 슬롯은 draining 전에
         시작한 자동 운행 런이 모두 끝난 뒤에 사람이 치운다.
         usage publish 는 트래커 plist 를 한 번 읽어 인벤토리 계정마다 사용량 창을 usage.json 에 쓴다.
+        usage w7-report 는 주간 리셋마다 남긴 대조 행을 보이고 몇 번 중 몇 번이 W7 이상이었는지 요약한다.
+        usage pass-trace 는 리셋권의 사용 표시 시각, 사용률이 처음 낮아진 발행, 그 그룹의 첫 GRANT 를 짝지어
+        보인다. 두 명령은 읽기만 하고, 리셋권 기록이 깨졌으면 종료 코드 1 이다.
 
         종료 코드: 0 성공 · 1 거부/인벤토리 깨짐/불변식 위반 · 2 사용법 오류 · 3 check 에서 드리프트
                    · 4 usage publish 에서 트래커 판독 결함

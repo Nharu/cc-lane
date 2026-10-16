@@ -1,0 +1,207 @@
+import Foundation
+
+/// 대조 명령 한 번의 결과. 종료 코드는 0 성공, 1 읽기 거부, 2 사용법 오류다.
+package struct ObservationReport: Equatable, Sendable {
+    package let exitCode: Int32
+    package let out: [String]
+    package let err: [String]
+}
+
+/// `cc-lane usage w7-report` 와 `cc-lane usage pass-trace` 의 코어. 읽기만 하고 아무것도 쓰지 않는다.
+///
+/// 출력에는 계정 id 와 시각만 싣는다 — 그룹은 구성 계정 id 로 보이고, 조직 식별자와 설정 디렉터리는 싣지
+/// 않는다. 파일이 없으면 빈 자료로 보고 「기록 없음」을 보인다. 마지막에 원자료 경로를 한 줄씩 보인다.
+package struct ObservationReportCore: Sendable {
+    let environment: UsageEnvironment
+    let timeZone: TimeZone
+
+    package init(environment: UsageEnvironment, timeZone: TimeZone) {
+        self.environment = environment
+        self.timeZone = timeZone
+    }
+
+    /// 리셋 직전 관측이 이보다 낡으면 판정에서 뺀다(초).
+    static let staleSeconds: Double = 1800
+    /// 「처음 낮아진 발행」을 찾는 범위(사용 표시 기준, 초).
+    static let dropLookBehind: Int64 = 1800
+    static let dropLookAhead: Int64 = 3600
+    /// 사용률이 이만큼 이상 낮아져야 하락으로 본다.
+    static let dropThreshold = 0.05
+    /// 대조 행·이력 날짜 파일의 판독 상한.
+    static let readLimit = 64 * 1024 * 1024
+
+    // MARK: - w7-report
+
+    package func w7Report() -> ObservationReport {
+        let rows: [WeeklyResetRow]
+        let file = environment.weeklyResetsFile
+        switch BoundedFileRead.read(file, limit: Self.readLimit) {
+        case .contents(let data):
+            rows = WeeklyResetRow.parse(data)
+        case .unavailable where !FileManager.default.fileExists(atPath: file.path):
+            rows = []
+        case .unavailable, .oversize:
+            return ObservationReport(exitCode: 1, out: [], err: ["cc-lane: 거부: 주간 리셋 대조 행을 읽지 못했다(\(file.path))"])
+        }
+        var out: [String] = []
+        var judged = 0, atLeast = 0, missingW7 = 0, stale = 0
+        for row in rows {
+            let members = row.members.isEmpty ? "(구성 계정 없음)" : row.members.joined(separator: ", ")
+            var parts = ["구성 계정 \(members)", "리셋 \(time(row.resetAt))"]
+            if let w7 = row.w7Bp {
+                parts.append("W7 \(percent(bp: w7))" + (row.w7At.map { " (\(time(Double($0))) 산출)" } ?? ""))
+            } else {
+                parts.append("W7 기록 없음")
+            }
+            if let leftover = row.leftoverBp, let observed = row.leftoverObservedAt {
+                parts.append("리셋 직전 잔여 \(percent(bp: leftover)) (\(time(observed)) 관측)")
+            } else {
+                parts.append("리셋 직전 잔여 없음")
+            }
+            if row.w7Bp == nil {
+                missingW7 += 1
+                parts.append("W7 이상 판정 제외(W7 기록 없음)")
+            } else if let observed = row.leftoverObservedAt, row.leftoverBp != nil,
+                      row.resetAt - observed <= Self.staleSeconds {
+                judged += 1
+                let verdict = row.leftoverBp! >= row.w7Bp!
+                if verdict { atLeast += 1 }
+                parts.append("W7 이상 \(verdict ? "예" : "아니오")")
+            } else {
+                stale += 1
+                parts.append("W7 이상 판정 제외(관측 낡음)")
+            }
+            out.append(parts.joined(separator: " · "))
+        }
+        if rows.isEmpty {
+            out.append("기록 없음")
+        } else {
+            out.append("판정 가능한 \(judged)번 중 \(atLeast)번이 W7 이상 (W7 기록 없음 \(missingW7), 관측 낡음 \(stale))")
+        }
+        return ObservationReport(exitCode: 0, out: out + sources(), err: [])
+    }
+
+    // MARK: - pass-trace
+
+    /// 인자가 있으면 그 리셋권 하나, 없으면 사용 표시 시각이 이력 보존 기간 안에 드는 리셋권 모두.
+    package func passTrace(id: String?, now: Int64) -> ObservationReport {
+        let passes: [ResetPass]
+        switch ResetPassStore(file: environment.resetPassFile).read() {
+        case .absent:
+            passes = []
+        case .present(let record):
+            passes = record.passes
+        case .unreadable:
+            return ObservationReport(
+                exitCode: 1, out: [],
+                err: ["cc-lane: 거부: 리셋권 기록 판독 실패(\(environment.resetPassFile.path))"])
+        }
+        let selected: [ResetPass]
+        if let id {
+            selected = passes.filter { $0.id == id }
+        } else {
+            let since = now - UsageHistory(directory: environment.usageHistoryDirectory).retentionDays * 86_400
+            selected = passes.filter { ($0.usedAtEpoch ?? Int64.min) >= since }
+                .sorted { ($0.usedAtEpoch ?? 0, $0.id) < ($1.usedAtEpoch ?? 0, $1.id) }
+        }
+        guard !selected.isEmpty else {
+            return ObservationReport(exitCode: 0, out: ["기록 없음"] + sources(), err: [])
+        }
+        let observe = RouteObserveLog(file: environment.routeObserveFile).read()
+        var out: [String] = []
+        for pass in selected {
+            out += trace(pass, observe: observe)
+        }
+        return ObservationReport(exitCode: 0, out: out + sources(), err: [])
+    }
+
+    private func trace(_ pass: ResetPass, observe: [RouteObserveLine]) -> [String] {
+        let head = "리셋권 \(pass.id) · 계정 \(pass.account) · 종류 \(pass.kind.rawValue)"
+        guard let used = pass.usedAtEpoch else { return [head + " · 사용 표시 없음"] }
+        var lines = [head + " · 사용 표시 \(time(Double(used)))"]
+        let history = historyLines(account: pass.account, from: used - Self.dropLookBehind,
+                                   through: used + Self.dropLookAhead)
+        let covered = pass.kind.coveredWindows
+        let windows = ResetPassWindow.allCases.filter { covered.isEmpty || covered.contains($0) }
+        var firstDrop: Int64?
+        for window in windows {
+            let label = window == .fiveHour ? "5시간 창" : "주간 창"
+            guard let drop = Self.firstDrop(history, window: window, used: used) else {
+                lines.append("  \(label): 처음 낮아진 발행 없음")
+                continue
+            }
+            firstDrop = min(firstDrop ?? drop.at, drop.at)
+            var text = "  \(label): 처음 낮아진 발행 \(time(Double(drop.at))) · 사용률 \(ratio(drop.before.u)) → "
+                + ratio(drop.after.u)
+            if window == .fiveHour {
+                text += " · resets_at \(drop.before.resetsAt.map(time) ?? "없음") → \(drop.after.resetsAt.map(time) ?? "없음")"
+            }
+            lines.append(text)
+        }
+        let org = history.last(where: { $0.at <= used + Self.dropLookAhead })?.orgHash
+        let group = BorrowPolicy.groupKey(orgHash: org, id: pass.account)
+        if let grant = RouteObserveLog.firstGrant(observe, group: group, notBefore: firstDrop ?? used) {
+            lines.append("  첫 GRANT \(time(Double(grant.at))) · 계정 \(grant.account ?? "없음") · basis \(grant.basis ?? "없음")")
+        } else {
+            lines.append("  첫 GRANT 없음")
+        }
+        return lines
+    }
+
+    /// 범위 안에서 그 창의 `u` 가 바로 앞 줄보다 문턱 이상 낮은 첫 줄. 바로 앞 줄은 범위 밖이어도 된다.
+    static func firstDrop(_ history: [UsageHistoryLine], window: ResetPassWindow, used: Int64)
+        -> (at: Int64, before: UsageHistoryLine.Window, after: UsageHistoryLine.Window)? {
+        guard history.count >= 2 else { return nil }
+        for index in 1..<history.count {
+            let line = history[index]
+            guard line.at >= used - dropLookBehind, line.at <= used + dropLookAhead,
+                  let after = line.window(window), let before = history[index - 1].window(window)
+            else { continue }
+            // 이진 분수 오차로 0.05 차이가 문턱 아래로 떨어지지 않게 아주 작은 여유를 둔다.
+            if before.u - after.u >= dropThreshold - 1e-9 { return (line.at, before, after) }
+        }
+        return nil
+    }
+
+    /// 그 계정의 이력 줄을 시각 순으로. 범위가 걸친 날짜 파일과 그 전날 파일만 연다.
+    private func historyLines(account: String, from: Int64, through: Int64) -> [UsageHistoryLine] {
+        let directory = environment.usageHistoryDirectory
+        let first = UTCDay(epoch: from).number - 1
+        let last = UTCDay(epoch: through).number
+        var found: [UsageHistoryLine] = []
+        for day in first...last {
+            let file = directory.appendingPathComponent(UTCDay(number: day).fileName)
+            guard case .contents(let data) = BoundedFileRead.read(file, limit: Self.readLimit) else { continue }
+            found += UsageHistoryLine.parse(data).filter { $0.account == account && $0.at <= through }
+        }
+        return found.enumerated().sorted { ($0.element.at, $0.offset) < ($1.element.at, $1.offset) }.map(\.element)
+    }
+
+    // MARK: - 표현
+
+    private func sources() -> [String] {
+        [
+            "원자료: 대조 행 \(environment.weeklyResetsFile.path)",
+            "원자료: 사용량 이력 \(environment.usageHistoryDirectory.path)",
+            "원자료: 라우터 관측 로그 \(environment.routeObserveFile.path)",
+            "원자료: 리셋권 기록 \(environment.resetPassFile.path)",
+        ]
+    }
+
+    func time(_ epoch: Double) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        return formatter.string(from: Date(timeIntervalSince1970: epoch))
+    }
+
+    private func percent(bp: Int64) -> String {
+        String(format: "%.2f%%", Double(bp) / 100)
+    }
+
+    private func ratio(_ u: Double) -> String {
+        String(format: "%.1f%%", u * 100)
+    }
+}
