@@ -250,6 +250,44 @@ struct BorrowFixture {
         #expect(await parkRename.keychain.totalWriteAttempts == 0)
     }
 
+    /// 되쓰기 가드가 반환 때 거부할 쌍.
+    enum UnreturnablePair: String, CaseIterable, Sendable {
+        /// 기증자 문서가 홈과 같은 계정 — 한 로그인 계정이 두 조직에 속한 경우.
+        case sameAccount
+        case donorWithoutAccount
+        case laneWithoutAccount
+    }
+
+    /// 반환의 되쓰기 가드가 거부할 쌍은 차용 시작에서 거부한다. 키체인에 쓰지 않고 기록을 철회하며, 레인
+    /// 문서·바인딩·홈 사본 슬롯은 그대로다.
+    @Test(arguments: UnreturnablePair.allCases)
+    func unreturnablePairsAreRefusedBeforeTheFirstWrite(_ pair: UnreturnablePair) async throws {
+        let fx = try BorrowFixture(trash: trash)
+        let donorDocument = URL(fileURLWithPath: fx.donorDirectory, isDirectory: true)
+            .appendingPathComponent(".claude.json")
+        let refusal: BorrowRefusal
+        switch pair {
+        case .sameAccount:
+            Self.pointDocument(donorDocument, to: "uuid-home")
+            refusal = .donorIneligible
+        case .donorWithoutAccount:
+            Self.pointDocument(donorDocument, to: "")
+            refusal = .donorIneligible
+        case .laneWithoutAccount:
+            Self.pointDocument(fx.documentURL, to: "")
+            refusal = .laneUnbound
+        }
+        let laneDocument = try Data(contentsOf: fx.documentURL)
+        let parked = await fx.keychain.peek(fx.parkingSlot)
+
+        await #expect(throws: MutationFault.borrowRefused(refusal)) { try await fx.borrow() }
+        #expect(fx.records.writes.map(\.phase) == [.intent(.admit), BorrowPhase.none])
+        #expect(await fx.keychain.totalWriteAttempts == 0)
+        #expect(try Data(contentsOf: fx.documentURL) == laneDocument)
+        #expect(try fx.binding() == PoolFile.Binding(lane: "cc", slug: "work", generation: 3))
+        #expect(await fx.keychain.peek(fx.parkingSlot) == parked)
+    }
+
     // MARK: - R1 spawn 계수와 R11 세대 보고
 
     /// 모든 k 에 대해 k 번째 키체인 쓰기를 실패시킨다. 첫 쓰기 뒤의 실패는 타입 없는 오류이고, 같은 변형

@@ -179,6 +179,14 @@ final class KeychainBorrowMechanism: MutationMechanism {
         guard let laneDocument = try? LaneDocumentIO.read(target.documentURL) else {
             throw withdraw(record, .laneUnbound)
         }
+        // 반환의 되쓰기 가드가 요구하는 계정 구별을 여기서 먼저 요구한다 — 통과하지 못하는 쌍은 차용할 수는
+        // 있어도 반환할 수 없다. 볼트 사본은 아래에서 이 두 문서로 뜨므로 가드가 볼 홈·기증자 uuid 가 이 값이다.
+        let laneAccount = LaneDocumentIO.accountUuid(of: laneDocument)
+        guard !laneAccount.isEmpty else { throw withdraw(record, .laneUnbound) }
+        let donorAccount = LaneDocumentIO.accountUuid(of: donorDocument)
+        guard !donorAccount.isEmpty, donorAccount != laneAccount else {
+            throw withdraw(record, .donorIneligible)
+        }
         record = advanced(record, to: .intent(.park))
         do { try records.write(record) } catch { throw MutationFault.borrowRefused(.recordWriteFailed) }
 
