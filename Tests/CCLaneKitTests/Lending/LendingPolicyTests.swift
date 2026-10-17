@@ -1,0 +1,464 @@
+import Foundation
+import Testing
+@testable import CCLaneKit
+
+/// 대여 결정. 해석된 값만 넣는 순수 계산이라 파일·시계에 닿지 않는다.
+@Suite(.offPool) struct LendingPolicyTests {
+    private typealias F = BorrowPolicyFixture
+    private static let now: Int64 = 1_800_000_000
+    private static let org = "11e594f481958c10"
+
+    // MARK: 고정물
+
+    private static func window(_ utilization: Double, resetsIn: Double?, observedAgo: Double = 30) -> LendingWindow {
+        LendingWindow(utilization: utilization, resetsAtEpoch: resetsIn.map { Double(Self.now) + $0 },
+                      observedAtEpoch: Double(Self.now) - observedAgo)
+    }
+
+    private static func bp(_ value: Int64) -> Double { Double(value) / Double(LendingPolicyConfig.fullBp) }
+
+    /// `now` 에서 끝나는 360초 간격 표본 열. u7 은 `rate` bp/h 로 올라 `now` 에 `u7` 이 된다.
+    private static func history(u7: Int64, resetsAt: Int64, rate: Int64 = 100, hours: Int64 = 24) -> [LendingSample] {
+        (0...(hours * 10)).reversed().map { k in
+            LendingSample(at: Self.now - k * 360, u5: 1000, u7: u7 - k * rate / 10, resetsAt: resetsAt, lent: false)
+        }
+    }
+
+    private static func state(_ samples: [LendingSample] = [], headroomOpen: Bool = false) -> LendingState {
+        var state = LendingState.empty
+        state.samples = samples
+        state.headroomOpen = headroomOpen
+        return state
+    }
+
+    private static let fiveHour = window(0.1, resetsIn: 3600)
+
+    private static func input(fiveHour: LendingWindow? = Self.fiveHour, sevenDay: LendingWindow?,
+                              ccOrg: String? = Self.org, homeOrg: String? = Self.org,
+                              override: LendingOverride = .auto, state: LendingState, lentLive: Int64 = 0,
+                              netArmed: Bool = true, donorReady: Bool = true,
+                              unattendedHeadroomBp: Int64 = 0) -> LendingInput {
+        LendingInput(now: Self.now, fiveHour: fiveHour, sevenDay: sevenDay, ccOrgHash: ccOrg, homeOrgHash: homeOrg,
+                     override: override, state: state, lentLive: lentLive, netArmed: netArmed,
+                     donorReady: donorReady, unattendedHeadroomBp: unattendedHeadroomBp)
+    }
+
+    /// u7 = 4800, 리셋 18.5시간 뒤, 표본 기울기 100 bp/h 의 기준 입력. 리셋까지는 초로 준다.
+    private static func v35(unattendedHeadroomBp: Int64 = 0, headroomOpen: Bool = false,
+                            secondsToReset: Int64 = 66_600) -> LendingInput {
+        input(sevenDay: window(bp(4800), resetsIn: Double(secondsToReset)),
+              state: state(history(u7: 4800, resetsAt: Self.now + secondsToReset), headroomOpen: headroomOpen),
+              unattendedHeadroomBp: unattendedHeadroomBp)
+    }
+
+    // MARK: keep 와 lendable
+
+    @Test func v35WorkedExampleLends1850() {
+        let decision = LendingPolicy.decide(Self.v35())
+        #expect(decision.state == .open)
+        #expect(decision.reason == nil)
+        #expect(decision.rateBpPerHour == 100)
+        #expect(decision.rateSource == "r_12h")
+        #expect(decision.pBp == 1850)
+        #expect(decision.mBp == 1500)
+        #expect(decision.keepBp == 3350)
+        #expect(decision.ceilingBp == 6650)
+        #expect(decision.lendableBp == 1850)
+        #expect(decision.pWaived == false)
+        #expect(decision.mode == "auto")
+        #expect(decision.untilEpoch == nil)
+        #expect(decision.resetsAtEpoch == Self.now + 66_600)
+    }
+
+    @Test func decisionKeysAreInContractOrder() {
+        guard case .object(let object) = LendingPolicy.decide(Self.v35()).value else {
+            Issue.record("결정이 객체가 아니다"); return
+        }
+        #expect(object.keys == ["state", "reason", "mode", "until_epoch", "p_waived", "evaluated_at_epoch",
+                                "resets_at_epoch", "keep_bp", "ceiling_bp", "lendable_bp", "rate_bp_per_h",
+                                "rate_source", "p_bp", "m_bp", "net_armed", "donor_ready", "lent_live",
+                                "trip_until_epoch"])
+    }
+
+    @Test func flatHistoryFallsToTheRateFloor() {
+        let resets = Self.now + 66_600
+        let decision = LendingPolicy.decide(Self.input(sevenDay: Self.window(Self.bp(3000), resetsIn: 66_600),
+                                                       state: Self.state(Self.history(u7: 3000, resetsAt: resets,
+                                                                                      rate: 0))))
+        #expect(decision.rateSource == "floor")
+        #expect(decision.rateBpPerHour == 50)
+        #expect(decision.pBp == 925)
+    }
+
+    @Test func marginIsHalfOfPWhenThatExceedsTheFloor() {
+        // 36시간 · 100 bp/h 이면 P = 3600, M = 1800.
+        let decision = LendingPolicy.decide(Self.v35(secondsToReset: 129_600))
+        #expect(decision.pBp == 3600)
+        #expect(decision.mBp == 1800)
+    }
+
+    // MARK: 지평과 표본 이력
+
+    @Test func resetBeyondTheHorizonCloses() {
+        #expect(LendingPolicy.decide(Self.v35(secondsToReset: 129_600)).reason != .horizon)
+        #expect(LendingPolicy.decide(Self.v35(secondsToReset: 129_601)).reason == .horizon)
+    }
+
+    @Test func historyShorterThanTwelveHoursCloses() {
+        let resets = Self.now + 66_600
+        let seven = Self.window(Self.bp(4800), resetsIn: 66_600)
+        let short = Self.history(u7: 4800, resetsAt: resets).filter { Self.now - $0.at < 43_200 }
+        #expect(LendingPolicy.decide(Self.input(sevenDay: seven, state: Self.state(short))).reason == .historyShort)
+        let enough = Self.history(u7: 4800, resetsAt: resets).filter { Self.now - $0.at <= 43_200 }
+        #expect(LendingPolicy.decide(Self.input(sevenDay: seven, state: Self.state(enough))).reason == nil)
+    }
+
+    @Test func lentAndOtherResetSamplesDoNotCountAsHistory() {
+        let resets = Self.now + 66_600
+        let seven = Self.window(Self.bp(4800), resetsIn: 66_600)
+        let lent = Self.history(u7: 4800, resetsAt: resets).map {
+            LendingSample(at: $0.at, u5: $0.u5, u7: $0.u7, resetsAt: $0.resetsAt, lent: true)
+        }
+        #expect(LendingPolicy.decide(Self.input(sevenDay: seven, state: Self.state(lent))).reason == .historyShort)
+        let otherWeek = Self.history(u7: 4800, resetsAt: resets + 121)
+        #expect(LendingPolicy.decide(Self.input(sevenDay: seven, state: Self.state(otherWeek))).reason == .historyShort)
+        var interval = Self.state(Self.history(u7: 4800, resetsAt: resets))
+        interval.lentIntervals = [LendingInterval(from: Self.now - 90_000, to: Self.now - 43_200)]
+        #expect(LendingPolicy.decide(Self.input(sevenDay: seven, state: interval)).reason == .historyShort)
+    }
+
+    /// 창 안 10분 칸의 절반(72칸 가운데 36칸)이 차야 기울기가 있다.
+    @Test func slopeNeedsHalfTheBuckets() {
+        func samples(_ buckets: Int64) -> [LendingSample] {
+            (0..<buckets).map { b in
+                LendingSample(at: Self.now - b * 600, u5: nil, u7: 1000 + (buckets - b) * 10, resetsAt: Self.now,
+                              lent: false)
+            }
+        }
+        #expect(LendingPolicy.slope(samples(36), now: Self.now, window: 43_200) != nil)
+        #expect(LendingPolicy.slope(samples(72), now: Self.now, window: 43_200) != nil)
+        #expect(LendingPolicy.slope(samples(35), now: Self.now, window: 43_200) == nil)
+    }
+
+    /// 사람 100 bp/h 의 24시간 열에서 15시간 전부터 9시간 전까지 300 bp/h 대여가 있었고 지금은 끝났다.
+    /// 대여 구간의 소모가 r_12h·r_24h 에 남지 않는다 — 첫·끝 표본의 차이로 재면 r_24h 가 150 이다.
+    @Test func lentSpanDoesNotRaiseTheSlopeAfterTheLoanEnds() {
+        let resets = Self.now + 66_600
+        let start = Self.now - 86_400
+        let (lendFrom, lendTo) = (Self.now - 54_000, Self.now - 32_400)
+        var u7: Int64 = 2400
+        var samples: [LendingSample] = []
+        for at in stride(from: start, through: Self.now, by: 360) {
+            if at > start { u7 += at - 360 >= lendFrom && at <= lendTo ? 30 : 10 }
+            samples.append(LendingSample(at: at, u5: 1000, u7: u7, resetsAt: resets,
+                                         lent: at >= lendFrom && at <= lendTo))
+        }
+        #expect(u7 == 6000)
+        var state = Self.state(samples)
+        state.lentIntervals = [LendingInterval(from: lendFrom, to: lendTo)]
+        let decision = LendingPolicy.decide(Self.input(sevenDay: Self.window(Self.bp(6000), resetsIn: 66_600),
+                                                       state: state))
+        #expect(decision.rateBpPerHour == 100)
+        #expect(decision.rateSource == "r_12h")
+        #expect(decision.pBp == 1850)
+        #expect(LendingPolicy.slope(samples, lentIntervals: state.lentIntervals, now: Self.now, window: 86_400)
+                    == 100)
+
+        // 표본에 대여 표시가 없어도 구간만으로 그 사이의 쌍이 빠진다.
+        let unmarked = samples.map {
+            LendingSample(at: $0.at, u5: $0.u5, u7: $0.u7, resetsAt: $0.resetsAt, lent: false)
+        }
+        #expect(LendingPolicy.slope(unmarked, lentIntervals: state.lentIntervals, now: Self.now, window: 86_400)
+                    == 100)
+        #expect(LendingPolicy.slope(unmarked, now: Self.now, window: 86_400) == 150)
+    }
+
+    /// 임대 표를 판정할 수 없던 발행은 대여 표본과 대여 구간으로 남아 예측에서 빠지지만, 트립와이어는 세우지
+    /// 않는다.
+    @Test func undecidableLeaseTableRoundIsExcludedLikeALoan() {
+        let state = LendingState.empty.advanced(LendingObservation(
+            now: Self.now, publishIntervalSeconds: 60, fiveHour: Self.window(1.0, resetsIn: 3600),
+            sevenDay: Self.window(0.48, resetsIn: 66_600), lentLive: nil))
+        #expect(state.samples.map(\.lent) == [true])
+        #expect(state.lentIntervals == [LendingInterval(from: Self.now, to: Self.now)])
+        #expect(state.trip == nil)
+    }
+
+    // MARK: 무인 여유 이력
+
+    @Test func unattendedHeadroomHasHysteresis() {
+        let opensBelow = LendingPolicy.decide(Self.v35(unattendedHeadroomBp: 2999))
+        #expect(opensBelow.reason == nil)
+        #expect(opensBelow.headroomOpen)
+        let staysClosed = LendingPolicy.decide(Self.v35(unattendedHeadroomBp: 3000))
+        #expect(staysClosed.reason == .headroom)
+        #expect(!staysClosed.headroomOpen)
+
+        let staysOpen = LendingPolicy.decide(Self.v35(unattendedHeadroomBp: 4999, headroomOpen: true))
+        #expect(staysOpen.reason == nil)
+        #expect(staysOpen.headroomOpen)
+        let closesAt = LendingPolicy.decide(Self.v35(unattendedHeadroomBp: 5000, headroomOpen: true))
+        #expect(closesAt.reason == .headroom)
+        #expect(!closesAt.headroomOpen)
+    }
+
+    @Test func unattendedHeadroomSumsEnabledUnreservedKnownWeeks() {
+        let inventory = [F.ccAccount, F.account("u1"), F.account("u2"), F.account("off", unattended: .disabled),
+                         F.account("blind")]
+        let observed = Double(F.now - 10)
+        func seven(_ utilization: Double) -> BorrowUsageWindow { F.window(utilization, observed: observed) }
+        let snapshot = F.snapshot(writtenAt: F.now, [
+            F.row("cc", org: "o-cc", five: seven(0.1), seven: seven(0.1)),
+            F.row("u1", org: "o-u1", five: seven(0.1), seven: seven(0.6)),
+            F.row("u2", org: "o-u2", five: nil, seven: seven(0.75)),
+            F.row("off", org: "o-off", five: nil, seven: seven(0.2)),
+            F.row("blind", org: "o-blind", five: nil, seven: nil),
+        ])
+        #expect(LendingPolicy.unattendedHeadroomBp(inventory: inventory, snapshot: snapshot, now: F.now)
+                    == 4000 + 2500)
+        #expect(LendingPolicy.unattendedHeadroomBp(inventory: inventory, snapshot: nil, now: F.now) == 0)
+    }
+
+    // MARK: 기증 후보와 체류
+
+    private static func observed(_ utilization: Double) -> BorrowUsageWindow {
+        F.window(utilization, observed: Double(F.now - 10))
+    }
+
+    private static func donorSnapshot(five: Double, seven: Double, donorOrg: String = "o-u1") -> BorrowUsageSnapshot {
+        F.snapshot(writtenAt: F.now, [
+            F.row("cc", org: "o-cc", five: observed(0.2), seven: observed(0.2)),
+            F.row("u1", org: donorOrg, five: observed(five), seven: observed(seven)),
+        ])
+    }
+
+    private static func donorReady(five: Double = 0.1, seven: Double = 0.1, donorOrg: String = "o-u1",
+                                   loggedIn: Set<String> = ["u1"], seen: Int64? = nil) -> Bool {
+        LendingPolicy.donorReady(inventory: [F.ccAccount, F.account("u1")],
+                                 snapshot: donorSnapshot(five: five, seven: seven, donorOrg: donorOrg),
+                                 loggedIn: loggedIn, laneConfigDir: "/acct/cc", homeOrg: "o-cc", now: F.now,
+                                 homeTriggerSeenEpoch: seen, publishIntervalSeconds: 60)
+    }
+
+    @Test func donorFloorsAreExclusive() {
+        #expect(Self.donorReady(five: 0.6999))
+        #expect(!Self.donorReady(five: 0.7))
+        #expect(Self.donorReady(seven: 0.9499))
+        #expect(!Self.donorReady(seven: 0.95))
+    }
+
+    @Test func donorMustBeLoggedInAndOutsideHomeGroups() {
+        #expect(Self.donorReady())
+        #expect(!Self.donorReady(loggedIn: []))
+        #expect(!Self.donorReady(donorOrg: "o-cc"))
+    }
+
+    /// cc 창이 홈 트리거 확인 문턱(0.9) 이상으로 발행되면 그 시각을 남기고, 체류 근사 `1800 + 3 × I` 동안
+    /// 기증 후보가 없다고 본다.
+    @Test func dwellFollowsTheLastHomeTriggerPublish() {
+        func seen(five: Double, seven: Double) -> Int64? {
+            LendingState.empty.advanced(LendingObservation(
+                now: Self.now, publishIntervalSeconds: 60, fiveHour: Self.window(five, resetsIn: 3600),
+                sevenDay: Self.window(seven, resetsIn: 86_400), lentLive: 0)).homeTriggerSeenEpoch
+        }
+        #expect(seen(five: 0.8999, seven: 0.8999) == nil)
+        #expect(seen(five: 0.9, seven: 0.1) == Self.now)
+        #expect(seen(five: 0.1, seven: 0.9) == Self.now)
+
+        #expect(LendingPolicy.dwellWindowSeconds(publishIntervalSeconds: 60) == 1980)
+        #expect(!Self.donorReady(seen: F.now - 1979))
+        #expect(Self.donorReady(seen: F.now - 1980))
+    }
+
+    @Test func noDonorAndDisarmedNetClose() {
+        var input = Self.v35()
+        input = Self.input(sevenDay: input.sevenDay, state: input.state, donorReady: false)
+        #expect(LendingPolicy.decide(input).reason == .noDonor)
+        input = Self.input(sevenDay: input.sevenDay, state: input.state, netArmed: false, donorReady: false)
+        let decision = LendingPolicy.decide(input)
+        #expect(decision.reason == .netDisarmed)
+        #expect(decision.netArmed == false)
+    }
+
+    // MARK: 트립와이어
+
+    @Test func exhaustionWhileLentTripsUntilTheFiveHourReset() {
+        let observation = LendingObservation(now: Self.now, publishIntervalSeconds: 60,
+                                             fiveHour: Self.window(1.0, resetsIn: 3600.4),
+                                             sevenDay: Self.window(0.48, resetsIn: 66_600), lentLive: 1)
+        let tripped = LendingState.empty.advanced(observation)
+        #expect(tripped.trip == LendingTrip(eventEpoch: Self.now, untilEpoch: Self.now + 3601))
+
+        let base = Self.v35()
+        var state = base.state
+        state.trip = tripped.trip
+        let decision = LendingPolicy.decide(Self.input(sevenDay: base.sevenDay, state: state))
+        #expect(decision.reason == .tripWire)
+        #expect(decision.tripUntilEpoch == Self.now + 3601)
+
+        state.trip = LendingTrip(eventEpoch: Self.now - 3600, untilEpoch: Self.now)
+        #expect(LendingPolicy.decide(Self.input(sevenDay: base.sevenDay, state: state)).reason == nil)
+    }
+
+    @Test func tripWireNeedsALiveLoanAndFallsBackToFiveHours() {
+        let notLent = LendingState.empty.advanced(LendingObservation(
+            now: Self.now, publishIntervalSeconds: 60, fiveHour: Self.window(1.0, resetsIn: 3600),
+            sevenDay: nil, lentLive: 0))
+        #expect(notLent.trip == nil)
+        let noReset = LendingState.empty.advanced(LendingObservation(
+            now: Self.now, publishIntervalSeconds: 60, fiveHour: Self.window(1.0, resetsIn: nil),
+            sevenDay: nil, lentLive: 1))
+        #expect(noReset.trip?.untilEpoch == Self.now + 18_000)
+    }
+
+    @Test func liveLoansExtendOneIntervalWithinTheHorizon() {
+        func observe(_ state: LendingState, at now: Int64, lent: Int64) -> LendingState {
+            state.advanced(LendingObservation(now: now, publishIntervalSeconds: 60, fiveHour: nil, sevenDay: nil,
+                                              lentLive: lent))
+        }
+        var state = observe(.empty, at: Self.now, lent: 1)
+        state = observe(state, at: Self.now + 180, lent: 1)
+        #expect(state.lentIntervals == [LendingInterval(from: Self.now, to: Self.now + 180)])
+        state = observe(state, at: Self.now + 361, lent: 1)
+        #expect(state.lentIntervals.count == 2)
+    }
+
+    // MARK: 덮어쓰기
+
+    @Test func forcedOpenWithinFifteenHoursWaivesP() {
+        let until = Self.now + 3600
+        let forced = Self.input(sevenDay: Self.window(Self.bp(4000), resetsIn: 15 * 3600),
+                                override: .open(untilEpoch: until, setAtEpoch: Self.now), state: Self.state(),
+                                unattendedHeadroomBp: 9000)
+        let decision = LendingPolicy.decide(forced)
+        #expect(decision.state == .open)
+        #expect(decision.pWaived)
+        #expect(decision.pBp == 0)
+        #expect(decision.keepBp == 1500)
+        #expect(decision.ceilingBp == 8500)
+        #expect(decision.mode == "open")
+        #expect(decision.untilEpoch == until)
+
+        let later = Self.input(sevenDay: Self.window(Self.bp(4000), resetsIn: 15 * 3600 + 1),
+                               override: .open(untilEpoch: until, setAtEpoch: Self.now), state: Self.state(),
+                               unattendedHeadroomBp: 9000)
+        let notWaived = LendingPolicy.decide(later)
+        #expect(!notWaived.pWaived)
+        #expect(notWaived.reason == .historyShort)
+    }
+
+    /// 강제 열기 시험의 cc 7일 창: u7 4000, 리셋 10시간 뒤라 P 가 면제된다.
+    private static let forcedSeven = window(bp(4000), resetsIn: 10 * 3600)
+
+    @Test func forcedOpenStillHonoursTheSafetyConditions() {
+        let open = LendingOverride.open(untilEpoch: Self.now + 3600, setAtEpoch: Self.now)
+        func reason(fiveHour: LendingWindow? = Self.fiveHour, sevenDay: LendingWindow? = Self.forcedSeven,
+                    ccOrg: String? = Self.org, state: LendingState = .empty, netArmed: Bool = true,
+                    donorReady: Bool = true) -> LendingReason? {
+            LendingPolicy.decide(Self.input(fiveHour: fiveHour, sevenDay: sevenDay, ccOrg: ccOrg, override: open,
+                                            state: state, netArmed: netArmed, donorReady: donorReady)).reason
+        }
+        #expect(reason() == nil)
+        #expect(reason(fiveHour: Self.window(0.5, resetsIn: 3600)) == .fiveHourCap)
+        #expect(reason(fiveHour: Self.window(0.4999, resetsIn: 3600)) == nil)
+        #expect(reason(donorReady: false) == .noDonor)
+        #expect(reason(netArmed: false) == .netDisarmed)
+        var tripped = Self.state()
+        tripped.trip = LendingTrip(eventEpoch: Self.now, untilEpoch: Self.now + 60)
+        #expect(reason(state: tripped) == .tripWire)
+        #expect(reason(sevenDay: nil) == .windowUnknown)
+        #expect(reason(fiveHour: nil) == .windowUnknown)
+        #expect(reason(sevenDay: Self.window(Self.bp(4000), resetsIn: nil)) == .windowUnknown)
+        #expect(reason(fiveHour: Self.window(0.1, resetsIn: 3600, observedAgo: 301)) == .windowStale)
+        #expect(reason(fiveHour: Self.window(0.1, resetsIn: 3600, observedAgo: 300)) == nil)
+        #expect(reason(ccOrg: "ffffffffffffffff") == .orgMismatch)
+        #expect(reason(ccOrg: nil) == .orgMismatch)
+    }
+
+    @Test func closeAndUnreadableOverridesClose() {
+        let base = Self.v35()
+        let closed = LendingPolicy.decide(Self.input(sevenDay: base.sevenDay, override: .close(setAtEpoch: Self.now),
+                                                     state: base.state))
+        #expect(closed.reason == .overrideClose)
+        #expect(closed.mode == "close")
+        let unreadable = LendingPolicy.decide(Self.input(sevenDay: base.sevenDay,
+                                                         override: .unreadable(reason: "모르는 스키마"),
+                                                         state: base.state))
+        #expect(unreadable.reason == .overrideUnreadable)
+        #expect(unreadable.mode == "close")
+    }
+
+    @Test func expiredForcedOpenIsAuto() {
+        let open = LendingOverride.open(untilEpoch: Self.now, setAtEpoch: Self.now - 60)
+        #expect(open.effective(now: Self.now) == .auto)
+        #expect(open.effective(now: Self.now - 1) == open)
+    }
+
+    // MARK: 몰아 쓰기 재생
+
+    /// 평가 시각마다 리셋까지 남은 초와 기대값. 시간은 7.3·18.5·30·36 이다.
+    private struct ReplayCase {
+        let seconds: Int64
+        let keep: Int64
+        let ceiling: Int64
+        let end: Int64
+        var hours: Double { Double(seconds) / 3600 }
+    }
+
+    private static let replayReset = now + 200_000
+    private static let replaySeconds: [Int64] = [129_600, 108_000, 66_600, 26_280]
+
+    /// 360초 간격 표본 열. 평가 시각 T=36 에서 u7 이 3000 이고 `rate` bp/h 로 오른다(한 칸 `rate / 10`). 열은
+    /// 그보다 24시간 앞에서 시작한다.
+    private static func replay(rate: Int64) -> [LendingReplayPoint] {
+        let reset = replayReset
+        let start = reset - 129_600 - 86_400
+        let series = stride(from: start, through: reset - 3600, by: 360).map { at in
+            LendingSample(at: at, u5: 1000, u7: 3000 + (at - (reset - 129_600)) / 360 * rate / 10,
+                          resetsAt: reset, lent: false)
+        }
+        let template = LendingInput(now: now, fiveHour: fiveHour, sevenDay: nil, ccOrgHash: org, homeOrgHash: org,
+                                    override: .auto, state: state(headroomOpen: true), lentLive: 0,
+                                    netArmed: true, donorReady: true, unattendedHeadroomBp: 0)
+        return LendingPolicy.replay(series: series, evaluateAt: replaySeconds.map { reset - $0 }, template: template,
+                                    burstRateBpPerHour: 100)
+    }
+
+    private static func check(_ points: [LendingReplayPoint], _ cases: [ReplayCase]) {
+        #expect(points.count == cases.count)
+        for expected in cases {
+            let at = replayReset - expected.seconds
+            guard let point = points.first(where: { $0.at == at }) else {
+                Issue.record("T=\(expected.hours) 에서 열리지 않았다"); continue
+            }
+            #expect(point.decision.keepBp == expected.keep, "T=\(expected.hours)")
+            #expect(point.decision.ceilingBp == expected.ceiling, "T=\(expected.hours)")
+            #expect(point.endLevelBp == expected.end, "T=\(expected.hours)")
+            if point.endLevelBp > LendingPolicyConfig.fullBp {
+                #expect(expected.hours > 30, "끝 수준이 10000 을 넘는 것은 꼬리(T > 30)뿐이다: T=\(expected.hours)")
+            }
+        }
+    }
+
+    @Test func burstReplayAtTheRateFloor() {
+        let points = Self.replay(rate: 0)
+        #expect(points.allSatisfy { $0.decision.rateSource == "floor" })
+        Self.check(points, [
+            ReplayCase(seconds: 26_280, keep: 1865, ceiling: 8135, end: 8865),
+            ReplayCase(seconds: 66_600, keep: 2425, ceiling: 7575, end: 9425),
+            ReplayCase(seconds: 108_000, keep: 3000, ceiling: 7000, end: 10_000),
+            ReplayCase(seconds: 129_600, keep: 3300, ceiling: 6700, end: 10_300),
+        ])
+    }
+
+    @Test func burstReplayAtTheObservedRate() {
+        let points = Self.replay(rate: 100)
+        #expect(points.allSatisfy { $0.decision.rateBpPerHour == 100 })
+        Self.check(points, [
+            ReplayCase(seconds: 26_280, keep: 2230, ceiling: 7770, end: 8500),
+            ReplayCase(seconds: 66_600, keep: 3350, ceiling: 6650, end: 8500),
+            ReplayCase(seconds: 108_000, keep: 4500, ceiling: 5500, end: 8500),
+            ReplayCase(seconds: 129_600, keep: 5400, ceiling: 4600, end: 8200),
+        ])
+    }
+}

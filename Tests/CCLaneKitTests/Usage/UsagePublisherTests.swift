@@ -595,3 +595,131 @@ import Foundation
         #expect(work.sevenDay == .unknown(.windowStale))
     }
 }
+
+extension UsagePublisherTests {
+    /// 대여 갈래가 있는 발행. cc 는 대여에 등록됐고 u1 은 무인 계정이다. 차용 스위치·홈 조직·임대 표는 가짜
+    /// 원천이 준다. 발행기 스위트 아래에 두어 그 스위트를 거르는 실행에 함께 든다.
+    @Suite(.offPool) struct Lending {
+        private let trash = FixtureTrash()
+        private static let now = Int64(UsageFixture.nowEpoch)
+        private static let contractKeys = ["id", "config_dir", "org_hash", "login", "status",
+                                           "exhausted_until_epoch", "windows", "reset_passes"]
+
+        private func enrolled(ccWeekly: String = "45", ccSession: String = "12.5") throws -> UsageFixture {
+            let fixture = try UsageFixture(trash: trash)
+            try fixture.writeLendingInventory()
+            try fixture.writeLendingTracker(ccWeekly: ccWeekly, ccSession: ccSession)
+            return fixture
+        }
+
+        @discardableResult
+        private func publish(_ fixture: UsageFixture, now: Date = UsageFixture.now,
+                             lentLive: @escaping @Sendable (String) -> Int64? = { _ in 0 })
+            throws -> UsagePublishReport {
+            try fixture.publisher(sources: fixture.lendingSources(lentLive: lentLive)).publishOnce(now: now)
+        }
+
+        private func reason(_ fixture: UsageFixture) throws -> String? {
+            try fixture.publishedLending("cc").map { LendingCommandCore.token($0.get("reason")) }
+        }
+
+        @Test func onlyTheEnrolledRowCarriesLending() throws {
+            let fixture = try enrolled()
+            let report = try publish(fixture)
+            #expect(report.sideWarnings.isEmpty)
+            #expect(try fixture.publishedRow("cc")?.keys == Self.contractKeys + ["lending"])
+            #expect(try fixture.publishedRow("u1")?.keys == Self.contractKeys)
+            let lending = try #require(try fixture.publishedLending("cc"))
+            #expect(LendingCommandCore.token(lending.get("state")) == "closed")
+            #expect(LendingCommandCore.token(lending.get("reason")) == "history-short")
+            #expect(LendingCommandCore.token(lending.get("evaluated_at_epoch")) == String(Self.now))
+            #expect(LendingCommandCore.token(lending.get("net_armed")) == "true")
+            #expect(LendingCommandCore.token(lending.get("donor_ready")) == "true")
+            guard case .present(let state) = fixture.lendingState() else {
+                Issue.record("상태 파일이 없다"); return
+            }
+            #expect(state.samples == [LendingSample(at: Self.now, u5: 1250, u7: 4500,
+                                                    resetsAt: Self.now + 86_400, lent: false)])
+            #expect(state.lastDecision != .null)
+        }
+
+        @Test func republishingWithAnEnrolledRowIsByteIdentical() throws {
+            let fixture = try enrolled()
+            try publish(fixture)
+            let first = try fixture.usageBytes()
+            try publish(fixture)
+            #expect(try fixture.usageBytes() == first)
+        }
+
+        /// cc 창을 홈 트리거 문턱 이상으로 발행하면 그 시각을 상태에 남기고, 체류 근사 동안 기증 후보가 없다.
+        @Test func dwellComesFromTheStateFileAndTheCcRow() throws {
+            let triggered = try enrolled(ccWeekly: "90")
+            try publish(triggered)
+            #expect(try reason(triggered) == "no-donor")
+            guard case .present(let state) = triggered.lendingState() else {
+                Issue.record("상태 파일이 없다"); return
+            }
+            #expect(state.homeTriggerSeenEpoch == Self.now)
+
+            for (seenAgo, expected) in [(Int64(1979), "no-donor"), (1980, "history-short")] {
+                let fixture = try enrolled()
+                var seeded = LendingState.empty
+                seeded.homeTriggerSeenEpoch = Self.now - seenAgo
+                try fixture.writeLendingState(seeded.bytes)
+                try publish(fixture)
+                #expect(try reason(fixture) == expected, "\(seenAgo)")
+            }
+        }
+
+        @Test func corruptStateIsReplacedAndThisDecisionDropped() throws {
+            let fixture = try enrolled()
+            try fixture.writeLendingState(Data("{".utf8))
+            let report = try publish(fixture)
+            #expect(report.accountCount == 2)
+            #expect(try fixture.publishedRow("cc")?.keys == Self.contractKeys)
+            #expect(report.sideWarnings.count == 1)
+            let prefix = "lending-state-unreadable \(fixture.lendingStateFile.path)"
+            #expect(report.sideWarnings.first?.hasPrefix(prefix) == true)
+            guard case .present(let state) = fixture.lendingState() else {
+                Issue.record("새 상태로 바꿔 쓰지 않았다"); return
+            }
+            #expect(state.samples.count == 1)
+            #expect(state.lastDecision == .null)
+
+            try publish(fixture)
+            #expect(try reason(fixture) == "history-short")
+        }
+
+        @Test func undecidableLeaseTableDropsOnlyTheDecision() throws {
+            let fixture = try enrolled()
+            let report = try publish(fixture, lentLive: { _ in nil })
+            #expect(report.accountCount == 2)
+            #expect(try fixture.publishedRow("cc")?.keys == Self.contractKeys)
+            #expect(try fixture.publishedRow("u1")?.keys == Self.contractKeys)
+            #expect(report.sideWarnings.first?.hasPrefix("lending-lease-table-undecidable") == true)
+            guard case .present(let state) = fixture.lendingState() else {
+                Issue.record("상태를 쓰지 않았다"); return
+            }
+            #expect(state.samples.count == 1)
+        }
+
+        /// 겹친 두 발행이 같은 잠금 구간 안에서 상태를 읽고 쓰므로 어느 순서로 끝나도 둘의 변경이 모두
+        /// 남는다. 하나는 대여 중 5시간 소진으로 트립와이어를 세우고, 다른 하나는 600초 뒤의 표본을 보탠다.
+        @Test func overlappingPublishesKeepBothStateUpdates() async throws {
+            for round in 0..<8 {
+                let fixture = try enrolled(ccSession: "100")
+                let lent = fixture.publisher(sources: fixture.lendingSources(lentLive: { _ in 1 }))
+                let idle = fixture.publisher(sources: fixture.lendingSources())
+                let later = UsageFixture.now.addingTimeInterval(600)
+                async let tripping = OffPool.run { try lent.publishOnce(now: UsageFixture.now) }
+                async let sampling = OffPool.run { try idle.publishOnce(now: later) }
+                _ = try await (tripping, sampling)
+                guard case .present(let state) = fixture.lendingState() else {
+                    Issue.record("상태 파일이 없다: \(round)"); continue
+                }
+                #expect(state.trip == LendingTrip(eventEpoch: Self.now, untilEpoch: Self.now + 3600), "\(round)")
+                #expect(state.samples.contains { $0.at == Self.now + 600 && !$0.lent }, "\(round)")
+            }
+        }
+    }
+}

@@ -195,6 +195,72 @@ struct UsageFixture {
         try Data(CanonJSON.encode(draft.root, .pretty)).write(to: environment.resetPassFile)
     }
 
+    // MARK: - 대여
+
+    /// 대여에 등록된 cc(예약·무인 꺼짐·`auto`, 조직 A)와 무인 계정 u1(조직 B)의 계정 디렉터리와 인벤토리.
+    /// 둘 다 로그인한 모양이다.
+    func writeLendingInventory() throws {
+        let cc = try account("cc", org: Self.orgA)
+        let u1 = try account("u1", org: Self.orgB)
+        try inventory.write(InventoryFixture.document([
+            InventoryFixture.account("cc", cc, reserved: true, lending: "\"auto\""),
+            InventoryFixture.account("u1", u1, unattended: "enabled"),
+        ]))
+    }
+
+    /// cc 와 u1 의 트래커 행. 퍼센트는 토큰 그대로다.
+    func writeLendingTracker(ccWeekly: String = "45", ccSession: String = "12.5", ccWeeklyResetIn: Double = 86_400,
+                             u1Weekly: String = "30", u1Session: String = "10") throws {
+        let cc = Self.profile(org: Self.orgA, name: "cc", weekly: ccWeekly, session: ccSession,
+                              weeklyResetIn: ccWeeklyResetIn)
+        let u1 = Self.profile(org: Self.orgB, name: "u1", weekly: u1Weekly, session: u1Session)
+        try writeTracker("[\(cc), \(u1)]")
+    }
+
+    /// 가짜 대여 원천. 차용 스위치는 켜졌고, 인터록은 임시 홈의 인벤토리를 제품 판독으로 읽고, 홈 조직은 조직
+    /// A 다. 볼트·라우터 임대 표에 닿지 않는다.
+    func lendingSources(homeOrg: String? = orgAHash,
+                        lentLive: @escaping @Sendable (String) -> Int64? = { _ in 0 }) -> LendingSources {
+        let environment = inventory.environment
+        return LendingSources(borrowEnabled: { true },
+                              borrowInventory: { BorrowInventoryFile(environment: environment).accounts() },
+                              homeOrg: { homeOrg }, lentLive: lentLive)
+    }
+
+    func publisher(interval: Int64 = 60, sources: LendingSources) -> UsagePublisher {
+        UsagePublisher(environment: environment, publishIntervalSeconds: interval, lendingSources: sources)
+    }
+
+    var lendingStateFile: URL { environment.lendingStateFile }
+
+    func lendingState() -> LendingStateRead {
+        LendingStateStore(file: lendingStateFile).read()
+    }
+
+    /// 상태 파일 자리에 원시 바이트를 둔다.
+    func writeLendingState(_ bytes: Data) throws {
+        try FileManager.default.createDirectory(at: lendingStateFile.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try bytes.write(to: lendingStateFile)
+    }
+
+    /// 발행된 usage.json 의 계정 행 하나. 없으면 `nil`.
+    func publishedRow(_ id: String) throws -> JSONObject? {
+        guard case .object(let envelope) = try CanonJSON.parse(try #require(try usageBytes())),
+              case .present(.array(let accounts)) = envelope.get("accounts")
+        else { return nil }
+        for case .object(let account) in accounts {
+            if case .present(.string(let rowID)) = account.get("id"), rowID.value == id { return account }
+        }
+        return nil
+    }
+
+    /// 발행된 계정 행의 `lending` 객체. 키가 없으면 `nil`.
+    func publishedLending(_ id: String) throws -> JSONObject? {
+        guard case .present(.object(let lending))? = try publishedRow(id)?.get("lending") else { return nil }
+        return lending
+    }
+
     private static func token(_ value: Double) -> String {
         value == value.rounded() ? String(Int64(value)) : String(value)
     }

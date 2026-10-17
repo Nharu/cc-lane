@@ -54,15 +54,27 @@ package enum ResetPassRecordStatus: String, Equatable, Sendable {
 /// 같은 잠금 안에서 쓰기가 끝난 뒤 사용량 이력(``UsageHistory``)과 주간 리셋 대조 행(``WeeklyResetRecorder``)을
 /// 덧붙인다. 대조 행이 쓰는 직전 문서는 바꿔 쓰기 전에 읽는다. 두 부수 기록의 실패는 보고의 경고 줄로만 남고
 /// 발행의 성공과 usage.json 바이트를 바꾸지 않는다.
+///
+/// 인벤토리에 대여 등록 행이 있으면 같은 잠금 구간 안에서 대여 상태 판독, 덮어쓰기 판독, 살아 있는 대여 임대
+/// 수, 결정, 상태 쓰기를 usage.json 쓰기보다 먼저 한다 — 겹친 두 발행이 같은 옛 상태를 읽고 서로의 변경을
+/// 지우지 않게. 등록 행이 없으면 상태 파일을 읽지도 쓰지도 않는다. 차용 잠금과 앱 프로세스 상태는 읽지 않는다.
 package struct UsagePublisher: Sendable {
     let environment: UsageEnvironment
     /// 발행 주기(초). 봉투의 `publish_interval_s` 로 실린다.
     let publishIntervalSeconds: Int64
     var lockBudget: Duration = .seconds(5)
+    /// 대여 결정의 바깥 입력.
+    let lendingSources: LendingSources
 
     package init(environment: UsageEnvironment, publishIntervalSeconds: Int64) {
+        self.init(environment: environment, publishIntervalSeconds: publishIntervalSeconds,
+                  lendingSources: .production(environment))
+    }
+
+    init(environment: UsageEnvironment, publishIntervalSeconds: Int64, lendingSources: LendingSources) {
         self.environment = environment
         self.publishIntervalSeconds = publishIntervalSeconds
+        self.lendingSources = lendingSources
     }
 
     var lockFile: URL {
@@ -96,7 +108,7 @@ package struct UsagePublisher: Sendable {
         let document = Self.document(accounts: accounts, tracker: tracker, resetPasses: resetPasses,
                                      nowSeconds: nowSeconds, publishIntervalSeconds: publishIntervalSeconds,
                                      login: login)
-        let warnings = try write(document)
+        let warnings = try write(document, enrolled: accounts.first(where: \.isLendingEnrolled), inventory: accounts)
         return UsagePublishReport(
             trackerStatus: tracker.status.rawValue,
             accountCount: document.accounts.count,
@@ -170,9 +182,11 @@ package struct UsagePublisher: Sendable {
         }
     }
 
-    /// 잠금 아래에서 직전 문서를 읽고, usage.json 을 바꿔 쓴 뒤, 이력과 대조 행을 덧붙인다. 돌려주는 것은
-    /// 부수 기록의 경고 줄이다. usage.json 쓰기가 실패하면 던지고 부수 기록은 하지 않는다.
-    private func write(_ document: UsageDocument) throws(UsagePublishError) -> [String] {
+    /// 잠금 아래에서 대여 갈래를 돌리고, 직전 문서를 읽고, usage.json 을 바꿔 쓴 뒤, 이력과 대조 행을
+    /// 덧붙인다. 돌려주는 것은 대여 갈래와 부수 기록의 경고 줄이다. usage.json 쓰기가 실패하면 던지고 부수
+    /// 기록은 하지 않는다.
+    private func write(_ base: UsageDocument, enrolled: InventoryAccount?,
+                       inventory: [InventoryAccount]) throws(UsagePublishError) -> [String] {
         let directory = environment.usageDirectory
         do {
             try StoreIO.ensureDirectory(at: directory)
@@ -185,6 +199,11 @@ package struct UsagePublisher: Sendable {
         defer { close(fd) }
         try acquire(fd, path: lockPath)
         defer { _ = flock(fd, LOCK_UN) }
+        var document = base
+        var lendingWarnings: [String] = []
+        if let enrolled {
+            (document, lendingWarnings) = lendingPass(base, enrolled: enrolled, inventory: inventory)
+        }
         let file = environment.usageFile
         let previous = WeeklyResetRecorder.previousDocument(at: file)
         do {
@@ -197,7 +216,78 @@ package struct UsagePublisher: Sendable {
         let history = UsageHistory(directory: environment.usageHistoryDirectory)
         let recorder = WeeklyResetRecorder(rowsFile: environment.weeklyResetsFile,
                                            observeLog: RouteObserveLog(file: environment.routeObserveFile))
-        return history.append(document: document) + recorder.record(previous: previous, now: document.writtenAtEpoch)
+        return lendingWarnings + history.append(document: document)
+            + recorder.record(previous: previous, now: document.writtenAtEpoch)
+    }
+
+    /// 대여 갈래. 잠금 구간 안에서만 부른다.
+    ///
+    /// 상태를 읽고 이번 관측을 보탠 뒤 결정하고, 상태를 쓴 다음 등록 행에 결정을 단 문서를 돌려준다. 상태가
+    /// 깨졌으면 새 상태에서 시작해 쓰고 이번 결정은 싣지 않는다. 임대 표를 판정할 수 없거나 상태 쓰기가 실패해도
+    /// 결정을 싣지 않는다. 어느 경우에도 나머지 행과 다른 계정은 그대로 발행된다.
+    private func lendingPass(_ document: UsageDocument, enrolled: InventoryAccount,
+                             inventory: [InventoryAccount]) -> (UsageDocument, [String]) {
+        guard let index = document.accounts.firstIndex(where: { $0.id == enrolled.id }) else { return (document, []) }
+        let row = document.accounts[index]
+        let now = document.writtenAtEpoch
+        let store = LendingStateStore(file: environment.lendingStateFile)
+        let path = store.file.path
+        var warnings: [String] = []
+        var state: LendingState
+        var publishable = true
+        switch store.read() {
+        case .absent:
+            state = .empty
+        case .present(let read):
+            state = read
+        case .unreadable(let reason):
+            state = .empty
+            publishable = false
+            warnings.append("lending-state-unreadable \(path) (\(reason)) — 새 상태로 바꿔 쓰고 이번 결정은 싣지 않았다")
+        }
+        let override = LendingOverrideStore(file: environment.lendingOverrideFile).read().effective(now: now)
+        let lentLive = lendingSources.lentLive(enrolled.id)
+        if lentLive == nil {
+            publishable = false
+            warnings.append("lending-lease-table-undecidable \(environment.inventory.leasesDirectory.path) — "
+                            + "이번 결정은 싣지 않았다")
+        }
+        let fiveHour = row.fiveHour.map(LendingWindow.init)
+        let sevenDay = row.sevenDay.map(LendingWindow.init)
+        state = state.advanced(LendingObservation(now: now, publishIntervalSeconds: publishIntervalSeconds,
+                                                  fiveHour: fiveHour, sevenDay: sevenDay, lentLive: lentLive))
+        var decision: LendingDecision?
+        if publishable, let lentLive {
+            let snapshot = BorrowUsageSnapshot.decode(document.bytes)
+            let homeOrg = lendingSources.homeOrg()
+            let loggedIn = Set(document.accounts.filter { $0.login == .ok }.map(\.id))
+            let input = LendingInput(
+                now: now, fiveHour: fiveHour, sevenDay: sevenDay, ccOrgHash: row.orgHash?.value,
+                homeOrgHash: homeOrg, override: override, state: state, lentLive: lentLive,
+                netArmed: BorrowInterlock.evaluate(enabled: lendingSources.borrowEnabled(),
+                                                   inventory: lendingSources.borrowInventory()),
+                donorReady: LendingPolicy.donorReady(
+                    inventory: inventory, snapshot: snapshot, loggedIn: loggedIn, laneConfigDir: enrolled.configDir,
+                    homeOrg: homeOrg, now: now, homeTriggerSeenEpoch: state.homeTriggerSeenEpoch,
+                    publishIntervalSeconds: publishIntervalSeconds),
+                unattendedHeadroomBp: LendingPolicy.unattendedHeadroomBp(inventory: inventory, snapshot: snapshot,
+                                                                         now: now))
+            let decided = LendingPolicy.decide(input)
+            state.headroomOpen = decided.headroomOpen
+            state.lastDecision = decided.value
+            decision = decided
+        }
+        do throws(StoreError) {
+            try store.write(state)
+        } catch {
+            warnings.append("lending-state-write-failed \(path) — 이번 결정은 싣지 않았다")
+            decision = nil
+        }
+        guard let decision else { return (document, warnings) }
+        var accounts = document.accounts
+        accounts[index].lending = decision
+        return (UsageDocument(writtenAtEpoch: document.writtenAtEpoch,
+                              publishIntervalSeconds: document.publishIntervalSeconds, accounts: accounts), warnings)
     }
 
     private func acquire(_ fd: Int32, path: String) throws(UsagePublishError) {
@@ -212,6 +302,49 @@ package struct UsagePublisher: Sendable {
             if Date() >= deadline { throw .lockTimedOut(path: path) }
             usleep(20_000)
         }
+    }
+}
+
+/// 대여 결정이 발행 문서 밖에서 읽는 입력. 시험이 가짜를 넣는다.
+struct LendingSources: Sendable {
+    /// 차용 스위치.
+    var borrowEnabled: @Sendable () -> Bool
+    /// 차용 인터록이 읽는 인벤토리. 읽지 못했거나 치명 위반이면 `nil`.
+    var borrowInventory: @Sendable () -> [InventoryAccount]?
+    /// cc 레인 홈 계정의 조직 해시. 모르면 `nil`.
+    var homeOrg: @Sendable () -> String?
+    /// 그 계정에 부여된 살아 있는 임대 수. 임대 표를 판정할 수 없으면 `nil`.
+    var lentLive: @Sendable (_ accountID: String) -> Int64?
+
+    /// 운영 원천. 차용 명령과 같은 자리(홈의 `.claude-cc` 아래 볼트와 정책 설정, 라우터 임대 표)를 읽기만 한다.
+    static func production(_ environment: UsageEnvironment) -> LendingSources {
+        let home = URL(fileURLWithPath: environment.inventory.home, isDirectory: true)
+        let ccLane = home.appendingPathComponent(".claude-cc", isDirectory: true)
+        let vault = EngineEnv(vaultRoot: ccLane.appendingPathComponent("vault", isDirectory: true),
+                              runStateRoot: environment.usageDirectory,
+                              laneConfigRoots: [LaneID.cc.rawValue: ccLane]).vault
+        let borrowSwitch = BorrowSwitch(file: ccLane.appendingPathComponent("cc-swap.config.json"))
+        let inventory = BorrowInventoryFile(environment: environment.inventory)
+        let table = BorrowAssembly.leaseTable(environment)
+        return LendingSources(
+            borrowEnabled: { borrowSwitch.isEnabled() },
+            borrowInventory: { inventory.accounts() },
+            homeOrg: {
+                guard let pool = BorrowVaultPool(layout: vault).read(),
+                      let slug = pool.bindings.first(where: { $0.lane == LaneID.cc.rawValue })?.slug
+                else { return nil }
+                return BorrowVaultHomeOrg(layout: vault).orgHash(homeSlug: slug)
+            },
+            lentLive: { accountID in
+                switch table.read() {
+                case .undecidable:
+                    return nil
+                case .table(let leases):
+                    return Int64(leases.filter {
+                        $0.kind == "grant" && $0.account == accountID && RouterLeaseTable.isLive($0, probe: table.probe)
+                    }.count)
+                }
+            })
     }
 }
 

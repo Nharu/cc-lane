@@ -605,6 +605,12 @@ import Testing
         let borrow = try #require(text.range(of: "case \"borrow\":"))
         let publish = try #require(text.range(of: "case \"publish-agent\":"))
         #expect(borrow.lowerBound < publish.lowerBound)
+        // 대여 명령도 같은 세 자리에 도움말을 내고, `publish-agent` 분기보다 앞에서 갈린다.
+        #expect(try block(after: "case nil:").contains("Console.err(LendingCommands.usage)"))
+        #expect(try block(after: "case \"help\", \"-h\", \"--help\":").contains("Console.out(LendingCommands.usage)"))
+        #expect(try block(after: "default:").contains("Console.err(LendingCommands.usage)"))
+        let lending = try #require(text.range(of: "case \"lending\":"))
+        #expect(lending.lowerBound < publish.lowerBound)
     }
 
     // MARK: launchd 문맥 대조
