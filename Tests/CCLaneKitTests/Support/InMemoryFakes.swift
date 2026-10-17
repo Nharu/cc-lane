@@ -1,6 +1,7 @@
 import Darwin
 import Dispatch
 import Foundation
+import Testing
 @testable import CCLaneKit
 
 /// 현재 코드가 도는 디스패치 큐의 레이블. 실행자 정체를 재는 테스트가 쓴다.
@@ -39,23 +40,101 @@ func blockUntilSignalled(_ semaphore: DispatchSemaphore) {
 /// 0을 비교해 글롭이 무엇이든 잡을 수 있는지를 증언하지 못한다 — 이 기록이 「픽스처가 실제로
 /// 만들어졌고, 글롭이 보는 자리에 있었고, 실행 뒤 사라졌다」를 가드가 따로 단언할 근거가 된다.
 /// 변수가 없으면 아무것도 쓰지 않으므로 로컬 실행의 거동은 바뀌지 않는다.
+///
+/// 정리는 경로를 먼저 `<이름>.retired-<UUID>` 로 옮긴 뒤 지운다. 시험이 기다리지 않은 쓰기가 정리
+/// 도중 옛 경로로 들어와도 옮긴 디렉터리에는 닿지 못하므로, 비운 디렉터리를 되살려 삭제를 실패시키는
+/// 경합이 생기지 않는다. 그래도 삭제가 실패하면 삼키지 않고 `fixture-fault` 한 줄로 보고한다. 보고는
+/// 늘 표준 오류에 쓰고, `CC_LANE_FIXTURE_FAULTS` 가 파일 경로를 가리키면 그 파일에도 덧붙인다 — CI 의
+/// 누수 가드가 그 파일로 실패하며 원인 시험의 식별자를 출력한다. 해제는 시험 함수가 돌아온 뒤라
+/// `Issue.record` 를 불러도 원인 시험에 붙지 않으므로, 보고는 시험을 실패시키지 않는 기록이다.
 final class FixtureTrash: @unchecked Sendable {
+    /// 트래시가 해제됐는지를 나르는 공유 표지.
+    ///
+    /// 트래시를 붙잡지 않으므로 쓰기 클로저가 들고 있어도 트래시의 해제를 늦추지 않는다. 시험 하네스는
+    /// 이것을 쓰기 클로저에 잡아, 해제 뒤에 들어온 쓰기를 막고 보고한다.
+    final class Liveness: @unchecked Sendable {
+        /// 해제 뒤에 들어온 쓰기를 거절할 때 던진다.
+        struct LateWrite: Error {
+            let path: String
+        }
+
+        /// 표지를 만들 때의 시험 식별자. 늦은 쓰기가 어느 시험의 것인지 가른다.
+        let test: String
+        private let report: @Sendable (String) -> Void
+        private let lock = NSLock()
+        private var retired = false
+
+        init(test: String, report: @escaping @Sendable (String) -> Void) {
+            self.test = test
+            self.report = report
+        }
+
+        var isRetired: Bool { lock.lock(); defer { lock.unlock() }; return retired }
+
+        func retire() { lock.lock(); retired = true; lock.unlock() }
+
+        /// 은퇴했으면 `late-write` 를 보고하고 던진다. 검사와 쓰기 사이의 창에 든 쓰기는 이름 바꾸기로
+        /// 실패할 뿐 보고되지 않는다 — 그 창을 닫으려면 해제가 진행 중인 쓰기를 기다려야 한다.
+        func checkWrite(path: String) throws {
+            guard isRetired else { return }
+            report(FixtureTrash.faultLine(kind: "late-write", path: path, test: test))
+            throw LateWrite(path: path)
+        }
+    }
+
+    private struct Entry {
+        let url: URL
+        let test: String
+    }
+
     private let lock = NSLock()
-    private var urls: [URL] = []
+    private var entries: [Entry] = []
+    private let report: @Sendable (String) -> Void
+    let liveness: Liveness
+
+    /// `report` 는 `fixture-fault` 한 줄을 받는다. 기본값은 ``standardReport`` 다.
+    init(report: @escaping @Sendable (String) -> Void = FixtureTrash.standardReport) {
+        self.report = report
+        liveness = Liveness(test: Self.currentTest(), report: report)
+    }
 
     @discardableResult
     func track(_ url: URL) -> URL {
-        lock.lock(); urls.append(url); lock.unlock()
-        Self.recordProbe(url)
+        let entry = Entry(url: url, test: Self.currentTest())
+        lock.lock(); entries.append(entry); lock.unlock()
+        Self.appendLine(url.path, toFileIn: "CC_LANE_FIXTURE_PROBE")
         return url
     }
 
-    private static let probeLock = NSLock()
+    /// 표준 오류에 쓰고, `CC_LANE_FIXTURE_FAULTS` 가 있으면 그 파일에도 덧붙인다.
+    static let standardReport: @Sendable (String) -> Void = { line in
+        FileHandle.standardError.write(Data((line + "\n").utf8))
+        FixtureTrash.appendLine(line, toFileIn: "CC_LANE_FIXTURE_FAULTS")
+    }
 
-    private static func recordProbe(_ url: URL) {
-        guard let path = ProcessInfo.processInfo.environment["CC_LANE_FIXTURE_PROBE"], !path.isEmpty else { return }
-        probeLock.lock(); defer { probeLock.unlock() }
-        guard let line = (url.path + "\n").data(using: .utf8) else { return }
+    /// 시험 태스크 밖(`OffPool.run` 의 전용 스레드 등)에서는 `unknown` 이다.
+    private static func currentTest() -> String {
+        Test.current.map { String(describing: $0.id) } ?? "unknown"
+    }
+
+    fileprivate static func faultLine(kind: String, path: String, test: String,
+                                      retired: String? = nil, error: Error? = nil) -> String {
+        var line = "fixture-fault kind=\(kind) path=\(path) test=\(test)"
+        if let retired { line += " retired=\(retired)" }
+        if let error {
+            let ns = error as NSError
+            let text = "\(ns.domain) \(ns.code) \(ns.localizedDescription)"
+            line += " error=" + text.replacingOccurrences(of: "\n", with: " ")
+        }
+        return line
+    }
+
+    private static let appendLock = NSLock()
+
+    private static func appendLine(_ text: String, toFileIn variable: String) {
+        guard let path = ProcessInfo.processInfo.environment[variable], !path.isEmpty else { return }
+        appendLock.lock(); defer { appendLock.unlock() }
+        guard let line = (text + "\n").data(using: .utf8) else { return }
         if !FileManager.default.fileExists(atPath: path) {
             FileManager.default.createFile(atPath: path, contents: nil)
         }
@@ -66,7 +145,29 @@ final class FixtureTrash: @unchecked Sendable {
     }
 
     deinit {
-        for url in urls { try? FileManager.default.removeItem(at: url) }
+        liveness.retire()
+        for entry in entries { dispose(entry) }
+    }
+
+    private func dispose(_ entry: Entry) {
+        let url = entry.url
+        let retired = url.deletingLastPathComponent()
+            .appendingPathComponent("\(url.lastPathComponent).retired-\(UUID().uuidString)")
+        let target: URL
+        if Darwin.rename(url.path, retired.path) == 0 {
+            target = retired
+        } else if errno == ENOENT {
+            // 시험이 스스로 지운 경로다.
+            return
+        } else {
+            target = url
+        }
+        do {
+            try FileManager.default.removeItem(at: target)
+        } catch {
+            report(Self.faultLine(kind: "cleanup-failed", path: url.path, test: entry.test,
+                                  retired: target == retired ? retired.path : nil, error: error))
+        }
     }
 }
 
