@@ -213,15 +213,20 @@ enum LendingPolicy {
         let hours = seconds / 3600
         let u7 = seven.bp
         let pWaived = forced && hours <= LendingPolicyConfig.forcedWaiverHours
-        let valid = validSamples(input.state, resetsAt: resets)
+        let week = currentWeekSamples(input.state, resetsAt: resets)
+        let intervals = input.state.lentIntervals
+        // 표본 이력은 대여 표본도 대여 구간 안의 표본도 아닌 것으로 센다.
+        let valid = week.filter { !isLent($0, intervals: intervals) }
 
         var terms: [(source: String, value: Double)] = []
         let elapsed = LendingPolicyConfig.weekHours - hours
         if elapsed > 0 { terms.append(("r_week", Double(u7) / elapsed)) }
-        if let slope = slope(valid, now: now, window: LendingPolicyConfig.shortWindowSeconds) {
+        if let slope = slope(week, lentIntervals: intervals, now: now,
+                             window: LendingPolicyConfig.shortWindowSeconds) {
             terms.append(("r_12h", slope))
         }
-        if let slope = slope(valid, now: now, window: LendingPolicyConfig.longWindowSeconds) {
+        if let slope = slope(week, lentIntervals: intervals, now: now,
+                             window: LendingPolicyConfig.longWindowSeconds) {
             terms.append(("r_24h", slope))
         }
         terms.append(("floor", LendingPolicyConfig.floorRateBpPerHour))
@@ -236,25 +241,41 @@ enum LendingPolicy {
                            p: p, m: m)
     }
 
-    /// 예측에 쓰는 표본: 대여 표본도 대여 구간 안의 표본도 아니고, 지금 7일 창과 같은 리셋(120초 안)인 것.
-    static func validSamples(_ state: LendingState, resetsAt: Double) -> [LendingSample] {
-        state.samples.filter { sample in
-            !sample.lent
-                && !state.lentIntervals.contains { sample.at >= $0.from && sample.at <= $0.to }
-                && abs(Double(sample.resetsAt) - resetsAt) <= BorrowPolicyConfig.resetToleranceSeconds
-        }
+    /// 지금 7일 창과 같은 리셋(120초 안)인 표본. 대여 표본도 들어 있다.
+    static func currentWeekSamples(_ state: LendingState, resetsAt: Double) -> [LendingSample] {
+        state.samples.filter { abs(Double($0.resetsAt) - resetsAt) <= BorrowPolicyConfig.resetToleranceSeconds }
     }
 
-    /// 창 안 표본의 u7 기울기(bp/h). 창 안 10분 칸 가운데 표본이 있는 칸이 절반보다 적거나, 시각이 다른
-    /// 표본이 둘 없으면 `nil`.
-    static func slope(_ samples: [LendingSample], now: Int64, window: Int64) -> Double? {
+    /// 대여 표본이거나 대여 구간 안의 표본인가.
+    static func isLent(_ sample: LendingSample, intervals: [LendingInterval]) -> Bool {
+        sample.lent || intervals.contains { sample.at >= $0.from && sample.at <= $0.to }
+    }
+
+    /// 창 안 표본의 u7 기울기(bp/h).
+    ///
+    /// 연속한 두 표본의 상승을 더하고 그 시간으로 나눈다. 어느 한쪽이 대여 표본이거나 두 표본 사이가 대여
+    /// 구간과 겹치는 쌍은 상승과 시간 모두에서 뺀다 — 첫 표본과 끝 표본의 차이로 재면 사이에 낀 대여 구간의
+    /// 소모가 대화형 속도에 남는다. 창 안 10분 칸 가운데 대여가 아닌 표본이 있는 칸이 절반보다 적거나, 남는
+    /// 쌍이 없으면 `nil`.
+    static func slope(_ samples: [LendingSample], lentIntervals: [LendingInterval] = [], now: Int64,
+                      window: Int64) -> Double? {
         let inWindow = samples.filter { now - $0.at >= 0 && now - $0.at <= window }.sorted { $0.at < $1.at }
         let count = window / LendingPolicyConfig.bucketSeconds
-        let buckets = Set(inWindow.map { min((now - $0.at) / LendingPolicyConfig.bucketSeconds, count - 1) })
-        guard Int64(buckets.count) * 2 >= count, let first = inWindow.first, let last = inWindow.last,
-              last.at > first.at
-        else { return nil }
-        return Double(last.u7 - first.u7) / (Double(last.at - first.at) / 3600)
+        let buckets = Set(inWindow.filter { !isLent($0, intervals: lentIntervals) }.map {
+            min((now - $0.at) / LendingPolicyConfig.bucketSeconds, count - 1)
+        })
+        guard Int64(buckets.count) * 2 >= count else { return nil }
+        var rise: Int64 = 0
+        var span: Int64 = 0
+        for (earlier, later) in zip(inWindow, inWindow.dropFirst())
+        where later.at > earlier.at && !earlier.lent && !later.lent
+            && !lentIntervals.contains(where: { $0.from <= later.at && $0.to >= earlier.at }) {
+            rise += later.u7 - earlier.u7
+            span += later.at - earlier.at
+        }
+        guard span > 0 else { return nil }
+        // 시간으로 먼저 나누면 정수 bp/h 기울기가 부동소수 잡음으로 한 단계 올림될 수 있다.
+        return Double(rise * 3600) / Double(span)
     }
 
     /// 열림 조건 표를 순서대로 보아 처음 거짓인 조건의 이유. 모두 참이면 `nil`.

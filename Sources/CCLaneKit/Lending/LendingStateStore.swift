@@ -9,7 +9,8 @@ struct LendingSample: Equatable, Sendable {
     let u7: Int64
     /// 7일 창의 리셋 시각(내림한 epoch 초).
     let resetsAt: Int64
-    /// 그 발행에 살아 있는 대여 임대가 있었는가.
+    /// 그 발행에 살아 있는 대여 임대가 있었거나, 임대 표를 판정할 수 없어 있었는지 모르는가. 참이면 예측에서
+    /// 뺀다.
     let lent: Bool
 }
 
@@ -19,7 +20,7 @@ struct LendingTrip: Equatable, Sendable {
     let untilEpoch: Int64
 }
 
-/// 살아 있는 대여 임대가 이어진 구간.
+/// 살아 있는 대여 임대가 이어진 구간. 임대 표를 판정할 수 없던 발행도 이 구간으로 센다.
 struct LendingInterval: Equatable, Sendable {
     var from: Int64
     var to: Int64
@@ -31,7 +32,8 @@ struct LendingObservation: Equatable, Sendable {
     let publishIntervalSeconds: Int64
     let fiveHour: LendingWindow?
     let sevenDay: LendingWindow?
-    let lentLive: Int64
+    /// 살아 있는 대여 임대 수. 임대 표를 판정할 수 없으면 `nil`.
+    let lentLive: Int64?
 }
 
 /// 발행기의 대여 상태(`lending-state.json`, 스키마 `cc-lane-lending-state v1`).
@@ -61,20 +63,22 @@ struct LendingState: Equatable, Sendable {
     /// 관측 하나를 보탠 상태. 순수 함수다.
     ///
     /// 마지막 표본에서 600초 이상 지났으면 표본을 덧붙이고 8일보다 오래된 표본을 버린다. 살아 있는 대여가
-    /// 있으면 이어지는 대여 구간을 지금까지 늘리거나 새로 연다(직전 구간의 끝이 지평 `3 × 발행 간격` 안이면
-    /// 이어진다). cc 의 어느 창이든 홈 트리거 확인 문턱 이상이면 그 시각을 남긴다. 기한이 지난 트립와이어를
-    /// 지우고, 대여 중 5시간 창이 소진됐으면 다음 5시간 리셋까지의 트립와이어를 세운다.
+    /// 있거나 임대 표를 판정할 수 없으면 그 표본을 대여 표본으로 남기고, 이어지는 대여 구간을 지금까지 늘리거나
+    /// 새로 연다(직전 구간의 끝이 지평 `3 × 발행 간격` 안이면 이어진다). cc 의 어느 창이든 홈 트리거 확인 문턱
+    /// 이상이면 그 시각을 남긴다. 기한이 지난 트립와이어를 지우고, 대여가 살아 있다고 판정된 발행에서 5시간
+    /// 창이 소진됐으면 다음 5시간 리셋까지의 트립와이어를 세운다.
     func advanced(_ observation: LendingObservation) -> LendingState {
         var next = self
         let now = observation.now
-        let lent = observation.lentLive > 0
+        let lent = (observation.lentLive ?? 0) > 0
+        let excluded = observation.lentLive.map { $0 > 0 } ?? true
         if let seven = observation.sevenDay, let resets = seven.resetsAtEpoch,
            next.samples.last.map({ now - $0.at >= Self.sampleSpacingSeconds }) ?? true {
             next.samples.append(LendingSample(at: now, u5: observation.fiveHour?.bp, u7: seven.bp,
-                                              resetsAt: Int64(resets.rounded(.down)), lent: lent))
+                                              resetsAt: Int64(resets.rounded(.down)), lent: excluded))
         }
         next.samples.removeAll { now - $0.at > Self.sampleRetentionSeconds }
-        if lent {
+        if excluded {
             let reach = BorrowPolicyConfig.horizon(interval: observation.publishIntervalSeconds) ?? 0
             if let last = next.lentIntervals.indices.last, now >= next.lentIntervals[last].to,
                now - next.lentIntervals[last].to <= reach {

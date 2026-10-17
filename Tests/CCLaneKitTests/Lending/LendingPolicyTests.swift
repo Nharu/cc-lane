@@ -140,6 +140,50 @@ import Testing
         #expect(LendingPolicy.slope(samples(35), now: Self.now, window: 43_200) == nil)
     }
 
+    /// 사람 100 bp/h 의 24시간 열에서 15시간 전부터 9시간 전까지 300 bp/h 대여가 있었고 지금은 끝났다.
+    /// 대여 구간의 소모가 r_12h·r_24h 에 남지 않는다 — 첫·끝 표본의 차이로 재면 r_24h 가 150 이다.
+    @Test func lentSpanDoesNotRaiseTheSlopeAfterTheLoanEnds() {
+        let resets = Self.now + 66_600
+        let start = Self.now - 86_400
+        let (lendFrom, lendTo) = (Self.now - 54_000, Self.now - 32_400)
+        var u7: Int64 = 2400
+        var samples: [LendingSample] = []
+        for at in stride(from: start, through: Self.now, by: 360) {
+            if at > start { u7 += at - 360 >= lendFrom && at <= lendTo ? 30 : 10 }
+            samples.append(LendingSample(at: at, u5: 1000, u7: u7, resetsAt: resets,
+                                         lent: at >= lendFrom && at <= lendTo))
+        }
+        #expect(u7 == 6000)
+        var state = Self.state(samples)
+        state.lentIntervals = [LendingInterval(from: lendFrom, to: lendTo)]
+        let decision = LendingPolicy.decide(Self.input(sevenDay: Self.window(Self.bp(6000), resetsIn: 66_600),
+                                                       state: state))
+        #expect(decision.rateBpPerHour == 100)
+        #expect(decision.rateSource == "r_12h")
+        #expect(decision.pBp == 1850)
+        #expect(LendingPolicy.slope(samples, lentIntervals: state.lentIntervals, now: Self.now, window: 86_400)
+                    == 100)
+
+        // 표본에 대여 표시가 없어도 구간만으로 그 사이의 쌍이 빠진다.
+        let unmarked = samples.map {
+            LendingSample(at: $0.at, u5: $0.u5, u7: $0.u7, resetsAt: $0.resetsAt, lent: false)
+        }
+        #expect(LendingPolicy.slope(unmarked, lentIntervals: state.lentIntervals, now: Self.now, window: 86_400)
+                    == 100)
+        #expect(LendingPolicy.slope(unmarked, now: Self.now, window: 86_400) == 150)
+    }
+
+    /// 임대 표를 판정할 수 없던 발행은 대여 표본과 대여 구간으로 남아 예측에서 빠지지만, 트립와이어는 세우지
+    /// 않는다.
+    @Test func undecidableLeaseTableRoundIsExcludedLikeALoan() {
+        let state = LendingState.empty.advanced(LendingObservation(
+            now: Self.now, publishIntervalSeconds: 60, fiveHour: Self.window(1.0, resetsIn: 3600),
+            sevenDay: Self.window(0.48, resetsIn: 66_600), lentLive: nil))
+        #expect(state.samples.map(\.lent) == [true])
+        #expect(state.lentIntervals == [LendingInterval(from: Self.now, to: Self.now)])
+        #expect(state.trip == nil)
+    }
+
     // MARK: 무인 여유 이력
 
     @Test func unattendedHeadroomHasHysteresis() {

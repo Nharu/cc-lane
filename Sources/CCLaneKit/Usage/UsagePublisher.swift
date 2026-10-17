@@ -255,7 +255,7 @@ package struct UsagePublisher: Sendable {
         let fiveHour = row.fiveHour.map(LendingWindow.init)
         let sevenDay = row.sevenDay.map(LendingWindow.init)
         state = state.advanced(LendingObservation(now: now, publishIntervalSeconds: publishIntervalSeconds,
-                                                  fiveHour: fiveHour, sevenDay: sevenDay, lentLive: lentLive ?? 0))
+                                                  fiveHour: fiveHour, sevenDay: sevenDay, lentLive: lentLive))
         var decision: LendingDecision?
         if publishable, let lentLive {
             let snapshot = BorrowUsageSnapshot.decode(document.bytes)
