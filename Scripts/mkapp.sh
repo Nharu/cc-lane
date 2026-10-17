@@ -11,10 +11,12 @@
 #       release 빌드 → DIR/CC Lane.app 조립 → 서명 → 엄격 게이트. DIR 기본값은 .build/app.
 #   Scripts/mkapp.sh --install --register-login-item [--identity NAME] [--out DIR] [--install-dir DIR] [--bin-dir DIR]
 #       적용. 입력 스탬프를 넣어 빌드·서명 → 스테이징 사본 엄격 게이트 → 옛 설치본 정지 → 교체 →
-#       BIN/cc-lane 링크 → 로그인 항목 등록 → 사후 조건. 설치 이름은 cc-lane.app 이다.
-#       INSTALL 기본값은 /Applications, BIN 기본값은 사용자 데이터베이스의 홈 아래 .local/bin 이다.
-#   Scripts/mkapp.sh --check-installed [--install-dir DIR] [--bin-dir DIR]
-#       읽기 전용 프로브. 설치본·입력 스탬프·등록 상태·링크로 적용이 필요한지 판정한다.
+#       BIN/cc-lane 링크 → 로그인 항목 등록 → 사후 조건 → 번들 CLI 로 발행 에이전트 재등록.
+#       설치 이름은 cc-lane.app 이다. INSTALL 기본값은 /Applications, BIN 기본값은 사용자
+#       데이터베이스의 홈 아래 .local/bin 이다.
+#   Scripts/mkapp.sh --check-installed [--install-dir DIR] [--bin-dir DIR] [--launch-agents-dir DIR]
+#       읽기 전용 프로브. 설치본·입력 스탬프·등록 상태·링크·발행 에이전트 고정 경로로 적용이 필요한지
+#       판정한다. LaunchAgents 기본값은 사용자 데이터베이스의 홈 아래 Library/LaunchAgents 다.
 #   Scripts/mkapp.sh --check APP [--allow-adhoc]
 #       이미 있는 번들에 게이트만 적용한다(쓰기 없음). --allow-adhoc 은 개발 신원·타임스탬프
 #       판정만 건너뛴다 — 자기 점검의 양성 대조군 전용이다.
@@ -29,7 +31,8 @@
 # 종료 코드: 0=통과 / 1=게이트 위반 또는 자기 점검 실패 / 2=사용법·배선 실패 / 3=서명 신원 부재.
 #   프로브 모드(--check-installed): 0=수렴 / 2=적용 필요 / 4=판정 불가(사용법·배선 실패 포함).
 #   적용 모드(--install --register-login-item): 0=성공 / 1=사전 점검·감시 시간 초과·게이트·정지·등록·
-#   사후 조건 실패 / 2=사용법·배선 실패 / 3=서명 신원 부재. 실패한 단계를 되돌리지 않는다.
+#   사후 조건·발행 에이전트 등록 실패 / 2=사용법·배선 실패 / 3=서명 신원 부재. 실패한 단계를 되돌리지
+#   않는다.
 set -u
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -47,6 +50,8 @@ DEFAULT_IDENTITY="Apple Development: Jae Hyun Lee (LDR64SH4N5)"
 # 파일 이름과 launchd 레이블을 묶지 않기 위해서다.
 INSTALL_NAME="cc-lane.app"
 LINK_NAME="cc-lane"
+# 주기 발행 LaunchAgent 의 plist 파일 이름(`PublishAgentSpec.plistFileName`).
+PUBLISH_AGENT_PLIST="cc-lane.usage-publisher.plist"
 
 # 프로브 모드는 인자 해석보다 먼저 정한다. 그 모드의 사용법·배선 실패가 2(적용 필요)로 접히지
 # 않고 4(판정 불가)로 끝나야 하기 때문이다.
@@ -78,7 +83,7 @@ undecidable() {
 usage_fail() {
     [ "$PROBE" -eq 1 ] && undecidable "$1"
     echo "mkapp: $1" >&2
-    echo "mkapp: 사용법: mkapp.sh [--out DIR] [--identity NAME] [--skip-build] | --check APP [--allow-adhoc] | --self-check | --install --register-login-item [--identity NAME] [--out DIR] [--install-dir DIR] [--bin-dir DIR] | --check-installed [--install-dir DIR] [--bin-dir DIR]" >&2
+    echo "mkapp: 사용법: mkapp.sh [--out DIR] [--identity NAME] [--skip-build] | --check APP [--allow-adhoc] | --self-check | --install --register-login-item [--identity NAME] [--out DIR] [--install-dir DIR] [--bin-dir DIR] | --check-installed [--install-dir DIR] [--bin-dir DIR] [--launch-agents-dir DIR]" >&2
     exit 2
 }
 
@@ -375,9 +380,22 @@ sign_with_deadline() {
 
 # ── 설치 경로·입력 스탬프 ───────────────────────────────────────────────────
 
-# resolve_install_paths — INSTALL_DIR·BIN_DIR 를 고정한다. 링크 텍스트를 바이트 단위로 비교하므로
-# 설치 디렉토리는 심볼릭 링크를 푼 절대 경로로 고정하고, 이후 모든 경로를 이 값으로 만든다.
-# BIN 기본값은 $HOME 이 아니라 사용자 데이터베이스의 홈이다 — 앱이 치유하는 링크와 같은 파일이어야 한다.
+# account_home — 사용자 데이터베이스의 홈을 stdout 에 낸다. 절대 경로를 얻지 못하면 1 이다.
+account_home() {
+    local home
+    home="$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null \
+        | sed -e 's/^NFSHomeDirectory:[[:space:]]*//' -e 's/^[[:space:]]*//' | sed -n '/./{p;q;}')"
+    case "$home" in
+        /*) printf '%s\n' "$home" ;;
+        *) return 1 ;;
+    esac
+}
+
+# resolve_install_paths — INSTALL_DIR·BIN_DIR 를 고정하고, 프로브면 LAUNCH_AGENTS_DIR 도 고정한다. 링크
+# 텍스트를 바이트 단위로 비교하므로 설치 디렉토리는 심볼릭 링크를 푼 절대 경로로 고정하고, 이후 모든
+# 경로를 이 값으로 만든다. BIN 기본값은 $HOME 이 아니라 사용자 데이터베이스의 홈이다 — 앱이 치유하는
+# 링크와 같은 파일이어야 한다. 발행 등록기는 HOME 이 계정 홈과 같아야 등록하므로 LaunchAgents 기본값도
+# 같은 홈 아래다.
 resolve_install_paths() {
     local dir="${INSTALL_DIR_ARG:-/Applications}" home
     INSTALL_DIR="$(CDPATH='' cd -- "$dir" 2>/dev/null && pwd -P)"
@@ -389,13 +407,19 @@ resolve_install_paths() {
             *) BIN_DIR="$(pwd -P)/$BIN_DIR" ;;
         esac
     else
-        home="$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null \
-            | sed -e 's/^NFSHomeDirectory:[[:space:]]*//' -e 's/^[[:space:]]*//' | sed -n '/./{p;q;}')"
-        case "$home" in
-            /*) : ;;
-            *) mode_fail "사용자 데이터베이스에서 홈 디렉토리를 얻지 못했습니다" ;;
-        esac
+        home="$(account_home)" || mode_fail "사용자 데이터베이스에서 홈 디렉토리를 얻지 못했습니다"
         BIN_DIR="$home/.local/bin"
+    fi
+    [ "$PROBE" -eq 1 ] || return 0
+    if [ -n "$LAUNCH_AGENTS_DIR_ARG" ]; then
+        LAUNCH_AGENTS_DIR="$LAUNCH_AGENTS_DIR_ARG"
+        case "$LAUNCH_AGENTS_DIR" in
+            /*) : ;;
+            *) LAUNCH_AGENTS_DIR="$(pwd -P)/$LAUNCH_AGENTS_DIR" ;;
+        esac
+    else
+        home="$(account_home)" || mode_fail "사용자 데이터베이스에서 홈 디렉토리를 얻지 못했습니다"
+        LAUNCH_AGENTS_DIR="$home/Library/LaunchAgents"
     fi
 }
 
@@ -479,11 +503,13 @@ wait_job_running() {
 
 # probe_installed — 위에서부터 처음 걸리는 줄이 결과다. 순서도 판정의 일부다: 번들 구조와 스탬프를
 # 확인한 뒤에야 설치본의 실행 파일을 부른다. 스탬프 없는 번들은 이 명령이 설치한 것이 아니므로
-# argv 모드를 가졌다고 믿을 수 없다. launchctl·환경 변수·게이트는 판정에 쓰지 않고 WORK 밖에는
-# 쓰지 않는다.
+# argv 모드를 가졌다고 믿을 수 없다. launchctl·환경 변수·게이트는 직접 판정에 쓰지 않는다 — 발행
+# 에이전트의 상태는 설치본 CLI 의 읽기 전용 `publish-agent status` 에 묻고, 그 종료 코드만 쓴다.
+# WORK 밖에는 쓰지 않는다.
 probe_installed() {
     local B="$INSTALL_DIR/$INSTALL_NAME" L="$BIN_DIR/$LINK_NAME"
-    local stamp rc installed token
+    local agent="$LAUNCH_AGENTS_DIR/$PUBLISH_AGENT_PLIST"
+    local stamp rc installed token pinned agent_rc agent_state
 
     stamp="$(stamp_inputs)"; rc=$?
     case "$rc" in
@@ -533,15 +559,45 @@ probe_installed() {
         echo "mkapp: 적용 필요 — 링크가 없거나 설치본을 가리키지 않습니다: $L" >&2
         exit 2
     fi
+
+    # 발행 에이전트. 적용이 번들 CLI 로 다시 등록하므로 plist 가 그 경로를 고정해야 수렴이다. 고정
+    # 경로가 같아도 status 1(설치 안 됨·반쯤 설치됨)은 등록기가 옛 잡을 내린 뒤 죽은 상태라 적용 필요다.
+    # status 의 stdout 은 토큰을 담으므로 내보내지 않는다.
+    pinned="$(plutil -extract ProgramArguments.0 raw -o - "$agent" 2>/dev/null)"
+    run_with_deadline 10 "$WORK/agent.out" "$WORK/agent.err" "$B/Contents/MacOS/$CLI_EXE" publish-agent status
+    agent_rc=$?
+    if [ "$DEADLINE_HIT" -eq 1 ]; then
+        agent_state="publish-agent status 가 10초 안에 끝나지 않음"
+    else
+        agent_state="publish-agent status 종료 $agent_rc"
+    fi
+    if [ "$pinned" != "$B/Contents/MacOS/$CLI_EXE" ]; then
+        if [ ! -e "$agent" ]; then
+            pinned="plist 없음"
+        elif [ -z "$pinned" ]; then
+            pinned="plist 해석 불가"
+        fi
+        echo "mkapp: 적용 필요 — 발행 에이전트가 번들 CLI 를 고정하지 않습니다(고정: $pinned, $agent_state): $agent" >&2
+        exit 2
+    fi
+    [ "$DEADLINE_HIT" -eq 0 ] || undecidable "발행 에이전트 상태 조회가 10초 안에 끝나지 않았습니다"
+    case "$agent_rc" in
+        0|3|4) : ;;
+        1)
+            echo "mkapp: 적용 필요 — 발행 에이전트가 올라가 있지 않습니다($agent_state: $(head -n 1 "$WORK/agent.err"))" >&2
+            exit 2 ;;
+        *) undecidable "발행 에이전트 상태 조회가 $agent_rc 로 끝났습니다" ;;
+    esac
     echo "mkapp: 수렴 — $B"
     exit 0
 }
 
 # ── 적용 ────────────────────────────────────────────────────────────────────
 
-# install_and_register — 사전 점검 → 빌드·서명·스테이징 → 정지 → 교체 → 링크 → 등록 → 사후 조건.
-# GUI 인스턴스를 띄우는 것은 새 등록의 RunAtLoad 하나뿐이다. 등록 명령으로 실행 파일을 부르는
-# 프로세스는 argv 모드라 메뉴바를 그리지 않고 잠금을 잡지 않는다.
+# install_and_register — 사전 점검 → 빌드·서명·스테이징 → 정지 → 교체 → 링크 → 등록 → 사후 조건 →
+# 발행 에이전트 → 완료. GUI 인스턴스를 띄우는 것은 새 등록의 RunAtLoad 하나뿐이다. 등록 명령으로 실행
+# 파일을 부르는 프로세스는 argv 모드라 메뉴바를 그리지 않고 잠금을 잡지 않는다. 발행 에이전트 등록은
+# 앱 실행 파일이 아니라 CLI 실행 파일을 부르므로 프로세스 검사와 겹치지 않는다.
 install_and_register() {
     local B="$INSTALL_DIR/$INSTALL_NAME" L="$BIN_DIR/$LINK_NAME"
     local exe="$INSTALL_DIR/$INSTALL_NAME/Contents/MacOS/$APP_EXE"
@@ -660,9 +716,40 @@ install_and_register() {
         n=$((n + 1))
     done
 
-    # 8. 실패한 단계는 되돌리지 않는다.
+    # 8. 발행 에이전트. 매 설치마다 번들 안의 CLI 로 다시 등록한다 — 교체가 옛 번들을 치웠으므로
+    # 그 번들이나 다른 사본을 고정한 발행기를 남기지 않기 위해서다. 0 은 등록, 4 는 추적기 결함과 함께
+    # 등록이다. 등록기는 옛 잡을 내린 뒤 plist 를 쓰고 올리므로 실패하면 발행 에이전트가 내려간 채일 수
+    # 있다. 되돌리지 않고 그 상태를 실패 줄에 함께 남긴다.
+    run_with_deadline 40 "$WORK/agent.out" "$WORK/agent.err" "$B/Contents/MacOS/$CLI_EXE" publish-agent register
+    rc=$?
+    if [ "$DEADLINE_HIT" -eq 1 ]; then
+        publish_agent_fail "발행 에이전트 등록이 40초 안에 끝나지 않았습니다"
+    fi
+    case "$rc" in
+        0) : ;;
+        4) echo "mkapp: 발행 에이전트 등록 — 추적기 결함과 함께 등록됐습니다(rc=4)" >&2 ;;
+        *) publish_agent_fail "발행 에이전트 등록 실패(rc=$rc)" ;;
+    esac
+
+    # 9. 실패한 단계는 되돌리지 않는다.
     echo "mkapp: 적용 완료 — $B (pid $JOB_PID)"
     exit 0
+}
+
+# publish_agent_fail <사유> — 발행 에이전트 등록 실패. 등록의 stderr 첫 줄과 다시 읽은
+# `publish-agent status` 의 종료 코드(또는 기한 초과)를 같은 적용 실패 줄에 남긴다. status 의 stdout 은
+# 토큰을 담으므로 내보내지 않는다.
+publish_agent_fail() {
+    local cli="$INSTALL_DIR/$INSTALL_NAME/Contents/MacOS/$CLI_EXE" first state rc
+    first="$(head -n 1 "$WORK/agent.err" 2>/dev/null)"
+    run_with_deadline 10 "$WORK/agent-status.out" "$WORK/agent-status.err" "$cli" publish-agent status
+    rc=$?
+    if [ "$DEADLINE_HIT" -eq 1 ]; then
+        state="publish-agent status 가 10초 안에 끝나지 않음"
+    else
+        state="publish-agent status 종료 $rc"
+    fi
+    apply_fail "$1: ${first:-stderr 없음} — 발행 에이전트 상태: $state"
 }
 
 # ── 자기 점검 ───────────────────────────────────────────────────────────────
@@ -888,8 +975,11 @@ INSTALL_DIR_ARG=""
 INSTALL_DIR_SET=0
 BIN_DIR_ARG=""
 BIN_DIR_SET=0
+LAUNCH_AGENTS_DIR_ARG=""
+LAUNCH_AGENTS_DIR_SET=0
 INSTALL_DIR=""
 BIN_DIR=""
+LAUNCH_AGENTS_DIR=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -920,6 +1010,9 @@ while [ $# -gt 0 ]; do
         --bin-dir)
             [ $# -ge 2 ] && [ -n "$2" ] || usage_fail "--bin-dir 에 디렉터리가 필요합니다"
             BIN_DIR_ARG="$2"; BIN_DIR_SET=1; shift 2 ;;
+        --launch-agents-dir)
+            [ $# -ge 2 ] && [ -n "$2" ] || usage_fail "--launch-agents-dir 에 디렉터리가 필요합니다"
+            LAUNCH_AGENTS_DIR_ARG="$2"; LAUNCH_AGENTS_DIR_SET=1; shift 2 ;;
         *)
             usage_fail "모르는 인자: $1" ;;
     esac
@@ -929,18 +1022,21 @@ done
 if [ "$PROBE" -eq 1 ]; then
     if [ "$OUT_SET" -eq 1 ] || [ -n "$IDENTITY_ARG" ] || [ "$SKIP_BUILD" -eq 1 ] || [ "$MODE" != build ] \
         || [ "$ALLOW_ADHOC" -eq 1 ] || [ "$INSTALL" -eq 1 ] || [ "$REGISTER" -eq 1 ]; then
-        usage_fail "--check-installed 는 --install-dir·--bin-dir 와만 씁니다"
+        usage_fail "--check-installed 는 --install-dir·--bin-dir·--launch-agents-dir 와만 씁니다"
     fi
     MODE=probe
 elif [ "$INSTALL" -eq 1 ] || [ "$REGISTER" -eq 1 ]; then
     [ "$INSTALL" -eq 1 ] && [ "$REGISTER" -eq 1 ] \
         || usage_fail "--install 과 --register-login-item 은 함께만 씁니다"
-    if [ "$SKIP_BUILD" -eq 1 ] || [ "$MODE" != build ] || [ "$ALLOW_ADHOC" -eq 1 ]; then
+    if [ "$SKIP_BUILD" -eq 1 ] || [ "$MODE" != build ] || [ "$ALLOW_ADHOC" -eq 1 ] \
+        || [ "$LAUNCH_AGENTS_DIR_SET" -eq 1 ]; then
         usage_fail "적용 모드는 --identity·--out·--install-dir·--bin-dir 만 받습니다"
     fi
     MODE=apply
 elif [ "$INSTALL_DIR_SET" -eq 1 ] || [ "$BIN_DIR_SET" -eq 1 ]; then
     usage_fail "--install-dir·--bin-dir 는 --check-installed 또는 --install --register-login-item 과 함께만 씁니다"
+elif [ "$LAUNCH_AGENTS_DIR_SET" -eq 1 ]; then
+    usage_fail "--launch-agents-dir 는 --check-installed 와 함께만 씁니다"
 fi
 
 [ "$ALLOW_ADHOC" -eq 1 ] && [ "$MODE" != check ] && usage_fail "--allow-adhoc 은 --check 와 함께만 씁니다"

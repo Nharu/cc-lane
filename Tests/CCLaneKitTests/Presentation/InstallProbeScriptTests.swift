@@ -4,9 +4,11 @@ import Foundation
 
 // `Scripts/mkapp.sh --check-installed` 의 세 종료 코드(0 수렴 / 2 적용 필요 / 4 판정 불가)를 픽스처 위에서 잰다.
 // 경우마다 스크립트 사본을 커밋한 임시 git 레포, 스텁 실행 파일을 넣은 `cc-lane.app`, 임시 bin 디렉터리를
-// 만들고 임시 `--install-dir`·`--bin-dir` 를 넘긴다 — 기본 경로·`/Applications`·실제 `launchctl` 에는 닿지
-// 않는다. 스크립트는 시작할 때 `TMPDIR` 아래에 작업 디렉터리를 만들므로 자식의 `TMPDIR` 은 그 경우의
-// 픽스처 디렉터리다. 스크립트가 git 과 bash 를 여러 번 fork 하므로 직렬로 돌린다.
+// 만들고 임시 `--install-dir`·`--bin-dir`·`--launch-agents-dir` 를 넘긴다 — 기본 경로·`/Applications`·실제
+// `~/Library/LaunchAgents`·실제 `launchctl` 에는 닿지 않는다. 발행 에이전트 상태는 스텁 CLI 의
+// `publish-agent status` 종료 코드로 흉내 낸다. 스크립트는 시작할 때 `TMPDIR` 아래에 작업 디렉터리를
+// 만들므로 자식의 `TMPDIR` 은 그 경우의 픽스처 디렉터리다. 스크립트가 git 과 bash 를 여러 번 fork 하므로
+// 직렬로 돌린다.
 @Suite(.serialized) struct InstallProbeScriptTests {
     private static let script = packageRootDirectory().appendingPathComponent("Scripts/mkapp.sh")
     private static let undecidablePhrase = "mkapp: 판정 불가 — "
@@ -19,6 +21,10 @@ import Foundation
     }
     enum Link { case absent, correct, elsewhere, regularFile }
     enum Repo { case clean, untrackedInSources, notARepo }
+    /// 발행 에이전트 plist 의 `ProgramArguments.0`. `elsewhere` 는 옛 libexec 사본을 고정한 경우다.
+    enum AgentPlist { case bundle, elsewhere, absent, unparseable }
+
+    static let elsewherePin = "/Users/nobody/.local/libexec/cc-lane/cc-lane"
 
     struct Fixture {
         var bundle = true
@@ -27,6 +33,9 @@ import Foundation
         var cli = true
         var link = Link.correct
         var repo = Repo.clean
+        var agentPlist = AgentPlist.bundle
+        /// 스텁 CLI 의 `publish-agent status` 종료 코드.
+        var agentStatus: Int32 = 0
     }
 
     struct Outcome {
@@ -45,11 +54,14 @@ import Foundation
         let repo: URL
         let install: URL
         let bin: URL
+        let launchAgents: URL
         let scratch: URL
         /// 셸의 `pwd -P` 와 같은 정규형의 설치 디렉터리.
         let installCanonical: String
         var bundle: URL { install.appendingPathComponent("cc-lane.app", isDirectory: true) }
         var stubPidFile: URL { root.appendingPathComponent("stub-pid") }
+        var agentPlist: URL { launchAgents.appendingPathComponent("cc-lane.usage-publisher.plist") }
+        var bundleCLI: String { installCanonical + "/cc-lane.app/Contents/MacOS/cc-lane" }
     }
 
     /// 심볼릭 링크를 끝까지 푼 절대 경로. `resolvingSymlinksInPath()` 는 `/private` 를 떼므로 `pwd -P` 와
@@ -161,8 +173,32 @@ import Foundation
             }
             try write(stub, to: contents.appendingPathComponent("MacOS/CCLaneApp"), executable: true)
             if fixture.cli {
-                try write("#!/bin/bash\nexit 0\n", to: contents.appendingPathComponent("MacOS/cc-lane"), executable: true)
+                let cli = """
+                    #!/bin/bash
+                    if [ "$1 $2" = "publish-agent status" ]; then
+                        echo 'stub publish-agent status \(fixture.agentStatus)' >&2
+                        exit \(fixture.agentStatus)
+                    fi
+                    exit 0
+
+                    """
+                try write(cli, to: contents.appendingPathComponent("MacOS/cc-lane"), executable: true)
             }
+        }
+
+        try fm.createDirectory(at: paths.launchAgents, withIntermediateDirectories: true)
+        let agentArguments: [String]?
+        switch fixture.agentPlist {
+        case .bundle: agentArguments = [paths.bundleCLI, "publish-agent", "run"]
+        case .elsewhere: agentArguments = [elsewherePin, "publish-agent", "run"]
+        case .absent, .unparseable: agentArguments = nil
+        }
+        if let agentArguments {
+            let agent: [String: Any] = ["Label": "cc-lane.usage-publisher", "ProgramArguments": agentArguments]
+            let data = try PropertyListSerialization.data(fromPropertyList: agent, format: .xml, options: 0)
+            try data.write(to: paths.agentPlist)
+        } else if fixture.agentPlist == .unparseable {
+            try write("not a plist\n", to: paths.agentPlist)
         }
 
         let link = paths.bin.appendingPathComponent("cc-lane")
@@ -187,6 +223,7 @@ import Foundation
                      repo: root.appendingPathComponent("repo", isDirectory: true),
                      install: install,
                      bin: root.appendingPathComponent("bin", isDirectory: true),
+                     launchAgents: root.appendingPathComponent("LaunchAgents", isDirectory: true),
                      scratch: root.appendingPathComponent("tmp", isDirectory: true),
                      installCanonical: physicalPath(install))
     }
@@ -199,7 +236,8 @@ import Foundation
         return try await OffPool.run("cc-lane.test.install-probe") {
             try Self.prepare(fixture, at: paths)
             let arguments = [paths.repo.appendingPathComponent("Scripts/mkapp.sh").path, "--check-installed"]
-                + extraArguments + ["--install-dir", paths.install.path, "--bin-dir", paths.bin.path]
+                + extraArguments + ["--install-dir", paths.install.path, "--bin-dir", paths.bin.path,
+                                    "--launch-agents-dir", paths.launchAgents.path]
             let start = Date()
             let result = try Self.runBlocking("/bin/bash", arguments,
                                               environment: Self.childEnvironment(tmp: paths.scratch))
@@ -286,10 +324,49 @@ import Foundation
         #expect(outcome.status == 2, "\(outcome.stderr)")
     }
 
+    /// 발행 에이전트가 옛 libexec 사본을 고정하면 적용 필요이고, 고정 경로와 상태 조회 종료 코드를 보고한다.
+    @Test func agentPinnedElsewhereNeedsApply() async throws {
+        let outcome = try await probe(Fixture(agentPlist: .elsewhere))
+        #expect(outcome.status == 2, "\(outcome.stderr)")
+        #expect(outcome.stderr.contains(Self.elsewherePin), "\(outcome.stderr)")
+        #expect(outcome.stderr.contains("publish-agent status 종료 0"), "\(outcome.stderr)")
+    }
+
+    @Test func missingAgentPlistNeedsApply() async throws {
+        let outcome = try await probe(Fixture(agentPlist: .absent))
+        #expect(outcome.status == 2, "\(outcome.stderr)")
+        #expect(outcome.stderr.contains("plist 없음"), "\(outcome.stderr)")
+    }
+
+    @Test func unparseableAgentPlistNeedsApply() async throws {
+        let outcome = try await probe(Fixture(agentPlist: .unparseable))
+        #expect(outcome.status == 2, "\(outcome.stderr)")
+        #expect(outcome.stderr.contains("plist 해석 불가"), "\(outcome.stderr)")
+    }
+
+    /// 등록기가 옛 잡을 내린 뒤 죽은 경우: plist 는 번들 CLI 를 고정하지만 status 가 1 이다.
+    @Test func agentDownAfterRegistrarDiedNeedsApply() async throws {
+        let outcome = try await probe(Fixture(agentStatus: 1))
+        #expect(outcome.status == 2, "\(outcome.stderr)")
+        #expect(outcome.stderr.contains("publish-agent status 종료 1"), "\(outcome.stderr)")
+    }
+
+    @Test func agentPinnedElsewhereAndDownReportsStatus() async throws {
+        let outcome = try await probe(Fixture(agentPlist: .elsewhere, agentStatus: 1))
+        #expect(outcome.status == 2, "\(outcome.stderr)")
+        #expect(outcome.stderr.contains("publish-agent status 종료 1"), "\(outcome.stderr)")
+    }
+
     // MARK: - 수렴(0)
 
     @Test func convergedInstallationIsZero() async throws {
         let outcome = try await probe(Fixture())
+        #expect(outcome.status == 0, "\(outcome.stderr)")
+    }
+
+    /// 고정 경로가 번들 CLI 이면 드리프트(3)는 적용 필요로 보지 않는다.
+    @Test func driftedAgentStatusStillConverges() async throws {
+        let outcome = try await probe(Fixture(agentStatus: 3))
         #expect(outcome.status == 0, "\(outcome.stderr)")
     }
 
@@ -355,5 +432,13 @@ import Foundation
             ["--install", "--install-dir", paths.install.path, "--bin-dir", paths.bin.path]
         }
         #expect(outcome.status == 2, "\(outcome.stderr)")
+    }
+
+    @Test func launchAgentsDirInApplyModeIsUsageFailure() async throws {
+        let outcome = try await runScript { paths in
+            ["--install", "--register-login-item", "--launch-agents-dir", paths.launchAgents.path]
+        }
+        #expect(outcome.status == 2, "\(outcome.stderr)")
+        #expect(outcome.stderr.contains("사용법"), "\(outcome.stderr)")
     }
 }
