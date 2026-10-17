@@ -212,6 +212,85 @@ import Testing
         #expect(try Data(contentsOf: fixture.environment.resetPassFile) == Data("{".utf8))
     }
 
+    // MARK: - 인벤토리 판독
+
+    /// `interactive_lending` 의 연성 결함(값 밖·문자열 아님·예약 아닌 auto)은 계정 확인을 막지 않는다.
+    /// 세 동사 모두 거부 없이 기록을 쓰거나 읽는다.
+    @Test func softLendingFaultsDoNotRefuseTheInventory() throws {
+        let inventories: [(String, (String, String) -> [String])] = [
+            ("문자열 값 밖", { cc, work in
+                [InventoryFixture.account("cc", cc, reserved: true, lending: "\"maybe\""),
+                 InventoryFixture.account("work", work, unattended: "enabled")]
+            }),
+            ("문자열 아님", { cc, work in
+                [InventoryFixture.account("cc", cc, reserved: true, lending: "3"),
+                 InventoryFixture.account("work", work, unattended: "enabled")]
+            }),
+            ("예약 아닌 auto", { cc, work in
+                [InventoryFixture.account("cc", cc, reserved: true),
+                 InventoryFixture.account("work", work, unattended: "enabled", lending: "\"auto\"")]
+            }),
+        ]
+        for (name, accounts) in inventories {
+            let fixture = try UsageFixture(trash: trash)
+            let cc = try fixture.account("cc", org: UsageFixture.orgA)
+            let work = try fixture.account("work", org: UsageFixture.orgB)
+            try fixture.inventory.write(InventoryFixture.document(accounts(cc, work)))
+            let root = try fixture.inventory.root()
+            #expect(!InventoryValidator.violations(of: root, prefix: fixture.inventory.prefix).isEmpty, "\(name)")
+            #expect(InventoryValidator.fatalViolations(of: root, prefix: fixture.inventory.prefix).isEmpty, "\(name)")
+
+            let counter = Counter()
+            let core = ResetPassCommandCore(
+                environment: fixture.environment,
+                store: ResetPassStore(file: fixture.environment.resetPassFile, makeID: { counter.id() }),
+                timeZone: Self.seoul, now: Self.now)
+            #expect(core.run(["add", "cc", "--expires", "2027-02-01", "--kind", "both"]) == ResetPassCommandReport(
+                exit: 0, out: ["추가: rp-00000001 cc both 만료 2027-02-01 00:00", recordLine(fixture)], err: []),
+                    "\(name)")
+            #expect(core.run(["list", "cc"]) == ResetPassCommandReport(exit: 0, out: [
+                "rp-00000001 cc both 만료 2027-02-01 00:00 보유",
+                recordLine(fixture),
+            ], err: []), "\(name)")
+            #expect(core.run(["use", "work", "--pass", "rp-00000001"]) == ResetPassCommandReport(
+                exit: 1, out: [], err: ["cc-lane: 거부: pass-account-mismatch rp-00000001 work"]), "\(name)")
+            #expect(core.run(["use", "cc"]).out.first == "사용 표시: rp-00000001 cc both 만료 2027-02-01 00:00",
+                    "\(name)")
+            #expect(try passes(fixture).map(\.usedAtEpoch) == [Self.now], "\(name)")
+        }
+    }
+
+    /// 치명 위반이 있는 인벤토리는 여전히 `inventory-invalid` 로 거부되고 기록은 생기지 않는다.
+    @Test func fatalInventoryViolationsAreStillRefused() throws {
+        let inventories: [(String, (String, String) -> [String])] = [
+            ("중복 id", { cc, work in
+                [InventoryFixture.account("work", cc, unattended: "enabled"),
+                 InventoryFixture.account("work", work, unattended: "enabled")]
+            }),
+            ("예약인데 무인 허용", { cc, work in
+                [InventoryFixture.account("cc", cc, reserved: true, unattended: "enabled", lending: "\"auto\""),
+                 InventoryFixture.account("work", work, unattended: "enabled")]
+            }),
+        ]
+        for (name, accounts) in inventories {
+            let fixture = try UsageFixture(trash: trash)
+            let cc = try fixture.account("cc", org: UsageFixture.orgA)
+            let work = try fixture.account("work", org: UsageFixture.orgB)
+            try fixture.inventory.write(InventoryFixture.document(accounts(cc, work)))
+            #expect(!InventoryValidator.fatalViolations(of: try fixture.inventory.root(),
+                                                         prefix: fixture.inventory.prefix).isEmpty, "\(name)")
+
+            let core = ResetPassCommandCore(environment: fixture.environment, timeZone: Self.seoul, now: Self.now)
+            let refused = ResetPassCommandReport(exit: 1, out: [], err: [
+                "cc-lane: 거부: inventory-invalid \(fixture.environment.inventory.inventoryFile.path)",
+            ])
+            #expect(core.run(["add", "work", "--expires", "2027-02-01", "--kind", "both"]) == refused, "\(name)")
+            #expect(core.run(["use", "work"]) == refused, "\(name)")
+            #expect(core.run(["list", "work"]) == refused, "\(name)")
+            #expect(!FileManager.default.fileExists(atPath: fixture.environment.resetPassFile.path), "\(name)")
+        }
+    }
+
     // MARK: - 사용법
 
     @Test func usageErrorsExitTwoAndWriteNothing() throws {

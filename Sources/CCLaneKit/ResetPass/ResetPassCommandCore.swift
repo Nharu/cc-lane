@@ -194,6 +194,7 @@ package struct ResetPassCommandCore: Sendable {
     }
 
     /// 인벤토리에 그 id 의 계정이 있어야 한다. 인벤토리가 없거나 깨졌으면 확인할 수 없으므로 거부한다.
+    /// 연성 위반(`interactive_lending` 결함 따위)은 계정 확인과 무관하므로 치명 위반만 거부한다.
     private func requireAccount(_ account: String) throws(ResetPassCommandError) {
         let inventory = environment.inventory
         let path = inventory.inventoryFile.path
@@ -203,7 +204,7 @@ package struct ResetPassCommandCore: Sendable {
         case .unreadable:
             throw .refused(["cc-lane: 거부: inventory-unreadable \(path)"])
         case .present(let root):
-            guard InventoryValidator.violations(of: root, prefix: inventory.configDirPrefix).isEmpty,
+            guard InventoryValidator.fatalViolations(of: root, prefix: inventory.configDirPrefix).isEmpty,
                   let draft = InventoryDraft(root)
             else { throw .refused(["cc-lane: 거부: inventory-invalid \(path)"]) }
             guard draft.accounts.compactMap(InventoryAccount.init).contains(where: { $0.id == account }) else {
