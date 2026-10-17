@@ -354,6 +354,43 @@ import Foundation
         #expect(try fixture.usageBytes() == nil)
     }
 
+    /// 발행된 계정 행마다 키 목록.
+    private func publishedAccountKeys(_ fixture: UsageFixture) throws -> [[String]] {
+        guard case .object(let envelope) = try CanonJSON.parse(try #require(try fixture.usageBytes())),
+              case .present(.array(let accounts)) = envelope.get("accounts")
+        else { Issue.record("봉투가 아니다"); return [] }
+        return accounts.compactMap { item in
+            guard case .object(let account) = item else { return nil }
+            return account.keys
+        }
+    }
+
+    /// `interactive_lending` 의 연성 결함(값 밖·문자열 아님·예약 아닌 auto)은 발행을 막지 않는다. 결함 행도
+    /// 발행되고, 행 키 목록은 그대로다.
+    @Test func softLendingFaultsStillPublishEveryRow() throws {
+        let baseline = try standard()
+        try baseline.publisher().publishOnce(now: UsageFixture.now)
+        let contractKeys = try #require(try publishedAccountKeys(baseline).first)
+        #expect(!contractKeys.contains("lending"))
+
+        for lending in ["\"on\"", "true", "\"auto\""] {
+            let fixture = try UsageFixture(trash: trash)
+            let work = try fixture.account("work", org: UsageFixture.orgA)
+            let spare = try fixture.account("spare", org: nil)
+            try fixture.inventory.write(InventoryFixture.document([
+                InventoryFixture.account("work", work, unattended: "enabled", lending: lending),
+                InventoryFixture.account("spare", spare),
+            ]))
+            try fixture.writeTracker("[\(UsageFixture.profile(org: UsageFixture.orgA))]")
+            #expect(!InventoryValidator.violations(of: try fixture.inventory.root(), prefix: fixture.inventory.prefix)
+                .isEmpty, "\(lending)")
+
+            let report = try fixture.publisher().publishOnce(now: UsageFixture.now)
+            #expect(report.accountCount == 2, "\(lending)")
+            #expect(try publishedAccountKeys(fixture) == [contractKeys, contractKeys], "\(lending)")
+        }
+    }
+
     @Test func nonPositiveIntervalIsRefused() throws {
         let fixture = try standard()
         #expect(throws: UsagePublishError.invalidInterval(0)) {

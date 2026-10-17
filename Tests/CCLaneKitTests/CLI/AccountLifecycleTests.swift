@@ -276,6 +276,96 @@ import Darwin
         #expect(object.keys.last == "extra")
     }
 
+    // MARK: - set --interactive-lending
+
+    /// 예약 cc 하나와 무인 허용 계정 하나를 둔 인벤토리.
+    private func lendingFixture() throws -> (InventoryFixture, AccountLifecycle) {
+        let f = try fixture()
+        let engine = f.lifecycle()
+        _ = try engine.add(AccountAddRequest(id: "work", unattended: .enabled))
+        try FileManager.default.createDirectory(atPath: f.accountDirectory("cc"), withIntermediateDirectories: true)
+        _ = try engine.add(AccountAddRequest(id: "cc", configDir: f.accountDirectory("cc"), interactiveReserved: true))
+        return (f, engine)
+    }
+
+    /// 파일에 쓰인 `interactive_lending` 값. 키가 없으면 `nil`.
+    private func storedLending(_ f: InventoryFixture, _ id: String) throws -> JSONValue? {
+        guard case .object(let envelope) = try f.root(),
+              case .present(.array(let accounts)) = envelope.get("accounts")
+        else { return nil }
+        for case .object(let object) in accounts {
+            guard case .present(.string(let value)) = object.get("id"), value.value == id else { continue }
+            if case .present(let lending) = object.get("interactive_lending") { return lending }
+            return nil
+        }
+        return nil
+    }
+
+    @Test func setInteractiveLendingWritesTheKeyOnReservedRow() throws {
+        let (f, engine) = try lendingFixture()
+        #expect(try storedLending(f, "cc") == nil)
+
+        let on = try engine.set(id: "cc", interactiveLending: .auto)
+        #expect(on.interactiveLending == .auto && on.isLendingEnrolled)
+        #expect(try storedLending(f, "cc") == .mint("auto"))
+        #expect(try engine.list().accounts.first { $0.id == "cc" }?.isLendingEnrolled == true)
+
+        let off = try engine.set(id: "cc", interactiveLending: .off)
+        #expect(off.interactiveLending == .off && !off.isLendingEnrolled)
+        #expect(try storedLending(f, "cc") == .mint("off"))
+        #expect(engine.check().isValid)
+        #expect(InventoryValidator.violations(of: try f.root(), prefix: f.prefix).isEmpty)
+    }
+
+    @Test func setAutoOnUnreservedRowIsRefused() throws {
+        let (f, engine) = try lendingFixture()
+        let refused = try refusal(f) { () throws(InventoryError) in _ = try engine.set(id: "work", interactiveLending: .auto) }
+        #expect(refused == .wouldViolate([.init(reason: .lendingNotReserved, account: "work")]))
+        #expect(try storedLending(f, "work") == nil)
+        // off 는 예약이 아닌 행에도 쓸 수 있다.
+        #expect(try engine.set(id: "work", interactiveLending: .off).interactiveLending == .off)
+    }
+
+    /// 손으로 넣은 연성 결함은 읽는 쪽을 닫지 않지만, 쓰는 쪽은 결함을 지우는 변경만 받는다.
+    @Test func softFaultBlocksOtherWritesUntilCleared() throws {
+        let (f, engine) = try lendingFixture()
+        try f.write(InventoryFixture.document([
+            InventoryFixture.account("work", f.accountDirectory("work"), unattended: "enabled"),
+            InventoryFixture.account("cc", f.accountDirectory("cc"), reserved: true, lending: "\"on\""),
+        ]))
+
+        let report = engine.check()
+        #expect(report.isValid)
+        #expect(report.state == .checked(violations: [.init(reason: .interactiveLending, account: "cc")],
+                                         routerVerdict: "ok"))
+        let listing = try engine.list()
+        #expect(listing.accounts.map(\.id) == ["work", "cc"])
+        #expect(listing.accounts.last?.interactiveLending == .off)
+        #expect(listing.violations == [.init(reason: .interactiveLending, account: "cc")])
+
+        let label = try refusal(f) { () throws(InventoryError) in _ = try engine.set(id: "work", label: "업무") }
+        #expect(label == .wouldViolate([.init(reason: .interactiveLending, account: "cc")]))
+
+        _ = try engine.set(id: "cc", interactiveLending: .off)
+        #expect(try storedLending(f, "cc") == .mint("off"))
+        #expect(engine.check().state == .checked(violations: [], routerVerdict: "ok"))
+        #expect(try engine.set(id: "work", label: "업무").label == "업무")
+    }
+
+    /// 예약 해제와 예약 + 무인 허용 거부는 등록과 무관하게 그대로다.
+    @Test func existingReservedRefusalsHoldWhenEnrolled() throws {
+        let (f, engine) = try lendingFixture()
+        _ = try engine.set(id: "cc", interactiveLending: .auto)
+        let enable = try refusal(f) { () throws(InventoryError) in _ = try engine.set(id: "cc", unattended: .enabled) }
+        #expect(enable == .wouldViolate([.init(reason: .reservedNotDisabled, account: "cc")]))
+        let release = try refusal(f) { () throws(InventoryError) in
+            _ = try engine.set(id: "cc", interactiveReserved: false)
+        }
+        guard case .wouldViolate(let violations)? = release else { Issue.record("예약 해제는 거부돼야 한다"); return }
+        #expect(violations.contains(.init(reason: .configDirReserved, account: "cc")))
+        #expect(violations.contains(.init(reason: .lendingNotReserved, account: "cc")))
+    }
+
     @Test func mutationsRefuseBrokenOrUnreadableDocuments() throws {
         let f = try fixture()
         let engine = f.lifecycle()

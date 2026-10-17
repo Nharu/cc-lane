@@ -75,8 +75,9 @@ package struct InventoryCheckReport: Equatable, Sendable {
         drift.contains { if case .drifted = $0.status { return true } else { return false } }
     }
 
+    /// 치명 위반이 없는지. 연성 위반은 유효성을 바꾸지 않는다 — 읽는 쪽이 그 문서를 거부하지 않는다.
     package var isValid: Bool {
-        if case .checked(let violations, _) = state { return violations.isEmpty }
+        if case .checked(let violations, _) = state { return !violations.contains { !$0.reason.isSoft } }
         return false
     }
 }
@@ -222,9 +223,14 @@ package struct AccountLifecycle: Sendable {
 
     // MARK: set
 
+    /// 쓰기 전 검사는 연성 위반까지 포함한 모든 위반으로 거부한다(``InventoryStore``). 그래서 예약이 아닌
+    /// 행에 `auto` 를 쓰는 변경은 거부되고, 손으로 넣은 연성 결함이 남은 인벤토리에서는 그 결함을 지우는
+    /// 변경(`interactiveLending: .off` 등)만 통과한다.
     package func set(id: String, unattended: UnattendedState? = nil, interactiveReserved: Bool? = nil,
-                     label: String? = nil) throws(InventoryError) -> InventoryAccount {
-        guard unattended != nil || interactiveReserved != nil || label != nil else { throw .nothingToSet }
+                     label: String? = nil, interactiveLending: InteractiveLending? = nil)
+        throws(InventoryError) -> InventoryAccount {
+        guard unattended != nil || interactiveReserved != nil || label != nil || interactiveLending != nil
+        else { throw .nothingToSet }
         let object = try store.mutate { (draft: inout InventoryDraft) throws(InventoryError) -> JSONObject in
             guard let index = draft.index(of: id) else { throw .unknownAccount(id) }
             if let unattended { draft.accounts[index].set(AccountField.unattended, .mint(unattended.rawValue)) }
@@ -232,6 +238,9 @@ package struct AccountLifecycle: Sendable {
                 draft.accounts[index].set(AccountField.interactiveReserved, .mint(interactiveReserved))
             }
             if let label { draft.accounts[index].set(AccountField.label, .mint(label)) }
+            if let interactiveLending {
+                draft.accounts[index].set(AccountField.interactiveLending, .mint(interactiveLending.rawValue))
+            }
             return draft.accounts[index]
         }
         guard let account = InventoryAccount(object) else { throw .wouldViolate([]) }

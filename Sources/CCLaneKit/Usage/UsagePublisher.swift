@@ -155,12 +155,13 @@ package struct UsagePublisher: Sendable {
         case .unreadable(let reason):
             throw .inventoryUnreadable(path: path, reason: reason)
         case .present(let root):
-            let violations = InventoryValidator.violations(of: root, prefix: inventory.configDirPrefix)
+            // 연성 위반(`interactive_lending` 결함)은 발행을 막지 않는다 — 결함 행도 등록 아님으로 읽어 발행한다.
+            let violations = InventoryValidator.fatalViolations(of: root, prefix: inventory.configDirPrefix)
             guard violations.isEmpty, let draft = InventoryDraft(root) else {
                 throw .inventoryInvalid(path: path, violations: violations)
             }
             let accounts = draft.accounts.compactMap(InventoryAccount.init)
-            // 위반이 없는 문서의 계정 객체는 전부 타입으로 읽힌다. 하나라도 빠지면 검사와 판독이
+            // 치명 위반이 없는 문서의 계정 객체는 전부 타입으로 읽힌다. 하나라도 빠지면 검사와 판독이
             // 갈린 것이므로 빠진 채 발행하지 않는다.
             guard accounts.count == draft.accounts.count else {
                 throw .inventoryInvalid(path: path, violations: [])

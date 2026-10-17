@@ -4,8 +4,11 @@ import Foundation
 ///
 /// 앞의 열넷은 cc-cmds 라우터의 인벤토리 검증이 내는 토큰과 **철자와 순서가 같다.** 라우터는 규칙을
 /// 이 순서로 훑어 첫 위반 하나만 내므로, 이 열거의 선언 순서가 곧 두 판정이 같은 답을 내는 조건이다.
-/// 뒤의 다섯은 라우터가 보지 않는 기록자 쪽 검사이고, 라우터 토큰을 전부 통과한 뒤에만 첫 위반이
+/// 그다음 다섯은 라우터가 보지 않는 기록자 쪽 검사이고, 라우터 토큰을 전부 통과한 뒤에만 첫 위반이
 /// 된다 — 그래서 이 기록자가 통과시킨 파일은 라우터도 통과시킨다.
+/// 마지막 둘은 연성 토큰이다(``isSoft``). 치명 규칙을 모두 본 뒤 이 순서로 검사하고, 인벤토리 전체의
+/// 유효성을 바꾸지 않는다 — 읽는 쪽은 ``InventoryValidator/fatalViolations(of:prefix:)`` 로 거르고,
+/// 쓰는 쪽은 연성 위반도 새로 만들지 않게 모든 위반으로 거부한다.
 package enum InventoryReason: String, CaseIterable, Sendable {
     case notObject = "not-object"
     case schema
@@ -32,11 +35,16 @@ package enum InventoryReason: String, CaseIterable, Sendable {
     /// 디렉터리(`cc`)는 `interactive_reserved` 로만 오른다. 라우터는 예약을 플래그로만 판정하므로 이
     /// 불변식을 지킬 수 있는 곳은 기록자뿐이다.
     case configDirReserved = "config_dir-reserved"
+    /// `interactive_lending` 이 있는데 문자열 `"auto"`·`"off"` 가 아니다(문자열 아닌 값과 `null` 포함).
+    case interactiveLending = "interactive-lending"
+    /// `interactive_lending` 이 `"auto"` 인데 `interactive_reserved` 가 참이 아니다.
+    case lendingNotReserved = "lending-not-reserved"
 
     /// 라우터도 같은 토큰으로 판정하는 검사인지.
     package var isRouterChecked: Bool {
         switch self {
-        case .idCharset, .label, .addedAt, .configDirName, .configDirReserved:
+        case .idCharset, .label, .addedAt, .configDirName, .configDirReserved,
+             .interactiveLending, .lendingNotReserved:
             return false
         case .notObject, .schema, .accounts, .accountNotObject, .id, .idDuplicate, .configDir,
              .configDirControl, .configDirPrefix, .configDirTrailingSlash, .configDirDuplicate,
@@ -53,6 +61,20 @@ package enum InventoryReason: String, CaseIterable, Sendable {
             return true
         case .id, .idDuplicate, .configDir, .configDirControl, .configDirPrefix, .configDirTrailingSlash,
              .configDirDuplicate, .unattended, .interactiveReserved, .reservedNotDisabled,
+             .idCharset, .label, .addedAt, .configDirName, .configDirReserved,
+             .interactiveLending, .lendingNotReserved:
+            return false
+        }
+    }
+
+    /// 연성 위반인지. 연성 위반만 있는 인벤토리는 유효하고, 결함 값은 등록 아님으로 읽힌다.
+    package var isSoft: Bool {
+        switch self {
+        case .interactiveLending, .lendingNotReserved:
+            return true
+        case .notObject, .schema, .accounts, .accountNotObject, .id, .idDuplicate, .configDir,
+             .configDirControl, .configDirPrefix, .configDirTrailingSlash, .configDirDuplicate,
+             .unattended, .interactiveReserved, .reservedNotDisabled,
              .idCharset, .label, .addedAt, .configDirName, .configDirReserved:
             return false
         }
@@ -76,7 +98,7 @@ package struct InventoryViolation: Equatable, Sendable {
 /// 불변식 셋 — (1) `config_dir` 가 `$HOME/.claude-` 로 시작하고 끝 슬래시·제어 문자가 없다, (2) `id` 와
 /// `config_dir` 가 각각 유일하다, (3) `interactive_reserved` 는 `unattended: disabled` 를 함의한다 — 과
 /// 그 앞의 타입 검사를 라우터와 같은 규칙 순서로 적용한다. 기록자 쪽 검사(id 문자 집합·`label`·
-/// `added_at`·디렉터리 이름·예약 이름)는 그 뒤에 붙는다.
+/// `added_at`·디렉터리 이름·예약 이름)는 그 뒤에 붙고, 연성 검사(`interactive_lending`)는 맨 뒤에 붙는다.
 ///
 /// **첫 위반에서 멈추지 않고 규칙별로 전부 모은다.** `account check` 가 한 번에 보고해야 사람이 한 번에
 /// 고친다. 모으는 순서가 규칙 우선이라 목록의 첫 라우터 토큰이 라우터의 답과 같다.
@@ -167,12 +189,32 @@ enum InventoryValidator {
                 out.append(.init(reason: .configDirReserved, account: entry.label))
             }
         }
+
+        each(.interactiveLending) { object in
+            guard case .present(let value) = object.get(AccountField.interactiveLending) else { return false }
+            guard case .string(let text) = value else { return true }
+            return InteractiveLending(rawValue: text.value) == nil
+        }
+        each(.lendingNotReserved) { object in
+            string(object, AccountField.interactiveLending) == InteractiveLending.auto.rawValue
+                && bool(object, "interactive_reserved") != true
+        }
         return out
+    }
+
+    /// 연성 위반을 뺀 위반. 인벤토리를 거부하는 읽는 쪽은 이것이 비었는지로 판정한다.
+    static func fatalViolations(of root: JSONValue, prefix: String) -> [InventoryViolation] {
+        violations(of: root, prefix: prefix).filter { !$0.reason.isSoft }
     }
 
     /// 라우터가 이 문서에 낼 답. 라우터 토큰 위반이 없으면 `ok`.
     static func routerVerdict(_ violations: [InventoryViolation]) -> String {
         violations.first { $0.reason.isRouterChecked }?.reason.rawValue ?? "ok"
+    }
+
+    /// 연성 판정. 첫 연성 토큰, 없으면 `ok`. 구조가 깨진 문서는 계정 규칙까지 가지 않으므로 `ok` 다.
+    static func softVerdict(_ violations: [InventoryViolation]) -> String {
+        violations.first { $0.reason.isSoft }?.reason.rawValue ?? "ok"
     }
 
     /// id 한 글자로 쓸 수 있는 스칼라 — ASCII 영숫자와 `-`.

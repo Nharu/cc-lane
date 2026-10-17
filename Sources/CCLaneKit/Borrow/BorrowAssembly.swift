@@ -108,7 +108,9 @@ struct BorrowUsageFile: BorrowUsageSource {
     }
 }
 
-/// 인벤토리 판독. 파일이 없으면 빈 목록(라우팅이 꺼진 상태), 읽지 못했거나 불변식을 어기면 `nil` 이다.
+/// 인벤토리 판독. 파일이 없으면 빈 목록(라우팅이 꺼진 상태), 읽지 못했거나 치명 불변식을 어기면 `nil`
+/// 이다. 연성 위반(`interactive_lending` 결함)은 거부 사유가 아니다 — 대여 등록 필드의 결함이 사람의
+/// 차용 안전망을 닫으면 안 된다.
 struct BorrowInventoryFile: BorrowInventorySource {
     let environment: InventoryEnvironment
 
@@ -120,11 +122,12 @@ struct BorrowInventoryFile: BorrowInventorySource {
         case .unreadable:
             return nil
         case .present(let root):
-            guard InventoryValidator.violations(of: root, prefix: environment.configDirPrefix).isEmpty,
+            guard InventoryValidator.fatalViolations(of: root, prefix: environment.configDirPrefix).isEmpty,
                   let draft = InventoryDraft(root)
             else { return nil }
             let accounts = draft.accounts.compactMap(InventoryAccount.init)
-            // 위반이 없는데 타입으로 읽히지 않는 계정이 있으면 검사와 판독이 갈린 것이다.
+            // 치명 위반이 없는데 타입으로 읽히지 않는 계정이 있으면 검사와 판독이 갈린 것이다. 연성 결함 행은
+            // 총함수 판독이라 여기서 빠지지 않는다.
             return accounts.count == draft.accounts.count ? accounts : nil
         }
     }

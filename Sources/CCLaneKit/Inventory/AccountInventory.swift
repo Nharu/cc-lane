@@ -10,6 +10,12 @@ package enum UnattendedState: String, CaseIterable, Sendable {
     case disabled
 }
 
+/// 대화형 예약 계정의 남는 한도를 무인 런에 빌려 주는 것을 허용하는지. 키가 없으면 `off` 다.
+package enum InteractiveLending: String, CaseIterable, Sendable {
+    case auto
+    case off
+}
+
 /// 인벤토리의 계정 한 항목을 타입으로 읽은 것. 불변식을 통과한 문서에서만 만든다.
 package struct InventoryAccount: Equatable, Sendable {
     package let id: String
@@ -20,6 +26,15 @@ package struct InventoryAccount: Equatable, Sendable {
     package let interactiveReserved: Bool
     package let unattended: UnattendedState
     package let addedAt: String
+    /// **총함수 판독이다.** 값이 정확히 문자열 `"auto"` 일 때만 `.auto` 이고, 키가 없거나 `"off"` 거나 결함
+    /// 값(값 밖 문자열·문자열 아닌 값·`null`)이면 `.off` 다. 결함 값은 연성 위반이라 이 항목을 만들지
+    /// 못하게 하면 읽는 쪽의 개수 대조가 닫힌다.
+    package let interactiveLending: InteractiveLending
+
+    /// 대여에 등록됐는지 — `auto` 이고, 대화형 예약이고, 무인 꺼짐일 때만.
+    package var isLendingEnrolled: Bool {
+        interactiveLending == .auto && interactiveReserved && unattended == .disabled
+    }
 
     init?(_ object: JSONObject) {
         guard let id = InventoryValidator.string(object, AccountField.id),
@@ -36,6 +51,9 @@ package struct InventoryAccount: Equatable, Sendable {
         self.interactiveReserved = reserved
         self.unattended = unattended
         self.addedAt = addedAt
+        self.interactiveLending =
+            InventoryValidator.string(object, AccountField.interactiveLending) == InteractiveLending.auto.rawValue
+            ? .auto : .off
     }
 }
 
@@ -47,6 +65,7 @@ enum AccountField {
     static let interactiveReserved = "interactive_reserved"
     static let unattended = "unattended"
     static let addedAt = "added_at"
+    static let interactiveLending = "interactive_lending"
 }
 
 /// 인벤토리 파일 판독의 결과.

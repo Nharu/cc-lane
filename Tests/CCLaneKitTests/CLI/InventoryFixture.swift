@@ -87,13 +87,15 @@ struct InventoryFixture {
             + "\"basis\":\"sticky\",\"observed\":\"none\",\"granted_at_epoch\":1790416800,\"holders\":[\(holderJSON)]}"
     }
 
-    /// 계정 하나를 JSON 조각으로. 불변식 픽스처를 손으로 쓰기 위한 것이다.
+    /// 계정 하나를 JSON 조각으로. 불변식 픽스처를 손으로 쓰기 위한 것이다. `lending` 은
+    /// `interactive_lending` 값의 JSON 조각 그대로다(`"\"auto\""`, `"true"`, `"null"`). 주지 않으면 키가 없다.
     static func account(_ id: String, _ configDir: String, reserved: Bool = false,
-                        unattended: String = "disabled") -> String {
-        """
-        {"id": "\(id)", "config_dir": "\(configDir)", "label": "\(id)", \
-        "interactive_reserved": \(reserved), "unattended": "\(unattended)", "added_at": "2026-09-26T10:00:00Z"}
-        """
+                        unattended: String = "disabled", lending: String? = nil) -> String {
+        let tail = lending.map { ", \"interactive_lending\": \($0)" } ?? ""
+        return """
+            {"id": "\(id)", "config_dir": "\(configDir)", "label": "\(id)", \
+            "interactive_reserved": \(reserved), "unattended": "\(unattended)", "added_at": "2026-09-26T10:00:00Z"\(tail)}
+            """
     }
 
     static func document(_ accounts: [String]) -> String {

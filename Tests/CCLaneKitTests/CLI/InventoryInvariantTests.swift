@@ -19,9 +19,16 @@ import Foundation
 
     private func doc(_ accounts: String...) -> String { InventoryFixture.document(accounts) }
     private func account(_ id: String, _ configDir: String? = nil, reserved: Bool = false,
-                         unattended: String = "disabled") -> String {
-        InventoryFixture.account(id, configDir ?? Self.prefix + id, reserved: reserved, unattended: unattended)
+                         unattended: String = "disabled", lending: String? = nil) -> String {
+        InventoryFixture.account(id, configDir ?? Self.prefix + id, reserved: reserved, unattended: unattended,
+                                 lending: lending)
     }
+
+    /// cc-cmds 라우터와 같은 바이트로 나눠 갖는 판정 말뭉치.
+    private static let corpus = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("Fixtures/InventoryContract/inventory-verdicts.jsonl")
 
     @Test func validDocumentIsOK() throws {
         let text = doc(account("work", unattended: "enabled"), account("old", unattended: "draining"),
@@ -172,6 +179,101 @@ import Foundation
         #expect(writerOnly.contains(.configDirName) && writerOnly.contains(.configDirReserved))
         #expect(!writerOnly.contains { $0.isRouterChecked || $0.isStructural })
     }
+
+    // MARK: - 연성 토큰과 판정 말뭉치
+
+    /// 줄마다 `@HOME@` 을 이 시험의 홈으로 바꿔 판정하고, 치명 판정(첫 치명 토큰)과 연성 판정(첫 연성
+    /// 토큰)을 `fatal`·`soft` 칸에 맞춘다. 라우터 시험이 같은 파일로 두 칸을 맞추므로 두 검사기가 같은
+    /// 판정을 낸다.
+    @Test func verdictCorpusMatchesBothColumns() throws {
+        let text = String(decoding: try Data(contentsOf: Self.corpus), as: UTF8.self)
+        #expect(text.hasSuffix("}\n"))
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).dropLast()
+        var ran = 0
+        for line in lines {
+            let row = try CanonJSON.parse(Data(line.replacingOccurrences(of: "@HOME@", with: Self.home).utf8))
+            guard case .object(let object) = row,
+                  case .present(.string(let name)) = object.get("case"),
+                  case .present(let document) = object.get("document"),
+                  case .present(.string(let fatal)) = object.get("fatal"),
+                  case .present(.string(let soft)) = object.get("soft")
+            else {
+                Issue.record("말뭉치 줄의 모양이 틀렸다: \(line)")
+                continue
+            }
+            let fatalVerdict = InventoryValidator.fatalViolations(of: document, prefix: Self.prefix)
+                .first?.reason.rawValue ?? "ok"
+            let softVerdict = InventoryValidator.softVerdict(InventoryValidator.violations(of: document,
+                                                                                          prefix: Self.prefix))
+            #expect(fatalVerdict == fatal.value, "\(name.value)")
+            #expect(softVerdict == soft.value, "\(name.value)")
+            ran += 1
+        }
+        #expect(ran == lines.count)
+        #expect(ran == 23)
+    }
+
+    @Test func softReasonsAreTheLastTwoAndNeitherRouterNorStructural() {
+        let all = InventoryReason.allCases
+        #expect(all.filter(\.isSoft) == [.interactiveLending, .lendingNotReserved])
+        #expect(Array(all.suffix(2)) == [.interactiveLending, .lendingNotReserved])
+        #expect(InventoryReason.interactiveLending.rawValue == "interactive-lending")
+        #expect(InventoryReason.lendingNotReserved.rawValue == "lending-not-reserved")
+        #expect(!all.contains { $0.isSoft && ($0.isRouterChecked || $0.isStructural) })
+    }
+
+    @Test func lendingValueOutsideAutoOffIsSoft() throws {
+        for value in ["\"on\"", "\"AUTO\"", "\"\"", "true", "1", "null", "{}", "[]"] {
+            let text = doc(account("cc", reserved: true, lending: value))
+            #expect(try violations(text) == [.init(reason: .interactiveLending, account: "cc")], "\(value)")
+            #expect(try verdict(text) == "ok", "\(value)")
+            let root = try CanonJSON.parse(Data(text.utf8))
+            #expect(InventoryValidator.fatalViolations(of: root, prefix: Self.prefix).isEmpty, "\(value)")
+        }
+        for value in ["\"auto\"", "\"off\""] {
+            #expect(try violations(doc(account("cc", reserved: true, lending: value))).isEmpty, "\(value)")
+        }
+    }
+
+    @Test func autoOnUnreservedRowIsSoftButOffIsNot() throws {
+        let text = doc(account("work", unattended: "enabled", lending: "\"auto\""))
+        #expect(try violations(text) == [.init(reason: .lendingNotReserved, account: "work")])
+        #expect(InventoryValidator.softVerdict(try violations(text)) == "lending-not-reserved")
+        #expect(try violations(doc(account("work", unattended: "enabled", lending: "\"off\""))).isEmpty)
+    }
+
+    /// 연성 토큰은 치명 토큰 뒤, 같은 규칙 우선 순서다. 구조가 깨진 문서에는 연성 판정이 없다.
+    @Test func softRulesFollowFatalRulesInRuleOrder() throws {
+        let text = doc(account("work", unattended: "enabled", lending: "\"auto\""),
+                       account("cc", reserved: true, lending: "\"bogus\""),
+                       account("bad", "/elsewhere/.claude-bad"))
+        #expect(try violations(text) == [.init(reason: .configDirPrefix, account: "bad"),
+                                         .init(reason: .interactiveLending, account: "cc"),
+                                         .init(reason: .lendingNotReserved, account: "work")])
+        #expect(InventoryValidator.softVerdict(try violations(text)) == "interactive-lending")
+        #expect(try violations(doc("1", account("cc", reserved: true, lending: "true")))
+                == [.init(reason: .accountNotObject, account: "#0")])
+    }
+
+    @Test func lendingIsReadTotally() throws {
+        func read(_ lending: String?, reserved: Bool = true, unattended: String = "disabled") throws -> InventoryAccount {
+            let root = try CanonJSON.parse(Data(InventoryFixture.account("cc", Self.prefix + "cc", reserved: reserved,
+                                                                         unattended: unattended, lending: lending).utf8))
+            guard case .object(let object) = root else { throw InventoryReadFailure() }
+            return try #require(InventoryAccount(object))
+        }
+        #expect(try read("\"auto\"").interactiveLending == .auto)
+        for value: String? in [nil, "\"off\"", "\"on\"", "\"AUTO\"", "true", "null", "7"] {
+            #expect(try read(value).interactiveLending == .off, "\(value ?? "없음")")
+            #expect(try !read(value).isLendingEnrolled, "\(value ?? "없음")")
+        }
+        #expect(try read("\"auto\"").isLendingEnrolled)
+        #expect(try !read("\"auto\"", reserved: false).isLendingEnrolled)
+        #expect(try !read("\"auto\"", unattended: "draining").isLendingEnrolled)
+        #expect(try !read("\"auto\"", reserved: false, unattended: "enabled").isLendingEnrolled)
+    }
+
+    private struct InventoryReadFailure: Error {}
 
     // MARK: - 경로 주입
 

@@ -37,6 +37,7 @@ enum AccountCommands {
           cc-lane account check
           cc-lane account set <id> [--unattended enabled|draining|disabled]
                                    [--interactive-reserved true|false] [--label <이름>]
+                                   [--interactive-lending auto|off]
           cc-lane account retire <id>
           cc-lane usage publish [--tracker-plist <절대 경로>]
           cc-lane usage w7-report
@@ -47,6 +48,8 @@ enum AccountCommands {
         add 는 --config-dir 가 없으면 $HOME/.claude-<id> 를 만들고 공유 링크를 준비한다. 새 계정의
         unattended 기본값은 disabled 다 — 사람이 그 디렉터리 안에서 로그인한 뒤 set 으로 enabled 로 올린다.
         사람의 대화형 디렉터리 $HOME/.claude-cc 는 --config-dir 와 --interactive-reserved 로만 올린다.
+        set --interactive-lending auto 는 대화형 예약 계정의 남는 한도 대여를 허용하고, 예약이 아닌 계정에는
+        거부된다. 손으로 고친 잘못된 값은 --interactive-lending off 로 지운다.
         retire 는 draining 계정만 받고, 인벤토리 항목만 뺀다. 디렉터리와 키체인 슬롯은 draining 전에
         시작한 자동 운행 런이 모두 끝난 뒤에 사람이 치운다.
         usage publish 는 트래커 plist 를 한 번 읽어 인벤토리 계정마다 사용량 창을 usage.json 에 쓴다.
@@ -90,7 +93,8 @@ enum AccountCommands {
         case add(AccountAddRequest)
         case list
         case check
-        case set(id: String, unattended: UnattendedState?, interactiveReserved: Bool?, label: String?)
+        case set(id: String, unattended: UnattendedState?, interactiveReserved: Bool?, label: String?,
+                 interactiveLending: InteractiveLending?)
         case retire(id: String)
 
         static func parse(_ subcommand: String, _ rest: [String]) throws(UsageError) -> Command {
@@ -114,15 +118,19 @@ enum AccountCommands {
                 return .check
             case "set":
                 let parsed = try CommandLineParsing.parse(
-                    rest, valued: ["--unattended", "--interactive-reserved", "--label"], flags: [])
+                    rest, valued: ["--unattended", "--interactive-reserved", "--label", "--interactive-lending"],
+                    flags: [])
                 let id = try parsed.single("<id>")
                 let unattended = try parsed.values["--unattended"].map(state)
                 let reserved = try parsed.values["--interactive-reserved"].map(boolean)
                 let label = parsed.values["--label"]
-                guard unattended != nil || reserved != nil || label != nil else {
-                    throw UsageError(message: "set 에는 --unattended·--interactive-reserved·--label 중 하나 이상이 필요하다")
+                let lending = try parsed.values["--interactive-lending"].map(lendingMode)
+                guard unattended != nil || reserved != nil || label != nil || lending != nil else {
+                    throw UsageError(message: "set 에는 --unattended·--interactive-reserved·--label·"
+                                     + "--interactive-lending 중 하나 이상이 필요하다")
                 }
-                return .set(id: id, unattended: unattended, interactiveReserved: reserved, label: label)
+                return .set(id: id, unattended: unattended, interactiveReserved: reserved, label: label,
+                            interactiveLending: lending)
             case "retire":
                 let parsed = try CommandLineParsing.parse(rest, valued: [], flags: [])
                 return .retire(id: try parsed.single("<id>"))
@@ -145,6 +153,13 @@ enum AccountCommands {
             default: throw UsageError(message: "--interactive-reserved 는 true·false 중 하나다: \(raw)")
             }
         }
+
+        static func lendingMode(_ raw: String) throws(UsageError) -> InteractiveLending {
+            guard let value = InteractiveLending(rawValue: raw) else {
+                throw UsageError(message: "--interactive-lending 는 auto·off 중 하나다: \(raw)")
+            }
+            return value
+        }
     }
 
     static func execute(_ command: Command, _ engine: AccountLifecycle) -> ExitCode {
@@ -166,9 +181,14 @@ enum AccountCommands {
                 return list(try engine.list())
             case .check:
                 return check(engine.check())
-            case .set(let id, let unattended, let reserved, let label):
-                let account = try engine.set(id: id, unattended: unattended, interactiveReserved: reserved, label: label)
+            case .set(let id, let unattended, let reserved, let label, let lending):
+                let account = try engine.set(id: id, unattended: unattended, interactiveReserved: reserved, label: label,
+                                             interactiveLending: lending)
                 Console.out("바꿈: \(row(account))")
+                if lending != nil {
+                    Console.out("interactive_lending=\(account.interactiveLending.rawValue) "
+                                + "등록=\(account.isLendingEnrolled ? "yes" : "no")")
+                }
                 Console.out("진행 중인 런은 시작 시점의 인벤토리를 그대로 쓴다 — 이 변경은 다음 런부터 적용된다.")
                 return .success
             case .retire(let id):
@@ -194,10 +214,17 @@ enum AccountCommands {
              account.configDir, account.label]
         }
         for line in table([header] + rows) { Console.out(line) }
-        guard listing.violations.isEmpty else {
+        let fatal = listing.violations.filter { !$0.reason.isSoft }
+        let soft = listing.violations.filter(\.reason.isSoft)
+        guard fatal.isEmpty else {
             Console.err("cc-lane: 인벤토리가 불변식을 어긴다 — 라우터가 이 문서를 거부한다: \(listing.path)")
             for violation in listing.violations { Console.err("  " + render(violation)) }
             return .refused
+        }
+        if !soft.isEmpty {
+            Console.err("cc-lane: 경고: interactive_lending 값이 잘못된 계정은 대여에 등록되지 않은 것으로 읽힌다: "
+                        + listing.path)
+            for violation in soft { Console.err("  " + render(violation)) }
         }
         return .success
     }
@@ -212,12 +239,14 @@ enum AccountCommands {
             Console.out("상태: unreadable — \(reason)")
             return .refused
         case .checked(let violations, let verdict):
-            Console.out(violations.isEmpty ? "상태: ok" : "상태: invalid (라우터 판정: \(verdict))")
-            for violation in violations { Console.out("위반: " + render(violation)) }
+            let fatal = violations.filter { !$0.reason.isSoft }
+            Console.out(fatal.isEmpty ? "상태: ok" : "상태: invalid (라우터 판정: \(verdict))")
+            for violation in fatal { Console.out("위반: " + render(violation)) }
+            for violation in violations where violation.reason.isSoft { Console.out("연성: " + render(violation)) }
             for summary in report.drift {
                 Console.out("계정: \(summary.id) \(render(summary.status))")
             }
-            if !violations.isEmpty { return .refused }
+            if !fatal.isEmpty { return .refused }
             return report.hasDrift ? .drifted : .success
         }
     }
@@ -237,6 +266,12 @@ enum AccountCommands {
         case .configDirReserved:
             return line + " — 공유 원본 .claude-shared 는 계정이 될 수 없고, 사람의 디렉터리 .claude-cc 는 "
                 + "--interactive-reserved 로만 올린다"
+        case .interactiveLending:
+            return line + " — interactive_lending 은 \"auto\"·\"off\" 중 하나다. "
+                + "`cc-lane account set <id> --interactive-lending off` 로 지운다"
+        case .lendingNotReserved:
+            return line + " — interactive_lending auto 는 대화형 예약 계정에만 쓴다. "
+                + "`cc-lane account set <id> --interactive-lending off` 로 지운다"
         default:
             return line
         }
