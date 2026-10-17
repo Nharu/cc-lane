@@ -49,8 +49,9 @@ struct SchedulerFactsGatherer: SchedulerFactSource {
             lanes: pass)
     }
 
-    /// 인벤토리 판독. 위반이 하나라도 있으면 무효다 — 무효 판정의 범위를 좁히면 손으로 고친 파일의
-    /// 어느 위반이 후보 판정에 닿는지를 여기서 다시 증명해야 한다.
+    /// 인벤토리 판독. 치명 위반이 하나라도 있으면 무효다 — 무효 판정의 범위를 좁히면 손으로 고친 파일의
+    /// 어느 위반이 후보 판정에 닿는지를 여기서 다시 증명해야 한다. 연성 위반은 `interactive_lending` 에만
+    /// 닿고 이 판독은 그 필드를 읽지 않으므로 무효 사유가 아니다.
     func readInventory() -> InventoryFacts {
         switch inventory.read() {
         case .absent:
@@ -58,7 +59,7 @@ struct SchedulerFactsGatherer: SchedulerFactSource {
         case .unreadable(let reason):
             return .unusable(reason)
         case .present(let root):
-            let violations = InventoryValidator.violations(of: root, prefix: inventory.prefix)
+            let violations = InventoryValidator.fatalViolations(of: root, prefix: inventory.prefix)
             guard violations.isEmpty else { return .unusable("invalid: \(violations.count)") }
             guard let draft = InventoryDraft(root) else { return .unusable("structure") }
             var accounts: [ReservedAccountFacts] = []
