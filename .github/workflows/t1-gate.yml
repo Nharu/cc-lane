@@ -855,11 +855,16 @@ jobs:
       # 덧붙이는 파일이다. 아래 가드가 이 파일로 「전후 개수가 같다」를 「실제로 픽스처가 만들어졌고
       # 전부 치워졌다」로 올린다 — 앞 판본의 `0 == 0` 은 스위트가 픽스처를 하나도 만들지 않아도
       # 초록이었다.
+      #
+      # `CC_LANE_FIXTURE_FAULTS` 는 `FixtureTrash` 의 정리 실패와 하네스의 늦은 원장 쓰기를
+      # `fixture-fault kind=… path=… test=…` 한 줄씩 덧붙이는 파일이다. 시험은 이 기록으로 실패하지
+      # 않으므로, 아래 가드가 이 파일을 읽어 실패를 판정하고 원인 시험의 식별자를 로그에 낸다.
       - name: Default-width suite
         env:
           # 로컬 실측 `swift test --skip RealKeychainFixtureSuite` = 178 (2026-09-22).
           SUITE_FLOOR: 178
           CC_LANE_FIXTURE_PROBE: ${{ runner.temp }}/fixture-probe.txt
+          CC_LANE_FIXTURE_FAULTS: ${{ runner.temp }}/fixture-faults.txt
         run: |
           # 이 잡 전용 디렉터리라 이름 글롭 없이 항목 전부를 센다 — 접두가 다른 픽스처도 누수다.
           TMP="$CC_LANE_TEST_TMPDIR"
@@ -868,6 +873,7 @@ jobs:
           find "$TMP" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ' > "$RUNNER_TEMP/fixture-before"
           echo "fixture_before=$(cat "$RUNNER_TEMP/fixture-before")"
           : > "$CC_LANE_FIXTURE_PROBE"
+          : > "$CC_LANE_FIXTURE_FAULTS"
           # 잔여 프로세스 가드가 「이 실행이 남긴 것」만 보도록, 스위트 전부터 있던 후보 pid 를 적어 둔다.
           pgrep -P 1 -f 'grandchild.pid|sleep 30' > "$RUNNER_TEMP/residual-before" || true
 
@@ -900,12 +906,12 @@ jobs:
             exit 1
           fi
 
-      # 스위트가 어떻게 끝났든 실행된다. 세 가드가 각각 다른 실패를 잡는다:
+      # 스위트가 어떻게 끝났든 실행된다. 네 가드가 각각 다른 실패를 잡는다:
       #   (1) 전후 개수 — 누수의 존재.
       #   (2) 프로브 파일 — 픽스처가 **실제로 만들어졌는지**(비어 있지 않음), 만들어진 자리가 전부
       #       (1) 이 세는 자리인지(부모 실경로 = 격리 디렉터리 실경로, 이름 접두 `cc-lane-`) —
       #       이 둘이 성립하지 않으면 (1) 은 픽스처를 아예 보지 못한 채 초록이다 —, 그리고
-      #       실행 뒤 그 경로가 하나도 남지 않았는지.
+      #       실행 뒤 그 경로도, 정리가 이름을 바꿔 둔 `<경로>.retired-*` 도 하나도 남지 않았는지.
       #   (3) 잔여 프로세스 — 탈출한 손자는 그룹 종료로 회수되지 않으므로 여기서만 보인다.
       #       머신 전체의 이름 매치로 보면 같은 사용자의 무관한 프로세스(다른 셸의 `sleep 30` 등)가
       #       걸린다. 탈출한 손자는 부모가 끝나 launchd(PID 1)에 입양된 상태이므로 **PPID 1 이고
@@ -914,10 +920,13 @@ jobs:
       #       만드는 다른 잡의 스텝도 모두 배타 창에서 돌므로 창 안에서 남의 고아가 새로 생기지 않고,
       #       창 이전의 고아는 전 스냅숏에 이미 잡혀 빠진다. 잠금 프로세스(보유자·획득 대기·잠금 자기
       #       시험)는 argv 에 `sleep 30`·`grandchild.pid` 를 담지 않으므로 이 이름 매치에 걸리지 않는다.
+      #   (4) 기록 파일 — 정리 실패나 늦은 원장 쓰기가 한 줄이라도 있으면 그 내용(원인 시험의
+      #       식별자 포함)을 내고 실패한다. 시험은 이 기록으로 실패하지 않으므로 여기서만 판정된다.
       - name: Fixture and residual guards
         if: always()
         env:
           CC_LANE_FIXTURE_PROBE: ${{ runner.temp }}/fixture-probe.txt
+          CC_LANE_FIXTURE_FAULTS: ${{ runner.temp }}/fixture-faults.txt
         run: |
           TMP="$CC_LANE_TEST_TMPDIR"
           if [ -z "$TMP" ] || [ ! -d "$TMP" ]; then
@@ -959,8 +968,24 @@ jobs:
                 echo "::error::추적된 픽스처가 실행 뒤에도 남아 있습니다: $p"
                 fail=1
               fi
+              # 글롭이 맞지 않으면 패턴 문자열 그대로 남으므로 `[ -e ]` 로 걸러 실제 잔여만 본다.
+              for r in "$p".retired-*; do
+                if [ -e "$r" ]; then
+                  echo "::error::추적된 픽스처의 은퇴 디렉터리가 실행 뒤에도 남아 있습니다: $r"
+                  fail=1
+                fi
+              done
             done < "$CC_LANE_FIXTURE_PROBE"
             echo "fixture_probed=$PROBED"
+          fi
+
+          if [ ! -f "$CC_LANE_FIXTURE_FAULTS" ]; then
+            echo "::error::픽스처 기록 파일이 없습니다 — 스위트 스텝이 시작되지 않았습니다"
+            fail=1
+          elif [ -s "$CC_LANE_FIXTURE_FAULTS" ]; then
+            echo "::error::픽스처 정리 실패 또는 늦은 원장 쓰기가 기록됐습니다 — 줄마다 원인 시험이 test= 에 있습니다"
+            cat "$CC_LANE_FIXTURE_FAULTS"
+            fail=1
           fi
 
           touch "$RUNNER_TEMP/residual-before"

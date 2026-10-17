@@ -139,6 +139,8 @@ import Testing
             await harness.tick()
             await harness.loop.assemblySettled()
             await harness.loop.settle()
+            // 조립이 성공한 경우 tick 이 띄운 배치의 원장 쓰기가 트래시 해제와 겹치지 않게 끝낸다.
+            await harness.drain()
             #expect(harness.recorder.logs == expected.map { $0 + Self.lifeLine }, "\(expected)")
         }
         // 정책이 없으면 조립을 시도하지 않는다.
@@ -376,6 +378,8 @@ import Testing
         harness.recorder.setPublishHook(nil)
         gate.signal()
         await harness.loop.settle()
+        // 풀린 폴이 시작한 배치를 시험 안에서 끝낸다.
+        await harness.drain()
     }
 
     @Test func watchdogIgnoresTimeSpentAsleep() async throws {
