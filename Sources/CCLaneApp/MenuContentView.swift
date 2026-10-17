@@ -761,6 +761,10 @@ struct InteractiveSectionView: View {
             case .gauges:
                 if let row {
                     AccountCardView(row: row, now: now, accent: true, actions: actions)
+                    if !lendingLines.isEmpty {
+                        LendingLinesView(lines: lendingLines)
+                            .padding(.horizontal, MenuTokens.accountCardPadding.leading)
+                    }
                 }
             case .borrowed(let donorID):
                 borrowedCard(badge: "차용 중", badgeColor: .accentColor, lines: [
@@ -774,6 +778,12 @@ struct InteractiveSectionView: View {
                 ])
             }
         }
+    }
+
+    /// 대화형 행의 대여 상태. 행이 없으면 그리지 않는다.
+    private var lendingLines: [LendingLine] {
+        guard let row else { return [] }
+        return AccountPresentation.lendingLines(usage: row.usage, now: now)
     }
 
     private func borrowedCard(badge: String, badgeColor: Color, lines: [String]) -> some View {
@@ -791,13 +801,43 @@ struct InteractiveSectionView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
+                if !lendingLines.isEmpty {
+                    LendingLinesView(lines: lendingLines)
+                }
             }
             .padding(.leading, 30)
         }
         .card()
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(
-            AccountPresentation.interactiveCardAccessibilityLabel(interactiveID: interactiveID, mode: mode) ?? "")
+        .accessibilityLabel(borrowedAccessibilityText)
+    }
+
+    private var borrowedAccessibilityText: String {
+        var text = AccountPresentation.interactiveCardAccessibilityLabel(interactiveID: interactiveID, mode: mode) ?? ""
+        if !lendingLines.isEmpty { text += ". " + LendingLinesView.accessibilityText(lendingLines) }
+        return text
+    }
+}
+
+/// 대여 상태 줄 — 11 pt 보조 글자, 경고 줄은 주황. 조작 없이 읽기만 한다.
+struct LendingLinesView: View {
+    let lines: [LendingLine]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                Text(line.text)
+                    .font(.system(size: 11))
+                    .foregroundStyle(line.isWarning ? MenuTokens.orange : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Self.accessibilityText(lines))
+    }
+
+    static func accessibilityText(_ lines: [LendingLine]) -> String {
+        lines.map { $0.isWarning ? "경고, \($0.text)" : $0.text }.joined(separator: ". ")
     }
 }
 

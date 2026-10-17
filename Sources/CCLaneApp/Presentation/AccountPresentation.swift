@@ -84,6 +84,13 @@ enum InteractiveCardMode: Equatable, Sendable {
     case returning(donorID: String)
 }
 
+/// 대화형 카드 아래 대여 상태의 한 줄. 읽기 전용이다.
+struct LendingLine: Equatable, Sendable {
+    let text: String
+    /// 경고 — 주황으로 보인다.
+    var isWarning = false
+}
+
 /// 머리말 오른쪽의 갱신 표지.
 struct UpdateMark: Equatable, Sendable {
     let text: String
@@ -523,4 +530,70 @@ enum AccountPresentation {
         case .returning: return "\(laneLabel) 가 돌려주는 중"
         }
     }
+
+    // MARK: - 대여 상태
+
+    /// 5시간 창 상한(bp). 발행기 정책의 상수와 같은 값이고 시험이 둘을 맞춘다.
+    static let lendingFiveHourCapBp = 5000
+    static let lendingNoDecisionText = "대여 닫힘(결정 없음)"
+    static let lendingPWaivedWarning = "남은 주간 사람 사용분이 예약되어 있지 않다"
+
+    /// 대화형 행의 대여 상태 줄. `cc-lane lending status` 와 같은 값을 보인다 — 상태와 첫 실패 조건, keep 과
+    /// 그 구성, 5시간 사용 대 상한, 살아 있는 대여 임대 수, 덮어쓰기와 기한, 차용 안전망, 트립와이어, 강제 열기의
+    /// P 면제 경고. 결정이 없으면 닫힘 한 줄이다. 칸이 없으면 그 값 자리는 `-` 다.
+    static func lendingLines(usage: AccountUsage, now: Date, calendar: Calendar = .autoupdatingCurrent,
+                             locale: Locale = .autoupdatingCurrent) -> [LendingLine] {
+        guard let lending = usage.lending else { return [LendingLine(text: lendingNoDecisionText)] }
+        func time(_ epoch: Double?) -> String {
+            guard let epoch else { return "-" }
+            return absoluteResetText(Date(timeIntervalSince1970: epoch), now: now, calendar: calendar, locale: locale)
+        }
+        let mode = lendingToken(lending.mode)
+        var lines: [LendingLine] = []
+        switch lending.state {
+        case .open:
+            lines.append(LendingLine(text: "대여 열림 \u{00B7} \(mode)"))
+        case .closed:
+            lines.append(LendingLine(text: "대여 닫힘 \u{00B7} \(lendingToken(lending.reason)) \u{00B7} \(mode)"))
+        }
+        lines.append(LendingLine(text: "keep \(lendingToken(lending.keepBp)) bp = P \(lendingToken(lending.pBp))"
+            + " + M \(lendingToken(lending.mBp)) (r \(lendingToken(lending.rateBpPerHour)) bp/h"
+            + " \u{00B7} \(lendingToken(lending.rateSource))) \u{00B7} 상한 \(lendingToken(lending.ceilingBp))"
+            + " \u{00B7} 빌려 줄 양 \(lendingToken(lending.lendableBp))"))
+        let u5 = usage.fiveHour.knownUtilization.map { String(lendingBasisPoints($0)) } ?? "-"
+        lines.append(LendingLine(text: "5시간 \(u5) bp / 상한 \(lendingFiveHourCapBp)"))
+        lines.append(LendingLine(text: "대여 임대 \(lendingToken(lending.lentLive))"))
+        switch lending.mode {
+        case "open": lines.append(LendingLine(text: "덮어쓰기 open \u{00B7} \(time(lending.untilEpoch)) 까지"))
+        case "close": lines.append(LendingLine(text: "덮어쓰기 close"))
+        default: lines.append(LendingLine(text: "덮어쓰기 없음(auto)"))
+        }
+        lines.append(LendingLine(text: "net_armed \(lendingToken(lending.netArmed))"
+            + " \u{00B7} donor_ready \(lendingToken(lending.donorReady))"))
+        if let trip = lending.tripUntilEpoch {
+            lines.append(LendingLine(text: "트립와이어 \(time(trip)) 까지 닫힘"))
+        }
+        if lending.pWaived == true {
+            lines.append(LendingLine(text: lendingPWaivedWarning, isWarning: true))
+        }
+        return lines
+    }
+
+    /// 사용률 분율을 bp 정수로. 발행기와 같이 사람 몫이 커지는 쪽(올림)이고 곱셈의 부동소수 잡음은 올리지 않는다.
+    static func lendingBasisPoints(_ utilization: Double) -> Int64 {
+        let scaled = utilization * 10_000
+        guard scaled.isFinite else { return 10_000 }
+        return Int64((scaled - 1e-6).rounded(.up))
+    }
+
+    /// 결정 칸 하나의 표시 토큰. 없으면 `-`, 정수인 숫자는 정수로 보인다.
+    static func lendingToken(_ value: Double?) -> String {
+        guard let value else { return "-" }
+        if value == value.rounded(), abs(value) < 9e15 { return String(Int64(value)) }
+        return String(value)
+    }
+
+    static func lendingToken(_ value: String?) -> String { value ?? "-" }
+
+    static func lendingToken(_ value: Bool?) -> String { value.map { $0 ? "true" : "false" } ?? "-" }
 }

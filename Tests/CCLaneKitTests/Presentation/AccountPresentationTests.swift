@@ -397,6 +397,165 @@ import Foundation
         #expect(AccountPresentation.donorDescription(Self.borrow(.returning)) == "cc 가 돌려주는 중")
     }
 
+    // MARK: 대여 상태
+
+    private static func lendingUsage(_ lending: LendingReading?,
+                                     fiveHour: WindowReading = .known(utilization: 0.1234, resetsAtEpoch: nil))
+        -> AccountUsage
+    {
+        AccountUsage(id: "cc", fiveHour: fiveHour, sevenDay: .unknown(.windowAbsent), exhaustedUntilEpoch: nil,
+                     status: "allowed", lending: lending)
+    }
+
+    private static func lending(state: LendingReading.State = .closed, reason: String? = "history-short",
+                                mode: String? = "auto", untilEpoch: Double? = nil, pWaived: Bool? = false,
+                                keepBp: Double? = 2300, rateSource: String? = "short",
+                                tripUntilEpoch: Double? = nil) -> LendingReading {
+        let nowEpoch = now.timeIntervalSince1970
+        return LendingReading(state: state, reason: reason, mode: mode, untilEpoch: untilEpoch, pWaived: pWaived,
+                              evaluatedAtEpoch: nowEpoch - 30, resetsAtEpoch: nowEpoch + 86_400, keepBp: keepBp,
+                              ceilingBp: 7700, lendableBp: 3200, rateBpPerHour: 40, rateSource: rateSource,
+                              pBp: 800, mBp: 1500, netArmed: true, donorReady: true, lentLive: 1,
+                              tripUntilEpoch: tripUntilEpoch)
+    }
+
+    private static func lendingTexts(_ usage: AccountUsage) -> [String] {
+        AccountPresentation.lendingLines(usage: usage, now: now, calendar: calendar, locale: locale24h).map(\.text)
+    }
+
+    /// 결정이 없으면 닫힘 한 줄이다.
+    @Test func lendingWithoutDecisionIsClosed() {
+        let lines = AccountPresentation.lendingLines(usage: Self.lendingUsage(nil), now: Self.now,
+                                                     calendar: Self.calendar, locale: Self.locale24h)
+        #expect(lines == [LendingLine(text: "대여 닫힘(결정 없음)")])
+    }
+
+    @Test func closedLendingShowsFirstFailingConditionAndParts() {
+        #expect(Self.lendingTexts(Self.lendingUsage(Self.lending())) == [
+            "대여 닫힘 · history-short · auto",
+            "keep 2300 bp = P 800 + M 1500 (r 40 bp/h · short) · 상한 7700 · 빌려 줄 양 3200",
+            "5시간 1234 bp / 상한 5000",
+            "대여 임대 1",
+            "덮어쓰기 없음(auto)",
+            "net_armed true · donor_ready true",
+        ])
+    }
+
+    /// 강제 열기는 기한을 보이고, P 가 면제됐으면 경고 줄이 붙는다.
+    @Test func forcedOpenShowsDeadlineAndWaiverWarning() {
+        let usage = Self.lendingUsage(Self.lending(state: .open, reason: nil, mode: "open",
+                                                   untilEpoch: Self.at(1).timeIntervalSince1970, pWaived: true))
+        let lines = AccountPresentation.lendingLines(usage: usage, now: Self.now, calendar: Self.calendar,
+                                                     locale: Self.locale24h)
+        #expect(lines.first == LendingLine(text: "대여 열림 · open"))
+        #expect(lines.contains(LendingLine(text: "덮어쓰기 open · 15:00 까지")))
+        #expect(lines.last == LendingLine(text: "남은 주간 사람 사용분이 예약되어 있지 않다", isWarning: true))
+        #expect(lines.filter(\.isWarning).count == 1)
+    }
+
+    @Test func closeOverrideAndTripWireLines() {
+        let texts = Self.lendingTexts(Self.lendingUsage(Self.lending(
+            reason: "override-close", mode: "close", tripUntilEpoch: Self.at(26).timeIntervalSince1970)))
+        #expect(texts.first == "대여 닫힘 · override-close · close")
+        #expect(texts.contains("덮어쓰기 close"))
+        #expect(texts.last == "트립와이어 내일 16:00 까지 닫힘")
+    }
+
+    /// 빠진 칸은 `-` 이고, 5시간 판독을 모르면 u5 도 `-` 다.
+    @Test func missingLendingFieldsShowDash() {
+        let usage = Self.lendingUsage(Self.lending(state: .open, reason: nil, mode: nil, pWaived: nil, keepBp: nil,
+                                                   rateSource: nil),
+                                      fiveHour: .unknown(.windowStale))
+        #expect(Self.lendingTexts(usage) == [
+            "대여 열림 · -",
+            "keep - bp = P 800 + M 1500 (r 40 bp/h · -) · 상한 7700 · 빌려 줄 양 3200",
+            "5시간 - bp / 상한 5000",
+            "대여 임대 1",
+            "덮어쓰기 없음(auto)",
+            "net_armed true · donor_ready true",
+        ])
+    }
+
+    @Test func lendingCapMatchesPolicy() {
+        #expect(Int64(AccountPresentation.lendingFiveHourCapBp) == LendingPolicyConfig.fiveHourCapBp)
+        for utilization in [0.0, 0.1234, 0.29, 0.5, 0.57, 1.37] {
+            #expect(AccountPresentation.lendingBasisPoints(utilization) == LendingPolicy.basisPoints(utilization),
+                    "\(utilization)")
+        }
+    }
+
+    /// 같은 `lending` 바이트를 앱 판독기와 `cc-lane lending status` 의 줄 생성에 함께 넣으면 같은 값을 보인다.
+    @Test func lendingLinesMatchTheCLIStatus() throws {
+        let nowEpoch = Int64(Self.now.timeIntervalSince1970)
+        let objects = [
+            "{\"state\": \"closed\", \"reason\": \"five-hour-cap\", \"mode\": \"open\", \"until_epoch\": \(nowEpoch + 3600), "
+                + "\"p_waived\": true, \"evaluated_at_epoch\": \(nowEpoch - 30), \"resets_at_epoch\": \(nowEpoch + 36_000), "
+                + "\"keep_bp\": 1500, \"ceiling_bp\": 8500, \"lendable_bp\": 4000, \"rate_bp_per_h\": 50, "
+                + "\"rate_source\": \"floor\", \"p_bp\": 0, \"m_bp\": 1500, \"net_armed\": false, \"donor_ready\": true, "
+                + "\"lent_live\": 2, \"trip_until_epoch\": \(nowEpoch + 7200)}",
+            "{\"state\": \"open\", \"reason\": null, \"mode\": \"auto\", \"until_epoch\": null, \"p_waived\": false, "
+                + "\"evaluated_at_epoch\": \(nowEpoch - 30), \"resets_at_epoch\": null, \"keep_bp\": 2300, "
+                + "\"ceiling_bp\": 7700, \"lendable_bp\": 3200, \"rate_bp_per_h\": 40, \"rate_source\": null, "
+                + "\"p_bp\": 800, \"m_bp\": 1500, \"net_armed\": true, \"donor_ready\": true, \"lent_live\": 0, "
+                + "\"trip_until_epoch\": null}",
+        ]
+        for object in objects {
+            let text = "{\"schema\": \"cc-lane-usage v1\", \"written_at_epoch\": \(nowEpoch - 10), "
+                + "\"publish_interval_s\": 60, \"accounts\": [{\"id\": \"cc\", \"windows\": {\"five_hour\": "
+                + "{\"utilization\": 0.4321, \"resets_at_epoch\": \(nowEpoch + 3600), "
+                + "\"observed_at_epoch\": \(nowEpoch - 60), \"source\": \"tracker\"}, \"seven_day\": null}, "
+                + "\"lending\": \(object)}]}"
+            let data = Data(text.utf8)
+
+            let usage = UsageSnapshotReader.decode(data, now: Self.now).usage(for: "cc")
+            let reading = try #require(usage.lending)
+            let app = AccountPresentation.lendingLines(usage: usage, now: Self.now, calendar: Self.calendar,
+                                                       locale: Self.locale24h)
+
+            guard case .object(let root) = try CanonJSON.parse(data),
+                  case .present(.array(let accounts)) = root.get("accounts"),
+                  case .object(let row)? = accounts.first,
+                  case .present(.object(let lending)) = row.get("lending")
+            else { Issue.record("CLI 쪽 판독 실패"); continue }
+            let utilization = try #require(usage.fiveHour.knownUtilization)
+            let cli = LendingCommandCore.statusLines(lending, fiveHourUtilization: utilization, account: "cc")
+
+            let pairs: [(String, String)] = [
+                ("keep_bp", AccountPresentation.lendingToken(reading.keepBp)),
+                ("p_bp", AccountPresentation.lendingToken(reading.pBp)),
+                ("m_bp", AccountPresentation.lendingToken(reading.mBp)),
+                ("rate_bp_per_h", AccountPresentation.lendingToken(reading.rateBpPerHour)),
+                ("rate_source", AccountPresentation.lendingToken(reading.rateSource)),
+                ("ceiling_bp", AccountPresentation.lendingToken(reading.ceilingBp)),
+                ("lendable_bp", AccountPresentation.lendingToken(reading.lendableBp)),
+                ("lent_live", AccountPresentation.lendingToken(reading.lentLive)),
+                ("net_armed", AccountPresentation.lendingToken(reading.netArmed)),
+                ("donor_ready", AccountPresentation.lendingToken(reading.donorReady)),
+                ("reason", AccountPresentation.lendingToken(reading.reason)),
+                ("mode", AccountPresentation.lendingToken(reading.mode)),
+            ]
+            for (key, appValue) in pairs {
+                #expect(LendingCommandCore.token(lending.get(key)) == appValue, "\(key)")
+            }
+
+            let keep = "keep \(pairs[0].1) bp = P \(pairs[1].1) + M \(pairs[2].1) (r \(pairs[3].1) bp/h · \(pairs[4].1))"
+                + " · 상한 \(pairs[5].1) · 빌려 줄 양 \(pairs[6].1)"
+            #expect(app.map(\.text).contains(keep))
+            #expect(cli.contains("keep: \(pairs[0].1) bp = P \(pairs[1].1) + M \(pairs[2].1) (r=\(pairs[3].1) bp/h"
+                + " source=\(pairs[4].1)) ceiling=\(pairs[5].1) lendable=\(pairs[6].1)"))
+            let u5 = String(LendingPolicy.basisPoints(utilization))
+            #expect(app.map(\.text).contains("5시간 \(u5) bp / 상한 5000"))
+            #expect(cli.contains("5시간: u5=\(u5) bp / 상한 \(LendingPolicyConfig.fiveHourCapBp)"))
+            #expect(app.map(\.text).contains("대여 임대 \(pairs[7].1)"))
+            #expect(cli.contains("대여 임대: lent_live=\(pairs[7].1)"))
+            #expect(app.map(\.text).contains("net_armed \(pairs[8].1) · donor_ready \(pairs[9].1)"))
+            #expect(cli.contains("net_armed=\(pairs[8].1) donor_ready=\(pairs[9].1)"))
+            #expect(app.contains(where: \.isWarning) == cli.contains(LendingCommandCore.pWaivedWarning))
+            #expect(app.contains { $0.text.hasPrefix("트립와이어 ") }
+                    == !cli.contains("트립와이어: trip_until_epoch=-"))
+        }
+    }
+
     // MARK: 디버그 픽스처
 
 #if DEBUG

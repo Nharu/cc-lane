@@ -57,6 +57,35 @@ enum WindowReading: Equatable, Sendable {
     }
 }
 
+/// 대여에 등록된 행의 `lending` 객체. 칸 이름과 뜻은 발행기가 쓰는 객체와 같다.
+///
+/// 표시 전용이다. 칸 하나가 없거나 `null` 이거나 형이 다르면 그 칸만 `nil` 이고, 표시는 그 자리를 `-` 로 보인다.
+struct LendingReading: Equatable, Sendable {
+    enum State: String, Equatable, Sendable {
+        case open
+        case closed
+    }
+
+    let state: State
+    let reason: String?
+    let mode: String?
+    let untilEpoch: Double?
+    let pWaived: Bool?
+    let evaluatedAtEpoch: Double?
+    let resetsAtEpoch: Double?
+    let keepBp: Double?
+    let ceilingBp: Double?
+    let lendableBp: Double?
+    let rateBpPerHour: Double?
+    let rateSource: String?
+    let pBp: Double?
+    let mBp: Double?
+    let netArmed: Bool?
+    let donorReady: Bool?
+    let lentLive: Double?
+    let tripUntilEpoch: Double?
+}
+
 /// 계정 하나의 사용량.
 struct AccountUsage: Equatable, Sendable {
     let id: String
@@ -65,6 +94,8 @@ struct AccountUsage: Equatable, Sendable {
     let exhaustedUntilEpoch: Double?
     /// 판독하되 어떤 판정에도 쓰지 않는다 — 값 영역이 아직 정해지지 않았다.
     let status: String?
+    /// 대여 결정. 행에 없거나 읽을 수 없으면 `nil` 이고, `nil` 은 닫힘이다.
+    var lending: LendingReading? = nil
 
     static func unknown(id: String, reason: UsageUnknownReason) -> AccountUsage {
         AccountUsage(id: id, fiveHour: .unknown(reason), sevenDay: .unknown(reason),
@@ -167,9 +198,36 @@ struct UsageSnapshotReader: Sendable {
                 fiveHour: window(windows?["five_hour"], nowEpoch: nowEpoch),
                 sevenDay: window(windows?["seven_day"], nowEpoch: nowEpoch),
                 exhaustedUntilEpoch: number(raw["exhausted_until_epoch"]),
-                status: raw["status"] as? String)
+                status: raw["status"] as? String,
+                lending: lending(raw["lending"]))
         }
         return UsageSnapshot(fileFailure: nil, accounts: accounts)
+    }
+
+    /// 행의 `lending` 객체. 객체가 아니거나 `state` 가 `open`·`closed` 밖이면 결정이 없는 것으로 읽는다.
+    static func lending(_ value: Any?) -> LendingReading? {
+        guard let object = value as? [String: Any],
+              let raw = object["state"] as? String, let state = LendingReading.State(rawValue: raw)
+        else { return nil }
+        return LendingReading(
+            state: state,
+            reason: object["reason"] as? String,
+            mode: object["mode"] as? String,
+            untilEpoch: number(object["until_epoch"]),
+            pWaived: bool(object["p_waived"]),
+            evaluatedAtEpoch: number(object["evaluated_at_epoch"]),
+            resetsAtEpoch: number(object["resets_at_epoch"]),
+            keepBp: number(object["keep_bp"]),
+            ceilingBp: number(object["ceiling_bp"]),
+            lendableBp: number(object["lendable_bp"]),
+            rateBpPerHour: number(object["rate_bp_per_h"]),
+            rateSource: object["rate_source"] as? String,
+            pBp: number(object["p_bp"]),
+            mBp: number(object["m_bp"]),
+            netArmed: bool(object["net_armed"]),
+            donorReady: bool(object["donor_ready"]),
+            lentLive: number(object["lent_live"]),
+            tripUntilEpoch: number(object["trip_until_epoch"]))
     }
 
     /// 창 하나의 판정. 순서가 계약이다 — 리셋이 지났다는 사실은 창이 낡았어도 알려진 사실이므로
@@ -202,5 +260,12 @@ struct UsageSnapshotReader: Sendable {
               CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
         let double = number.doubleValue
         return double.isFinite ? double : nil
+    }
+
+    /// JSON 불리언. 숫자 0·1 은 불리언으로 읽지 않는다.
+    static func bool(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+        return number.boolValue
     }
 }

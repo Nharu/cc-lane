@@ -24,11 +24,12 @@ import Foundation
 
     private static func account(_ id: String,
                                 fiveHour: Any? = window(),
-                                sevenDay: Any? = window(utilization: 0.1, resetsIn: 86_400)) -> [String: Any] {
+                                sevenDay: Any? = window(utilization: 0.1, resetsIn: 86_400),
+                                lending: Any? = nil) -> [String: Any] {
         var windows: [String: Any] = [:]
         if let fiveHour { windows["five_hour"] = fiveHour }
         if let sevenDay { windows["seven_day"] = sevenDay }
-        return [
+        var account: [String: Any] = [
             "id": id,
             "config_dir": "/Users/fixture/.claude-\(id)",
             "org_hash": "0000",
@@ -37,6 +38,34 @@ import Foundation
             "exhausted_until_epoch": NSNull(),
             "windows": windows,
         ]
+        if let lending { account["lending"] = lending }
+        return account
+    }
+
+    /// 발행기가 cc 행에 싣는 `lending` 객체 하나. 키 순서와 칸은 발행기와 같다.
+    private static func lendingObject(state: Any = "closed", overrides: [String: Any] = [:]) -> [String: Any] {
+        var object: [String: Any] = [
+            "state": state,
+            "reason": "five-hour-cap",
+            "mode": "open",
+            "until_epoch": nowEpoch + 3600,
+            "p_waived": true,
+            "evaluated_at_epoch": nowEpoch - 30,
+            "resets_at_epoch": nowEpoch + 36_000,
+            "keep_bp": 1500,
+            "ceiling_bp": 8500,
+            "lendable_bp": 4000,
+            "rate_bp_per_h": 50,
+            "rate_source": "floor",
+            "p_bp": 0,
+            "m_bp": 1500,
+            "net_armed": true,
+            "donor_ready": false,
+            "lent_live": 2,
+            "trip_until_epoch": NSNull(),
+        ]
+        for (key, value) in overrides { object[key] = value }
+        return object
     }
 
     private static func fixture(schema: Any = "cc-lane-usage v1",
@@ -145,6 +174,68 @@ import Foundation
         #expect(snapshot.usage(for: "a").sevenDay == .unknown(.windowAbsent))
         #expect(snapshot.usage(for: "b").fiveHour == .unknown(.windowMalformed))
         #expect(snapshot.usage(for: "b").sevenDay == .unknown(.windowMalformed))
+    }
+
+    // MARK: 대여 결정
+
+    /// 결정이 실린 행은 모든 칸을 읽고, 결정이 없는 다른 행은 영향받지 않는다.
+    @Test func lendingDecisionIsReadFieldByField() {
+        let snapshot = Self.decode(Self.fixture(accounts: [
+            Self.account("cc", lending: Self.lendingObject(overrides: ["trip_until_epoch": Self.nowEpoch + 7200])),
+            Self.account("u1"),
+        ]))
+        #expect(snapshot.usage(for: "cc").lending == LendingReading(
+            state: .closed, reason: "five-hour-cap", mode: "open", untilEpoch: Self.nowEpoch + 3600, pWaived: true,
+            evaluatedAtEpoch: Self.nowEpoch - 30, resetsAtEpoch: Self.nowEpoch + 36_000, keepBp: 1500, ceilingBp: 8500,
+            lendableBp: 4000, rateBpPerHour: 50, rateSource: "floor", pBp: 0, mBp: 1500, netArmed: true,
+            donorReady: false, lentLive: 2, tripUntilEpoch: Self.nowEpoch + 7200))
+        #expect(snapshot.usage(for: "u1").lending == nil)
+        #expect(snapshot.usage(for: "cc").fiveHour == snapshot.usage(for: "u1").fiveHour)
+    }
+
+    /// 열림 결정의 `null` 칸은 `nil` 이다.
+    @Test func lendingNullFieldsReadAsAbsent() {
+        let snapshot = Self.decode(Self.fixture(accounts: [
+            Self.account("cc", lending: Self.lendingObject(state: "open", overrides: [
+                "reason": NSNull(), "mode": "auto", "until_epoch": NSNull(), "p_waived": false,
+                "rate_source": NSNull(),
+            ])),
+        ]))
+        let lending = snapshot.usage(for: "cc").lending
+        #expect(lending?.state == .open)
+        #expect(lending?.reason == nil)
+        #expect(lending?.untilEpoch == nil)
+        #expect(lending?.rateSource == nil)
+        #expect(lending?.pWaived == false)
+        #expect(lending?.tripUntilEpoch == nil)
+    }
+
+    /// 객체가 아니거나 `state` 가 값 밖이면 결정이 없는 것이다. 칸의 형이 다르면 그 칸만 비운다.
+    @Test func malformedLendingIsNoDecision() {
+        let cases: [Any] = [NSNull(), "open", 1, [Self.lendingObject()],
+                            Self.lendingObject(state: "half"), Self.lendingObject(state: true),
+                            Self.lendingObject(overrides: ["state": NSNull()])]
+        for value in cases {
+            let snapshot = Self.decode(Self.fixture(accounts: [Self.account("cc", lending: value)]))
+            #expect(snapshot.usage(for: "cc").lending == nil, "\(value)")
+            #expect(snapshot.usage(for: "cc").fiveHour.knownUtilization == 0.42, "\(value)")
+        }
+        let wrongTypes = Self.decode(Self.fixture(accounts: [
+            Self.account("cc", lending: Self.lendingObject(overrides: ["net_armed": 1, "keep_bp": true, "mode": 3])),
+        ])).usage(for: "cc").lending
+        #expect(wrongTypes?.netArmed == nil)
+        #expect(wrongTypes?.keepBp == nil)
+        #expect(wrongTypes?.mode == nil)
+        #expect(wrongTypes?.ceilingBp == 8500)
+    }
+
+    /// 낡거나 무효인 파일에서는 결정도 읽지 않는다 — 결정 없음, 곧 닫힘이다.
+    @Test func staleFileCarriesNoLendingDecision() {
+        let accounts = [Self.account("cc", lending: Self.lendingObject(state: "open"))]
+        #expect(Self.decode(Self.fixture(writtenAgo: 180, accounts: accounts)).usage(for: "cc").lending?.state == .open)
+        #expect(Self.decode(Self.fixture(writtenAgo: 181, accounts: accounts)).usage(for: "cc").lending == nil)
+        #expect(Self.decode(Self.fixture(schema: "cc-lane-usage v2", accounts: accounts)).usage(for: "cc").lending
+                == nil)
     }
 
     @Test func accountAbsentFromFileIsUnknown() {
