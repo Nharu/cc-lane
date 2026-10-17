@@ -132,7 +132,8 @@ import Foundation
         }
         let paths = Set(try Self.sources().map(\.path))
         #expect(paths.isSuperset(of: [Self.cliEntry, Self.compositionRoot, Self.assembly,
-                                      Self.cliDirectory + "/UsageCommands.swift"]),
+                                      Self.cliDirectory + "/UsageCommands.swift",
+                                      Self.cliDirectory + "/LendingCommands.swift"]),
                 "스캔 배선이 끊겼다: \(paths.sorted())")
         #expect(!(try Self.sources(in: Self.feedDirectory)).isEmpty)
     }

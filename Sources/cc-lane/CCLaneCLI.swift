@@ -16,6 +16,7 @@ struct CCLaneCLI {
             Console.err(BorrowCommands.usage)
             Console.err(ResetPassCommands.usage)
             Console.err(PhaseCommands.usage)
+            Console.err(LendingCommands.usage)
             Console.err(PublishAgentCommands.usage)
             code = .usage
         case "--version":
@@ -26,6 +27,7 @@ struct CCLaneCLI {
             Console.out(BorrowCommands.usage)
             Console.out(ResetPassCommands.usage)
             Console.out(PhaseCommands.usage)
+            Console.out(LendingCommands.usage)
             Console.out(PublishAgentCommands.usage)
             code = .success
         case "account":
@@ -67,6 +69,14 @@ struct CCLaneCLI {
                 home: environment["HOME"],
                 xdgConfigHome: environment["XDG_CONFIG_HOME"],
                 xdgStateHome: environment["XDG_STATE_HOME"]))
+        case "lending":
+            code = LendingCommands.run(Array(arguments.dropFirst())) { () throws(UsageEnvironmentError) in
+                let environment = ProcessInfo.processInfo.environment
+                return try UsageEnvironment.resolve(
+                    home: environment["HOME"],
+                    xdgConfigHome: environment["XDG_CONFIG_HOME"],
+                    xdgStateHome: environment["XDG_STATE_HOME"])
+            }
         case "publish-agent":
             let rest = Array(arguments.dropFirst())
             var o7 = LoginFeed.O7.absent
@@ -94,6 +104,7 @@ struct CCLaneCLI {
             Console.err(BorrowCommands.usage)
             Console.err(ResetPassCommands.usage)
             Console.err(PhaseCommands.usage)
+            Console.err(LendingCommands.usage)
             Console.err(PublishAgentCommands.usage)
             code = .usage
         }

@@ -61,6 +61,8 @@ struct UsageAccount: Equatable, Sendable {
     let sevenDay: UsageWindow?
     /// 그 계정의 리셋권 요약. 기록을 읽지 못했으면 `nil` 이고 JSON `null` 로 실린다.
     let resetPasses: ResetPassSummary?
+    /// 대여 결정. 대여에 등록된 행에만 있고, 없으면 키 자체를 싣지 않는다.
+    var lending: LendingDecision? = nil
 
     /// 소진된 창 가운데 리셋 시각을 아는 것의 가장 늦은 리셋. 그런 창이 없으면 `nil`.
     var exhaustedUntil: UsageWindow? {
@@ -79,6 +81,7 @@ struct UsageAccount: Equatable, Sendable {
 ///
 /// 키 순서는 이 타입이 고정한다. 봉투는 `schema`·`written_at_epoch`·`publish_interval_s` 다음에
 /// `accounts` 이고, 판독기의 파일 신선도 규칙이 앞의 둘을 잰다. 시각 키는 언제나 `_epoch` 접미 철자다.
+/// 대여에 등록된 행만 `reset_passes` 다음에 `lending` 을 더 싣는다.
 struct UsageDocument: Equatable, Sendable {
     let writtenAtEpoch: Int64
     let publishIntervalSeconds: Int64
@@ -115,6 +118,7 @@ struct UsageDocument: Equatable, Sendable {
         windows.set("seven_day", window(account.sevenDay))
         object.set("windows", .object(windows))
         object.set("reset_passes", account.resetPasses.map(resetPasses) ?? .null)
+        if let lending = account.lending { object.set("lending", lending.value) }
         return .object(object)
     }
 

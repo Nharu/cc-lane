@@ -62,6 +62,16 @@ package struct UsageEnvironment: Sendable, Equatable {
         inventory.inventoryDirectory.appendingPathComponent(ResetPassRecord.fileName)
     }
 
+    /// 사람이 쓴 대여 덮어쓰기. 인벤토리와 같은 디렉터리에 산다 — 리셋권 기록처럼 사람이 정하는 설정이다.
+    package var lendingOverrideFile: URL {
+        inventory.inventoryDirectory.appendingPathComponent(Self.lendingOverrideFileName)
+    }
+
+    /// 발행기의 대여 상태(표본·이력·트립와이어). 사용량 파일 곁에 살고, 그 파일의 잠금 아래에서만 읽고 쓴다.
+    package var lendingStateFile: URL {
+        usageDirectory.appendingPathComponent(Self.lendingStateFileName)
+    }
+
     /// 계정별 창 값의 상시 이력. 하루 파일(`<UTC 날짜>.jsonl`)이 이 디렉터리에 쌓인다.
     var usageHistoryDirectory: URL {
         usageDirectory.appendingPathComponent(Self.usageHistoryDirectoryName, isDirectory: true)
@@ -80,6 +90,8 @@ package struct UsageEnvironment: Sendable, Equatable {
     }
 
     package static let usageFileName = "usage.json"
+    package static let lendingOverrideFileName = "lending.json"
+    package static let lendingStateFileName = "lending-state.json"
     static let usageHistoryDirectoryName = "usage-history"
     static let weeklyResetsFileName = "weekly-resets.jsonl"
     static let routeObserveDirectoryName = "observe"
