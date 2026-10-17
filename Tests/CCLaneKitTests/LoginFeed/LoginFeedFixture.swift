@@ -345,6 +345,9 @@ struct LoginFeedHarness {
         self.judge = judge
         let assembler = LoginFeedAssembler(steps, judge: judge, recorder: recorder)
         self.assembler = assembler
+        // 시험이 기다리지 않은 배치가 트래시 해제 뒤에 원장을 쓰면 막고 보고한다. 루프는 이 던짐을
+        // 쓰기 실패로 받는다.
+        let liveness = trash.liveness
         let wiring = LoginFeedWiring(
             clocks: clocks.clocks,
             inventory: { inventory.subjects },
@@ -352,7 +355,10 @@ struct LoginFeedHarness {
             runLine: { recorder.record(.runLine($0)) },
             log: { recorder.record(.log($0)) },
             exit: { recorder.record(.exit($0)) },
-            write: { try sink.write($0, to: $1) },
+            write: { data, url in
+                try liveness.checkWrite(path: url.path)
+                try sink.write(data, to: url)
+            },
             ledgerFile: LoginFeedLedger.file(in: directory),
             assemble: { try assembler.assemble() })
         loop = LoginFeedLoop(wiring: wiring, policy: policy, o7Fallback: o7Fallback, userEnvironmentSet: true,
