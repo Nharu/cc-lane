@@ -2,7 +2,8 @@ import Testing
 import Foundation
 @testable import CCLaneKit
 
-/// 사용량 이력. 발행기가 usage.json 잠금 안에서 계정마다 한 줄을 그날 UTC 날짜 파일에 덧붙인다.
+/// 사용량 이력. 발행기가 usage.json 잠금 안에서 계정마다 한 줄을 그날 UTC 날짜 파일에 덧붙인다. 그 계정이
+/// 마지막으로 쓴 줄과 `at` 을 뺀 값이 같고 발행 주기 안이면 쓰지 않는다.
 @Suite struct UsageHistoryTests {
     private let trash = FixtureTrash()
 
@@ -20,6 +21,19 @@ import Foundation
 
     private func names(_ fixture: UsageFixture) throws -> [String] {
         try FileManager.default.contentsOfDirectory(atPath: fixture.historyDirectory.path).sorted()
+    }
+
+    private func todaysLines(_ fixture: UsageFixture) throws -> [UsageHistoryLine] {
+        UsageHistoryLine.parse(try Data(contentsOf: fixture.historyDirectory.appendingPathComponent(Self.today)))
+    }
+
+    private func at(_ offset: TimeInterval) -> Date { UsageFixture.now.addingTimeInterval(offset) }
+
+    /// 창 없는 계정 하나의 문서. 발행기를 거치지 않고 시각과 `status` 를 고른다.
+    private func document(at epoch: Int64, status: String? = nil) -> UsageDocument {
+        let account = UsageAccount(id: "work", configDir: "/fixture/work", orgHash: nil, login: nil, status: status,
+                                   fiveHour: nil, sevenDay: nil, resetPasses: nil)
+        return UsageDocument(writtenAtEpoch: epoch, publishIntervalSeconds: 60, accounts: [account])
     }
 
     @Test func onePublishWritesOneLinePerAccountToTodaysFile() throws {
@@ -48,6 +62,70 @@ import Foundation
         let lines = UsageHistoryLine.parse(try Data(contentsOf: fixture.historyDirectory.appendingPathComponent(Self.today)))
         #expect(lines.map(\.at) == [1_800_000_000, 1_800_000_000, 1_800_000_060, 1_800_000_060])
         #expect(lines.map(\.account) == ["work", "spare", "work", "spare"])
+    }
+
+    /// 한 틱의 틱 발행과 배치 완료 발행이 같은 초 또는 1초 뒤에 같은 값으로 와도 계정마다 한 줄이다.
+    @Test func sameValueRepublishWithinTheIntervalIsSkipped() throws {
+        let fixture = try standard()
+        for offset: TimeInterval in [0, 0, 1] {
+            try fixture.publisher().publishOnce(now: at(offset))
+        }
+        let lines = try todaysLines(fixture)
+        #expect(lines.map(\.at) == [1_800_000_000, 1_800_000_000])
+        #expect(lines.map(\.account) == ["work", "spare"])
+    }
+
+    /// 값이 바뀐 재발행은 남고, 판정은 계정마다 갈린다 — 값이 그대로인 계정은 한 줄이다.
+    @Test func changedValueRepublishIsKeptPerAccount() throws {
+        let fixture = try standard()
+        try fixture.publisher().publishOnce(now: at(0))
+        try fixture.writeTracker("[\(UsageFixture.profile(org: UsageFixture.orgA, weekly: "50"))]")
+        try fixture.publisher().publishOnce(now: at(1))
+        let lines = try todaysLines(fixture)
+        #expect(lines.filter { $0.account == "work" }.map(\.at) == [1_800_000_000, 1_800_000_001])
+        #expect(lines.filter { $0.account == "spare" }.map(\.at) == [1_800_000_000])
+    }
+
+    /// `status` 만 바뀐 재발행도 남는다. 발행기는 `status` 를 채우지 않으므로 문서를 직접 넘긴다.
+    @Test func changedStatusRepublishIsKept() throws {
+        let fixture = try UsageFixture(trash: trash)
+        let history = UsageHistory(directory: fixture.historyDirectory)
+        #expect(history.append(document: document(at: 1_800_000_000)).isEmpty)
+        #expect(history.append(document: document(at: 1_800_000_001, status: "rate_limited")).isEmpty)
+        #expect(try todaysLines(fixture).map(\.at) == [1_800_000_000, 1_800_000_001])
+    }
+
+    /// 건너뛴 줄은 창을 밀지 않는다 — 마지막으로 쓴 줄에서 59초는 건너뛰고 60초는 쓴다.
+    @Test func nextTickWritesAgainAndSkippedLinesDoNotSlideTheWindow() throws {
+        let fixture = try standard()
+        for offset: TimeInterval in [0, 1, 59, 60] {
+            try fixture.publisher().publishOnce(now: at(offset))
+        }
+        let lines = try todaysLines(fixture)
+        for account in ["work", "spare"] {
+            #expect(lines.filter { $0.account == account }.map(\.at) == [1_800_000_000, 1_800_000_060])
+        }
+    }
+
+    /// 그날 파일이 없으면 전날 파일의 꼬리와 비교한다 — 날짜 경계를 넘은 1초 뒤의 같은 값은 쓰지 않는다.
+    @Test func firstSecondOfNextDayComparesWithPreviousDaysTail() throws {
+        let fixture = try UsageFixture(trash: trash)
+        let today = UTCDay(epoch: 1_800_000_000)
+        let history = UsageHistory(directory: fixture.historyDirectory)
+        #expect(history.append(document: document(at: today.epoch - 1)).isEmpty)
+        #expect(history.append(document: document(at: today.epoch)).isEmpty)
+        #expect(try names(fixture) == [UTCDay(number: today.number - 1).fileName])
+    }
+
+    /// 벽시계가 되감겨 시각 차가 음수면 값이 같아도 쓴다.
+    @Test func wallClockRewindStillWrites() throws {
+        let fixture = try standard()
+        try fixture.publisher().publishOnce(now: at(0))
+        try fixture.publisher().publishOnce(now: at(-5))
+        let lines = try todaysLines(fixture)
+        for account in ["work", "spare"] {
+            #expect(lines.filter { $0.account == account }.map(\.at) == [1_800_000_000, 1_799_999_995])
+        }
     }
 
     /// 이력 디렉터리 자리를 같은 이름의 파일로 막아도 발행은 성공하고 usage.json 은 막지 않은 실행과 같다.
