@@ -50,15 +50,16 @@ permissions:
   contents: read
 
 # ── 러너 ────────────────────────────────────────────────────────────────────
-# 일곱 잡 모두 `ci.yml` 과 같은 **자기호스트 러너**에서 돈다. 호스티드 러너는 이 레포의 Actions
+# 여섯 잡 모두 `ci.yml` 과 같은 **자기호스트 러너**에서 돈다. 호스티드 러너는 이 레포의 Actions
 # 과금이 차단돼 잡마다 스텝을 하나도 실행하지 못한 채 실패했고, 이 파일은 `ci.yml` 이 자기호스트로
 # 옮겨갈 때 함께 옮겨지지 않아 그 뒤로도 어느 PR 에서도 판정을 내지 못했다. 라벨 둘의 뜻은
 # `ci.yml` 의 러너 절과 같다.
 #
 # `ci.yml` 이 적어 둔 잃는 성질(병렬성·깨끗한 워크스페이스)에 더해 이 파일에서 달라지는 것 셋.
-#   (1) **잠금을 함께 쓴다** — 같은 라벨의 러너(최대 4대, 한 호스트)를 `ci.yml` 의 다섯 잡과 이
-#       파일의 일곱 잡이 나눠 받고, 두 파일의 잠금 잡이 같은 호스트 전역 잠금
-#       `Scripts/ci-host-lock.sh` 에 줄을 선다. 잠금의 단계(`Host lock (shared)` →
+#   (1) **잠금을 함께 쓴다** — 같은 라벨의 러너(최대 4대, 한 호스트)를 `ci.yml` 의 다섯 잡, 이
+#       파일의 여섯 잡, `api-surface-guard.yml` 의 잡 하나가 나눠 받고, 세 파일의 잠금 잡이 같은
+#       호스트 전역 잠금 `Scripts/ci-host-lock.sh` 에 줄을 선다. 공개 표면 가드는 라벨 이벤트로
+#       다시 돌아야 해서 `api-surface-guard.yml` 로 떼어 냈다. 잠금의 단계(`Host lock (shared)` →
 #       `Host lock (exclusive)` → `Host lock release`)와 대기 상한 W·`timeout-minutes` 의 계산은
 #       `ci.yml` 의 러너 절과 같다. `access-level-freeze` 만 잠금을 쓰지 않는다.
 #   (2) **`pool-width-canary` 가 재는 러너가 바뀐다** — 그 잡의 판정 대상은 러너의 성질이므로,
@@ -283,213 +284,6 @@ jobs:
           # 차등이 실재하는지.
           [ "$S" -lt "$D" ] || { echo "::error::차등 부재 — strict $S >= default $D"; fail=1; }
           exit "$fail"
-
-      - name: Host lock release
-        if: always()
-        run: |
-          if [ -x "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" ]; then "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" release; fi
-
-  # ── 공개 표면 가드 ────────────────────────────────────────────────────────
-  #
-  # 판정 대상이 표면 diff 라 코드 착륙 순서와 무관하게 처음부터 의미가 있다.
-  #
-  # **기준선을 커밋하지 않는다.** 커밋된 기준선 파일은 표면을 넓히는 커밋이 같은 커밋에서
-  # 기준선을 갱신하면 조용히 통과한다 — 가드가 자기 기준을 피심사자에게 맡기는 형태다.
-  # 대신 base 를 그 자리에서 체크아웃해 재어 비교한다. 그러면 기준선이 「이 PR 이 합쳐질
-  # main 의 지점」— merge ref 의 첫째 부모 — 으로 고정되고 PR 안에서는 손댈 수 없다.
-  #
-  # 라벨 탈출구를 두는 이유: 표면 변경 자체가 금지는 아니다. 금지되는 것은 **표면이
-  # 조용히 변하는 것**이라, 사람이 `surface-change` 라벨로 그 변경을 인정하면 통과시킨다.
-  api-surface-guard:
-    name: api-surface-guard
-    runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 140
-    # 라벨은 PR 의 성질이다. `push` 이벤트에는 라벨이 없어 탈출구가 원리적으로 존재하지
-    # 않고, main 에 이미 들어온 커밋에 대해 「인정하라」고 요구할 상대도 없다.
-    if: github.event_name == 'pull_request'
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          # base 와 head 를 둘 다 재려면 두 커밋이 로컬에 있어야 한다.
-          fetch-depth: 0
-
-      # 잡 전체가 공유 잠금이다. `timeout-minutes` 는 작업 상한 20 에 W 를 한 번 더한 값이다.
-      # 첫 획득이 스크립트를 `$RUNNER_TEMP` 로 복사해 두므로, 아래 덤프가 작업 트리를 base 로
-      # 바꿔도 해제는 같은 스크립트로 돈다.
-      - name: Host lock (shared)
-        run: ./Scripts/ci-host-lock.sh acquire sh api-surface-guard 20
-
-      - name: Resolve digester
-        run: |
-          D="$(xcrun --find swift-api-digester 2>/dev/null || true)"
-          if [ -z "$D" ] || [ ! -x "$D" ]; then
-            echo "::error::swift-api-digester 를 해소하지 못했습니다 — 표면을 잴 수 없으므로 통과시키지 않습니다"
-            exit 1
-          fi
-          echo "DIGESTER=$D" >> "$GITHUB_ENV"
-
-      # 표면 덤프는 빌드 산출물이 아니라 소스에서 직접 나온다. 모듈 하나를 재고,
-      # `-I` 로 그 모듈의 의존 헤더를 찾을 수 있게 빌드 디렉터리를 함께 준다.
-      #
-      # **덤프가 났다는 것과 표면을 쟀다는 것은 다르다.** 도구가 0 으로 끝나면서 빈 JSON 을
-      # 남기면 뒤의 diff 는 「변경 없음」을 인쇄한다 — 아무것도 재지 않은 통과다. 그래서 두 덤프
-      # 모두에 대해 (1) 비어 있지 않음과 (2) 이 모듈에서 **반드시 공개인 심벌** — 버전 심벌
-      # `version` — 이 실제로 들어 있음을 단언한다. 이 심벌은 `Scripts/check-access-levels.sh`
-      # 가 유일한 예외로 고정한 것이라 사라질 수 없고, 사라진다면 그것이야말로 표면 사건이다.
-      #
-      # 함께 `package` 표면도 텍스트로 뜬다. digester 는 `public` 만 재므로, 이 모듈처럼 표면이
-      # `package` 로 내려간 뒤에는 digester diff 가 **영구히 빈 채로 초록**이 된다. 텍스트 비교가
-      # 그 구멍을 메운다 — 판정 단위는 줄 번호가 아니라 「파일 경로 + 정규화된 선언 줄」이라,
-      # 무관한 편집으로 밀리지 않는다.
-      - name: Dump surface (head, base)
-        env:
-          # 토큰 경계 + 선언 키워드. `Scripts/check-access-levels.sh` 의 `DECL_RE` 와 같은 규칙을
-          # 키워드만 `package` 로 바꿔 쓴다. **두 곳을 함께 고친다** — 한쪽만 고치면 한쪽 게이트가
-          # 조용히 좁아진다.
-          PKG_RE: '(^|[^A-Za-z0-9_])package(\([a-z]+\))?[[:space:]]+((@[A-Za-z_][A-Za-z0-9_]*(\([^)]*\))?|[a-z]+(\([a-z]+\))?)[[:space:]]+)*(func|var|let|class|struct|enum|protocol|init|subscript|typealias|actor|extension|case|macro|associatedtype|operator|precedencegroup|import|static|final|override|required|convenience|nonisolated|mutating|indirect|dynamic|lazy|weak|unowned)([^A-Za-z0-9_]|$)'
-        run: |
-          # 문자열 내용·주석을 지운 뒤 판정한다(같은 스크립트의 `strip_comments_and_strings`).
-          # `package` 선언이 없는 파일은 정상이므로 그 파일의 `grep` 불일치(rc=1)는 실패가 아니다
-          # — 러너 셸이 `-e -o pipefail` 이라 `|| true` 가 없으면 첫 무관 파일에서 스텝이 죽는다.
-          pkg_surface() {
-            out="$RUNNER_TEMP/$1"
-            : > "$out"
-            while IFS= read -r f; do
-              hits="$(sed -E \
-                -e 's/"([^"\\]|\\.)*"/""/g' \
-                -e 's#^[[:space:]]*(//|/?\*).*$##' \
-                -e 's#/\*.*\*/##g' \
-                -e 's#//.*$##' "$f" \
-                | grep -E "$PKG_RE" \
-                | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' || true)"
-              [ -n "$hits" ] || continue
-              printf '%s\n' "$hits" | sed "s#^#${f}: #" >> "$out"
-            done < <(find Sources/CCLaneKit -name '*.swift' -type f | sort)
-            sort -o "$out" "$out"
-            echo "$1: $(wc -l < "$out") 줄"
-          }
-
-          dump() {
-            out="$1"
-            swift build --build-tests >/dev/null 2>&1 || {
-              echo "::error::$out 지점에서 빌드가 실패해 표면을 잴 수 없습니다"
-              return 1
-            }
-            BINDIR="$(swift build --show-bin-path)"
-            # `-sdk` 를 명시한다. 빠지면 digester 가 표준 라이브러리를 찾지 못해
-            # 「Failed to load Swift stdlib」 로 죽는다 — `SDKROOT` 가 설정되지 않은 자기호스트
-            # 러너에서 관측됐다.
-            "$DIGESTER" -dump-sdk -module CCLaneKit \
-              -sdk "$(xcrun --sdk macosx --show-sdk-path)" \
-              -I "$BINDIR/Modules" -I "$BINDIR" \
-              -o "$RUNNER_TEMP/$out" 2>&1 || {
-              echo "::error::$out 표면 덤프가 실패했습니다"
-              return 1
-            }
-            [ -s "$RUNNER_TEMP/$out" ] || {
-              echo "::error::$out 이 비어 있습니다 — 표면을 재지 못했으므로 통과시키지 않습니다"
-              return 1
-            }
-            grep -q '"version"' "$RUNNER_TEMP/$out" || {
-              echo "::error::$out 에 버전 심벌 version 이 없습니다 — 덤프가 이 모듈을 재지 못했습니다"
-              return 1
-            }
-          }
-
-          dump head.json || exit 1
-          pkg_surface head-package.txt
-
-          # **base 는 체크아웃된 merge ref 의 첫째 부모다.** head 를 잰 작업 트리는 merge ref —
-          # 그 시점 main 에 PR head 를 합친 커밋 — 이므로, 그 커밋이 합쳐진 바로 그 main 에서 재야
-          # 두 측정의 차이에 PR 의 변경만 남는다. 이벤트 페이로드의 `base.sha` 는 merge ref 보다
-          # 오래된 main 을 가리킬 수 있고, 그러면 PR 이 열린 뒤 main 에 들어온 표면 변경이 그 PR
-          # 의 변경으로 잡힌다. PR 을 닫았다 다시 열어도 그 값이 갱신되지 않은 사례가 관측됐다.
-          MERGE="$(git rev-parse HEAD)"
-          if ! BASE="$(git rev-parse --verify --quiet "$MERGE^1")" \
-            || [ "$(git rev-parse --verify --quiet "$MERGE^2")" != "${{ github.event.pull_request.head.sha }}" ]; then
-            echo "::error::체크아웃이 PR head 를 합친 merge ref 가 아닙니다 — base 를 정할 수 없으므로 통과시키지 않습니다"
-            exit 1
-          fi
-          echo "base sha=$BASE (merge ref $MERGE 의 첫째 부모)"
-          git checkout --force --detach "$BASE"
-          dump base.json || exit 1
-          pkg_surface base-package.txt
-          git checkout --force --detach "${{ github.event.pull_request.head.sha }}"
-
-          # **배선 단언은 head 에만 건다.** base 가 0 줄인 것은 정상일 수 있다 — 표면을
-          # `package` 로 내리는 그 PR 의 base 에는 `package` 선언이 아직 하나도 없다. 그 경우는
-          # 「추출 실패」가 아니라 **최대폭의 표면 변경**이고, 아래 비교가 그대로 잡는다. 반대로
-          # head 가 0 줄이면 추출 자체가 대상에 닿지 못한 것이므로 배선 실패다.
-          if [ ! -s "$RUNNER_TEMP/head-package.txt" ]; then
-            echo "::error::head 의 package 선언 추출이 0 줄입니다 — 경로나 술어가 대상에 닿지 못했습니다"
-            exit 1
-          fi
-
-      - name: Diff surface and enforce label
-        # **라벨 대조는 셸이 아니라 표현식에서 한다.** `${{ }}` 를 `run:` 본문에 보간하던
-        # 앞 판본은 세 가지가 한꺼번에 걸렸다.
-        #
-        # (a) 표현식의 문자열 리터럴은 **작은따옴표만** 허용한다. 이중따옴표 하나가 표현식
-        #     오류가 되고, 표현식 오류는 실행 시점이 아니라 **적재 시점**에 판정되므로 파일
-        #     전체가 「Invalid workflow file」로 거부된다 — 이 파일의 잡이 하나도 뜨지 않는다.
-        # (b) 인용부호만 고쳐도 남는 결함이 있다. `join(..., '\n')` 의 `\n` 은 표현식이
-        #     개행으로 풀지 않아 **두 글자 그대로** 구분자가 되고, 그러면 라벨이 둘 이상인
-        #     요청에서 `grep -qx` 가 어느 줄과도 일치하지 않는다(라벨이 정확히 하나일 때만
-        #     우연히 동작한다).
-        # (c) 작은따옴표를 담은 라벨이 `LABELS='...'` 의 셸 인용을 깬다.
-        #
-        # `contains(<배열>, '<값>')` 은 배열 원소와 **정확히** 대조하므로 라벨 수와 철자에
-        # 무관하게 옳고, 결과가 `env:` 로 들어오므로 표현식이 셸 본문에 보간되지 않는다.
-        env:
-          HAS_SURFACE_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'surface-change') }}
-        run: |
-          # **도구의 종료 상태를 삼키지 않는다.** 앞 판본은 `|| true` 로 받았고, 그러면 digester
-          # 가 입력을 읽지 못해 죽은 실행이 빈 diff → 「표면 변경 없음」으로 초록이 됐다. 이제
-          # 0 이 아닌 종료는 「재지 못함」이고, 재지 못한 표면은 통과시키지 않는다.
-          rc=0
-          "$DIGESTER" -diagnose-sdk \
-            --input-paths "$RUNNER_TEMP/base.json" \
-            --input-paths "$RUNNER_TEMP/head.json" \
-            -o "$RUNNER_TEMP/surface.txt" 2>&1 || rc=$?
-          if [ "$rc" -ne 0 ]; then
-            echo "::error::swift-api-digester -diagnose-sdk 가 rc=$rc 로 끝났습니다 — 표면을 재지 못했으므로 통과시키지 않습니다"
-            exit 1
-          fi
-          # 도구는 변경이 없어도 헤더 블록은 남긴다. 0 바이트는 도구가 쓰지 않은 것이다.
-          if [ ! -s "$RUNNER_TEMP/surface.txt" ]; then
-            echo "::error::surface.txt 가 비어 있습니다 — digester 가 결과를 쓰지 않았습니다"
-            exit 1
-          fi
-
-          # 도구가 헤더만 남기고 실질 항목을 내지 않는 경우가 있어 「비어 있음」을 바이트 수가
-          # 아니라 내용으로 판정한다.
-          BODY="$(grep -vE '^\s*$|^/\*|^\*/|^\s*\*' "$RUNNER_TEMP/surface.txt" || true)"
-
-          # `package` 표면 텍스트 비교. 두 목록이 한 줄이라도 다르면 표면 변경이다.
-          PKG_DIFF="$(diff -u "$RUNNER_TEMP/base-package.txt" "$RUNNER_TEMP/head-package.txt" || true)"
-
-          if [ -z "$BODY" ] && [ -z "$PKG_DIFF" ]; then
-            echo "api-surface-guard: 표면 변경 없음 (public diff 없음 · package 목록 동일)"
-            exit 0
-          fi
-
-          if [ -n "$BODY" ]; then
-            echo "::group::public 표면 diff (swift-api-digester)"
-            printf '%s\n' "$BODY"
-            echo "::endgroup::"
-          fi
-          if [ -n "$PKG_DIFF" ]; then
-            echo "::group::package 표면 diff (텍스트)"
-            printf '%s\n' "$PKG_DIFF"
-            echo "::endgroup::"
-          fi
-
-          if [ "$HAS_SURFACE_LABEL" = "true" ]; then
-            echo "::notice::표면이 변경됐고 surface-change 라벨이 있습니다 — 통과"
-            exit 0
-          fi
-          echo "::error::표면(public 또는 package)이 변경됐는데 surface-change 라벨이 없습니다. 변경이 의도된 것이면 라벨을 붙이십시오"
-          exit 1
 
       - name: Host lock release
         if: always()
@@ -1137,7 +931,7 @@ jobs:
           exit "$fail"
 
       # 인자 없이 부르면 `.github/workflows/` 전량을 잰다. 셸 린터를 **끄지 않는다** —
-      # 두 워크플로 다 지금 지적 0건이라 끄지 않아도 기준선이 초록이고, 끄면 이 게이트가
+      # 세 워크플로 다 지금 지적 0건이라 끄지 않아도 기준선이 초록이고, 끄면 이 게이트가
       # 재는 면이 좁아진다.
       - name: Lint workflows
         run: actionlint -color
