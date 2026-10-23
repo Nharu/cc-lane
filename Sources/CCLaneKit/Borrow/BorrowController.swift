@@ -42,6 +42,16 @@ protocol BorrowLeaseSource: Sendable {
     func liveWaits() -> [BorrowLiveWait]?
 }
 
+/// 답을 기다리며 멈춘 무인 세션의 보호 기록. 읽을 수 없으면 `nil` 이고, 보호 없음으로 다룬다.
+protocol BorrowHaltHoldSource: Sendable {
+    func liveHaltHolds() -> [BorrowHaltHold]?
+}
+
+/// 보호 기록을 읽지 않는 자리. 보호 판독기를 넘기지 않은 배선의 기본값이다.
+struct NoBorrowHaltHolds: BorrowHaltHoldSource {
+    func liveHaltHolds() -> [BorrowHaltHold]? { [] }
+}
+
 /// 기록의 홈 계정 조직 해시. 얻지 못하면 `nil`.
 protocol BorrowHomeOrgSource: Sendable {
     func orgHash(homeSlug: String) -> String?
@@ -106,6 +116,8 @@ struct BorrowControllerWiring: Sendable {
     let audit: any AuditLogWriting
     /// 벽시계(epoch 초).
     let clock: @Sendable () -> Int64
+    /// 멈춘 무인 세션의 보호 기록. 초깃값이 있어 멤버별 초기화에서 생략할 수 있고, 생략하면 보호 없이 돈다.
+    var haltHolds: any BorrowHaltHoldSource = NoBorrowHaltHolds()
 }
 
 // MARK: - 틱 보고
@@ -297,6 +309,9 @@ package actor BorrowController {
         self.wiring = wiring
         self.audit = wiring.audit
     }
+
+    /// 배선의 보호 판독기. 강등 컨트롤러는 `nil` 이다. 생산 배선이 보호를 켜는지 시험이 확인한다.
+    package nonisolated var haltHoldSourceForTesting: (any Sendable)? { wiring?.haltHolds }
 
     /// 강등 컨트롤러. 생성 때 감사 행을 한 번 쓴다.
     init(unavailable reason: String, audit: any AuditLogWriting) {
@@ -562,6 +577,11 @@ package actor BorrowController {
 
     /// 순위대로 두 단으로 임대 표와 센서스를 보고 처음 통과한 후보와, 걸린 계정마다의 토큰. 새 차용과 체인
     /// 탐색이 같은 경계로 이 함수를 부른다.
+    ///
+    /// 멈춘 무인 세션의 보호 그룹은 두 단 모두의 뒤로 민다. 쓰는 쪽은 보호 기록을 쓴 뒤에 임대를 반납하므로,
+    /// 선택 앞에서 한 번만 읽으면 그 사이에 쓰기와 반납을 마친 계정이 `free` 로 보이고 보호는 보이지 않는다. 그래서
+    /// 선택 뒤에 보호를 다시 읽고, 고른 후보의 그룹이 새로 보호되었으면 새 보호 집합으로 한 번 다시 고른다. 보호를
+    /// 읽을 수 없으면 보호 없이 고른다.
     private func firstCandidate(usage: BorrowUsageSnapshot, reading: Reading, homeOrg: String?,
                                 excludedIDs: Set<String>, wiring: BorrowControllerWiring) -> BorrowCandidateSelection {
         let waits = wiring.leases.liveWaits()
@@ -571,12 +591,28 @@ package actor BorrowController {
         let screen = BorrowPolicy.screenCandidates(inventory: reading.inventory, snapshot: usage, now: reading.now,
                                                    excludedGroups: excluded, excludedIDs: excludedIDs)
         let bound = reading.leaseBound
-        return BorrowPolicy.firstPassing(screen, inventory: reading.inventory, lease: { account in
-            // 표를 판정할 수 없으면 후보는 빠진다.
-            guard waits != nil else { return .undecidable }
-            return wiring.leases.classify(group: Self.group(of: account, usage: usage, inventory: reading.inventory),
-                                          toleratingGrantsWrittenBy: bound)
-        }, census: { wiring.census.liveness(of: $0) })
+        func heldGroups() -> Set<String> {
+            BorrowPolicy.heldGroups(holds: wiring.haltHolds.liveHaltHolds() ?? [], inventory: reading.inventory,
+                                    snapshot: usage)
+        }
+        func groupKey(_ account: InventoryAccount) -> String {
+            BorrowPolicy.groupKey(orgHash: usage.row(id: account.id)?.orgHash, id: account.id)
+        }
+        func select(_ held: Set<String>) -> BorrowCandidateSelection {
+            BorrowPolicy.firstPassing(screen, inventory: reading.inventory, lease: { account in
+                // 표를 판정할 수 없으면 후보는 빠진다.
+                guard waits != nil else { return .undecidable }
+                return wiring.leases.classify(group: Self.group(of: account, usage: usage, inventory: reading.inventory),
+                                              toleratingGrantsWrittenBy: bound)
+            }, census: { wiring.census.liveness(of: $0) }, held: { held.contains(groupKey($0)) })
+        }
+        let first = heldGroups()
+        let selection = select(first)
+        guard let chosen = selection.chosen else { return selection }
+        let again = heldGroups()
+        let group = groupKey(chosen)
+        guard again.contains(group), !first.contains(group) else { return selection }
+        return select(again)
     }
 
     /// 후보와 같은 조직 그룹의 인벤토리 계정. 조직을 모르면 그 계정 하나다.

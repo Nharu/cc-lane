@@ -831,6 +831,78 @@ import Testing
         #expect(await controller.chainMarker == nil)
     }
 
+    // MARK: 멈춘 세션의 보호
+
+    private static func held(_ id: String) -> BorrowHaltHold {
+        BorrowHaltHold(account: id, configDir: "/acct/\(id)")
+    }
+
+    /// cc 가 포화되고 d1 이 1순위, d2 가 2순위인 새 차용 rig.
+    private static func heldRig() -> BorrowControllerRig {
+        let rig = Self.rig(accounts: [F.ccAccount, F.account("d1"), F.account("d2")])
+        rig.setUsage(Self.usage([("cc", Self.ccOrg, 1.0, 0.3), ("d1", "o1", 0.1, 0.1), ("d2", "o2", 0.2, 0.2)]))
+        return rig
+    }
+
+    /// 새 차용 틱은 멈춘 세션이 묶인 그룹을 맨 뒤로 밀어 다른 기증자를 고른다.
+    @Test func newBorrowSkipsHeldGroupForNextDonor() async {
+        let rig = Self.heldRig()
+        rig.setHaltHolds([[Self.held("d1")]])
+        await rig.controller().tick(now: F.now)
+        #expect(Self.borrowDonors(rig) == ["d2"])
+    }
+
+    /// 보호 판독이 `nil` 이면 보호 없이 지금처럼 고른다.
+    @Test func unreadableHaltHoldsBorrowAsBefore() async {
+        let rig = Self.heldRig()
+        rig.setHaltHolds([nil])
+        await rig.controller().tick(now: F.now)
+        #expect(Self.borrowDonors(rig) == ["d1"])
+    }
+
+    /// 선택 앞의 판독에 없던 보호가 선택 뒤의 재판독에 나타나 고른 후보의 그룹을 가리키면, 새 보호 집합으로 다시
+    /// 고른 후보를 쓴다 — 쓰는 쪽이 보호 기록을 쓰고 임대를 반납한 틈이 선택 중에 지나간 경우다.
+    @Test func protectionAppearingDuringSelectionReselects() async {
+        let rig = Self.heldRig()
+        rig.setHaltHolds([[], [Self.held("d1")]])
+        await rig.controller().tick(now: F.now)
+        #expect(Self.borrowDonors(rig) == ["d2"])
+        #expect(rig.haltHoldReadCount == 2)
+    }
+
+    /// 재판독이 처음과 같은 보호를 보이면 다시 고르지 않는다 — 보호받는 후보밖에 없을 때 그 후보를 그대로 쓴다.
+    @Test func unchangedProtectionKeepsTheFirstSelection() async {
+        let rig = Self.rig(accounts: [F.ccAccount, F.account("d1")])
+        rig.setUsage(Self.usage([("cc", Self.ccOrg, 1.0, 0.3), ("d1", "o1", 0.1, 0.1)]))
+        rig.setHaltHolds([[Self.held("d1")]])
+        await rig.controller().tick(now: F.now)
+        #expect(Self.borrowDonors(rig) == ["d1"])
+        #expect(rig.haltHoldReadCount == 2)
+    }
+
+    /// 기증자 그룹을 지명한 대기가 체류 뒤 체인 반환을 낸다. 체인 탐색은 후보가 있는지만 묻고, 순위는 이어지는
+    /// 새 차용 틱에서 보인다 — 여유가 더 큰 보호받는 d3 보다 보호받지 않는 d2 를 고른다.
+    @Test func chainAfterWaitPrefersUnheldCandidateOnNextBorrow() async {
+        let accounts = [F.ccAccount, F.account("d1"), F.account("d2"), F.account("d3")]
+        let rig = Self.rig(.valid(Self.record(.borrowed(.steady), home: Self.pendingFive)), accounts: accounts)
+        rig.setUsage(Self.usage([("cc", Self.donorOrg, 0.3, 0.3), ("d1", Self.donorOrg, 0.2, 0.3),
+                                 ("d2", "o2", 0.2, 0.2), ("d3", "o3", 0.1, 0.1)]))
+        rig.setTracker([F.trackerRow(org: Self.homeUUID, session: 20, weekly: 40, updated: F.now - 60)])
+        rig.setWaits([BorrowLiveWait(account: "d1", configDir: nil)])
+        rig.setHaltHolds([[Self.held("d3")]])
+        rig.setOutcome(Self.returnStarted)
+        let controller = rig.controller()
+        await controller.tick(now: F.now)
+        #expect(rig.intents == [.unborrow(lane: .cc)])
+        #expect(await controller.chainMarker != nil)
+
+        rig.setRecord(.valid(Self.record(.borrowed(.steady)).revertedToNone(at: F.now + 60)))
+        rig.setUsage(Self.usage(writtenAt: F.now + 55, [("cc", Self.homeOrg, 0.3, 0.3), ("d1", Self.donorOrg, 0.2, 0.3),
+                                                        ("d2", "o2", 0.2, 0.2), ("d3", "o3", 0.1, 0.1)]))
+        await controller.tick(now: F.now + 61)
+        #expect(Self.borrowDonors(rig) == ["d2"])
+    }
+
     // MARK: 단일 비행과 잠금
 
     @Test func lockHeldSkipsQuietly() async {

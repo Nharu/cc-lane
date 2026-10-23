@@ -176,6 +176,15 @@ struct BorrowRouterLeases: BorrowLeaseSource {
     }
 }
 
+/// 멈춘 무인 세션의 살아 있는 보호 기록. 디렉터리를 읽을 수 없으면 `nil` 이다.
+struct BorrowHaltHolds: BorrowHaltHoldSource {
+    let table: HaltHoldTable
+
+    func liveHaltHolds() -> [BorrowHaltHold]? {
+        table.liveHolds()?.map { BorrowHaltHold(account: $0.account, configDir: $0.configDir) }
+    }
+}
+
 /// 기록의 홈 계정 조직 해시. 볼트 스냅숏의 `oauthAccount.organizationUuid` 에서 얻는다.
 struct BorrowVaultHomeOrg: BorrowHomeOrgSource {
     let layout: VaultLayout
@@ -233,7 +242,8 @@ extension BorrowController {
             census: BorrowProcessCensus(census: DirLivenessCensus(accountHome: accountHome)),
             leases: BorrowRouterLeases(table: core.leaseTable), homeOrg: core.homeOrg, lock: core.lockProbe,
             submitter: GateReportingSubmitter(coordinator: core.coordinator, gate: gate), audit: audit,
-            clock: core.clock))
+            clock: core.clock,
+            haltHolds: BorrowHaltHolds(table: HaltHoldTable(directory: core.usage.inventory.haltHoldsDirectory))))
     }
 }
 

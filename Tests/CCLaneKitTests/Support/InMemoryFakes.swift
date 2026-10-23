@@ -812,6 +812,9 @@ final class BorrowControllerRig: @unchecked Sendable {
     private var refusedValue: Set<String> = []
     private var grantsValue: [String: (writtenAt: Int64, configDir: String?)] = [:]
     private var waitsValue: [BorrowLiveWait]? = []
+    /// 보호 판독의 호출 순서별 응답. 다하면 마지막 응답을 되풀이하고, 비어 있으면 보호가 없다.
+    private var haltHoldsValue: [[BorrowHaltHold]?] = []
+    private var haltHoldReads = 0
     private var homeOrgValue: String? = "home-org"
     private var lockHeldValue = false
     private var requests: [MutationRequest] = []
@@ -848,6 +851,15 @@ final class BorrowControllerRig: @unchecked Sendable {
         with { grantsValue[id] = (writtenAt, configDir) }
     }
     func setWaits(_ waits: [BorrowLiveWait]?) { with { waitsValue = waits } }
+    /// 보호 판독이 호출마다 차례로 낼 응답. 다하면 마지막 응답을 되풀이한다. 호출 횟수는 처음부터 다시 센다.
+    func setHaltHolds(_ responses: [[BorrowHaltHold]?]) {
+        with {
+            haltHoldsValue = responses
+            haltHoldReads = 0
+        }
+    }
+    /// 보호 판독이 불린 횟수.
+    var haltHoldReadCount: Int { with { haltHoldReads } }
     func setHomeOrg(_ org: String?) { with { homeOrgValue = org } }
     func setLockHeld(_ held: Bool) { with { lockHeldValue = held } }
     func setOutcome(_ outcome: MutationOutcome) { with { outcomeValue = outcome } }
@@ -888,7 +900,7 @@ final class BorrowControllerRig: @unchecked Sendable {
                                records: records, pool: Pool(rig: self), tracker: Tracker(rig: self),
                                census: Census(rig: self), leases: Leases(rig: self), homeOrg: HomeOrg(rig: self),
                                lock: probe ?? Lock(rig: self), submitter: Submitter(rig: self), audit: audit,
-                               clock: { [clock] in clock.now })
+                               clock: { [clock] in clock.now }, haltHolds: HaltHolds(rig: self))
     }
 
     func controller(lock probe: (any BorrowLockProbing)? = nil) -> BorrowController {
@@ -937,6 +949,16 @@ final class BorrowControllerRig: @unchecked Sendable {
             }
         }
         func liveWaits() -> [BorrowLiveWait]? { rig.with { rig.waitsValue } }
+    }
+    private struct HaltHolds: BorrowHaltHoldSource {
+        let rig: BorrowControllerRig
+        func liveHaltHolds() -> [BorrowHaltHold]? {
+            rig.with {
+                defer { rig.haltHoldReads += 1 }
+                guard let last = rig.haltHoldsValue.last else { return [] }
+                return rig.haltHoldReads < rig.haltHoldsValue.count ? rig.haltHoldsValue[rig.haltHoldReads] : last
+            }
+        }
     }
     private struct HomeOrg: BorrowHomeOrgSource {
         let rig: BorrowControllerRig

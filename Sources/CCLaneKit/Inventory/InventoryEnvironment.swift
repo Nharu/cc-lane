@@ -61,6 +61,13 @@ package struct InventoryEnvironment: Sendable, Equatable {
     /// 인벤토리 파일이 사는 디렉터리.
     package var inventoryDirectory: URL { inventoryFile.deletingLastPathComponent() }
 
+    /// `…/cc-cmds/pace/holds` — 멈춘 무인 세션의 보호 기록. 임대 표의 형제 디렉터리이고 읽기만 한다.
+    ///
+    /// 쓰는 쪽도 임대 표 디렉터리의 형제로 정하므로, 상태 루트를 덮어쓴 실행에서도 두 디렉터리는 같은 루트에 있다.
+    package var haltHoldsDirectory: URL {
+        leasesDirectory.deletingLastPathComponent().appendingPathComponent("holds", isDirectory: true)
+    }
+
     var homeURL: URL { URL(fileURLWithPath: home, isDirectory: true) }
 
     package static let inventoryFileName = "accounts.json"
