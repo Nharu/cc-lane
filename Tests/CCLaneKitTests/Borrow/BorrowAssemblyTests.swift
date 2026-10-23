@@ -302,6 +302,19 @@ import Testing
         #expect(audit.recorded().allSatisfy { $0.event != BorrowController.Event.submitted })
     }
 
+    /// 운영 배선의 보호 판독기는 기본값(보호 없음)이 아니라 인벤토리 경로에서 계산한 보호 디렉터리를 읽는다.
+    @Test func factoryWiresHaltHoldsFromTheInventoryEnvironment() async throws {
+        let inputs = try inputs()
+        let controller = build(inputs, audit: InMemoryAuditLog())
+        let source = try #require(controller.haltHoldSourceForTesting as? BorrowHaltHolds)
+        #expect(source.table.directory == inputs.usage.inventory.haltHoldsDirectory)
+        #expect(source.table.directory == inputs.usage.inventory.leasesDirectory.deletingLastPathComponent()
+            .appendingPathComponent("holds", isDirectory: true))
+        // 강등 컨트롤러에는 배선이 없다.
+        let degraded = build(inputs, audit: InMemoryAuditLog(), core: .failure(.usageEnvironmentUnresolved))
+        #expect(degraded.haltHoldSourceForTesting == nil)
+    }
+
     @Test func factoryDegradesOnEachUnusableInput() async throws {
         let inputs = try inputs()
         typealias Reason = BorrowController.WiringFailure

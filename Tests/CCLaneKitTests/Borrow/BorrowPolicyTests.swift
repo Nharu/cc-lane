@@ -511,6 +511,91 @@ import Testing
                 == ["exited_during_read", "resolution_failed", "query_not_absolute"])
     }
 
+    // MARK: - 멈춘 세션의 보호
+
+    /// 관측 사례: 여유가 가장 큰 u6 에 멈춘 세션이 묶여 있고, 다음 순위 u5 가 1단을 통과하면 u5 를 고른다.
+    @Test func heldTopCandidateYieldsToNextTierOneCandidate() {
+        let inventory = ["u5", "u6"].map { F.account($0) }
+        let rows = [Self.usageRow("u5", org: "o5", five: 0.3, seven: 0.3),
+                    Self.usageRow("u6", org: "o6", five: 0.1, seven: 0.1)]
+        let screen = Self.screen(rows, inventory: inventory)
+        #expect(screen.ranked.map(\.id) == ["u6", "u5"])
+        let pick = BorrowPolicy.firstPassing(screen, inventory: inventory, lease: { _ in .free },
+                                             census: { .idle(resolvedPath: $0) }, held: { $0.id == "u6" })
+        #expect(pick.chosen?.id == "u5")
+        // 보호는 토큰 어휘를 바꾸지 않는다 — 밀린 u6 은 평가되지 않았으므로 토큰도 없다.
+        #expect(pick.tokens.isEmpty)
+    }
+
+    /// 맨 뒤는 두 단 모두의 뒤다 — 보호받는 1단 후보보다 보호받지 않는 2단 후보가 먼저다.
+    @Test func unheldTierTwoCandidateBeatsHeldTierOneCandidate() {
+        let inventory = ["a", "b"].map { F.account($0) }
+        let screen = BorrowCandidateScreen(ranked: inventory, tokens: [:])
+        let aged = RouterLeaseClassification.agedGrants(members: [BorrowGroupMember(id: "b", configDir: "/acct/b")])
+        let pick = BorrowPolicy.firstPassing(screen, inventory: inventory, lease: { $0.id == "b" ? aged : .free },
+                                             census: { .idle(resolvedPath: $0) }, held: { $0.id == "a" })
+        #expect(pick.chosen?.id == "b")
+        #expect(pick.toleratedHolders == [BorrowGroupMember(id: "b", configDir: "/acct/b")])
+    }
+
+    /// 보호받는 후보만 남으면 그 후보를 고른다 — 대화형 레인은 막히지 않는다. 보호받는 쪽에도 1단이 먼저다.
+    @Test func heldCandidatesAreStillChosenWhenNothingElsePasses() {
+        let inventory = ["a", "b", "c"].map { F.account($0) }
+        let screen = BorrowCandidateScreen(ranked: inventory, tokens: [:])
+        let aged = RouterLeaseClassification.agedGrants(members: [BorrowGroupMember(id: "b", configDir: "/acct/b")])
+        let classes: [String: RouterLeaseClassification] = ["a": .youngGrant, "b": aged]
+        let pick = BorrowPolicy.firstPassing(screen, inventory: inventory, lease: { classes[$0.id] ?? .free },
+                                             census: { .idle(resolvedPath: $0) }, held: { $0.id != "a" })
+        #expect(pick.chosen?.id == "c")
+        #expect(pick.tokens == ["a": .leaseGrantYoung])
+        let onlyHeld = BorrowPolicy.firstPassing(screen, inventory: inventory, lease: { classes[$0.id] ?? .free },
+                                                 census: { .idle(resolvedPath: $0) }, held: { _ in true })
+        #expect(onlyHeld.chosen?.id == "c")
+    }
+
+    /// 보호 그룹은 보호가 겨냥한 계정의 조직 그룹이다 — 같은 조직의 다른 계정도 함께 밀린다.
+    @Test func heldGroupCoversOrganisationPeers() {
+        let inventory = ["a", "b", "c"].map { F.account($0) }
+        let rows = [Self.usageRow("a", org: "shared", five: 0.1, seven: 0.1),
+                    Self.usageRow("b", org: "shared", five: 0.2, seven: 0.2),
+                    Self.usageRow("c", org: "other", five: 0.3, seven: 0.3)]
+        let snapshot = F.snapshot(writtenAt: F.now, rows)
+        let groups = BorrowPolicy.heldGroups(holds: [BorrowHaltHold(account: "zz", configDir: "/acct/a")],
+                                             inventory: inventory, snapshot: snapshot)
+        #expect(groups == ["org:shared"])
+        #expect(BorrowPolicy.heldGroups(holds: [BorrowHaltHold(account: "c", configDir: "/elsewhere")],
+                                        inventory: inventory, snapshot: snapshot) == ["org:other"])
+        let screen = Self.screen(rows, inventory: inventory)
+        #expect(screen.ranked.map(\.id) == ["a", "b", "c"])
+        let pick = BorrowPolicy.firstPassing(screen, inventory: inventory, lease: { _ in .free },
+                                             census: { .idle(resolvedPath: $0) }, held: { account in
+            groups.contains(BorrowPolicy.groupKey(orgHash: snapshot.row(id: account.id)?.orgHash, id: account.id))
+        })
+        #expect(pick.chosen?.id == "c")
+    }
+
+    /// `held` 를 넘기지 않으면 결과가 지금과 같다 — 넘기되 아무것도 보호하지 않는 경우와 바이트까지 같다.
+    @Test func omittedHeldMatchesNothingHeld() {
+        let inventory = ["a", "b", "c", "d"].map { F.account($0) }
+        let screen = BorrowCandidateScreen(ranked: inventory, tokens: ["x": .reserved])
+        let live = DirLiveness.live(resolvedPath: "/acct/b", counted: DirUsage(bySpelling: [.defaulted: [7]]))
+        let aged = RouterLeaseClassification.agedGrants(members: [BorrowGroupMember(id: "c", configDir: "/acct/c")])
+        let lease: (InventoryAccount) -> RouterLeaseClassification = { account in
+            switch account.id {
+            case "a": return .liveWait
+            case "c": return aged
+            default: return .free
+            }
+        }
+        let census: (String) -> DirLiveness = { $0 == "/acct/b" || $0 == "/acct/d" ? live : .idle(resolvedPath: $0) }
+        let omitted = BorrowPolicy.firstPassing(screen, inventory: inventory, lease: lease, census: census)
+        let nothing = BorrowPolicy.firstPassing(screen, inventory: inventory, lease: lease, census: census,
+                                                held: { _ in false })
+        #expect(omitted == nothing)
+        #expect(omitted.chosen?.id == "c")
+        #expect(omitted.tokens == ["x": .reserved, "a": .leaseWait, "b": .censusLive, "d": .censusLive])
+    }
+
     // MARK: - I7
 
     private static func homeWindows(five: Int64?, fiveResets: Int64?, seven: Int64?, sevenResets: Int64?) -> BorrowHomeWindows {

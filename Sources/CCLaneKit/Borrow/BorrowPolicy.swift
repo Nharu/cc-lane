@@ -177,6 +177,13 @@ struct BorrowLiveWait: Sendable, Equatable {
     let configDir: String?
 }
 
+/// 살아 있는 보호 기록 하나가 겨냥하는 계정 — 답을 기다리며 멈춘 무인 세션이 묶인 계정이다. 대기와 꼴이 같지만
+/// 대기는 그룹을 후보에서 빼고 보호는 순위 맨 뒤로 밀 뿐이라 따로 둔다.
+struct BorrowHaltHold: Sendable, Equatable {
+    let account: String
+    let configDir: String
+}
+
 /// 후보에서 빠진 계정의 사유. 계정마다 처음 걸린 검사 하나이며, 원시값이 감사 행에 그대로 실린다.
 enum BorrowCandidateToken: String, Sendable, Equatable, CaseIterable {
     case notUnattended = "not_unattended"
@@ -341,6 +348,18 @@ enum BorrowPolicy {
         return groups
     }
 
+    /// 살아 있는 보호 기록이 겨냥하는 그룹. 대기가 그룹을 지명하는 방법과 같다 — 보호가 겨냥한(계정 id 나
+    /// 디렉터리가 같은) 인벤토리 계정의 그룹이고, 그 계정의 행이 없으면 계정 단위다.
+    static func heldGroups(holds: [BorrowHaltHold], inventory: [InventoryAccount],
+                           snapshot: BorrowUsageSnapshot) -> Set<String> {
+        var groups: Set<String> = []
+        for account in inventory
+        where holds.contains(where: { $0.account == account.id || $0.configDir == account.configDir }) {
+            groups.insert(groupKey(orgHash: snapshot.row(id: account.id)?.orgHash, id: account.id))
+        }
+        return groups
+    }
+
     /// 대기가 이 계정을 겨냥하는가 — 계정 id 나 디렉터리가 같다.
     static func targets(_ wait: BorrowLiveWait, id: String, configDir: String) -> Bool {
         wait.account == id || wait.configDir == configDir
@@ -406,9 +425,14 @@ enum BorrowPolicy {
     /// (`agedGrants`)이고, 그 `grant` 를 쥔 구성원마다 기록의 디렉터리가 그 계정의 인벤토리 디렉터리와 같고
     /// 그 디렉터리가 idle 이며, 기증자 디렉터리도 idle 인 계정이다. 판정은 순서대로 하나씩 하고 통과하면
     /// 멈추므로, 고른 계정 뒤 순위의 계정은 토큰을 얻지 않는다.
+    ///
+    /// `held` 가 참인 후보(멈춘 무인 세션이 묶인 그룹)는 두 단 모두의 뒤에 선다 — 보호받지 않는 후보를 1단과
+    /// 2단으로 다 본 뒤에도 고르지 못했을 때만 보호받는 후보를 같은 두 단으로 본다. 빼지는 않으므로 보호받는
+    /// 후보만 남아도 대화형 레인은 기증자를 얻는다. 두 쪽 모두 원래 순서를 지킨다.
     static func firstPassing(_ screen: BorrowCandidateScreen, inventory: [InventoryAccount],
                              lease: (InventoryAccount) -> RouterLeaseClassification,
-                             census: (String) -> DirLiveness) -> BorrowCandidateSelection {
+                             census: (String) -> DirLiveness,
+                             held: (InventoryAccount) -> Bool = { _ in false }) -> BorrowCandidateSelection {
         var tokens = screen.tokens
         var causes: Set<String> = []
         /// 디렉터리가 idle 이면 참. 아니면 계정에 센서스 토큰을 단다.
@@ -424,32 +448,39 @@ enum BorrowPolicy {
             }
             return false
         }
-        var aged: [(account: InventoryAccount, members: [BorrowGroupMember])] = []
-        for account in screen.ranked {
-            switch lease(account) {
-            case .free:
-                if idle(account.configDir, account: account) {
-                    return BorrowCandidateSelection(chosen: account, tokens: tokens, censusCauses: causes.sorted())
+        /// 한 쪽의 후보를 1단, 이어 2단으로 훑는다. 고르지 못하면 `nil` 이고 토큰과 원인은 누적된다.
+        func tiers(_ ranked: [InventoryAccount]) -> BorrowCandidateSelection? {
+            var aged: [(account: InventoryAccount, members: [BorrowGroupMember])] = []
+            for account in ranked {
+                switch lease(account) {
+                case .free:
+                    if idle(account.configDir, account: account) {
+                        return BorrowCandidateSelection(chosen: account, tokens: tokens, censusCauses: causes.sorted())
+                    }
+                case .agedGrants(let members):
+                    aged.append((account, members))
+                case .youngGrant:
+                    tokens[account.id] = .leaseGrantYoung
+                case .liveWait:
+                    tokens[account.id] = .leaseWait
+                case .undecidable:
+                    tokens[account.id] = .leaseTableUndecidable
                 }
-            case .agedGrants(let members):
-                aged.append((account, members))
-            case .youngGrant:
-                tokens[account.id] = .leaseGrantYoung
-            case .liveWait:
-                tokens[account.id] = .leaseWait
-            case .undecidable:
-                tokens[account.id] = .leaseTableUndecidable
             }
+            for (account, members) in aged {
+                guard let holders = idleHolders(members, inventory: inventory, census: census) else {
+                    tokens[account.id] = .leaseMemberBusy
+                    continue
+                }
+                if idle(account.configDir, account: account) {
+                    return BorrowCandidateSelection(chosen: account, tokens: tokens, censusCauses: causes.sorted(),
+                                                    toleratedHolders: holders)
+                }
+            }
+            return nil
         }
-        for (account, members) in aged {
-            guard let holders = idleHolders(members, inventory: inventory, census: census) else {
-                tokens[account.id] = .leaseMemberBusy
-                continue
-            }
-            if idle(account.configDir, account: account) {
-                return BorrowCandidateSelection(chosen: account, tokens: tokens, censusCauses: causes.sorted(),
-                                                toleratedHolders: holders)
-            }
+        if let chosen = tiers(screen.ranked.filter { !held($0) }) ?? tiers(screen.ranked.filter(held)) {
+            return chosen
         }
         return BorrowCandidateSelection(chosen: nil, tokens: tokens, censusCauses: causes.sorted())
     }
