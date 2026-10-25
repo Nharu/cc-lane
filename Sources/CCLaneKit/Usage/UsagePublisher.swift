@@ -183,8 +183,9 @@ package struct UsagePublisher: Sendable {
     }
 
     /// 잠금 아래에서 대여 갈래를 돌리고, 직전 문서를 읽고, usage.json 을 바꿔 쓴 뒤, 이력과 대조 행을
-    /// 덧붙인다. 돌려주는 것은 대여 갈래와 부수 기록의 경고 줄이다. usage.json 쓰기가 실패하면 던지고 부수
-    /// 기록은 하지 않는다.
+    /// 덧붙인다. 대조 행은 직전 문서의 관측을 그룹별 리셋 기억에 합친 뒤 그 기억에서 정하고, 기억 파일도 같은
+    /// 잠금 아래에서 읽고 쓴다. 돌려주는 것은 대여 갈래와 부수 기록의 경고 줄이다. usage.json 쓰기가 실패하면
+    /// 던지고 부수 기록은 하지 않는다.
     private func write(_ base: UsageDocument, enrolled: InventoryAccount?,
                        inventory: [InventoryAccount]) throws(UsagePublishError) -> [String] {
         let directory = environment.usageDirectory
@@ -215,7 +216,8 @@ package struct UsagePublisher: Sendable {
         }
         let history = UsageHistory(directory: environment.usageHistoryDirectory)
         let recorder = WeeklyResetRecorder(rowsFile: environment.weeklyResetsFile,
-                                           observeLog: RouteObserveLog(file: environment.routeObserveFile))
+                                           observeLog: RouteObserveLog(file: environment.routeObserveFile),
+                                           stateFile: environment.weeklyResetStateFile)
         return lendingWarnings + history.append(document: document)
             + recorder.record(previous: previous, now: document.writtenAtEpoch)
     }
