@@ -142,6 +142,14 @@ struct UsageFixture {
     var historyDirectory: URL { environment.usageHistoryDirectory }
     var weeklyResetsFile: URL { environment.weeklyResetsFile }
     var routeObserveFile: URL { environment.routeObserveFile }
+    var weeklyResetStateFile: URL { environment.weeklyResetStateFile }
+
+    /// 주간 리셋 기억 파일 자리에 원시 바이트를 둔다.
+    func writeWeeklyResetState(_ bytes: Data) throws {
+        try FileManager.default.createDirectory(at: weeklyResetStateFile.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try bytes.write(to: weeklyResetStateFile)
+    }
 
     /// 관측 로그 계약 픽스처의 바이트.
     static func routeObserveContract() throws -> Data {
