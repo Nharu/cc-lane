@@ -701,13 +701,66 @@ import Testing
         #expect(sync(Self.emptied, newer) == nil)
     }
 
-    /// 공유 반환은 기증자 슬롯이 빈 봉투이거나 cc 사본이 엄격히 늦게 만료될 때만 되쓴다.
+    private static let unreadable = Data(#"{"claudeAiOauth":"not-a-grant"}"#.utf8)
+
+    /// 공유 반환은 기증자 슬롯이 빈 봉투이거나 cc 사본이 엄격히 늦게 만료될 때만 되쓴다. 살아 있지 않은 기증자
+    /// 사본은 cc 사본이 살아 있고 레인 문서가 두 번 모두 기증자일 때만 덮는다.
     @Test func writeBackOnlyOverAnEmptyOrOlderDonorCopy() {
+        func allowed(_ c: Data, _ s: Data, before: String = "uuid-donor", after: String = "uuid-donor",
+                     donor: String = "uuid-donor") -> Bool {
+            BorrowRecovery.shareWriteBackAllowed(lane: c, donor: s, laneUuidBefore: before, laneUuidAfter: after,
+                                                 donorUuid: donor)
+        }
         let older = Self.grant(in: 3_600, "o"), newer = Self.grant(in: 7_200, "n")
-        #expect(BorrowRecovery.shareWriteBackAllowed(lane: newer, donor: Self.emptied))
-        #expect(BorrowRecovery.shareWriteBackAllowed(lane: newer, donor: older))
-        #expect(!BorrowRecovery.shareWriteBackAllowed(lane: older, donor: Self.grant(in: 3_600, "x")))
-        #expect(!BorrowRecovery.shareWriteBackAllowed(lane: older, donor: newer))
-        #expect(!BorrowRecovery.shareWriteBackAllowed(lane: Self.dead, donor: older))
+        #expect(allowed(newer, Self.emptied))
+        #expect(allowed(newer, older))
+        #expect(!allowed(older, Self.grant(in: 3_600, "x")))
+        #expect(!allowed(older, newer))
+        #expect(!allowed(Self.dead, older))
+        #expect(allowed(newer, Self.dead))
+        #expect(allowed(newer, Self.unreadable))
+        #expect(!allowed(newer, Self.dead, before: "uuid-home"))
+        #expect(!allowed(newer, Self.dead, after: "uuid-home"))
+        #expect(!allowed(newer, Self.dead, before: "", after: "", donor: ""))
+        #expect(!allowed(Self.dead, Self.dead))
+    }
+
+    /// 전환의 비우기는 cc 가 기증자 grant 를 쥐었다는 양성 증명이 있을 때만이다 — 레인 문서가 두 번 모두
+    /// 기증자이고, cc 가 살아 있으며, 같은 grant 이거나 기증자 사본보다 늦지 않게 만료된다.
+    @Test func conversionEmptiesOnlyOnAPositiveProof() {
+        func proven(_ c: Data, _ s: Data, before: String = "uuid-donor", after: String = "uuid-donor",
+                    donor: String = "uuid-donor") -> Bool {
+            BorrowRecovery.shareConvertProven(lane: c, donor: s, laneUuidBefore: before, laneUuidAfter: after,
+                                              donorUuid: donor)
+        }
+        let older = Self.grant(in: 3_600, "o"), newer = Self.grant(in: 7_200, "n")
+        #expect(proven(older, older))
+        #expect(proven(newer, older))
+        #expect(proven(older, Self.grant(in: 3_600, "x")))
+        #expect(proven(newer, Self.dead))
+        #expect(!proven(older, newer))
+        #expect(!proven(Self.dead, newer))
+        #expect(!proven(Self.unreadable, newer))
+        #expect(!proven(Self.dead, Self.dead))
+        #expect(!proven(older, older, before: "uuid-alt", after: "uuid-alt"))
+        #expect(!proven(older, older, before: "uuid-home"))
+        #expect(!proven(older, older, before: "", after: ""))
+        #expect(!proven(older, older, donor: ""))
+    }
+
+    /// 전환은 기증자 사본이 살아 있고 더 새것이거나 cc 사본이 살아 있지 않을 때 먼저 기증자 사본을 cc 에 넣는다.
+    @Test func conversionInjectsALiveDonorCopyOverAnOlderOrDeadLane() {
+        func inject(_ c: Data, _ s: Data, before: String = "uuid-donor") -> Bool {
+            BorrowRecovery.shareConvertInject(lane: c, donor: s, laneUuidBefore: before, laneUuidAfter: "uuid-donor",
+                                              donorUuid: "uuid-donor")
+        }
+        let older = Self.grant(in: 3_600, "o"), newer = Self.grant(in: 7_200, "n")
+        #expect(inject(older, newer))
+        #expect(inject(Self.dead, older))
+        #expect(inject(Self.unreadable, older))
+        #expect(!inject(newer, older))
+        #expect(!inject(older, Self.grant(in: 3_600, "x")))
+        #expect(!inject(Self.dead, Self.dead))
+        #expect(!inject(Self.dead, older, before: "uuid-alt"))
     }
 }
