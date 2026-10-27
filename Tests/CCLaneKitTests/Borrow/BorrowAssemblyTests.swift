@@ -350,6 +350,27 @@ import Testing
         #expect(audit.recorded().count == 1)
     }
 
+    /// 앱 팩토리는 계정 홈의 디렉터리 센서스를 레인 핵심의 센서스 자리에 채운다 — 메커니즘의 공유 점검이 그
+    /// 자리를 본다. 채우기 전의 자리는 원인 없는 판정불가다.
+    @Test(.offPool) func appFactoryInstallsTheDirectoryCensus() async throws {
+        let inputs = try inputs()
+        let audit = InMemoryAuditLog()
+        let core = try InteractiveLaneCore(env: inputs.env, usage: inputs.usage, audit: audit,
+                                           keychain: InMemoryKeychain())
+        let missing = inputs.home.appendingPathComponent("missing-config-dir").path
+        let causes: @Sendable () async -> [UndeterminedReason]? = {
+            await OffPool.runNonThrowing {
+                guard case .undeterminable(_, _, let causes) = core.borrowCensus.liveness(of: missing) else {
+                    return nil
+                }
+                return causes
+            }
+        }
+        #expect(await causes() == [])
+        _ = build(inputs, audit: audit, core: .success(core))
+        #expect(await causes()?.contains(.queryNonexistent) == true)
+    }
+
     // MARK: CLI 팩토리
 
     private func cliCore(_ inputs: Inputs, audit: InMemoryAuditLog) -> BorrowCommandCore {

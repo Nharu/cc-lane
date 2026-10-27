@@ -833,3 +833,111 @@ import Testing
         #expect(!witnessed(Self.witnessUsage(writtenAt: stamp + 1, org: "home"), now: stamp + 182))
     }
 }
+
+/// 공유 단 — 1단·2단이 고르지 못했을 때 기증자 디렉터리가 쓰이는 중인 계정을 고른다.
+@Suite(.offPool) struct BorrowPolicyShareTests {
+    private typealias F = BorrowPolicyFixture
+
+    private static func live(_ id: String) -> DirLiveness {
+        .live(resolvedPath: "/acct/\(id)", counted: DirUsage(bySpelling: [.defaulted: [7]]))
+    }
+
+    private static func census(live ids: Set<String>) -> (String) -> DirLiveness {
+        { dir in
+            let id = String(dir.dropFirst("/acct/".count))
+            return ids.contains(id) ? live(id) : .idle(resolvedPath: dir)
+        }
+    }
+
+    /// 1단 후보가 하나라도 있으면 공유하지 않는다. 모두 쓰이는 중일 때만 순위 첫 계정을 공유로 고르고,
+    /// `free` 의 보유자는 비어 있다.
+    @Test func shareTierWaitsForTiersOneAndTwo() {
+        let inventory = ["a", "b"].map { F.account($0) }
+        let screen = BorrowCandidateScreen(ranked: inventory, tokens: [:])
+        let tierOne = BorrowPolicy.firstPassing(screen, inventory: inventory, lease: { _ in .free },
+                                                census: Self.census(live: ["a"]))
+        #expect(tierOne.chosen?.id == "b" && !tierOne.share)
+        #expect(tierOne.toleratedHolders == nil)
+
+        let shared = BorrowPolicy.firstPassing(screen, inventory: inventory, lease: { _ in .free },
+                                               census: Self.census(live: ["a", "b"]))
+        #expect(shared.chosen?.id == "a" && shared.share)
+        #expect(shared.toleratedHolders == [])
+        #expect(shared.tokens == ["a": .censusLive, "b": .censusLive])
+    }
+
+    /// 2단에 걸린 계정이 있어도 2단이 고르면 공유하지 않는다. 쓰이는 중인 `agedGrants` 계정은 공유 단이
+    /// 분류 때의 구성원을 보유자로 싣고 고른다.
+    @Test func agedGrantsAccountIsSharedWithItsMembers() {
+        let inventory = ["a", "b"].map { F.account($0) }
+        let screen = BorrowCandidateScreen(ranked: inventory, tokens: [:])
+        let members = [BorrowGroupMember(id: "a", configDir: "/acct/a/")]
+        let aged = RouterLeaseClassification.agedGrants(members: members)
+        let agedB = RouterLeaseClassification.agedGrants(members: [BorrowGroupMember(id: "b", configDir: "/acct/b")])
+        let tierTwo = BorrowPolicy.firstPassing(screen, inventory: inventory, lease: { $0.id == "b" ? agedB : .free },
+                                                census: Self.census(live: ["a"]))
+        #expect(tierTwo.chosen?.id == "b" && !tierTwo.share)
+
+        let shared = BorrowPolicy.firstPassing(screen, inventory: inventory, lease: { $0.id == "a" ? aged : .liveWait },
+                                               census: Self.census(live: ["a"]))
+        #expect(shared.chosen?.id == "a" && shared.share)
+        #expect(shared.toleratedHolders == members)
+        #expect(shared.tokens == ["a": .leaseMemberBusy, "b": .leaseWait])
+    }
+
+    /// 갓 쓰인 `grant`·대기·판정불가 임대와 판정불가 센서스는 공유 단에서도 받지 않는다.
+    @Test func excludedClassesStayExcluded() {
+        let inventory = ["a", "b", "c", "d"].map { F.account($0) }
+        let screen = BorrowCandidateScreen(ranked: inventory, tokens: [:])
+        let classes: [String: RouterLeaseClassification] = ["a": .youngGrant, "b": .liveWait, "c": .undecidable]
+        let census: (String) -> DirLiveness = { dir in
+            dir == "/acct/d" ? F.undeterminable(dir, [.queryNonexistent]) : Self.live(String(dir.dropFirst(6)))
+        }
+        let none = BorrowPolicy.firstPassing(screen, inventory: inventory, lease: { classes[$0.id] ?? .free },
+                                             census: census)
+        #expect(none.chosen == nil && !none.share)
+        #expect(none.tokens == ["a": .leaseGrantYoung, "b": .leaseWait, "c": .leaseTableUndecidable,
+                                "d": .censusUndeterminable])
+        #expect(none.censusCauses == ["query_nonexistent"])
+    }
+
+    /// 보호받는 쪽도 두 단을 공유 단보다 먼저 본다. 공유 단에서는 보호받지 않는 쪽이 먼저다.
+    @Test func heldOrderingAcrossTheShareTier() {
+        let inventory = ["a", "b"].map { F.account($0) }
+        let screen = BorrowCandidateScreen(ranked: inventory, tokens: [:])
+        let heldTierOne = BorrowPolicy.firstPassing(screen, inventory: inventory, lease: { _ in .free },
+                                                    census: Self.census(live: ["b"]), held: { $0.id == "a" })
+        #expect(heldTierOne.chosen?.id == "a" && !heldTierOne.share)
+
+        let unheldFirst = BorrowPolicy.firstPassing(screen, inventory: inventory, lease: { _ in .free },
+                                                    census: Self.census(live: ["a", "b"]), held: { $0.id == "a" })
+        #expect(unheldFirst.chosen?.id == "b" && unheldFirst.share)
+        let onlyHeld = BorrowPolicy.firstPassing(screen, inventory: inventory,
+                                                 lease: { $0.id == "a" ? .free : .liveWait },
+                                                 census: Self.census(live: ["a", "b"]), held: { $0.id == "a" })
+        #expect(onlyHeld.chosen?.id == "a" && onlyHeld.share)
+    }
+
+    /// 공유 기증자는 공유 표지를 싣는다.
+    @Test func donorCarriesTheShareMark() {
+        let snapshot = F.snapshot(writtenAt: F.now - 5, [
+            F.row("cc", org: "cc-org", five: F.window(1.0, observed: Double(F.now - 15)),
+                  seven: F.window(0.3, observed: Double(F.now - 15))),
+        ])
+        let donor = BorrowPolicy.donor(F.account("a"), triggerWindow: .fiveHour, snapshot: snapshot,
+                                       laneConfigDir: "/acct/cc", now: F.now, share: true)
+        #expect(donor.share)
+        #expect(!BorrowPolicy.donor(F.account("a"), triggerWindow: .fiveHour, snapshot: snapshot,
+                                    laneConfigDir: "/acct/cc", now: F.now).share)
+    }
+
+    /// 점검 주기에 레인 CLI 의 갱신 창·시계 허용·틱 주기를 더해도 공유 종료 여유 안이다 — 공유가 레인 CLI 의
+    /// 갱신 창에 닿기 전에 점검이 반환을 시작한다. 시작 여유는 종료 여유보다 넉넉하다.
+    @Test func shareMarginsLeaveRoomForACheck() {
+        let refresh = LoginJudgePolicy.cliRefreshWindow.components.seconds
+        let clock = LoginJudgePolicy.clockAllowance.components.seconds
+        #expect(BorrowPolicyConfig.shareCheckSeconds + refresh + clock + BorrowPolicyConfig.tickPeriodSeconds
+                <= BorrowPolicyConfig.shareEndMarginSeconds)
+        #expect(BorrowPolicyConfig.shareEndMarginSeconds < BorrowPolicyConfig.shareStartMarginSeconds)
+    }
+}

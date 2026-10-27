@@ -554,7 +554,7 @@ import Testing
             (.homeNotReserved, "home_not_reserved"), (.laneUnbound, "lane_unbound"),
             (.donorIneligible, "donor_ineligible"), (.keychainAccessDenied, "keychain_access_denied"),
             (.outgoingTokenExpiring, "outgoing_token_expiring"), (.homeNotLoggedIn, "home_not_logged_in"),
-            (.laneBoundElsewhere, "lane_bound_elsewhere"),
+            (.laneBoundElsewhere, "lane_bound_elsewhere"), (.shareGrantExpiring, "share_grant_expiring"),
         ]
         for (refusal, token) in expected {
             #expect(BorrowCommandCore.token(refusal) == token)
@@ -769,5 +769,38 @@ import Testing
         #expect(text.contains("BorrowAppEnvironment(xdgStateHome: environment[\"XDG_STATE_HOME\"],"))
         #expect(text.contains("xdgConfigHome: environment[\"XDG_CONFIG_HOME\"])"))
         #expect(text.contains("try? FileManager.default.removeItem(at: file)"))
+    }
+}
+
+extension BorrowCommandTests {
+    /// 공유 차용의 두 단계와 CLI 동사. CLI 경로는 센서스가 없어 공유하지 않는다.
+    @Suite(.offPool) struct Share {
+        private typealias T = BorrowCommandTests
+
+        /// 전환 중인 기록은 진행 중이라 동사 앞에 복구를 낸다. 공유 중인 기록은 정상 단계처럼 남는다.
+        @Test func conversionIsReconciledFirstAndSharingIsNot() async {
+            #expect(BorrowCommandCore.needsRecovery(.borrowed(.convert)))
+            #expect(!BorrowCommandCore.needsRecovery(.borrowed(.shared)))
+            let converting = T.rig(record: T.record(.borrowed(.convert)))
+            _ = await converting.core.returnBorrow()
+            #expect(converting.submitter.intents == [.reconcileBorrow(lane: .cc), .unborrow(lane: .cc)])
+            let sharing = T.rig(record: T.record(.borrowed(.shared)))
+            _ = await sharing.core.returnBorrow()
+            #expect(sharing.submitter.intents == [.unborrow(lane: .cc)])
+        }
+
+        @Test func startNeverShares() async throws {
+            let rig = T.rig()
+            _ = await rig.core.start("u3")
+            guard case .borrow(_, let donor)? = rig.submitter.intents.last else {
+                Issue.record("차용 의도 기대"); return
+            }
+            #expect(!donor.share)
+        }
+
+        @Test func shareGrantExpiringRefusalMapsToItsToken() {
+            #expect(BorrowCommandCore.failure(of: .borrowRefused(.shareGrantExpiring))
+                    == .init(token: "share_grant_expiring", exit: 1))
+        }
     }
 }
