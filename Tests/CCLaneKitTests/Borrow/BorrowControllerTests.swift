@@ -1661,20 +1661,36 @@ extension BorrowControllerTests {
 
         // MARK: 선택
 
-        /// 무인 계정이 모두 쓰이는 중이고 임대도 없으면, 홈 트리거의 첫 틱이 1순위 계정을 공유로 빌린다.
-        @Test func everyDonorLiveBorrowsFirstRankedAsShared() async throws {
+        /// 관측 상황의 재현: 무인 계정이 모두 쓰이는 중이고 저마다 묵은 grant 를 쥐고 있으면, 1단·2단이 비어
+        /// 홈 트리거의 첫 틱이 1순위 계정을 공유로 빌린다.
+        @Test func everyDonorLiveWithAgedGrantsBorrowsFirstRankedAsShared() async throws {
             let rig = T.rig(accounts: [F.ccAccount, F.account("d1"), F.account("d2")])
             rig.setUsage(T.usage([("cc", T.ccOrg, 1.0, 0.3), ("d1", "o1", 0.2, 0.2), ("d2", "o2", 0.3, 0.3)]))
-            rig.setCensus("/acct/d1", Self.liveDir("d1"))
-            rig.setCensus("/acct/d2", Self.liveDir("d2"))
+            for id in ["d1", "d2"] {
+                rig.setCensus("/acct/\(id)", Self.liveDir(id))
+                rig.grantLease(id, writtenAt: F.now - 400)
+            }
             await rig.controller().tick(now: F.now)
             let request = try #require(rig.submitted.first)
             guard case .borrow(_, let donor) = request.intent else { Issue.record("차용 의도 기대"); return }
             #expect(rig.submitted.count == 1)
             #expect(donor.id == "d1" && donor.share)
-            #expect(donor.toleratedGrantHolders.isEmpty)
+            #expect(donor.toleratedGrantHolders == [BorrowGroupMember(id: "d1", configDir: "/acct/d1")])
             #expect(rig.submittedTiers == ["shared"])
             #expect(rig.holds.isEmpty)
+        }
+
+        /// 임대가 없어도 쓰이는 중인 계정뿐이면 공유로 빌리고, 견딜 보유자는 없다.
+        @Test func everyDonorLiveWithoutLeasesBorrowsAsShared() async throws {
+            let rig = T.rig(accounts: [F.ccAccount, F.account("d1"), F.account("d2")])
+            rig.setUsage(T.usage([("cc", T.ccOrg, 1.0, 0.3), ("d1", "o1", 0.2, 0.2), ("d2", "o2", 0.3, 0.3)]))
+            rig.setCensus("/acct/d1", Self.liveDir("d1"))
+            rig.setCensus("/acct/d2", Self.liveDir("d2"))
+            await rig.controller().tick(now: F.now)
+            guard case .borrow(_, let donor)? = rig.intents.first else { Issue.record("차용 의도 기대"); return }
+            #expect(donor.id == "d1" && donor.share)
+            #expect(donor.toleratedGrantHolders.isEmpty)
+            #expect(rig.submittedTiers == ["shared"])
         }
 
         /// grant 를 쥔 구성원 디렉터리가 쓰이는 중이라 2단에 걸린 계정은 3단이 공유로 고르고, 분류 때의 보유자와
