@@ -248,7 +248,7 @@ enum BorrowRecovery {
     /// 모두 기증자 계정이며, `expiresAt` 이 엄격히 늦은 쪽이다. 같거나 판정할 수 없으면 쓰지 않는다(`nil`).
     static func shareSync(lane c: Data, donor s: Data, laneUuidBefore: String, laneUuidAfter: String,
                           donorUuid: String) -> BorrowShareSync? {
-        guard !donorUuid.isEmpty, laneUuidBefore == donorUuid, laneUuidAfter == donorUuid,
+        guard laneIsDonor(laneUuidBefore, laneUuidAfter, donorUuid: donorUuid),
               let lane = liveExpiry(c), let donor = liveExpiry(s)
         else { return nil }
         if lane > donor { return .laneToDonor }
@@ -256,11 +256,49 @@ enum BorrowRecovery {
         return nil
     }
 
-    /// 공유 반환의 되쓰기를 해도 되는가 — 기증자 슬롯이 빈 봉투이거나, 두 사본이 모두 살아 있고 cc 사본이
-    /// 엄격히 늦게 만료된다. 그 밖에는 기증자 슬롯이 도는 단계의 더 새 grant 를 들고 있을 수 있어 쓰지 않는다.
-    static func shareWriteBackAllowed(lane c: Data, donor s: Data) -> Bool {
+    /// 레인 문서가 두 번 읽어 모두 기증자 계정인가. 어느 읽기든 실패해 ""이거나 기증자 uuid 를 읽지 못했으면
+    /// 거짓이다.
+    private static func laneIsDonor(_ before: String, _ after: String, donorUuid: String) -> Bool {
+        !donorUuid.isEmpty && before == donorUuid && after == donorUuid
+    }
+
+    /// 전환이 비우기 전에 기증자 사본을 cc 에 넣어야 하는가 — 레인 문서가 두 번 읽어 모두 기증자이고 기증자
+    /// 사본이 살아 있으며, cc 사본이 살아 있지 않거나 기증자 사본이 엄격히 늦게 만료된다. 넣은 뒤에는 cc 가
+    /// 기증자 grant 를 쥐므로 ``shareConvertProven(lane:donor:laneUuidBefore:laneUuidAfter:donorUuid:)`` 가 선다.
+    static func shareConvertInject(lane c: Data, donor s: Data, laneUuidBefore: String, laneUuidAfter: String,
+                                   donorUuid: String) -> Bool {
+        guard laneIsDonor(laneUuidBefore, laneUuidAfter, donorUuid: donorUuid), let donor = liveExpiry(s) else {
+            return false
+        }
+        guard let lane = liveExpiry(c) else { return true }
+        return donor > lane
+    }
+
+    /// 전환이 기증자 슬롯을 비워도 되는가 — cc 가 그 계정의 살아 있는 grant 를 쥐었다는 양성 증명이다. 레인
+    /// 문서가 두 번 읽어 모두 기증자이고, cc 사본이 살아 있으며, 기증자 사본과 같은 grant 이거나 기증자 사본이
+    /// 살아 있지 않거나 cc 사본이 늦지 않게 만료돼야 한다. 읽기 실패·다른 계정의 레인 문서·살아 있지 않은 cc 는
+    /// 모두 증명이 아니다.
+    static func shareConvertProven(lane c: Data, donor s: Data, laneUuidBefore: String, laneUuidAfter: String,
+                                   donorUuid: String) -> Bool {
+        guard laneIsDonor(laneUuidBefore, laneUuidAfter, donorUuid: donorUuid), let lane = liveExpiry(c) else {
+            return false
+        }
+        if sameOAuth(c, s) { return true }
+        guard let donor = liveExpiry(s) else { return true }
+        return lane >= donor
+    }
+
+    /// 공유 반환의 되쓰기를 해도 되는가 — 기증자 슬롯이 빈 봉투이거나, cc 사본이 살아 있고 기증자 사본보다
+    /// 엄격히 늦게 만료된다. 살아 있지 않은 기증자 사본(죽은 triple·알아볼 수 없는 blob)은 cc 사본이 살아 있고
+    /// 레인 문서가 두 번 읽어 모두 기증자일 때 빈 봉투처럼 덮는다 — 그 계정에 남은 살아 있는 grant 가 cc 사본뿐이다.
+    /// 그 밖에는 기증자 슬롯이 도는 단계의 더 새 grant 를 들고 있을 수 있어 쓰지 않는다.
+    static func shareWriteBackAllowed(lane c: Data, donor s: Data, laneUuidBefore: String, laneUuidAfter: String,
+                                      donorUuid: String) -> Bool {
         if isEmptyEnvelope(s) { return true }
-        guard let lane = liveExpiry(c), let donor = liveExpiry(s) else { return false }
+        guard let lane = liveExpiry(c) else { return false }
+        guard let donor = liveExpiry(s) else {
+            return laneIsDonor(laneUuidBefore, laneUuidAfter, donorUuid: donorUuid)
+        }
         return lane > donor
     }
 

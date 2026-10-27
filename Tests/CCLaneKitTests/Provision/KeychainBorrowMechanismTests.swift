@@ -1336,6 +1336,74 @@ final class FixtureBorrowCensus: BorrowCensusSource, @unchecked Sendable {
         #expect(try await !fx.hasOAuth(fx.donorSlot))
     }
 
+    private static let deadGrant = Data(BorrowFixture.credential(access: "", refresh: "", expiresAt: 0,
+                                                                 extra: laneKeys).utf8)
+
+    /// 갱신 경합에서 진 cc 에 죽은 grant 가 남은 채 기증자가 idle 이 되면, 전환은 기증자의 살아 있는 사본을 먼저
+    /// cc 에 넣은 뒤에만 기증자 슬롯을 비운다. 그 계정의 살아 있는 grant 는 cc 에 남는다.
+    @Test func conversionOverADeadLaneCopyCarriesTheDonorGrantFirst() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        try await shared(fx)
+        await fx.keychain.plant(Self.deadGrant, in: fx.liveSlot)
+        await fx.keychain.plant(Self.grant("donor-acc-7", in: 7_200, extra: Self.donorKeys), in: fx.donorSlot)
+        fx.census.set(.idle(resolvedPath: fx.donorDirectory))
+
+        let converted = try await fx.run(.reconcileBorrow(lane: .cc))
+        #expect(converted.after == .borrowed(.settle) && converted.shareSync == .donorToLane)
+        #expect(try await fx.access(fx.liveSlot) == "donor-acc-7")
+        #expect(RebindFixture.string(try await slotObject(fx, fx.liveSlot), "mcpOAuth", "srv", "token") == "lane-mcp")
+        #expect(try await !fx.hasOAuth(fx.donorSlot))
+    }
+
+    /// 레인 문서가 기증자 계정이 아니거나 읽히지 않으면 cc 가 기증자 grant 를 쥐었다고 증명할 수 없다 — idle
+    /// 기증자라도 기록도 키체인도 쓰지 않는다. 다른 계정의 문서는 레인 분쟁이고, 읽히지 않는 문서는 공유에
+    /// 머문다. 기증자 슬롯의 바이트는 그대로다.
+    @Test(arguments: [true, false])
+    func conversionWithoutProofLeavesTheDonorSlot(anotherAccount: Bool) async throws {
+        let fx = try BorrowFixture(trash: trash)
+        try await shared(fx)
+        let donorBytes = await fx.keychain.peek(fx.donorSlot)
+        let document = anotherAccount
+            ? #"{"oauthAccount":{"accountUuid":"uuid-alt","emailAddress":"x@example.test"},"userID":"user-x"}"#
+            : "not json"
+        try Data(document.utf8).write(to: fx.documentURL)
+        fx.census.set(.idle(resolvedPath: fx.donorDirectory))
+        let records = fx.records.writes.count
+        let writes = await fx.keychain.totalWriteAttempts
+
+        if anotherAccount {
+            await #expect(throws: MutationFault.borrowSlotDisputed(BorrowDisputeReport(
+                lane: .cc, phase: .borrowed(.shared), slot: .lane))) {
+                _ = try await fx.run(.reconcileBorrow(lane: .cc))
+            }
+        } else {
+            let kept = try await fx.run(.reconcileBorrow(lane: .cc))
+            #expect(kept.before == .borrowed(.shared) && kept.after == .borrowed(.shared) && kept.shareSync == nil)
+        }
+        #expect(fx.records.writes.count == records)
+        #expect(await fx.keychain.totalWriteAttempts == writes)
+        #expect(await fx.keychain.peek(fx.donorSlot) == donorBytes)
+        #expect(fx.phase == .borrowed(.shared))
+    }
+
+    /// cc 와 기증자 사본이 모두 죽었으면 전환하지 않고, 종료 판정이 공유를 반환으로 끝낸다. 죽은 기증자 슬롯은
+    /// 살아 있지 않은 cc 로 덮지 않는다.
+    @Test func idleDonorWithBothCopiesDeadEndsTheShare() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        try await shared(fx)
+        await fx.keychain.plant(Self.deadGrant, in: fx.liveSlot)
+        let deadDonor = Data(BorrowFixture.credential(access: "", refresh: "", expiresAt: 0,
+                                                      extra: Self.donorKeys).utf8)
+        await fx.keychain.plant(deadDonor, in: fx.donorSlot)
+        fx.census.set(.idle(resolvedPath: fx.donorDirectory))
+
+        let ended = try await fx.run(.reconcileBorrow(lane: .cc))
+        #expect(ended.before == .borrowed(.shared) && ended.after == .returning(.settle))
+        #expect(!fx.records.writes.map(\.phase).contains(.borrowed(.convert)))
+        #expect(await fx.keychain.peek(fx.donorSlot) == deadDonor)
+        #expect(try await fx.access(fx.liveSlot) == "home-acc")
+    }
+
     /// `borrowed/convert` 에 남은 전환은 키체인을 쓰지 않고 기증자 슬롯으로 판정한다 — 빈 봉투면
     /// `borrowed/settle`, 아니면 `borrowed/shared`.
     @Test(arguments: [true, false])
@@ -1388,6 +1456,23 @@ final class FixtureBorrowCensus: BorrowCensusSource, @unchecked Sendable {
         #expect(RebindFixture.string(try await slotObject(fx, fx.donorSlot), "mcpOAuth", "donor") == "stays")
         #expect(try await fx.access(fx.liveSlot) == "home-acc")
         #expect(try fx.binding() == PoolFile.Binding(lane: "cc", slug: "work", generation: 5))
+    }
+
+    /// 기증자 CLI 의 갱신이 져 기증자 슬롯에 죽은 grant 가 남으면, 공유 반환은 그 슬롯을 빈 봉투처럼 보고 cc 의
+    /// 살아 있는 사본을 되쓴 뒤 홈을 다시 넣는다. 기증자 디렉터리는 센서스에서 여전히 live 다.
+    @Test func sharedReturnRestoresTheLaneCopyOverADeadDonorSlot() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        try await shared(fx)
+        fx.census.set(.live(resolvedPath: fx.donorDirectory, counted: .empty))
+        await fx.keychain.plant(Self.grant("donor-acc-8", in: 7_200, extra: Self.laneKeys), in: fx.liveSlot)
+        await fx.keychain.plant(Data(BorrowFixture.credential(access: "", refresh: "", expiresAt: 0,
+                                                              extra: Self.donorKeys).utf8), in: fx.donorSlot)
+
+        let returned = try await fx.run(.unborrow(lane: .cc))
+        #expect(returned.before == .borrowed(.shared) && returned.after == .returning(.settle))
+        #expect(try await fx.access(fx.donorSlot) == "donor-acc-8")
+        #expect(RebindFixture.string(try await slotObject(fx, fx.donorSlot), "mcpOAuth", "donor") == "stays")
+        #expect(try await fx.access(fx.liveSlot) == "home-acc")
     }
 
     /// `intent/inject` 에서 끊긴 공유 차용은 같은 변형 안의 롤백이 홈을 다시 넣는다. 기증자 슬롯은 그대로다.
