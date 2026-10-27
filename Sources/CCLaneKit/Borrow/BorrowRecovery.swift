@@ -31,7 +31,12 @@ enum BorrowRecovery {
             case .writeback, .reinject: return true
             case .settle, .publish: return false
             }
-        case .none, .borrowed:
+        case .borrowed(let stage):
+            switch stage {
+            case .convert: return true
+            case .settle, .steady, .shared: return false
+            }
+        case .none:
             return false
         }
     }
@@ -225,6 +230,40 @@ enum BorrowRecovery {
         return credential.expiresAt
     }
 
+    // MARK: - 공유
+
+    /// 공유 차용을 시작해도 되는가 — 기증자 슬롯에 살아 있는 grant 가 있고 만료까지 공유 시작 여유가 남았다.
+    static func shareStartAllowed(donor s: Data, now: Int64) -> Bool {
+        guard let expiry = liveExpiry(s) else { return false }
+        return expiry >= (now + BorrowPolicyConfig.shareStartMarginSeconds) * 1000
+    }
+
+    /// 공유를 반환으로 끝낼 때인가 — cc 사본이 살아 있지 않거나 만료까지 공유 종료 여유가 남지 않았다.
+    static func shareEnding(lane c: Data, now: Int64) -> Bool {
+        guard let expiry = liveExpiry(c) else { return true }
+        return expiry < (now + BorrowPolicyConfig.shareEndMarginSeconds) * 1000
+    }
+
+    /// 공유 중 두 사본을 맞추는 쓰기의 방향. 더 새것은 두 사본이 모두 살아 있고, 레인 문서가 두 번 읽어
+    /// 모두 기증자 계정이며, `expiresAt` 이 엄격히 늦은 쪽이다. 같거나 판정할 수 없으면 쓰지 않는다(`nil`).
+    static func shareSync(lane c: Data, donor s: Data, laneUuidBefore: String, laneUuidAfter: String,
+                          donorUuid: String) -> BorrowShareSync? {
+        guard !donorUuid.isEmpty, laneUuidBefore == donorUuid, laneUuidAfter == donorUuid,
+              let lane = liveExpiry(c), let donor = liveExpiry(s)
+        else { return nil }
+        if lane > donor { return .laneToDonor }
+        if donor > lane { return .donorToLane }
+        return nil
+    }
+
+    /// 공유 반환의 되쓰기를 해도 되는가 — 기증자 슬롯이 빈 봉투이거나, 두 사본이 모두 살아 있고 cc 사본이
+    /// 엄격히 늦게 만료된다. 그 밖에는 기증자 슬롯이 도는 단계의 더 새 grant 를 들고 있을 수 있어 쓰지 않는다.
+    static func shareWriteBackAllowed(lane c: Data, donor s: Data) -> Bool {
+        if isEmptyEnvelope(s) { return true }
+        guard let lane = liveExpiry(c), let donor = liveExpiry(s) else { return false }
+        return lane > donor
+    }
+
     // MARK: - 정착 확인
 
     enum BorrowedSettleVerdict: Equatable {
@@ -273,9 +312,10 @@ enum BorrowRecovery {
 
     static func stalled(_ record: BorrowRecord, now: Int64) -> Bool {
         switch record.phase {
-        case .intent, .borrowed(.settle), .returning(.writeback), .returning(.reinject), .returning(.settle):
+        case .intent, .borrowed(.settle), .borrowed(.convert), .returning(.writeback), .returning(.reinject),
+             .returning(.settle):
             break
-        case .none, .borrowed(.steady), .returning(.publish):
+        case .none, .borrowed(.steady), .borrowed(.shared), .returning(.publish):
             return false
         }
         return now - stallBase(record) > stallSeconds
@@ -299,6 +339,10 @@ enum BorrowRecovery {
         case settleBorrowed(BorrowRecord)
         case settleReturning(BorrowRecord)
         case publish(BorrowRecord)
+        /// 공유 차용 중 — 메커니즘의 공유 점검(전환·동기화·종료 여유)이 할 일이다.
+        case share(BorrowRecord)
+        /// 크래시나 실패가 `borrowed/convert` 에 남긴 전환을 기증자 슬롯 상태로 바로잡는다.
+        case resolveConvert(BorrowRecord)
         /// 차용 중인 기록에서 반환을 처음부터.
         case startReturn(BorrowRecord)
         /// 반환을 그 단계부터 이어 간다.
@@ -323,6 +367,8 @@ enum BorrowRecovery {
             switch stage {
             case .settle: return settleDue(record, now: now) ? .settleBorrowed(record) : .idle(record.phase)
             case .steady: return .idle(record.phase)
+            case .shared: return .share(record)
+            case .convert: return .resolveConvert(record)
             }
         case .returning(let stage):
             switch stage {
@@ -344,9 +390,9 @@ enum BorrowRecovery {
         switch record.phase {
         case .none:
             return .idle(.none)
-        case .intent:
+        case .intent, .borrowed(.convert):
             return .refuse(.recordBusy)
-        case .borrowed:
+        case .borrowed(.settle), .borrowed(.steady), .borrowed(.shared):
             return .startReturn(record)
         case .returning(let stage):
             switch stage {

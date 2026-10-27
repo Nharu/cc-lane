@@ -56,16 +56,20 @@ package struct BorrowDonor: Sendable, Equatable {
     /// 틱의 센서스가 idle 로 확인한 `grant` 보유 구성원(계정 id 와 인벤토리 디렉터리). 입장은 이 집합 밖의
     /// 구성원이 쥔 `grant` 를 견디지 않는다.
     package let toleratedGrantHolders: [BorrowGroupMember]
+    /// 공유 차용 — 기증자 디렉터리에서 단계 세션이 도는 계정을 고른 3단 기증자다. 메커니즘은 기증자 슬롯을
+    /// 비우지 않고 cc 에 사본만 넣는다. 1단·2단과 수동 경로는 거짓이다. **메모리에만 산다.**
+    package let share: Bool
 
     package init(id: String, configDir: String, triggerWindow: BorrowTriggerWindow,
                  homeWindows: BorrowHomeWindows, toleratedGrantsWrittenBy: Int64? = nil,
-                 toleratedGrantHolders: [BorrowGroupMember] = []) {
+                 toleratedGrantHolders: [BorrowGroupMember] = [], share: Bool = false) {
         self.id = id
         self.configDir = configDir
         self.triggerWindow = triggerWindow
         self.homeWindows = homeWindows
         self.toleratedGrantsWrittenBy = toleratedGrantsWrittenBy
         self.toleratedGrantHolders = toleratedGrantHolders
+        self.share = share
     }
 }
 
@@ -83,8 +87,10 @@ package enum BorrowPhase: Sendable, Hashable {
         case admit, park, inject, empty
     }
 
+    /// `shared` 는 기증자 슬롯을 비우지 않은 공유 차용의 정상 상태, `convert` 는 공유를 옮김으로 바꾸는
+    /// 진행 단계다. 둘 다 `state` 가 `borrowed` 라 라우터가 읽는 값은 바뀌지 않는다.
     package enum Borrowed: String, CaseIterable, Sendable {
-        case settle, steady
+        case settle, steady, shared, convert
     }
 
     package enum Returning: String, CaseIterable, Sendable {
@@ -174,11 +180,13 @@ package struct BorrowRecord: Sendable, Equatable {
     package var notBeforeEpoch: Int64?
     /// 반환 되돌이 횟수.
     package var attempt: Int64
+    /// 공유 차용. 입장에서 반환 끝까지 실려 반환의 되쓰기가 공유였음을 안다. 옮김으로 전환하면 지워진다.
+    package var share: Bool
 
     package init(phase: BorrowPhase, laneConfigDir: String, donor: BorrowRecordDonor?,
                  triggerWindow: BorrowTriggerWindow?, homeWindows: BorrowHomeWindows, home: String?,
                  sinceEpoch: Int64, nonce: String, writtenAtEpoch: Int64, notBeforeEpoch: Int64?,
-                 attempt: Int64) {
+                 attempt: Int64, share: Bool = false) {
         self.phase = phase
         self.laneConfigDir = laneConfigDir
         self.donor = donor
@@ -190,6 +198,7 @@ package struct BorrowRecord: Sendable, Equatable {
         self.writtenAtEpoch = writtenAtEpoch
         self.notBeforeEpoch = notBeforeEpoch
         self.attempt = attempt
+        self.share = share
     }
 
     /// 차용 없음으로 되돌린 기록. 레인 디렉터리와 nonce 만 남기고 차용 값을 모두 지운다.
@@ -265,6 +274,7 @@ enum BorrowRecordCodec {
         static let stage = "stage"
         static let notBeforeEpoch = "not_before_epoch"
         static let attempt = "attempt"
+        static let share = "share"
         static let id = "id"
         static let configDir = "config_dir"
         static let group = "group"
@@ -289,10 +299,13 @@ enum BorrowRecordCodec {
         object.set(Key.stage, .mint(record.phase.stageName))
         object.set(Key.notBeforeEpoch, record.notBeforeEpoch.map { .mint($0) } ?? .null)
         object.set(Key.attempt, .mint(record.attempt))
+        // 선택 키라 참일 때만 싣는다 — 공유가 아닌 기록의 바이트는 이 키 전과 같다.
+        if record.share { object.set(Key.share, .bool(true)) }
         return CanonJSON.encodeToData(.object(object), .pretty)
     }
 
-    /// 모르는 키는 무시한다. 아는 키가 빠졌거나 형이 틀리면 손상이다.
+    /// 모르는 키는 무시한다. 아는 키가 빠졌거나 형이 틀리면 손상이다. 선택 키 `share` 는 없으면 거짓이고,
+    /// 있는데 불리언이 아니면 손상이다.
     static func decode(_ data: Data) -> BorrowRecordRead {
         guard let parsed = try? CanonJSON.parse(data), case .object(let object) = parsed,
               string(object, Key.schema) == BorrowRecord.schema,
@@ -311,12 +324,22 @@ enum BorrowRecordCodec {
               let nonce = string(object, Key.nonce),
               let writtenAt = int(object, Key.writtenAtEpoch),
               let notBefore = nullable(object, Key.notBeforeEpoch, int64Value),
-              let attempt = int(object, Key.attempt)
+              let attempt = int(object, Key.attempt),
+              let share = optionalBool(object, Key.share)
         else { return .corrupt }
         return .valid(BorrowRecord(phase: phase, laneConfigDir: laneConfigDir, donor: donor,
                                    triggerWindow: trigger, homeWindows: windows, home: home,
                                    sinceEpoch: since, nonce: nonce, writtenAtEpoch: writtenAt,
-                                   notBeforeEpoch: notBefore, attempt: attempt))
+                                   notBeforeEpoch: notBefore, attempt: attempt, share: share))
+    }
+
+    /// 없어도 되는 불리언 키. 없으면 거짓, 불리언이 아니면 `nil`(손상)이다.
+    private static func optionalBool(_ object: JSONObject, _ key: String) -> Bool? {
+        switch object.get(key) {
+        case .absent: return false
+        case .present(.bool(let value)): return value
+        case .present: return nil
+        }
     }
 
     // MARK: 인코드 조각
@@ -451,15 +474,26 @@ package struct BorrowTransition: Sendable, Equatable {
     package let after: BorrowPhase
     package let donorID: String?
     package let notBeforeEpoch: Int64?
+    /// 이 변형의 공유 점검이 두 사본을 맞추며 쓴 방향. 쓰지 않았으면 `nil` 이다.
+    package let shareSync: BorrowShareSync?
 
     package init(lane: LaneID, before: BorrowPhase, after: BorrowPhase, donorID: String?,
-                 notBeforeEpoch: Int64?) {
+                 notBeforeEpoch: Int64?, shareSync: BorrowShareSync? = nil) {
         self.lane = lane
         self.before = before
         self.after = after
         self.donorID = donorID
         self.notBeforeEpoch = notBeforeEpoch
+        self.shareSync = shareSync
     }
+}
+
+/// 공유 차용 동안 두 사본을 "더 새것이 이긴다" 로 맞춘 쓰기의 방향. 원시값이 감사 행에 실린다.
+package enum BorrowShareSync: String, Sendable, Equatable {
+    /// cc 사본을 기증자 슬롯에 썼다.
+    case laneToDonor = "lane_to_donor"
+    /// 기증자 사본을 cc 슬롯에 썼다.
+    case donorToLane = "donor_to_lane"
 }
 
 /// 키체인 쓰기 전의 차용 거부. 닫힌 열거다. 그룹 구성·admit 판정이 `Result` 의 실패로 나른다.
@@ -493,6 +527,8 @@ package enum BorrowRefusal: Error, Sendable, Equatable {
     case keychainAccessDenied
     /// 나가는(홈) 토큰의 만료까지 남은 시간이 모자란다.
     case outgoingTokenExpiring
+    /// 공유 기증자의 grant 가 살아 있지 않거나 만료까지 공유 시작 여유가 남지 않았다.
+    case shareGrantExpiring
     // 아래는 홈 결합의 사전 조건이다.
     /// 홈 계정이 로그인돼 있지 않다 — 레인 문서에 계정 uuid 가 없거나 비었거나, 레인의 라이브 슬롯이 없다.
     case homeNotLoggedIn

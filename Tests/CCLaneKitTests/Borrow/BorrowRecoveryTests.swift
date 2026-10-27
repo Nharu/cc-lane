@@ -188,10 +188,12 @@ import Testing
 
     // MARK: - R5 정숙
 
+    /// 공유에서 옮김으로의 전환(`borrowed/convert`)도 기증자 슬롯을 비우는 쓰기를 쥐므로 창 단계다. 공유 중인
+    /// `borrowed/shared` 는 아니다.
     static let windowPhases: [BorrowPhase] = [.intent(.park), .intent(.inject), .intent(.empty),
-                                              .returning(.writeback), .returning(.reinject)]
+                                              .borrowed(.convert), .returning(.writeback), .returning(.reinject)]
 
-    @Test func windowPhasesAreExactlyTheFive() {
+    @Test func windowPhasesAreExactlyTheSix() {
         #expect(BorrowPhase.allPhases.filter(BorrowRecovery.isWindowPhase) == Self.windowPhases)
     }
 
@@ -451,9 +453,10 @@ import Testing
         record.notBeforeEpoch = nil
         let progressing: Bool
         switch phase {
-        case .intent, .borrowed(.settle), .returning(.writeback), .returning(.reinject), .returning(.settle):
+        case .intent, .borrowed(.settle), .borrowed(.convert), .returning(.writeback), .returning(.reinject),
+             .returning(.settle):
             progressing = true
-        case .none, .borrowed(.steady), .returning(.publish):
+        case .none, .borrowed(.steady), .borrowed(.shared), .returning(.publish):
             progressing = false
         }
         #expect(!BorrowRecovery.stalled(record, now: Self.anchor + 600))

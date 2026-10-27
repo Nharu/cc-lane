@@ -23,7 +23,8 @@ enum BorrowMechanismError: Error, Equatable, Sendable {
 ///
 /// 차용은 한 변형 안에서 `intent/admit` → `park` → `inject` → `empty` → `borrowed/settle` 로 간다. 각
 /// 단계의 이름은 그 단계의 첫 키체인 쓰기 직전에 기록에 다시 쓴다 — 크래시 뒤 진행이 기록을 일지로 삼아
-/// 어디까지 갔는지를 슬롯과 함께 판정한다.
+/// 어디까지 갔는지를 슬롯과 함께 판정한다. 공유 기증자의 차용은 `inject` 뒤 `empty` 를 건너뛰고 기증자 슬롯을
+/// 그대로 둔 채 `borrowed/shared` 로 서며, 그 뒤의 공유 점검이 두 사본을 맞추거나 옮김으로 전환한다.
 ///
 /// 첫 키체인 쓰기(홈 사본 파킹) 전에는 타입 있는 거부만, 그 뒤에는 타입 없는 오류만 던진다. 조정자는
 /// 차용의 타입 없는 오류를 같은 변형 안의 자동 롤백으로 보내고, 롤백은 기록의 단계로 중단 표를 돈다.
@@ -43,17 +44,20 @@ final class KeychainBorrowMechanism: MutationMechanism {
     private let publisher: any BorrowPublishing
     private let now: @Sendable () -> Int64
     private let nonce: @Sendable () -> String
+    private let census: any BorrowCensusSource
 
     /// - Parameters:
     ///   - liveSlots: 레인별 라이브 자격 증명 슬롯. 조립 지점이 계산해 넘긴다.
     ///   - donorSlot: 기증자 설정 디렉터리(축자)에서 그 자격 증명 슬롯을 계산한다. 조립 지점이 넘긴다.
     ///   - now: 벽시계 epoch 초.
+    ///   - census: 공유 점검이 기증자 디렉터리를 다시 재는 센서스. 늘 판정불가면 공유는 옮김으로 전환하지 않는다.
     init(env: EngineEnv, keychain: any KeychainStore, liveSlots: [LaneID: KeychainSlot],
          donorSlot: @escaping @Sendable (String) -> KeychainSlot, records: any BorrowRecordStoring,
          leases: RouterLeaseTable, usageFile: URL, inventory: @escaping @Sendable () -> [InventoryAccount],
          identity: @escaping @Sendable (String) -> OrgHash? = { AccountIdentity.read(configDir: $0).orgHash },
          publisher: any BorrowPublishing, now: @escaping @Sendable () -> Int64,
-         nonce: @escaping @Sendable () -> String) {
+         nonce: @escaping @Sendable () -> String,
+         census: any BorrowCensusSource = UndeterminableBorrowCensus()) {
         self.env = env
         self.keychain = keychain
         self.liveSlots = liveSlots
@@ -67,6 +71,7 @@ final class KeychainBorrowMechanism: MutationMechanism {
         self.publisher = publisher
         self.now = now
         self.nonce = nonce
+        self.census = census
     }
 
     private var store: AccountSnapshotStore { AccountSnapshotStore(layout: env.vault) }
@@ -114,8 +119,8 @@ final class KeychainBorrowMechanism: MutationMechanism {
         switch intent {
         case .borrow(let lane, _):
             let record = try heldRecord()
-            guard record.phase == .borrowed(.settle) else {
-                throw BorrowMechanismError.verifyMismatch("차용 뒤 기록이 정착 단계가 아니다")
+            guard record.phase == .borrowed(.settle) || record.phase == .borrowed(.shared) else {
+                throw BorrowMechanismError.verifyMismatch("차용 뒤 기록이 정착 단계나 공유 단계가 아니다")
             }
             try verifyBinding(lane, slug: try donorSlug(record))
         case .unborrow(let lane):
@@ -187,6 +192,17 @@ final class KeychainBorrowMechanism: MutationMechanism {
         guard !donorAccount.isEmpty, donorAccount != laneAccount else {
             throw withdraw(record, .donorIneligible)
         }
+        // 공유는 기증자 슬롯을 비우지 않으므로 두 사본이 함께 산다 — 기증자 grant 가 공유 시작 여유를 넘게
+        // 남았을 때만 서야, 공유가 레인 CLI 의 갱신 창에 닿기 전에 끝난다.
+        if record.share {
+            let donorBlob: Data
+            do { donorBlob = try await keychain.read(donorSlot) } catch {
+                throw withdraw(record, .keychainAccessDenied)
+            }
+            guard BorrowRecovery.shareStartAllowed(donor: donorBlob, now: now()) else {
+                throw withdraw(record, .shareGrantExpiring)
+            }
+        }
         record = advanced(record, to: .intent(.park))
         do { try records.write(record) } catch { throw MutationFault.borrowRefused(.recordWriteFailed) }
 
@@ -209,6 +225,14 @@ final class KeychainBorrowMechanism: MutationMechanism {
         let injected = Self.encode(KeychainRebindMechanism.injectingOAuth(from: donorObject, into: ccObject))
         try await write(injected, to: target.liveSlot)
         try rebindDocument(target, to: donorSlug)
+
+        // 공유는 `intent/empty` 를 건너뛰고 기증자 슬롯을 그대로 둔 채 정상 상태로 선다.
+        if record.share {
+            record = advanced(record, to: .borrowed(.shared))
+            record.notBeforeEpoch = nil
+            try writeRecord(record)
+            return transition(lane, before: .none, after: record)
+        }
 
         // intent/empty — 비우기 전에 기증자 슬롯이 아직 주입한 사본을 들고 있는지 다시 본다.
         var recheck = try await read(donorSlot)
@@ -252,8 +276,8 @@ final class KeychainBorrowMechanism: MutationMechanism {
             return try await returnFromWriteback(record, target: target)
         case .continueReturn(let record, let stage):
             return try await continueReturn(record, stage: stage, target: target)
-        case .pairing, .abort, .settleBorrowed, .settleReturning, .publish:
-            // 반환 갈래는 이 다섯을 만들지 않는다.
+        case .pairing, .abort, .settleBorrowed, .settleReturning, .publish, .share, .resolveConvert:
+            // 반환 갈래는 이 일곱을 만들지 않는다.
             throw BorrowMechanismError.unsupportedIntent
         }
     }
@@ -280,7 +304,7 @@ final class KeychainBorrowMechanism: MutationMechanism {
         let parking = VaultSlotNaming.accountSlot(slug: homeSlug, account: target.liveSlot.account)
         // 반환 변형 안에서 파킹 슬롯은 재주입 전까지 쓰이지 않으므로 한 번 읽어 되쓰기 확인과 재주입이 함께 쓴다.
         let parked = try await read(parking)
-        try await withLaneRefreshLock(target, whenHeld: { try holdAtWriteback(start) }) {
+        try await withRefreshLock(configDir: target.configDir, whenHeld: { try holdAtWriteback(start) }) {
             var written = try await writeBack(&record, target: target, donorSlot: donorSlot, parked: parked)
             // 덮기 전 재판독 — 그사이 cc 가 갱신됐으면 그 사본을 한 번 더 되쓴다.
             var current = try await read(target.liveSlot)
@@ -322,11 +346,37 @@ final class KeychainBorrowMechanism: MutationMechanism {
             throw MutationFault.borrowSlotDisputed(BorrowDisputeReport(lane: target.lane, phase: record.phase,
                                                                        slot: .lane))
         }
+        if record.share {
+            return try await shareWriteBack(&record, current: current, laneSlot: target.liveSlot,
+                                            donorSlot: donorSlot)
+        }
         let written = Self.encode(KeychainRebindMechanism.injectingOAuth(
             from: try object(current, slot: target.liveSlot), into: try object(donorBlob, slot: donorSlot)))
         record = advanced(record, to: .returning(.writeback))
         try writeRecord(record)
         try await write(written, to: donorSlot)
+        return written
+    }
+
+    /// 공유 반환의 되쓰기. 공유 중 기증자 슬롯은 도는 단계가 갱신했을 수 있으므로, 기증자 디렉터리의 갱신
+    /// 잠금 아래에서 슬롯을 다시 읽어 빈 봉투이거나 cc 사본이 엄격히 늦게 만료될 때만 쓴다. 쓰지 않으면 cc
+    /// 사본을 그대로 돌려줘, 덮기 전 재판독이 cc 가 판독 뒤 바뀌지 않았는지만 본다. 잠금을 얻지 못하면 기록을
+    /// 되쓰기 단계에 두고 단계 실패로 끝난다.
+    private func shareWriteBack(_ record: inout BorrowRecord, current: Data, laneSlot: KeychainSlot,
+                                donorSlot: KeychainSlot) async throws -> Data {
+        let donorDir = try donorDirectory(record)
+        let held = record
+        var written = current
+        try await withRefreshLock(configDir: donorDir, whenHeld: { try holdAtWriteback(held) }) {
+            let fresh = try await read(donorSlot)
+            record = advanced(record, to: .returning(.writeback))
+            try writeRecord(record)
+            guard BorrowRecovery.shareWriteBackAllowed(lane: current, donor: fresh) else { return }
+            let restored = Self.encode(KeychainRebindMechanism.injectingOAuth(
+                from: try object(current, slot: laneSlot), into: try object(fresh, slot: donorSlot)))
+            try await write(restored, to: donorSlot)
+            written = restored
+        }
         return written
     }
 
@@ -343,7 +393,7 @@ final class KeychainBorrowMechanism: MutationMechanism {
         case .home:
             try rebindDocument(target, to: homeSlug)
         case .donor:
-            try await withLaneRefreshLock(target, whenHeld: { try holdAtWriteback(start) }) {
+            try await withRefreshLock(configDir: target.configDir, whenHeld: { try holdAtWriteback(start) }) {
                 record = advanced(record, to: .returning(.reinject))
                 try writeRecord(record)
                 try await reinjectLaneSlot(reading.p, parking: parking, into: reading.c, target: target)
@@ -375,8 +425,9 @@ final class KeychainBorrowMechanism: MutationMechanism {
         try writeRecord(advanced(record, to: .returning(.writeback)))
     }
 
-    /// 레인 CLI 의 갱신 잠금 두 디렉터리를 CLI 와 같은 순서로 쥔 채 `body` 를 한다. 새 잠금은 설정
-    /// 디렉터리 안의 `.oauth_refresh.lock`, 옛 잠금은 그 디렉터리 실경로 뒤에 `.lock` 을 붙인 것이다. CLI 의
+    /// 설정 디렉터리 하나(레인이나 공유 기증자)의 CLI 갱신 잠금 두 디렉터리를 CLI 와 같은 순서로 쥔 채 `body`
+    /// 를 한다. 새 잠금은 설정 디렉터리 안의 `.oauth_refresh.lock`, 옛 잠금은 그 디렉터리 실경로 뒤에 `.lock`
+    /// 을 붙인 것이다. CLI 의
     /// 비교 후 저장은 이 잠금 안에서 일어나므로 저장이 `body` 의 판독과 쓰기 사이에 끼지 못한다. 해제는
     /// `body` 의 성공·실패·분쟁과 무관하게 옛 잠금 → 새 잠금 순으로 한다. 어느 잠금이든 얻지 못하면 이미 잡은
     /// 잠금을 푼 뒤 `whenHeld`(키체인을 쓰지 않는 기록 이동)를 하고 단계 실패로 끝난다. 자기가 만들지 않은
@@ -389,11 +440,11 @@ final class KeychainBorrowMechanism: MutationMechanism {
     /// 보유자의 죽음이고, 표지가 없거나 해석할 수 없는 잠금은 건드리지 않는다. 같은 레인의 차용 변형은 조정자의
     /// 레인 락 안에서만 돌므로 두 cc-lane 프로세스가 같은 잠금을 함께 회수하지 않는다. 남는 경우는 표지를 달기
     /// 전 순간의 죽음과 레인 CLI 가 쥔 채 죽은 잠금이며, 이것은 지금처럼 CLI 의 다음 갱신이 인계한다.
-    private func withLaneRefreshLock(_ target: LaneTarget, whenHeld: () throws -> Void,
-                                     _ body: () async throws -> Void) async throws {
-        let fresh = URL(fileURLWithPath: target.configDir, isDirectory: true)
+    private func withRefreshLock(configDir: String, whenHeld: () throws -> Void,
+                                 _ body: () async throws -> Void) async throws {
+        let fresh = URL(fileURLWithPath: configDir, isDirectory: true)
             .appendingPathComponent(".oauth_refresh.lock").path
-        let legacy = Self.realPath(target.configDir) + ".lock"
+        let legacy = Self.realPath(configDir) + ".lock"
         if let refused = Self.takeLock(fresh) {
             try whenHeld()
             throw refused
@@ -540,7 +591,151 @@ final class KeychainBorrowMechanism: MutationMechanism {
             return try await returnFromWriteback(record, target: target)
         case .continueReturn(let record, let stage):
             return try await continueReturn(record, stage: stage, target: target)
+        case .share(let record):
+            return try await shareCheck(record, target: target)
+        case .resolveConvert(let record):
+            return try await resolveConvert(record, target: target)
         }
+    }
+
+    // MARK: - 공유 점검
+
+    /// `borrowed/shared` 의 공유 점검. 기증자 디렉터리를 다시 재어 idle 이면 옮김으로 전환하고, 아니면 두
+    /// 사본을 "더 새것이 이긴다" 로 맞춘 뒤 cc 사본의 남은 수명이 공유 종료 여유 아래면 같은 변형 안에서
+    /// 반환을 시작한다.
+    private func shareCheck(_ record: BorrowRecord, target: LaneTarget) async throws -> BorrowTransition {
+        let donorDir = try donorDirectory(record)
+        if case .idle = census.liveness(of: donorDir) {
+            return try await convertShare(record, target: target)
+        }
+        let (lane, sync) = try await syncShare(record, target: target)
+        guard BorrowRecovery.shareEnding(lane: lane, now: now()) else {
+            return BorrowTransition(lane: target.lane, before: record.phase, after: record.phase,
+                                    donorID: record.donor?.id, notBeforeEpoch: nil, shareSync: sync)
+        }
+        let returned = try await returnFromWriteback(record, target: target)
+        return BorrowTransition(lane: returned.lane, before: returned.before, after: returned.after,
+                                donorID: returned.donorID, notBeforeEpoch: returned.notBeforeEpoch, shareSync: sync)
+    }
+
+    /// 공유 판정의 재료와 동기화 방향. 모두 이번 판정을 위해 새로 읽은 값이다.
+    private struct ShareReading {
+        let c: Data
+        let s: Data
+        let sync: BorrowShareSync?
+    }
+
+    /// 레인 문서 → cc → 기증자 슬롯 → 레인 문서 순으로 읽어 동기화 방향을 판정한다.
+    private func shareReading(target: LaneTarget, donorSlot: KeychainSlot,
+                              donorUuid: String) async throws -> ShareReading {
+        let before = laneUuid(target)
+        let current = try await read(target.liveSlot)
+        let donorBlob = try await read(donorSlot)
+        let after = laneUuid(target)
+        return ShareReading(c: current, s: donorBlob,
+                            sync: BorrowRecovery.shareSync(lane: current, donor: donorBlob, laneUuidBefore: before,
+                                                           laneUuidAfter: after, donorUuid: donorUuid))
+    }
+
+    /// 두 사본을 한 번 맞추고 맞춘 뒤의 cc 사본과 쓴 방향을 돌려준다. 쓰기마다 받는 쪽 디렉터리의 갱신 잠금을
+    /// 쥔 안에서 두 슬롯과 레인 문서를 다시 읽고 다시 판정한다 — 판정이 바뀌었으면 쓰지 않는다. 기록은 쓰지 않는다.
+    private func syncShare(_ record: BorrowRecord,
+                           target: LaneTarget) async throws -> (lane: Data, sync: BorrowShareSync?) {
+        let donorSlot = slotOfDonor(try donorDirectory(record))
+        let donorUuid = snapshotUuid(try donorSlug(record))
+        func judge() async throws -> ShareReading {
+            try await shareReading(target: target, donorSlot: donorSlot, donorUuid: donorUuid)
+        }
+        let first = try await judge()
+        var lane = first.c
+        var written: BorrowShareSync?
+        switch first.sync {
+        case nil:
+            break
+        case .laneToDonor?:
+            try await withRefreshLock(configDir: try donorDirectory(record), whenHeld: {}) {
+                let again = try await judge()
+                lane = again.c
+                guard again.sync == .laneToDonor else { return }
+                let next = KeychainRebindMechanism.injectingOAuth(from: try object(again.c, slot: target.liveSlot),
+                                                                  into: try object(again.s, slot: donorSlot))
+                try await write(Self.encode(next), to: donorSlot)
+                written = .laneToDonor
+            }
+        case .donorToLane?:
+            try await withRefreshLock(configDir: target.configDir, whenHeld: {}) {
+                let again = try await judge()
+                lane = again.c
+                guard again.sync == .donorToLane else { return }
+                let next = Self.encode(KeychainRebindMechanism.injectingOAuth(
+                    from: try object(again.s, slot: donorSlot), into: try object(again.c, slot: target.liveSlot)))
+                try await write(next, to: target.liveSlot)
+                lane = next
+                written = .donorToLane
+            }
+        }
+        return (lane, written)
+    }
+
+    /// 공유를 옮김으로 바꾼다. `borrowed/convert` 를 먼저 써 어디서 끊겨도 ``resolveConvert(_:target:)`` 가
+    /// 키체인 쓰기 없이 바로잡게 한다. 레인 갱신 잠금 아래에서 기증자 사본이 더 새것이면 cc 에 넣고, 기증자
+    /// 디렉터리 갱신 잠금 아래에서 센서스를 다시 재어 여전히 idle 이고 기증자 사본이 더 새것이 아닐 때만 기증자
+    /// 슬롯을 비운 뒤 `share` 없는 `borrowed/settle` 을 쓴다. 비우지 못하면 `borrowed/shared` 로 되돌린다.
+    private func convertShare(_ record: BorrowRecord, target: LaneTarget) async throws -> BorrowTransition {
+        let donorDir = try donorDirectory(record)
+        let donorSlot = slotOfDonor(donorDir)
+        let donorUuid = snapshotUuid(try donorSlug(record))
+        var next = advanced(record, to: .borrowed(.convert))
+        try writeRecord(next)
+
+        func judge() async throws -> ShareReading {
+            try await shareReading(target: target, donorSlot: donorSlot, donorUuid: donorUuid)
+        }
+        var sync: BorrowShareSync?
+        try await withRefreshLock(configDir: target.configDir, whenHeld: {}) {
+            let reading = try await judge()
+            guard reading.sync == .donorToLane else { return }
+            let injected = KeychainRebindMechanism.injectingOAuth(from: try object(reading.s, slot: donorSlot),
+                                                                  into: try object(reading.c, slot: target.liveSlot))
+            try await write(Self.encode(injected), to: target.liveSlot)
+            sync = .donorToLane
+        }
+        var emptied = false
+        try await withRefreshLock(configDir: donorDir, whenHeld: {}) {
+            guard case .idle = census.liveness(of: donorDir) else { return }
+            let reading = try await judge()
+            guard reading.sync != .donorToLane else { return }
+            var cleared = try object(reading.s, slot: donorSlot)
+            _ = cleared.remove(KeychainRebindMechanism.oauthKey)
+            try await write(Self.encode(cleared), to: donorSlot)
+            emptied = true
+        }
+        if emptied {
+            next = settling(next, to: .borrowed(.settle))
+            next.share = false
+        } else {
+            next = advanced(next, to: .borrowed(.shared))
+            next.notBeforeEpoch = nil
+        }
+        try writeRecord(next)
+        return BorrowTransition(lane: target.lane, before: record.phase, after: next.phase, donorID: next.donor?.id,
+                                notBeforeEpoch: next.notBeforeEpoch, shareSync: sync)
+    }
+
+    /// `borrowed/convert` 에 남은 전환을 바로잡는다. 키체인을 쓰지 않는다 — 기증자 슬롯이 빈 봉투면 비우기가
+    /// 끝난 것이므로 `share` 없는 `borrowed/settle`, 아니면 `borrowed/shared` 로 되돌린다.
+    private func resolveConvert(_ record: BorrowRecord, target: LaneTarget) async throws -> BorrowTransition {
+        let donorBlob = try await read(slotOfDonor(try donorDirectory(record)))
+        var next: BorrowRecord
+        if BorrowRecovery.isEmptyEnvelope(donorBlob) {
+            next = settling(record, to: .borrowed(.settle))
+            next.share = false
+        } else {
+            next = advanced(record, to: .borrowed(.shared))
+            next.notBeforeEpoch = nil
+        }
+        try writeRecord(next)
+        return transition(target.lane, before: record.phase, after: next)
     }
 
     /// 기록이 없거나 `none` 인데 레인이 풀 밖 슬러그에 묶여 있으면 차용 기록을 다시 만든다.
@@ -653,14 +848,14 @@ final class KeychainBorrowMechanism: MutationMechanism {
             return BorrowTransition(lane: target.lane, before: record.phase, after: .none,
                                     donorID: record.donor?.id, notBeforeEpoch: nil)
         case .reinjectHome:
-            try await withLaneRefreshLock(target, whenHeld: { try holdAtWriteback(record) }) {
+            try await withRefreshLock(configDir: target.configDir, whenHeld: { try holdAtWriteback(record) }) {
                 try await reinjectLaneSlot(parked, parking: parking, into: current, target: target)
             }
             try rebindDocument(target, to: homeSlug)
         case .writeBackThenReinject:
             let restoredDonor = KeychainRebindMechanism.injectingOAuth(
                 from: try object(current, slot: target.liveSlot), into: try object(donorBlob, slot: donorSlot))
-            try await withLaneRefreshLock(target, whenHeld: { try holdAtWriteback(record) }) {
+            try await withRefreshLock(configDir: target.configDir, whenHeld: { try holdAtWriteback(record) }) {
                 try await write(Self.encode(restoredDonor), to: donorSlot)
                 try await reinjectLaneSlot(parked, parking: parking, into: current, target: target)
             }

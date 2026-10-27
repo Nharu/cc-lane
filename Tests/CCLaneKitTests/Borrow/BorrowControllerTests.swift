@@ -401,15 +401,11 @@ import Testing
                                             accounts: ["cc": "not_unattended", "d1": "lease_grant_young"])])
     }
 
-    /// 구성원 디렉터리가 쓰이는 중이거나, grant 가 인벤토리와 다른 디렉터리를 가리키면 받지 않는다.
-    @Test(arguments: [true, false])
-    func busyGrantHolderLeavesNoCandidate(censusLive: Bool) async {
+    /// grant 가 인벤토리와 다른 디렉터리를 가리키면 2단은 받지 않는다. 기증자 디렉터리가 idle 이라 공유 단도
+    /// 받지 않는다 — 구성원 디렉터리가 쓰이는 중인 경우는 공유 단이 고른다(`BorrowControllerTests.Share`).
+    @Test func grantOutsideTheInventoryDirectoryLeavesNoCandidate() async {
         let rig = Self.agedGrantRig(writtenAt: F.now - 301)
-        if censusLive {
-            rig.setCensus("/acct/d1", .live(resolvedPath: "/acct/d1", counted: DirUsage(bySpelling: [.defaulted: [7]])))
-        } else {
-            rig.grantLease("d1", writtenAt: F.now - 301, configDir: "/acct/elsewhere")
-        }
+        rig.grantLease("d1", writtenAt: F.now - 301, configDir: "/acct/elsewhere")
         await rig.controller().tick(now: F.now)
         #expect(rig.submitted.isEmpty)
         #expect(rig.holds == [BorrowHoldRow(stage: "borrow", reason: "no_candidate",

@@ -243,11 +243,12 @@ package struct BorrowCommandCore: Sendable {
         return Step(out: Self.describe(outcome).map { "단계 복구: \($0)" })
     }
 
-    /// `intent`·`borrowed/settle`·`returning` 이 진행 중 단계다.
+    /// `intent`·`borrowed/settle`·`borrowed/convert`·`returning` 이 진행 중 단계다. 공유 중인
+    /// `borrowed/shared` 는 정상 단계처럼 남는다 — 동기화와 전환은 앱 컨트롤러의 몫이다.
     static func needsRecovery(_ phase: BorrowPhase) -> Bool {
         switch phase {
-        case .intent, .borrowed(.settle), .returning: return true
-        case .none, .borrowed(.steady): return false
+        case .intent, .borrowed(.settle), .borrowed(.convert), .returning: return true
+        case .none, .borrowed(.steady), .borrowed(.shared): return false
         }
     }
 
@@ -325,6 +326,7 @@ package struct BorrowCommandCore: Sendable {
         case .donorIneligible: return "donor_ineligible"
         case .keychainAccessDenied: return "keychain_access_denied"
         case .outgoingTokenExpiring: return "outgoing_token_expiring"
+        case .shareGrantExpiring: return "share_grant_expiring"
         case .homeNotLoggedIn: return "home_not_logged_in"
         case .laneBoundElsewhere: return "lane_bound_elsewhere"
         }

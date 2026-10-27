@@ -38,7 +38,7 @@ import Foundation
 
     @Test func everyPhaseRoundTripsThroughTheFile() throws {
         let (file, _) = try store()
-        #expect(BorrowPhase.allPhases.count == 11)
+        #expect(BorrowPhase.allPhases.count == 13)
         for phase in BorrowPhase.allPhases {
             let record = Self.record(phase)
             try file.write(record)
@@ -152,5 +152,76 @@ import Foundation
         let blocked = BorrowRecordFile(url: dir.appendingPathComponent("blocked"))
         try FileManager.default.createDirectory(at: blocked.url, withIntermediateDirectories: true)
         #expect(blocked.read() == .corrupt)
+    }
+}
+
+/// 공유 차용의 두 단계와 `share` 키.
+@Suite(.offPool) struct BorrowRecordShareTests {
+    private let trash = FixtureTrash()
+
+    private func store() throws -> BorrowRecordFile {
+        let root = testTemporaryRoot
+            .appendingPathComponent("cc-lane-borrow-share-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        trash.track(root)
+        return BorrowRecordFile(url: root.appendingPathComponent("borrow.json"))
+    }
+
+    private static func shared(_ phase: BorrowPhase) -> BorrowRecord {
+        var record = BorrowRecordTests.record(phase)
+        record.share = true
+        return record
+    }
+
+    /// 라우터가 읽는 `state` 는 두 단계 모두 `borrowed` 다.
+    @Test func sharedAndConvertRoundTripWithTheShareKey() throws {
+        let file = try store()
+        for phase in [BorrowPhase.borrowed(.shared), .borrowed(.convert)] {
+            let record = Self.shared(phase)
+            try file.write(record)
+            #expect(file.read() == .valid(record), "\(phase.stageName)")
+            guard case .object(let object) = try CanonJSON.parse(BorrowRecordCodec.encode(record)) else {
+                Issue.record("객체여야 한다"); return
+            }
+            #expect(object.get("state") == .present(.mint("borrowed")))
+            #expect(object.get("stage") == .present(.mint(phase.stageName)))
+            #expect(object.get("share") == .present(.bool(true)))
+        }
+        #expect(BorrowPhase.borrowed(.shared).stageName == "borrowed/shared")
+        #expect(BorrowPhase.borrowed(.convert).stageName == "borrowed/convert")
+    }
+
+    /// 거짓은 싣지 않고, 없는 키는 거짓으로 읽는다.
+    @Test func falseShareIsOmittedAndAbsentReadsFalse() throws {
+        let file = try store()
+        let record = BorrowRecordTests.record(.borrowed(.settle))
+        guard case .object(let object) = try CanonJSON.parse(BorrowRecordCodec.encode(record)) else {
+            Issue.record("객체여야 한다"); return
+        }
+        #expect(object.get("share") == .absent)
+        try file.write(record)
+        guard case .valid(let read) = file.read() else { Issue.record("유효해야 한다"); return }
+        #expect(!read.share)
+    }
+
+    /// 있는데 불리언이 아니면 손상이다.
+    @Test func nonBooleanShareReadsCorrupt() throws {
+        let file = try store()
+        for value: JSONValue in [.mint("true"), .mint(Int64(1)), .null] {
+            guard case .object(var object) = try CanonJSON.parse(
+                BorrowRecordCodec.encode(Self.shared(.borrowed(.shared)))) else {
+                Issue.record("객체여야 한다"); return
+            }
+            object.set("share", value)
+            try StoreIO.writeAtomic(CanonJSON.encodeToData(.object(object), .pretty), to: file.url)
+            #expect(file.read() == .corrupt, "\(value)")
+        }
+    }
+
+    /// 철회는 `share` 를 지운다.
+    @Test func revertDropsShare() {
+        let reverted = Self.shared(.intent(.admit)).revertedToNone(at: 1_790_416_900)
+        #expect(!reverted.share)
+        #expect(!String(decoding: BorrowRecordCodec.encode(reverted), as: UTF8.self).contains("\"share\""))
     }
 }

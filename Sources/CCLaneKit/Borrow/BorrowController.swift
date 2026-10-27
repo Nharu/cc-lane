@@ -224,6 +224,7 @@ package actor BorrowController {
         static let returnWaitingPublish = "borrow_return_waiting_publish"
         static let wiringUnavailable = "borrow_wiring_unavailable"
         static let hold = "borrow_hold"
+        static let shareSync = "borrow_share_sync"
     }
 
     /// 보류 행의 단계 — 새 차용인가, 체인 표지 아래나 차용 중의 체인인가.
@@ -288,6 +289,9 @@ package actor BorrowController {
     private var lastReport: BorrowTickReport?
     /// 같은 기록에 대한 연속 분쟁과 다음 재판정 시각. 재시작에 사라져 한 번 바로 판정한다.
     private var backoff: Backoff?
+    /// 공유 차용 nonce 마다 마지막으로 공유 점검을 제출한 시각. 지금 기록의 것 하나만 두고, 재시작에 사라지면
+    /// 기록 시각에서 잰다.
+    private var shareCheckedAt: [String: Int64] = [:]
 
     private struct Backoff {
         let key: String
@@ -418,6 +422,15 @@ package actor BorrowController {
                 // 정숙 대기나 기한 전 정착 — 할 일이 없다.
                 observeWatched(nil, reading: reading)
             }
+        case .share(let held):
+            // 공유 중에도 반환·강제·체인 판정은 `borrowed/steady` 와 같다. 유지일 때만 공유 점검을 낸다.
+            noteBlocked(blockReason(enabled: enabled, gateOpen: gateOpen))
+            if await steady(held, reading: reading, wiring: wiring) {
+                await shareCheck(held, reading: reading, wiring: wiring)
+            }
+        case .resolveConvert(let held):
+            observeWatched(nil, reading: reading)
+            await reconcile(backoffKey: Self.backoffKey(held), now: now, wiring: wiring)
         case .pairing:
             guard let pool = wiring.pool.read() else {
                 observeWatched(nil, reading: reading)
@@ -526,12 +539,13 @@ package actor BorrowController {
             return
         }
         guard let window = chainMarker?.triggerWindow ?? trigger.triggerWindow else { return }
-        // 2단에서 고른 후보만 경계와 센서스 idle 구성원을 싣는다.
+        // 2단과 공유 단에서 고른 후보만 경계와 견딜 보유자를 싣는다 — 2단은 센서스 idle 구성원, 공유 단은 분류 때의
+        // 보유자다.
         let tolerated = selection.toleratedHolders
         let donor = BorrowPolicy.donor(candidate, triggerWindow: window, snapshot: usage,
                                        laneConfigDir: reading.laneConfigDir, now: reading.now,
                                        toleratingGrantsWrittenBy: tolerated == nil ? nil : reading.leaseBound,
-                                       toleratedGrantHolders: tolerated ?? [])
+                                       toleratedGrantHolders: tolerated ?? [], share: selection.share)
         let chained = chainMarker != nil
         chainMarker = nil
         let outcome = await submit(.borrow(lane: .cc, donor: donor), key: .borrow(.cc), wiring: wiring,
@@ -627,10 +641,12 @@ package actor BorrowController {
 
     // MARK: 차용 중
 
-    private func steady(_ record: BorrowRecord, reading: Reading, wiring: BorrowControllerWiring) async {
+    /// 판정이 유지였으면 참을 돌려준다.
+    @discardableResult
+    private func steady(_ record: BorrowRecord, reading: Reading, wiring: BorrowControllerWiring) async -> Bool {
         guard let donor = record.donor else {
             observeWatched(nil, reading: reading)
-            return
+            return false
         }
         let donorRow = reading.usage?.row(id: donor.id)
         let alarm = observeWatched((key: "donor:" + record.nonce + ":" + donor.id, row: donorRow,
@@ -680,12 +696,13 @@ package actor BorrowController {
         case .hold:
             notes.steadyHold = unavailable ?? .notForcing
             clearChainMarker(of: record)
+            return true
         case .unborrow:
             clearChainMarker(of: record)
-            guard lockFree(wiring) else { return }
+            guard lockFree(wiring) else { return false }
             await submit(.unborrow(lane: .cc), key: .unborrow(.cc), wiring: wiring)
         case .chainUnborrow:
-            guard lockFree(wiring) else { return }
+            guard lockFree(wiring) else { return false }
             let outcome = await submit(.unborrow(lane: .cc), key: .unborrow(.cc), wiring: wiring)
             // 표지는 반환이 실제로 시작됐을 때만 남긴다. 체인 조건이 여전히 서면 다음 틱이 다시 판단한다.
             if case .borrowTransitioned(let transition) = outcome, case .returning = transition.after {
@@ -693,6 +710,22 @@ package actor BorrowController {
             } else {
                 chainMarker = nil
             }
+        }
+        return false
+    }
+
+    /// 공유 점검 제출. 컨트롤러 센서스가 기증자 디렉터리를 `idle` 로 보거나, 같은 nonce 의 마지막 점검(없으면
+    /// 기록 시각)에서 점검 주기가 지났을 때만 낸다. 전환·동기화·종료 여유의 판단은 레인 잠금 아래의 메커니즘이
+    /// 다시 하므로, 여기서는 제출할지만 정한다. 점검 시각은 실제로 제출했을 때만 옮긴다 — 잠금에 막힌 틱이
+    /// 다음 점검을 늦추지 않는다.
+    private func shareCheck(_ record: BorrowRecord, reading: Reading, wiring: BorrowControllerWiring) async {
+        guard let donor = record.donor else { return }
+        var idle = false
+        if case .idle = wiring.census.liveness(of: donor.configDir) { idle = true }
+        let last = shareCheckedAt[record.nonce] ?? record.writtenAtEpoch
+        guard idle || reading.now - last >= BorrowPolicyConfig.shareCheckSeconds else { return }
+        if await reconcile(backoffKey: Self.backoffKey(record), now: reading.now, wiring: wiring) {
+            shareCheckedAt = [record.nonce: reading.now]
         }
     }
 
@@ -750,17 +783,20 @@ package actor BorrowController {
     }
 
     /// 단계 복구 제출. 같은 기록의 분쟁 뒤 다음 재판정 시각 전이면 탐침도 제출도 하지 않는다 — 그 틱에는
-    /// 키체인 읽기도 감사 행도 없다. 분쟁이면 간격을 배로 늘리고, 그 밖의 결과는 감속을 지운다.
-    private func reconcile(backoffKey key: String, now: Int64, wiring: BorrowControllerWiring) async {
-        if let backoff, backoff.key == key, now < backoff.retryAt { return }
-        guard lockFree(wiring) else { return }
+    /// 키체인 읽기도 감사 행도 없다. 분쟁이면 간격을 배로 늘리고, 그 밖의 결과는 감속을 지운다. 제출했으면 참을
+    /// 돌려준다.
+    @discardableResult
+    private func reconcile(backoffKey key: String, now: Int64, wiring: BorrowControllerWiring) async -> Bool {
+        if let backoff, backoff.key == key, now < backoff.retryAt { return false }
+        guard lockFree(wiring) else { return false }
         let outcome = await submit(.reconcileBorrow(lane: .cc), key: .reconcileBorrow(.cc), wiring: wiring)
         guard case .fault(.borrowSlotDisputed) = outcome else {
             backoff = nil
-            return
+            return true
         }
         let count = backoff.flatMap { $0.key == key ? $0.count : nil }.map { $0 + 1 } ?? 1
         backoff = Backoff(key: key, count: count, retryAt: now + Self.backoffSeconds(after: count))
+        return true
     }
 
     /// 감속 상한(초).
@@ -795,9 +831,13 @@ package actor BorrowController {
         ]
         if case .borrow(_, let donor) = intent {
             fields["donor"] = .string(donor.id)
-            fields["tier"] = .string(donor.toleratedGrantsWrittenBy == nil ? "lease_free" : "aged_grants")
+            fields["tier"] = .string(Self.tierName(donor))
         }
         audit.append(event: Event.submitted, actor: .scheduler, fields: fields)
+        // 공유 동기화는 방향만 남긴다. 토큰에서 유도한 값은 싣지 않는다.
+        if case .borrowTransitioned(let transition) = outcome, let sync = transition.shareSync {
+            audit.append(event: Event.shareSync, actor: .scheduler, fields: ["direction": .string(sync.rawValue)])
+        }
         return outcome
     }
 
@@ -825,6 +865,12 @@ package actor BorrowController {
         lastBlocked = reason
         guard let reason else { return }
         audit.append(event: Event.blocked, actor: .scheduler, fields: ["reason": .string(reason.rawValue)])
+    }
+
+    /// `borrow_submitted` 의 `tier`. 공유 단이 먼저다 — 공유 기증자도 허용 경계를 싣는다.
+    static func tierName(_ donor: BorrowDonor) -> String {
+        if donor.share { return "shared" }
+        return donor.toleratedGrantsWrittenBy == nil ? "lease_free" : "aged_grants"
     }
 
     static func intentName(_ key: CoalescingKey) -> String {
