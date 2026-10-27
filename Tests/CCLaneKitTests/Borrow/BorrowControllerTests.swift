@@ -401,15 +401,11 @@ import Testing
                                             accounts: ["cc": "not_unattended", "d1": "lease_grant_young"])])
     }
 
-    /// 구성원 디렉터리가 쓰이는 중이거나, grant 가 인벤토리와 다른 디렉터리를 가리키면 받지 않는다.
-    @Test(arguments: [true, false])
-    func busyGrantHolderLeavesNoCandidate(censusLive: Bool) async {
+    /// grant 가 인벤토리와 다른 디렉터리를 가리키면 2단은 받지 않는다. 기증자 디렉터리가 idle 이라 공유 단도
+    /// 받지 않는다 — 구성원 디렉터리가 쓰이는 중인 경우는 공유 단이 고른다(`BorrowControllerTests.Share`).
+    @Test func grantOutsideTheInventoryDirectoryLeavesNoCandidate() async {
         let rig = Self.agedGrantRig(writtenAt: F.now - 301)
-        if censusLive {
-            rig.setCensus("/acct/d1", .live(resolvedPath: "/acct/d1", counted: DirUsage(bySpelling: [.defaulted: [7]])))
-        } else {
-            rig.grantLease("d1", writtenAt: F.now - 301, configDir: "/acct/elsewhere")
-        }
+        rig.grantLease("d1", writtenAt: F.now - 301, configDir: "/acct/elsewhere")
         await rig.controller().tick(now: F.now)
         #expect(rig.submitted.isEmpty)
         #expect(rig.holds == [BorrowHoldRow(stage: "borrow", reason: "no_candidate",
@@ -1645,5 +1641,179 @@ extension BorrowControllerTests {
         #expect(left.phase == .none && left.donor == nil)
         #expect(left.nonce == "n1", "새 입장이 돌았다면 새 nonce 다")
         #expect(try await keychain.read(slot) == payload)
+    }
+}
+
+// MARK: - 공유 차용
+
+extension BorrowControllerTests {
+    /// 기증자 디렉터리가 쓰이는 중일 때의 공유 단 선택과, 공유 기록의 점검 제출.
+    @Suite(.offPool) struct Share {
+        private typealias F = BorrowPolicyFixture
+        private typealias T = BorrowControllerTests
+
+        private static let live = DirLiveness.live(resolvedPath: "/acct/d1",
+                                                   counted: DirUsage(bySpelling: [.defaulted: [7]]))
+
+        private static func liveDir(_ id: String) -> DirLiveness {
+            .live(resolvedPath: "/acct/\(id)", counted: DirUsage(bySpelling: [.defaulted: [7]]))
+        }
+
+        // MARK: 선택
+
+        /// 관측 상황의 재현: 무인 계정이 모두 쓰이는 중이고 저마다 묵은 grant 를 쥐고 있으면, 1단·2단이 비어
+        /// 홈 트리거의 첫 틱이 1순위 계정을 공유로 빌린다.
+        @Test func everyDonorLiveWithAgedGrantsBorrowsFirstRankedAsShared() async throws {
+            let rig = T.rig(accounts: [F.ccAccount, F.account("d1"), F.account("d2")])
+            rig.setUsage(T.usage([("cc", T.ccOrg, 1.0, 0.3), ("d1", "o1", 0.2, 0.2), ("d2", "o2", 0.3, 0.3)]))
+            for id in ["d1", "d2"] {
+                rig.setCensus("/acct/\(id)", Self.liveDir(id))
+                rig.grantLease(id, writtenAt: F.now - 400)
+            }
+            await rig.controller().tick(now: F.now)
+            let request = try #require(rig.submitted.first)
+            guard case .borrow(_, let donor) = request.intent else { Issue.record("차용 의도 기대"); return }
+            #expect(rig.submitted.count == 1)
+            #expect(donor.id == "d1" && donor.share)
+            #expect(donor.toleratedGrantHolders == [BorrowGroupMember(id: "d1", configDir: "/acct/d1")])
+            #expect(rig.submittedTiers == ["shared"])
+            #expect(rig.holds.isEmpty)
+        }
+
+        /// 임대가 없어도 쓰이는 중인 계정뿐이면 공유로 빌리고, 견딜 보유자는 없다.
+        @Test func everyDonorLiveWithoutLeasesBorrowsAsShared() async throws {
+            let rig = T.rig(accounts: [F.ccAccount, F.account("d1"), F.account("d2")])
+            rig.setUsage(T.usage([("cc", T.ccOrg, 1.0, 0.3), ("d1", "o1", 0.2, 0.2), ("d2", "o2", 0.3, 0.3)]))
+            rig.setCensus("/acct/d1", Self.liveDir("d1"))
+            rig.setCensus("/acct/d2", Self.liveDir("d2"))
+            await rig.controller().tick(now: F.now)
+            guard case .borrow(_, let donor)? = rig.intents.first else { Issue.record("차용 의도 기대"); return }
+            #expect(donor.id == "d1" && donor.share)
+            #expect(donor.toleratedGrantHolders.isEmpty)
+            #expect(rig.submittedTiers == ["shared"])
+        }
+
+        /// grant 를 쥔 구성원 디렉터리가 쓰이는 중이라 2단에 걸린 계정은 3단이 공유로 고르고, 분류 때의 보유자와
+        /// 경계를 싣는다.
+        @Test func busyGrantHolderIsSharedOnThirdTier() async throws {
+            let rig = T.rig()
+            rig.grantLease("d1", writtenAt: F.now - 301)
+            rig.setUsage(T.usage([("cc", T.ccOrg, 1.0, 0.3), ("d1", T.donorOrg, 0.2, 0.2)]))
+            rig.setCensus("/acct/d1", Self.live)
+            await rig.controller().tick(now: F.now)
+            guard case .borrow(_, let donor)? = rig.intents.first else { Issue.record("차용 의도 기대"); return }
+            #expect(donor.id == "d1" && donor.share)
+            #expect(donor.toleratedGrantsWrittenBy == F.now - BorrowPolicyConfig.leaseGrantMinAgeSeconds)
+            #expect(donor.toleratedGrantHolders == [BorrowGroupMember(id: "d1", configDir: "/acct/d1")])
+            #expect(rig.submittedTiers == ["shared"])
+        }
+
+        /// idle 인 1단 후보가 있으면 순위가 앞선 쓰이는 중인 계정이 있어도 공유하지 않는다.
+        @Test func leaseFreeIdleDonorBeatsSharing() async throws {
+            let rig = T.rig(accounts: [F.ccAccount, F.account("d1"), F.account("d2")])
+            rig.setUsage(T.usage([("cc", T.ccOrg, 1.0, 0.3), ("d1", "o1", 0.2, 0.2), ("d2", "o2", 0.3, 0.3)]))
+            rig.setCensus("/acct/d1", Self.liveDir("d1"))
+            await rig.controller().tick(now: F.now)
+            guard case .borrow(_, let donor)? = rig.intents.first else { Issue.record("차용 의도 기대"); return }
+            #expect(donor.id == "d2" && !donor.share)
+            #expect(rig.submittedTiers == ["lease_free"])
+        }
+
+        // MARK: 공유 기록
+
+        /// 반환 조건이 서지 않는 공유 기록. 홈 5시간 리셋은 1000초 뒤다.
+        private static func sharedRig(_ phase: BorrowPhase = .borrowed(.shared), written: Int64 = F.now - 100,
+                                      home: BorrowHomeWindows = T.pendingFive,
+                                      donor: DirLiveness? = live) -> BorrowControllerRig {
+            var record = T.record(phase, written: written, home: home)
+            record.share = true
+            let rig = T.rig(.valid(record))
+            rig.setUsage(T.usage([("cc", T.donorOrg, 0.3, 0.3), ("d1", T.donorOrg, 0.2, 0.3)]))
+            rig.setTracker([F.trackerRow(org: T.homeUUID, session: 20, weekly: 40, updated: F.now - 60)])
+            if let donor { rig.setCensus("/acct/d1", donor) }
+            return rig
+        }
+
+        /// 기증자 디렉터리가 idle 로 보이면 점검 주기를 기다리지 않고 맞춤을 낸다.
+        @Test func idleDonorSubmitsTheCheckRightAway() async {
+            let rig = Self.sharedRig(donor: nil)
+            await rig.controller().tick(now: F.now)
+            #expect(rig.intents == [.reconcileBorrow(lane: .cc)])
+        }
+
+        /// 쓰이는 중이면 기록 시각, 이어 마지막 점검에서 점검 주기가 지났을 때만 낸다.
+        @Test func liveDonorIsCheckedEveryPeriod() async {
+            let rig = Self.sharedRig()
+            let controller = rig.controller()
+            let period = BorrowPolicyConfig.shareCheckSeconds
+            let first = F.now - 100 + period
+            await controller.tick(now: first - 1)
+            #expect(rig.submitted.isEmpty)
+            await controller.tick(now: first)
+            #expect(rig.intents == [.reconcileBorrow(lane: .cc)])
+            await controller.tick(now: first + period - 1)
+            #expect(rig.submitted.count == 1)
+            await controller.tick(now: first + period)
+            #expect(rig.submitted.count == 2)
+        }
+
+        /// 잠금에 막힌 틱은 점검 시각을 옮기지 않아, 잠금이 풀린 다음 틱이 바로 낸다.
+        @Test func lockBusyTickDoesNotMoveTheCheck() async {
+            let rig = Self.sharedRig(written: F.now - BorrowPolicyConfig.shareCheckSeconds)
+            let controller = rig.controller()
+            rig.setLockHeld(true)
+            await controller.tick(now: F.now)
+            #expect(rig.submitted.isEmpty)
+            rig.setLockHeld(false)
+            await controller.tick(now: F.now + 1)
+            #expect(rig.intents == [.reconcileBorrow(lane: .cc)])
+            await controller.tick(now: F.now + 2)
+            #expect(rig.submitted.count == 1)
+        }
+
+        /// 공유 중에도 반환 판정은 `borrowed/steady` 와 같다 — 조건이 서면 점검이 아니라 반환을 낸다.
+        @Test func sharedRecordReturnsWhenReturnConditionsHold() async {
+            let rig = Self.sharedRig(home: T.passedFive)
+            await rig.controller().tick(now: F.now)
+            #expect(rig.intents == [.unborrow(lane: .cc)])
+        }
+
+        /// 전환 중인 기록은 맞춤으로 끝낸다.
+        @Test func convertRecordSubmitsReconcile() async {
+            let rig = Self.sharedRig(.borrowed(.convert))
+            await rig.controller().tick(now: F.now)
+            #expect(rig.intents == [.reconcileBorrow(lane: .cc)])
+        }
+
+        /// 결과가 동기화를 실었을 때만 방향 하나를 실은 동기화 행을 쓴다.
+        @Test(arguments: [BorrowShareSync.laneToDonor, .donorToLane, nil])
+        func shareSyncWritesTheDirectionOnly(sync: BorrowShareSync?) async throws {
+            let rig = Self.sharedRig(donor: nil)
+            rig.setOutcome(.borrowTransitioned(BorrowTransition(
+                lane: .cc, before: .borrowed(.shared), after: .borrowed(.shared), donorID: "d1", notBeforeEpoch: nil,
+                shareSync: sync)))
+            await rig.controller().tick(now: F.now)
+            let rows = rig.events(BorrowController.Event.shareSync)
+            guard let sync else {
+                #expect(rows.isEmpty)
+                return
+            }
+            let row = try #require(rows.first)
+            #expect(rows.count == 1)
+            #expect(row.actor == .scheduler)
+            #expect(Array(row.fields.keys) == ["direction"])
+            #expect(row.fields["direction"] == .string(sync.rawValue))
+        }
+
+        @Test func tierNames() {
+            let base = BorrowDonor(id: "d1", configDir: "/acct/d1", triggerWindow: .fiveHour, homeWindows: .unknown)
+            #expect(BorrowController.tierName(base) == "lease_free")
+            let aged = BorrowDonor(id: "d1", configDir: "/acct/d1", triggerWindow: .fiveHour, homeWindows: .unknown,
+                                   toleratedGrantsWrittenBy: F.now - 300)
+            #expect(BorrowController.tierName(aged) == "aged_grants")
+            let shared = BorrowDonor(id: "d1", configDir: "/acct/d1", triggerWindow: .fiveHour, homeWindows: .unknown,
+                                     toleratedGrantsWrittenBy: F.now - 300, share: true)
+            #expect(BorrowController.tierName(shared) == "shared")
+        }
     }
 }

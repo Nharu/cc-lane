@@ -17,6 +17,8 @@ struct BorrowFixture {
     let records: InMemoryBorrowRecordStore
     let clock: TestEpochClock
     let publisher = FakeBorrowPublisher()
+    /// 공유 점검이 기증자 디렉터리를 재는 센서스. 기본은 판정불가다.
+    let census = FixtureBorrowCensus()
     let liveSlot = KeychainSlot(service: "Claude Code-credentials-d470192e", account: "tester")
     let donorSlot = KeychainSlot(service: "Claude Code-credentials-0d0n0r01", account: "tester")
 
@@ -135,7 +137,8 @@ struct BorrowFixture {
                 dir == donorDirectory ? QuotaGroupMapTests.orgA
                     : dir == laneDirectory ? QuotaGroupMapTests.orgHome : nil
             },
-            publisher: publisher, now: { clock.now }, nonce: { "0123456789abcdef0123456789abcdef" })
+            publisher: publisher, now: { clock.now }, nonce: { "0123456789abcdef0123456789abcdef" },
+            census: census)
     }
 
     var spawn: BoundChildSpawner { BoundChildSpawner(spawner: NoopChildSpawner(), timeout: .seconds(2)) }
@@ -1172,5 +1175,239 @@ struct BorrowFixture {
         await #expect(throws: BorrowMechanismError.unsupportedIntent) {
             _ = try await fx.mechanism().apply(.rebind(lane: .cc, targetSlug: "alt"), spawn: fx.spawn)
         }
+    }
+}
+
+/// 차용 메커니즘 시험의 센서스. 모든 디렉터리에 같은 판정을 내고, 시험이 도중에 바꾼다.
+final class FixtureBorrowCensus: BorrowCensusSource, @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: DirLiveness?
+
+    func set(_ liveness: DirLiveness) { lock.lock(); value = liveness; lock.unlock() }
+
+    func liveness(of configDir: String) -> DirLiveness {
+        lock.lock(); defer { lock.unlock() }
+        return value ?? .undeterminable(resolvedPath: configDir, counted: .empty, causes: [])
+    }
+}
+
+/// 공유 차용 — 기증자 슬롯을 비우지 않는 차용, 공유 점검의 동기화·종료·전환, 공유 반환의 되쓰기.
+@Suite(.offPool) struct KeychainBorrowShareTests {
+    private let trash = FixtureTrash()
+
+    private static func shareDonor(_ fx: BorrowFixture) -> BorrowDonor {
+        BorrowDonor(id: "u1", configDir: fx.donorDirectory, triggerWindow: .fiveHour, homeWindows: .unknown,
+                    share: true)
+    }
+
+    /// 기준 시각에서 `seconds` 뒤 만료되는 grant. 레인 고유 키나 기증자 고유 키를 `extra` 로 싣는다.
+    private static func grant(_ access: String, in seconds: Int64, extra: String = "") -> Data {
+        Data(BorrowFixture.credential(access: access, refresh: access + "-ref",
+                                      expiresAt: (BorrowFixture.epoch + seconds) * 1000, extra: extra).utf8)
+    }
+
+    private static let laneKeys = #","mcpOAuth":{"srv":{"token":"lane-mcp"}}"#
+    private static let donorKeys = #","mcpOAuth":{"donor":"stays"}"#
+
+    @discardableResult
+    private func shared(_ fx: BorrowFixture) async throws -> BorrowTransition {
+        try await fx.run(.borrow(lane: .cc, donor: Self.shareDonor(fx)))
+    }
+
+    private func slotObject(_ fx: BorrowFixture, _ slot: KeychainSlot) async throws -> JSONObject {
+        try RebindFixture.object(String(decoding: try #require(await fx.keychain.peek(slot)), as: UTF8.self))
+    }
+
+    // MARK: - 공유 차용
+
+    /// 공유 차용은 `intent/empty` 를 건너뛰고 기증자 슬롯의 바이트를 그대로 둔 채 `borrowed/shared` 에 선다.
+    /// cc 는 기증자와 같은 grant 를 받고, 키체인 spawn 은 옮기는 차용보다 적다.
+    @Test func sharedBorrowKeepsTheDonorSlot() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        let donorBytes = await fx.keychain.peek(fx.donorSlot)
+        let transition = try await shared(fx)
+
+        #expect(transition == BorrowTransition(lane: .cc, before: .none, after: .borrowed(.shared), donorID: "u1",
+                                               notBeforeEpoch: nil))
+        #expect(fx.records.writes.map(\.phase) == [.intent(.admit), .intent(.park), .intent(.inject),
+                                                   .borrowed(.shared)])
+        guard case .valid(let record) = fx.records.read() else { Issue.record("기록이 있어야 한다"); return }
+        #expect(record.share)
+        #expect(await fx.keychain.peek(fx.donorSlot) == donorBytes)
+        #expect(try await fx.access(fx.liveSlot) == "donor-acc")
+        #expect(try await fx.access(fx.parkingSlot) == "home-acc")
+        #expect(RebindFixture.string(try await slotObject(fx, fx.liveSlot), "mcpOAuth", "srv", "token") == "lane-mcp")
+        #expect(try fx.documentUuid() == "uuid-donor")
+        #expect(try fx.binding() == PoolFile.Binding(lane: "cc", slug: "u1", generation: 4))
+        try await fx.mechanism().verify(.borrow(lane: .cc, donor: Self.shareDonor(fx)), spawn: fx.spawn)
+
+        let moving = try BorrowFixture(trash: trash)
+        try await moving.borrow()
+        #expect(await fx.keychain.spawnCount < moving.keychain.spawnCount)
+    }
+
+    /// 기증자 grant 가 공유 시작 여유보다 짧게 남으면 첫 쓰기 전에 타입 있는 거부로 철회한다.
+    @Test func expiringDonorGrantIsRefusedBeforeTheFirstWrite() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        let margin = BorrowPolicyConfig.shareStartMarginSeconds
+        await fx.keychain.plant(Self.grant("donor-acc", in: margin - 1, extra: Self.donorKeys), in: fx.donorSlot)
+        await #expect(throws: MutationFault.borrowRefused(.shareGrantExpiring)) { try await shared(fx) }
+        #expect(fx.records.writes.map(\.phase) == [.intent(.admit), BorrowPhase.none])
+        #expect(await fx.keychain.totalWriteAttempts == 0)
+        #expect(try await fx.access(fx.liveSlot) == "home-acc")
+    }
+
+    // MARK: - 공유 점검
+
+    /// cc 사본이 더 새것이면 기증자 슬롯에, 기증자 사본이 더 새것이면 cc 에 쓴다. 각 슬롯의 고유 키는 그대로다.
+    @Test func checkWritesTheNewerCopyOverTheOlder() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        try await shared(fx)
+
+        await fx.keychain.plant(Self.grant("donor-acc-2", in: 7_200, extra: Self.laneKeys), in: fx.liveSlot)
+        let toDonor = try await fx.run(.reconcileBorrow(lane: .cc))
+        #expect(toDonor.after == .borrowed(.shared) && toDonor.shareSync == .laneToDonor)
+        #expect(try await fx.access(fx.donorSlot) == "donor-acc-2")
+        #expect(RebindFixture.string(try await slotObject(fx, fx.donorSlot), "mcpOAuth", "donor") == "stays")
+
+        await fx.keychain.plant(Self.grant("donor-acc-3", in: 10_800, extra: Self.donorKeys), in: fx.donorSlot)
+        let toLane = try await fx.run(.reconcileBorrow(lane: .cc))
+        #expect(toLane.after == .borrowed(.shared) && toLane.shareSync == .donorToLane)
+        #expect(try await fx.access(fx.liveSlot) == "donor-acc-3")
+        #expect(RebindFixture.string(try await slotObject(fx, fx.liveSlot), "mcpOAuth", "srv", "token") == "lane-mcp")
+
+        // 같은 만료면 어느 쪽에도 쓰지 않는다.
+        let writes = await fx.keychain.totalWriteAttempts
+        let even = try await fx.run(.reconcileBorrow(lane: .cc))
+        #expect(even.before == .borrowed(.shared) && even.after == .borrowed(.shared) && even.shareSync == nil)
+        #expect(await fx.keychain.totalWriteAttempts == writes)
+        #expect(fx.phase == .borrowed(.shared))
+    }
+
+    /// cc 사본의 남은 수명이 공유 종료 여유 아래로 내려간 점검은 같은 변형 안에서 반환을 시작한다. 기증자
+    /// 사본이 더 새것이 아니므로 되쓰지 않는다.
+    @Test func checkStartsTheReturnBelowTheEndMargin() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        try await shared(fx)
+        let donorBytes = await fx.keychain.peek(fx.donorSlot)
+        let end = BorrowPolicyConfig.shareEndMarginSeconds
+
+        fx.clock.advance(3_600 - end)
+        let kept = try await fx.run(.reconcileBorrow(lane: .cc))
+        #expect(kept.after == .borrowed(.shared))
+
+        fx.clock.advance(1)
+        let ended = try await fx.run(.reconcileBorrow(lane: .cc))
+        #expect(ended.before == .borrowed(.shared) && ended.after == .returning(.settle))
+        #expect(try await fx.access(fx.liveSlot) == "home-acc")
+        #expect(try fx.documentUuid() == "uuid-home")
+        #expect(await fx.keychain.peek(fx.donorSlot) == donorBytes)
+    }
+
+    /// 기증자 디렉터리가 idle 이면 기증자 슬롯을 비우고 `share` 없는 `borrowed/settle` 로 옮김으로 전환한다.
+    @Test func idleDonorConvertsToAMovingBorrow() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        try await shared(fx)
+        fx.census.set(.idle(resolvedPath: fx.donorDirectory))
+        let writes = fx.records.writes.count
+
+        let converted = try await fx.run(.reconcileBorrow(lane: .cc))
+        #expect(converted == BorrowTransition(lane: .cc, before: .borrowed(.shared), after: .borrowed(.settle),
+                                              donorID: "u1",
+                                              notBeforeEpoch: BorrowFixture.epoch + BorrowRecovery.settleSeconds))
+        #expect(fx.records.writes.dropFirst(writes).map(\.phase) == [.borrowed(.convert), .borrowed(.settle)])
+        guard case .valid(let record) = fx.records.read() else { Issue.record("기록이 있어야 한다"); return }
+        #expect(!record.share)
+        #expect(try await !fx.hasOAuth(fx.donorSlot))
+        #expect(RebindFixture.string(try await slotObject(fx, fx.donorSlot), "mcpOAuth", "donor") == "stays")
+        #expect(try await fx.access(fx.liveSlot) == "donor-acc")
+    }
+
+    /// 전환 때 기증자 사본이 더 새것이면 먼저 cc 에 넣고 비운다.
+    @Test func conversionCarriesANewerDonorCopyIntoTheLane() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        try await shared(fx)
+        await fx.keychain.plant(Self.grant("donor-acc-6", in: 7_200, extra: Self.donorKeys), in: fx.donorSlot)
+        fx.census.set(.idle(resolvedPath: fx.donorDirectory))
+
+        let converted = try await fx.run(.reconcileBorrow(lane: .cc))
+        #expect(converted.after == .borrowed(.settle) && converted.shareSync == .donorToLane)
+        #expect(try await fx.access(fx.liveSlot) == "donor-acc-6")
+        #expect(try await !fx.hasOAuth(fx.donorSlot))
+    }
+
+    /// `borrowed/convert` 에 남은 전환은 키체인을 쓰지 않고 기증자 슬롯으로 판정한다 — 빈 봉투면
+    /// `borrowed/settle`, 아니면 `borrowed/shared`.
+    @Test(arguments: [true, false])
+    func leftoverConversionResolvesBySlot(emptied: Bool) async throws {
+        let fx = try BorrowFixture(trash: trash)
+        try await shared(fx)
+        guard case .valid(var record) = fx.records.read() else { Issue.record("기록이 있어야 한다"); return }
+        record.phase = .borrowed(.convert)
+        fx.records.set(.valid(record))
+        if emptied {
+            await fx.keychain.plant(Data(#"{"mcpOAuth":{"donor":"stays"}}"#.utf8), in: fx.donorSlot)
+        }
+        fx.clock.advance(BorrowRecovery.quietSeconds)
+        let writes = await fx.keychain.totalWriteAttempts
+
+        let resolved = try await fx.run(.reconcileBorrow(lane: .cc))
+        #expect(resolved.before == .borrowed(.convert))
+        #expect(resolved.after == (emptied ? .borrowed(.settle) : .borrowed(.shared)))
+        guard case .valid(let left) = fx.records.read() else { Issue.record("기록이 있어야 한다"); return }
+        #expect(left.share == !emptied)
+        #expect(await fx.keychain.totalWriteAttempts == writes)
+    }
+
+    /// 전환 중인 기록의 반환은 기록이 바쁘다는 거부다.
+    @Test func unborrowDuringConversionIsRecordBusy() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        try await shared(fx)
+        guard case .valid(var record) = fx.records.read() else { Issue.record("기록이 있어야 한다"); return }
+        record.phase = .borrowed(.convert)
+        fx.records.set(.valid(record))
+        await #expect(throws: MutationFault.borrowRefused(.recordBusy)) { _ = try await fx.run(.unborrow(lane: .cc)) }
+    }
+
+    // MARK: - 공유 반환
+
+    /// 공유 반환은 기증자 사본이 더 새것이면 되쓰지 않고, cc 사본이 더 새것이면 되쓴다.
+    @Test(arguments: [true, false])
+    func sharedReturnWritesBackOnlyANewerLaneCopy(donorNewer: Bool) async throws {
+        let fx = try BorrowFixture(trash: trash)
+        try await shared(fx)
+        if donorNewer {
+            await fx.keychain.plant(Self.grant("donor-acc-4", in: 7_200, extra: Self.donorKeys), in: fx.donorSlot)
+        } else {
+            await fx.keychain.plant(Self.grant("donor-acc-5", in: 7_200, extra: Self.laneKeys), in: fx.liveSlot)
+        }
+
+        let returned = try await fx.run(.unborrow(lane: .cc))
+        #expect(returned.before == .borrowed(.shared) && returned.after == .returning(.settle))
+        #expect(try await fx.access(fx.donorSlot) == (donorNewer ? "donor-acc-4" : "donor-acc-5"))
+        #expect(RebindFixture.string(try await slotObject(fx, fx.donorSlot), "mcpOAuth", "donor") == "stays")
+        #expect(try await fx.access(fx.liveSlot) == "home-acc")
+        #expect(try fx.binding() == PoolFile.Binding(lane: "cc", slug: "work", generation: 5))
+    }
+
+    /// `intent/inject` 에서 끊긴 공유 차용은 같은 변형 안의 롤백이 홈을 다시 넣는다. 기증자 슬롯은 그대로다.
+    @Test func sharedBorrowInterruptedAtInjectReinjectsHome() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        fx.records.failWrite(attempt: 4)
+        let mechanism = fx.mechanism()
+        do {
+            _ = try await mechanism.apply(.borrow(lane: .cc, donor: Self.shareDonor(fx)), spawn: fx.spawn)
+            Issue.record("공유 정상 기록 쓰기 실패가 전파되어야 한다")
+        } catch {
+            #expect(!(error is MutationFault))
+        }
+        #expect(fx.phase == .intent(.inject))
+
+        _ = try await mechanism.rollback(.cc, spawn: fx.spawn)
+        #expect(fx.phase == .returning(.settle))
+        #expect(try await fx.access(fx.liveSlot) == "home-acc")
+        #expect(try fx.documentUuid() == "uuid-home")
+        #expect(try await fx.access(fx.donorSlot) == "donor-acc")
+        #expect(RebindFixture.string(try await slotObject(fx, fx.donorSlot), "mcpOAuth", "donor") == "stays")
     }
 }

@@ -18,6 +18,14 @@ package enum BorrowPolicyConfig {
     /// `grant` 만 견딘다 — 라우팅 쓰기 뒤 스테이지 생성까지의 지연이 이보다 작다는 전제에 기댄다.
     static let leaseGrantMinAgeSeconds: Int64 = 300
 
+    /// 공유 시작 여유(초). 기증자 grant 의 만료까지 이만큼 남아야 공유 차용이 선다.
+    static let shareStartMarginSeconds: Int64 = 3600
+    /// 공유 종료 여유(초). cc 사본의 만료까지 이보다 덜 남으면 공유를 반환으로 끝낸다 — 레인 CLI 의 갱신 창에
+    /// 들어가기 전에 끝나, 두 사본이 같은 refresh 토큰으로 함께 갱신하지 않는다.
+    static let shareEndMarginSeconds: Int64 = 900
+    /// 공유 점검 주기(초). 기증자가 idle 로 보이지 않아도 이만큼마다 두 사본을 맞춘다.
+    static let shareCheckSeconds: Int64 = 300
+
     /// 홈 트리거의 두 발행 확인 문턱.
     static let homeConfirm = BorrowThreshold(fiveHour: 0.9, sevenDay: 0.9)
     /// 기증자 경보의 두 발행 확인 문턱. 주간은 후보 하한과 같아, 하한 바로 아래로 들어온 기증자가 곧바로
@@ -222,13 +230,15 @@ struct BorrowCandidateScreen: Sendable, Equatable {
 }
 
 /// 후보 선택의 결과. `chosen` 이 없으면 모든 인벤토리 계정이 토큰을 갖는다. `censusCauses` 는 센서스
-/// 판정불가 원인의 이름을 정렬하고 중복을 뺀 것이다. `toleratedHolders` 는 2단에서 골랐을 때만 값이 있고,
-/// 센서스가 idle 로 확인한 `grant` 보유 구성원(계정 id 와 인벤토리 디렉터리)이다.
+/// 판정불가 원인의 이름을 정렬하고 중복을 뺀 것이다. `toleratedHolders` 는 2단이나 공유 단에서 골랐을 때만
+/// 값이 있다. 2단은 센서스가 idle 로 확인한 `grant` 보유 구성원(계정 id 와 인벤토리 디렉터리), 공유 단은 임대가
+/// `free` 면 빈 목록이고 `agedGrants` 면 분류 때의 구성원이다. `share` 는 공유 단에서 골랐을 때만 참이다.
 struct BorrowCandidateSelection: Sendable, Equatable {
     let chosen: InventoryAccount?
     let tokens: [String: BorrowCandidateToken]
     let censusCauses: [String]
     var toleratedHolders: [BorrowGroupMember]? = nil
+    var share = false
 }
 
 /// 차용 중 홈의 실시간 창. 모르면 `nil`.
@@ -429,6 +439,10 @@ enum BorrowPolicy {
     /// `held` 가 참인 후보(멈춘 무인 세션이 묶인 그룹)는 두 단 모두의 뒤에 선다 — 보호받지 않는 후보를 1단과
     /// 2단으로 다 본 뒤에도 고르지 못했을 때만 보호받는 후보를 같은 두 단으로 본다. 빼지는 않으므로 보호받는
     /// 후보만 남아도 대화형 레인은 기증자를 얻는다. 두 쪽 모두 원래 순서를 지킨다.
+    ///
+    /// 두 쪽 모두 1단·2단에서 고르지 못했을 때만 3단(공유 단)을 같은 순서로 본다 — 보호받지 않는 쪽, 이어
+    /// 보호받는 쪽이다. 기증자 디렉터리가 `live` 이고 임대가 `free` 거나 `agedGrants` 인 계정을 고르며, 기증자
+    /// 슬롯을 비우지 않는 공유 차용이 된다. 1단·2단은 이 단과 무관하게 지금과 같다.
     static func firstPassing(_ screen: BorrowCandidateScreen, inventory: [InventoryAccount],
                              lease: (InventoryAccount) -> RouterLeaseClassification,
                              census: (String) -> DirLiveness,
@@ -479,7 +493,32 @@ enum BorrowPolicy {
             }
             return nil
         }
-        if let chosen = tiers(screen.ranked.filter { !held($0) }) ?? tiers(screen.ranked.filter(held)) {
+        /// 한 쪽의 후보를 공유 단으로 훑는다 — 임대가 `free` 거나 `agedGrants` 이고 기증자 디렉터리가 `live` 인
+        /// 첫 계정이다. 그 밖의 임대 분류는 두 단에서 단 토큰을 그대로 두고 빠진다.
+        func share(_ ranked: [InventoryAccount]) -> BorrowCandidateSelection? {
+            for account in ranked {
+                let holders: [BorrowGroupMember]
+                switch lease(account) {
+                case .free: holders = []
+                case .agedGrants(let members): holders = members
+                case .youngGrant, .liveWait, .undecidable: continue
+                }
+                switch census(account.configDir) {
+                case .live:
+                    return BorrowCandidateSelection(chosen: account, tokens: tokens, censusCauses: causes.sorted(),
+                                                    toleratedHolders: holders, share: true)
+                case .idle:
+                    continue
+                case .undeterminable(_, _, let reasons):
+                    tokens[account.id] = .censusUndeterminable
+                    causes.formUnion(censusCauses(reasons))
+                }
+            }
+            return nil
+        }
+        let open = screen.ranked.filter { !held($0) }
+        let guarded = screen.ranked.filter(held)
+        if let chosen = tiers(open) ?? tiers(guarded) ?? share(open) ?? share(guarded) {
             return chosen
         }
         return BorrowCandidateSelection(chosen: nil, tokens: tokens, censusCauses: causes.sorted())
@@ -657,17 +696,19 @@ enum BorrowPolicy {
                                    resetsAtEpoch: Int64(known.resetsAtEpoch.rounded(.down)))
     }
 
-    /// `.borrow` 의 기증자 인자. `homeWindows` 는 같은 판독의 cc 행 두 창이다. 경계와 구성원 집합은 2단
-    /// 기증자만 싣는다 — 1단과 수동 경로는 기본값이라 살아 있는 임대 하나로 입장이 거부된다.
+    /// `.borrow` 의 기증자 인자. `homeWindows` 는 같은 판독의 cc 행 두 창이다. 경계와 구성원 집합은 2단과
+    /// 공유 단 기증자만 싣는다 — 1단과 수동 경로는 기본값이라 살아 있는 임대 하나로 입장이 거부된다. `share` 는
+    /// 공유 단 기증자만 참이다.
     static func donor(_ account: InventoryAccount, triggerWindow: BorrowTriggerWindow, snapshot: BorrowUsageSnapshot,
                       laneConfigDir: String?, now: Int64, toleratingGrantsWrittenBy bound: Int64? = nil,
-                      toleratedGrantHolders holders: [BorrowGroupMember] = []) -> BorrowDonor {
+                      toleratedGrantHolders holders: [BorrowGroupMember] = [], share: Bool = false) -> BorrowDonor {
         let horizon = freshHorizon(snapshot, now: now)
         let cc = snapshot.ccRow(laneConfigDir: laneConfigDir)
         let home = BorrowHomeWindows(fiveHour: reading(cc?.fiveHour, now: now, horizon: horizon),
                                      sevenDay: reading(cc?.sevenDay, now: now, horizon: horizon))
         return BorrowDonor(id: account.id, configDir: account.configDir, triggerWindow: triggerWindow,
-                           homeWindows: home, toleratedGrantsWrittenBy: bound, toleratedGrantHolders: holders)
+                           homeWindows: home, toleratedGrantsWrittenBy: bound, toleratedGrantHolders: holders,
+                           share: share)
     }
 
     // MARK: - 증인

@@ -63,18 +63,26 @@ package final class InteractiveLaneCore: Sendable {
     let leaseTable: RouterLeaseTable
     /// 벽시계(epoch 초).
     let clock: @Sendable () -> Int64
+    /// 차용 메커니즘이 공유 점검에서 기증자 디렉터리를 다시 잴 센서스 자리.
+    let borrowCensus: BorrowCensusSlot
 
     /// 제품 조립. 로그인 키체인 파일을 `security` 로 다루는 저장소를 만든다.
+    ///
+    /// `accountHome` 은 공유 차용의 기구가 기증자 디렉터리를 다시 잴 센서스의 홈 — 사용자 데이터베이스의 절대
+    /// 홈 — 이다. 이 타깃은 그 값을 스스로 조회하지 않는다. 절대 경로가 아니면 센서스 자리를 비워 두고, 계정
+    /// 홈을 받는 앱 컨트롤러 팩토리가 채운다 — 조립은 실패하지 않는다.
     package static func production(env: EngineEnv, usage: UsageEnvironment, keychainPath: String,
-                                   audit: any AuditLogWriting) throws(CoreAssemblyError) -> InteractiveLaneCore {
+                                   audit: any AuditLogWriting,
+                                   accountHome: String = "") throws(CoreAssemblyError) -> InteractiveLaneCore {
         let keychain = SecurityCLIKeychain(environment: RuntimeKeychainPath(keychainPath: keychainPath),
                                            runner: SecuritySpawn())
-        return try InteractiveLaneCore(env: env, usage: usage, audit: audit, keychain: keychain)
+        return try InteractiveLaneCore(env: env, usage: usage, audit: audit, keychain: keychain,
+                                       accountHome: accountHome)
     }
 
     /// 지정 조립. 시험이 키체인을 바꿔 끼운다.
     init(env: EngineEnv, usage: UsageEnvironment, audit: any AuditLogWriting,
-         keychain: any KeychainStore) throws(CoreAssemblyError) {
+         keychain: any KeychainStore, accountHome: String = "") throws(CoreAssemblyError) {
         let account = LoginKeychainAccount(environmentUser: nil, systemUserName: NSUserName()).name
         let liveSlots = try Self.liveSlots(env: env, account: account)
         guard let ccSlot = liveSlots[.cc] else { throw .liveSlotUnderivable }
@@ -91,10 +99,16 @@ package final class InteractiveLaneCore: Sendable {
         let inventory = BorrowInventoryFile(environment: usage.inventory)
         let homeOrg = BorrowVaultHomeOrg(layout: env.vault)
         let leaseTable = BorrowAssembly.leaseTable(usage)
+        // 홈 없는 센서스는 `HOME` 없는 CLI 가 쓰는 디렉터리를 거짓 `idle` 로 읽어 공유 기증자의 슬롯을 비울 수
+        // 있다. 그래서 절대 홈이 없으면 자리를 비워 두고(판정불가), 홈을 받는 쪽이 채운다.
+        let borrowCensus = BorrowCensusSlot()
+        if accountHome.hasPrefix("/") {
+            borrowCensus.install(BorrowProcessCensus(census: DirLivenessCensus(accountHome: accountHome)))
+        }
         let wiring = BorrowAssembly.wiring(env: env, store: keychain, liveSlot: ccSlot, account: account,
                                            usageEnvironment: usage, records: records, usage: borrowUsage,
                                            inventory: inventory, homeOrg: homeOrg, leaseTable: leaseTable,
-                                           clock: clock)
+                                           clock: clock, census: borrowCensus)
         // 탐침 포장은 조정자에 넘기기 전에 만든다. 포장이 부르는 것은 새 기술자를 여는 탐침뿐이라, 같은
         // 인스턴스를 조정자가 쥐어도 두 쪽이 가변 상태를 나누지 않는다.
         let probe = BorrowLaneLockProbe(laneLock)
@@ -112,6 +126,7 @@ package final class InteractiveLaneCore: Sendable {
         self.homeOrg = homeOrg
         self.leaseTable = leaseTable
         self.clock = clock
+        self.borrowCensus = borrowCensus
     }
 
     /// 레인마다 라이브 슬롯 하나. 하나뿐인 조정자가 두 레인의 변형을 모두 받으므로 둘 다 싣는다.
@@ -167,7 +182,8 @@ package final class InteractiveLaneRuntime: Sendable {
                              clocks: any SchedulerClocks = SystemSchedulerClocks()) throws(RuntimeAssemblyError) {
         let core: InteractiveLaneCore
         do {
-            core = try InteractiveLaneCore.production(env: env, usage: usage, keychainPath: keychainPath, audit: audit)
+            core = try InteractiveLaneCore.production(env: env, usage: usage, keychainPath: keychainPath, audit: audit,
+                                                      accountHome: accountHome)
         } catch {
             throw Self.assemblyError(error)
         }
@@ -184,7 +200,8 @@ package final class InteractiveLaneRuntime: Sendable {
                      keychain: any KeychainStore) throws(RuntimeAssemblyError) {
         let core: InteractiveLaneCore
         do {
-            core = try InteractiveLaneCore(env: env, usage: usage, audit: audit, keychain: keychain)
+            core = try InteractiveLaneCore(env: env, usage: usage, audit: audit, keychain: keychain,
+                                           accountHome: accountHome)
         } catch {
             throw Self.assemblyError(error)
         }

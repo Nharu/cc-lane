@@ -188,10 +188,12 @@ import Testing
 
     // MARK: - R5 정숙
 
+    /// 공유에서 옮김으로의 전환(`borrowed/convert`)도 기증자 슬롯을 비우는 쓰기를 쥐므로 창 단계다. 공유 중인
+    /// `borrowed/shared` 는 아니다.
     static let windowPhases: [BorrowPhase] = [.intent(.park), .intent(.inject), .intent(.empty),
-                                              .returning(.writeback), .returning(.reinject)]
+                                              .borrowed(.convert), .returning(.writeback), .returning(.reinject)]
 
-    @Test func windowPhasesAreExactlyTheFive() {
+    @Test func windowPhasesAreExactlyTheSix() {
         #expect(BorrowPhase.allPhases.filter(BorrowRecovery.isWindowPhase) == Self.windowPhases)
     }
 
@@ -451,9 +453,10 @@ import Testing
         record.notBeforeEpoch = nil
         let progressing: Bool
         switch phase {
-        case .intent, .borrowed(.settle), .returning(.writeback), .returning(.reinject), .returning(.settle):
+        case .intent, .borrowed(.settle), .borrowed(.convert), .returning(.writeback), .returning(.reinject),
+             .returning(.settle):
             progressing = true
-        case .none, .borrowed(.steady), .returning(.publish):
+        case .none, .borrowed(.steady), .borrowed(.shared), .returning(.publish):
             progressing = false
         }
         #expect(!BorrowRecovery.stalled(record, now: Self.anchor + 600))
@@ -649,5 +652,62 @@ import Testing
             _ = try await fx.run(.reconcileBorrow(lane: .cc))
         }
         #expect(await fx.keychain.spawnCount == 0)
+    }
+}
+
+/// 공유 판정 — 시작·종료 여유, 동기화 방향, 공유 반환의 되쓰기 허용. 만료는 가린 투영으로만 읽는다.
+@Suite(.offPool) struct BorrowRecoveryShareTests {
+    private static let now: Int64 = 1_800_000_000
+
+    /// 지금에서 `seconds` 뒤 만료되는 grant.
+    private static func grant(in seconds: Int64, _ tag: String = "g") -> Data {
+        Data(BorrowFixture.credential(access: "acc-\(tag)", refresh: "ref-\(tag)",
+                                      expiresAt: (now + seconds) * 1000).utf8)
+    }
+
+    private static let emptied = Data(#"{"mcpOAuth":{"donor":"stays"}}"#.utf8)
+    private static let dead = Data(BorrowFixture.credential(access: "", refresh: "", expiresAt: 0).utf8)
+
+    @Test func shareStartNeedsTheStartMargin() {
+        let margin = BorrowPolicyConfig.shareStartMarginSeconds
+        #expect(BorrowRecovery.shareStartAllowed(donor: Self.grant(in: margin), now: Self.now))
+        #expect(!BorrowRecovery.shareStartAllowed(donor: Self.grant(in: margin - 1), now: Self.now))
+        #expect(!BorrowRecovery.shareStartAllowed(donor: Self.emptied, now: Self.now))
+        #expect(!BorrowRecovery.shareStartAllowed(donor: Self.dead, now: Self.now))
+    }
+
+    @Test func shareEndsBelowTheEndMargin() {
+        let margin = BorrowPolicyConfig.shareEndMarginSeconds
+        #expect(!BorrowRecovery.shareEnding(lane: Self.grant(in: margin), now: Self.now))
+        #expect(BorrowRecovery.shareEnding(lane: Self.grant(in: margin - 1), now: Self.now))
+        #expect(BorrowRecovery.shareEnding(lane: Self.emptied, now: Self.now))
+        #expect(BorrowRecovery.shareEnding(lane: Self.dead, now: Self.now))
+    }
+
+    /// 더 새것은 두 사본이 모두 살아 있고 레인 문서가 두 번 읽어 모두 기증자일 때 엄격히 늦게 만료되는 쪽이다.
+    @Test func syncDirectionNeedsTheDonorDocumentAndAStrictlyNewerCopy() {
+        func sync(_ c: Data, _ s: Data, before: String = "uuid-donor", after: String = "uuid-donor",
+                  donor: String = "uuid-donor") -> BorrowShareSync? {
+            BorrowRecovery.shareSync(lane: c, donor: s, laneUuidBefore: before, laneUuidAfter: after, donorUuid: donor)
+        }
+        let older = Self.grant(in: 3_600, "o"), newer = Self.grant(in: 7_200, "n")
+        #expect(sync(newer, older) == .laneToDonor)
+        #expect(sync(older, newer) == .donorToLane)
+        #expect(sync(older, Self.grant(in: 3_600, "x")) == nil)
+        #expect(sync(newer, older, before: "uuid-home") == nil)
+        #expect(sync(newer, older, after: "uuid-home") == nil)
+        #expect(sync(newer, older, before: "", after: "", donor: "") == nil)
+        #expect(sync(newer, Self.emptied) == nil)
+        #expect(sync(Self.emptied, newer) == nil)
+    }
+
+    /// 공유 반환은 기증자 슬롯이 빈 봉투이거나 cc 사본이 엄격히 늦게 만료될 때만 되쓴다.
+    @Test func writeBackOnlyOverAnEmptyOrOlderDonorCopy() {
+        let older = Self.grant(in: 3_600, "o"), newer = Self.grant(in: 7_200, "n")
+        #expect(BorrowRecovery.shareWriteBackAllowed(lane: newer, donor: Self.emptied))
+        #expect(BorrowRecovery.shareWriteBackAllowed(lane: newer, donor: older))
+        #expect(!BorrowRecovery.shareWriteBackAllowed(lane: older, donor: Self.grant(in: 3_600, "x")))
+        #expect(!BorrowRecovery.shareWriteBackAllowed(lane: older, donor: newer))
+        #expect(!BorrowRecovery.shareWriteBackAllowed(lane: Self.dead, donor: older))
     }
 }

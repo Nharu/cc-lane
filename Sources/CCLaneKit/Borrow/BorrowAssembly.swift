@@ -75,11 +75,13 @@ enum BorrowAssembly {
     }
 
     /// 조정자에 넣는 차용 배선. 앱과 CLI 의 조정자가 같은 기구·기록·반환 증인을 쓴다 — 그래서 CLI 의 복구
-    /// 경로도 증인 발행 뒤에만 `none` 을 쓴다.
+    /// 경로도 증인 발행 뒤에만 `none` 을 쓴다. 센서스는 공유 점검이 기증자 디렉터리를 다시 재는 데 쓴다. 앱은
+    /// 프로세스 센서스를 넘기고, CLI 는 공유를 고르지 않으므로 늘 판정불가인 기본값을 쓴다.
     static func wiring(env: EngineEnv, store: any KeychainStore, liveSlot: KeychainSlot, account: String,
                        usageEnvironment: UsageEnvironment, records: BorrowRecordFile, usage: BorrowUsageFile,
                        inventory: BorrowInventoryFile, homeOrg: BorrowVaultHomeOrg, leaseTable: RouterLeaseTable,
-                       clock: @escaping @Sendable () -> Int64) -> BorrowWiring {
+                       clock: @escaping @Sendable () -> Int64,
+                       census: any BorrowCensusSource = UndeterminableBorrowCensus()) -> BorrowWiring {
         let witness = PublishedHomeWitness(usage: usage, records: records, homeOrg: homeOrg)
         let mechanism = KeychainBorrowMechanism(
             env: env, keychain: store, liveSlots: [.cc: liveSlot],
@@ -89,7 +91,7 @@ enum BorrowAssembly {
                 ?? KeychainSlot(service: "", account: account) },
             records: records, leases: leaseTable, usageFile: usageEnvironment.usageFile,
             inventory: { inventory.accounts() ?? [] }, publisher: witness, now: clock,
-            nonce: { UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() })
+            nonce: { UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() }, census: census)
         return BorrowWiring(mechanism: mechanism, recordStore: records,
                             exclusion: BorrowExclusion(poolFile: env.vault.poolFile), recordFile: records.url,
                             usageFile: usageEnvironment.usageFile,
@@ -154,6 +156,31 @@ struct BorrowProcessCensus: BorrowCensusSource {
     func liveness(of configDir: String) -> DirLiveness {
         census.liveness(of: [configDir]).first
             ?? .undeterminable(resolvedPath: nil, counted: DirUsage(bySpelling: [:]), causes: [])
+    }
+}
+
+/// 늘 판정불가를 답하는 센서스. 공유를 고르지 않는 경로(`cc-lane borrow` 명령)의 메커니즘이 쓰며, 그 아래의
+/// 공유 점검은 옮김으로 전환하지 않는다.
+struct UndeterminableBorrowCensus: BorrowCensusSource {
+    func liveness(of configDir: String) -> DirLiveness {
+        .undeterminable(resolvedPath: nil, counted: DirUsage(bySpelling: [:]), causes: [])
+    }
+}
+
+/// 나중에 채우는 센서스 자리. 레인 핵심은 계정 홈을 스스로 조회하지 않으므로 메커니즘에는 이 자리를 주고, 계정
+/// 홈을 받는 쪽이 채운다. 채우기 전에는 판정불가를 답한다 — 그동안의 공유 점검은 옮김으로 전환하지 않는다.
+final class BorrowCensusSlot: BorrowCensusSource, @unchecked Sendable {
+    private let lock = NSLock()
+    private var installed: (any BorrowCensusSource)?
+
+    func install(_ census: any BorrowCensusSource) {
+        lock.withLock { installed = census }
+    }
+
+    /// 판정은 잠금 밖에서 한다 — 센서스는 프로세스 표를 읽는다.
+    func liveness(of configDir: String) -> DirLiveness {
+        let census: any BorrowCensusSource = lock.withLock { installed } ?? UndeterminableBorrowCensus()
+        return census.liveness(of: configDir)
     }
 }
 
@@ -235,11 +262,14 @@ extension BorrowController {
             return degraded(WiringFailure.usagePathMismatch.rawValue)
         }
         guard accountHome.hasPrefix("/") else { return degraded(WiringFailure.accountHomeInvalid.rawValue) }
+        // 컨트롤러와 메커니즘이 같은 홈으로 잰다. 메커니즘의 자리는 핵심이 홈 없이 조립됐으면 여기서 처음 채워진다.
+        let census = BorrowProcessCensus(census: DirLivenessCensus(accountHome: accountHome))
+        core.borrowCensus.install(census)
         return BorrowController(wiring: BorrowControllerWiring(
             usage: core.borrowUsage, inventory: core.borrowInventory, flag: BorrowSwitch(file: policyConfigFile),
             records: core.borrowRecords, pool: BorrowVaultPool(layout: core.env.vault),
             tracker: BorrowTrackerFile(plist: core.usage.trackerPlist),
-            census: BorrowProcessCensus(census: DirLivenessCensus(accountHome: accountHome)),
+            census: census,
             leases: BorrowRouterLeases(table: core.leaseTable), homeOrg: core.homeOrg, lock: core.lockProbe,
             submitter: GateReportingSubmitter(coordinator: core.coordinator, gate: gate), audit: audit,
             clock: core.clock,
@@ -319,7 +349,9 @@ extension BorrowCommandCore {
             let wiring = BorrowAssembly.wiring(
                 env: env, store: store, liveSlot: liveSlot, account: account, usageEnvironment: usageEnvironment,
                 records: records, usage: usage, inventory: inventory, homeOrg: BorrowVaultHomeOrg(layout: env.vault),
-                leaseTable: BorrowAssembly.leaseTable(usageEnvironment), clock: clock)
+                leaseTable: BorrowAssembly.leaseTable(usageEnvironment), clock: clock,
+                // 명령 경로는 공유를 고르지 않고 주기 점검도 없다 — 센서스를 판정불가로 둬 전환이 서지 않는다.
+                census: UndeterminableBorrowCensus())
             let mechanism = HomeBindingMechanism(env: env, keychain: store, liveSlot: liveSlot,
                                                  inventory: { inventory.accounts() })
             return .coordinator(MutationCoordinator.production(env: env, laneLock: laneLock, mechanism: mechanism,
