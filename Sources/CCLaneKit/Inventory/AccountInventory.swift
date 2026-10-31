@@ -30,10 +30,20 @@ package struct InventoryAccount: Equatable, Sendable {
     /// 값(값 밖 문자열·문자열 아닌 값·`null`)이면 `.off` 다. 결함 값은 연성 위반이라 이 항목을 만들지
     /// 못하게 하면 읽는 쪽의 개수 대조가 닫힌다.
     package let interactiveLending: InteractiveLending
+    /// **총함수 판독이다.** 값이 불리언 `true` 일 때만 참이고, 키가 없거나 `false` 거나 결함 값(불리언 아닌
+    /// 값·`null`)이면 거짓이다. 결함 값은 연성 위반이라 이 항목을 만들지 못하게 하면 읽는 쪽의 개수 대조가
+    /// 닫힌다.
+    package let publishOnly: Bool
 
     /// 대여에 등록됐는지 — `auto` 이고, 대화형 예약이고, 무인 꺼짐일 때만.
     package var isLendingEnrolled: Bool {
         interactiveLending == .auto && interactiveReserved && unattended == .disabled
+    }
+
+    /// 발행 전용 행인지 — `publish_only` 가 참이고, 대화형 예약이 아니고, 무인 꺼짐이고, 대여가 `auto` 가
+    /// 아닐 때만.
+    package var isPublishOnly: Bool {
+        publishOnly && !interactiveReserved && unattended == .disabled && interactiveLending != .auto
     }
 
     init?(_ object: JSONObject) {
@@ -54,6 +64,7 @@ package struct InventoryAccount: Equatable, Sendable {
         self.interactiveLending =
             InventoryValidator.string(object, AccountField.interactiveLending) == InteractiveLending.auto.rawValue
             ? .auto : .off
+        self.publishOnly = InventoryValidator.bool(object, AccountField.publishOnly) == true
     }
 }
 
@@ -66,6 +77,7 @@ enum AccountField {
     static let unattended = "unattended"
     static let addedAt = "added_at"
     static let interactiveLending = "interactive_lending"
+    static let publishOnly = "publish_only"
 }
 
 /// 인벤토리 파일 판독의 결과.
