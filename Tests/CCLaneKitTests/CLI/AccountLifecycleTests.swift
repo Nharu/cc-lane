@@ -290,13 +290,25 @@ import Darwin
 
     /// 파일에 쓰인 `interactive_lending` 값. 키가 없으면 `nil`.
     private func storedLending(_ f: InventoryFixture, _ id: String) throws -> JSONValue? {
+        try storedValue(f, id, "interactive_lending")
+    }
+
+    /// 파일에 쓰인 계정 `id` 의 `key` 값. 키가 없으면 `nil`.
+    private func storedValue(_ f: InventoryFixture, _ id: String, _ key: String) throws -> JSONValue? {
+        try storedAccount(f, id).flatMap { object in
+            if case .present(let value) = object.get(key) { return value }
+            return nil
+        }
+    }
+
+    /// 파일에 쓰인 계정 `id` 의 객체.
+    private func storedAccount(_ f: InventoryFixture, _ id: String) throws -> JSONObject? {
         guard case .object(let envelope) = try f.root(),
               case .present(.array(let accounts)) = envelope.get("accounts")
         else { return nil }
         for case .object(let object) in accounts {
             guard case .present(.string(let value)) = object.get("id"), value.value == id else { continue }
-            if case .present(let lending) = object.get("interactive_lending") { return lending }
-            return nil
+            return object
         }
         return nil
     }
@@ -364,6 +376,97 @@ import Darwin
         guard case .wouldViolate(let violations)? = release else { Issue.record("예약 해제는 거부돼야 한다"); return }
         #expect(violations.contains(.init(reason: .configDirReserved, account: "cc")))
         #expect(violations.contains(.init(reason: .lendingNotReserved, account: "cc")))
+    }
+
+    // MARK: - 발행 전용 행
+
+    @Test func addPublishOnlyWritesSeventhKeyAndPlainAddDoesNot() throws {
+        let f = try fixture()
+        let engine = f.lifecycle()
+        let result = try engine.add(AccountAddRequest(id: "pub", publishOnly: true))
+        #expect(result.account.publishOnly && result.account.isPublishOnly)
+        #expect(result.account.unattended == .disabled && !result.account.interactiveReserved)
+        let pub = try #require(try storedAccount(f, "pub"))
+        #expect(pub.keys == ["id", "config_dir", "label", "interactive_reserved", "unattended", "added_at",
+                             "publish_only"])
+        #expect(pub.get("publish_only") == .present(.mint(true)))
+
+        let plain = try engine.add(AccountAddRequest(id: "work"))
+        #expect(!plain.account.publishOnly && !plain.account.isPublishOnly)
+        let work = try #require(try storedAccount(f, "work"))
+        #expect(work.keys == ["id", "config_dir", "label", "interactive_reserved", "unattended", "added_at"])
+        #expect(InventoryValidator.violations(of: try f.root(), prefix: f.prefix).isEmpty)
+        #expect(try engine.list().accounts.map(\.isPublishOnly) == [true, false])
+    }
+
+    /// 끄면 키를 지우지 않고 `false` 를 쓴다.
+    @Test func setPublishOnlyTurnsOnAndOff() throws {
+        let f = try fixture()
+        let engine = f.lifecycle()
+        _ = try engine.add(AccountAddRequest(id: "pub"))
+        #expect(try storedValue(f, "pub", "publish_only") == nil)
+
+        let on = try engine.set(id: "pub", publishOnly: true)
+        #expect(on.publishOnly && on.isPublishOnly)
+        #expect(try storedValue(f, "pub", "publish_only") == .mint(true))
+
+        let off = try engine.set(id: "pub", publishOnly: false)
+        #expect(!off.publishOnly && !off.isPublishOnly)
+        #expect(try storedValue(f, "pub", "publish_only") == .mint(false))
+        #expect(engine.check().state == .checked(violations: [], routerVerdict: "ok"))
+    }
+
+    /// 발행 전용 행에 무인 사용·대여 auto·예약을 거는 변경은 거부되고 파일은 그대로다.
+    @Test func setRefusesBreakingPublishOnlyIsolation() throws {
+        let f = try fixture()
+        let engine = f.lifecycle()
+        _ = try engine.add(AccountAddRequest(id: "pub", publishOnly: true))
+
+        let enable = try refusal(f) { () throws(InventoryError) in _ = try engine.set(id: "pub", unattended: .enabled) }
+        #expect(enable == .wouldViolate([.init(reason: .publishNotIsolated, account: "pub")]))
+        let reserve = try refusal(f) { () throws(InventoryError) in
+            _ = try engine.set(id: "pub", interactiveReserved: true)
+        }
+        #expect(reserve == .wouldViolate([.init(reason: .publishNotIsolated, account: "pub")]))
+        let lend = try refusal(f) { () throws(InventoryError) in _ = try engine.set(id: "pub", interactiveLending: .auto) }
+        #expect(lend == .wouldViolate([.init(reason: .lendingNotReserved, account: "pub"),
+                                       .init(reason: .publishNotIsolated, account: "pub")]))
+        // 표시를 켠 채 무인 행으로 올리는 변경도 같은 거부다.
+        _ = try engine.add(AccountAddRequest(id: "work", unattended: .enabled))
+        let mark = try refusal(f) { () throws(InventoryError) in _ = try engine.set(id: "work", publishOnly: true) }
+        #expect(mark == .wouldViolate([.init(reason: .publishNotIsolated, account: "work")]))
+    }
+
+    /// 발행 전용 행에는 두 갈래 모두 무인 사용 안내 대신 같은 계정으로 로그인하라는 안내를 낸다.
+    @Test func addGuidanceForPublishOnlyRow() throws {
+        let f = try fixture()
+        let engine = f.lifecycle()
+        let provisioned = AccountGuidance.added(try engine.add(AccountAddRequest(id: "pub", publishOnly: true)))
+        #expect(provisioned == ["다음: 사람이 \(f.accountDirectory("pub")) 안에서 같은 계정(cc)으로 로그인한다 — "
+                                + "발행 전용 행이라 무인 사용은 켜지 않는다"])
+
+        try FileManager.default.createDirectory(atPath: f.accountDirectory("pub2"), withIntermediateDirectories: true)
+        let adopted = AccountGuidance.added(try engine.add(AccountAddRequest(id: "pub2", configDir: f.accountDirectory("pub2"),
+                                                                             publishOnly: true)))
+        #expect(adopted.count == 2)
+        #expect(adopted[0].hasPrefix("채택함:") && adopted[0].contains("드리프트를 본다"))
+        #expect(adopted[1] == "다음: 사람이 \(f.accountDirectory("pub2")) 안에서 같은 계정(cc)으로 로그인한다 — "
+                + "발행 전용 행이라 무인 사용은 켜지 않는다")
+        #expect(!(provisioned + adopted).joined().contains("--unattended enabled"))
+    }
+
+    /// 퇴역은 표시를 먼저 끈다 — 켠 채 `draining` 으로 바꾸는 변경은 거부된다.
+    @Test func publishOnlyRowRetiresAfterTheMarkIsOff() throws {
+        let f = try fixture()
+        let engine = f.lifecycle()
+        _ = try engine.add(AccountAddRequest(id: "pub", publishOnly: true))
+        let drain = try refusal(f) { () throws(InventoryError) in _ = try engine.set(id: "pub", unattended: .draining) }
+        #expect(drain == .wouldViolate([.init(reason: .publishNotIsolated, account: "pub")]))
+
+        _ = try engine.set(id: "pub", publishOnly: false)
+        #expect(try engine.set(id: "pub", unattended: .draining).unattended == .draining)
+        #expect(try engine.retire(id: "pub").account.id == "pub")
+        #expect(try engine.list().accounts.isEmpty)
     }
 
     @Test func mutationsRefuseBrokenOrUnreadableDocuments() throws {

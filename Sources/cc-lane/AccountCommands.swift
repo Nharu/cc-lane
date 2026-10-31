@@ -32,12 +32,12 @@ enum AccountCommands {
     static let usage = """
         사용법:
           cc-lane account add <id> [--config-dir <경로>] [--label <이름>] [--interactive-reserved]
-                                   [--unattended enabled|draining|disabled]
+                                   [--unattended enabled|draining|disabled] [--publish-only]
           cc-lane account list
           cc-lane account check
           cc-lane account set <id> [--unattended enabled|draining|disabled]
                                    [--interactive-reserved true|false] [--label <이름>]
-                                   [--interactive-lending auto|off]
+                                   [--interactive-lending auto|off] [--publish-only true|false]
           cc-lane account retire <id>
           cc-lane usage publish [--tracker-plist <절대 경로>]
           cc-lane usage w7-report
@@ -50,6 +50,9 @@ enum AccountCommands {
         사람의 대화형 디렉터리 $HOME/.claude-cc 는 --config-dir 와 --interactive-reserved 로만 올린다.
         set --interactive-lending auto 는 대화형 예약 계정의 남는 한도 대여를 허용하고, 예약이 아닌 계정에는
         거부된다. 손으로 고친 잘못된 값은 --interactive-lending off 로 지운다.
+        --publish-only 는 같은 계정(cc)으로 로그인한 두 번째 디렉터리를 발행 전용 행으로 올린다. 발행 전용
+        행은 예약이 아니고 무인 사용이 꺼져 있어야 하며, 그 행에 예약·무인 사용·대여 auto 를 거는 변경은
+        거부된다. 퇴역하려면 set --publish-only false 로 먼저 끈다.
         retire 는 draining 계정만 받고, 인벤토리 항목만 뺀다. 디렉터리와 키체인 슬롯은 draining 전에
         시작한 자동 운행 런이 모두 끝난 뒤에 사람이 치운다.
         usage publish 는 트래커 plist 를 한 번 읽어 인벤토리 계정마다 사용량 창을 usage.json 에 쓴다.
@@ -96,7 +99,7 @@ enum AccountCommands {
         case list
         case check
         case set(id: String, unattended: UnattendedState?, interactiveReserved: Bool?, label: String?,
-                 interactiveLending: InteractiveLending?)
+                 interactiveLending: InteractiveLending?, publishOnly: Bool?)
         case retire(id: String)
 
         static func parse(_ subcommand: String, _ rest: [String]) throws(UsageError) -> Command {
@@ -105,13 +108,14 @@ enum AccountCommands {
                 return .help
             case "add":
                 let parsed = try CommandLineParsing.parse(rest, valued: ["--config-dir", "--label", "--unattended"],
-                                                          flags: ["--interactive-reserved"])
+                                                          flags: ["--interactive-reserved", "--publish-only"])
                 return .add(AccountAddRequest(
                     id: try parsed.single("<id>"),
                     configDir: parsed.values["--config-dir"],
                     label: parsed.values["--label"],
                     interactiveReserved: parsed.flags.contains("--interactive-reserved"),
-                    unattended: try parsed.values["--unattended"].map(state)))
+                    unattended: try parsed.values["--unattended"].map(state),
+                    publishOnly: parsed.flags.contains("--publish-only")))
             case "list":
                 try CommandLineParsing.parse(rest, valued: [], flags: []).none()
                 return .list
@@ -120,19 +124,22 @@ enum AccountCommands {
                 return .check
             case "set":
                 let parsed = try CommandLineParsing.parse(
-                    rest, valued: ["--unattended", "--interactive-reserved", "--label", "--interactive-lending"],
+                    rest, valued: ["--unattended", "--interactive-reserved", "--label", "--interactive-lending",
+                                   "--publish-only"],
                     flags: [])
                 let id = try parsed.single("<id>")
                 let unattended = try parsed.values["--unattended"].map(state)
-                let reserved = try parsed.values["--interactive-reserved"].map(boolean)
+                let reserved = try parsed.values["--interactive-reserved"].map(boolean("--interactive-reserved"))
                 let label = parsed.values["--label"]
                 let lending = try parsed.values["--interactive-lending"].map(lendingMode)
-                guard unattended != nil || reserved != nil || label != nil || lending != nil else {
+                let publishOnly = try parsed.values["--publish-only"].map(boolean("--publish-only"))
+                guard unattended != nil || reserved != nil || label != nil || lending != nil || publishOnly != nil
+                else {
                     throw UsageError(message: "set 에는 --unattended·--interactive-reserved·--label·"
-                                     + "--interactive-lending 중 하나 이상이 필요하다")
+                                     + "--interactive-lending·--publish-only 중 하나 이상이 필요하다")
                 }
                 return .set(id: id, unattended: unattended, interactiveReserved: reserved, label: label,
-                            interactiveLending: lending)
+                            interactiveLending: lending, publishOnly: publishOnly)
             case "retire":
                 let parsed = try CommandLineParsing.parse(rest, valued: [], flags: [])
                 return .retire(id: try parsed.single("<id>"))
@@ -148,11 +155,14 @@ enum AccountCommands {
             return value
         }
 
-        static func boolean(_ raw: String) throws(UsageError) -> Bool {
-            switch raw {
-            case "true": return true
-            case "false": return false
-            default: throw UsageError(message: "--interactive-reserved 는 true·false 중 하나다: \(raw)")
+        /// `true|false` 값을 받는 플래그의 해석기. 오류 문구에 그 플래그 이름을 싣는다.
+        static func boolean(_ flag: String) -> (String) throws(UsageError) -> Bool {
+            { (raw: String) throws(UsageError) -> Bool in
+                switch raw {
+                case "true": return true
+                case "false": return false
+                default: throw UsageError(message: "\(flag) 는 true·false 중 하나다: \(raw)")
+                }
             }
         }
 
@@ -183,13 +193,16 @@ enum AccountCommands {
                 return list(try engine.list())
             case .check:
                 return check(engine.check())
-            case .set(let id, let unattended, let reserved, let label, let lending):
+            case .set(let id, let unattended, let reserved, let label, let lending, let publishOnly):
                 let account = try engine.set(id: id, unattended: unattended, interactiveReserved: reserved, label: label,
-                                             interactiveLending: lending)
+                                             interactiveLending: lending, publishOnly: publishOnly)
                 Console.out("바꿈: \(row(account))")
                 if lending != nil {
                     Console.out("interactive_lending=\(account.interactiveLending.rawValue) "
                                 + "등록=\(account.isLendingEnrolled ? "yes" : "no")")
+                }
+                if publishOnly != nil {
+                    Console.out("publish_only=\(account.publishOnly) 발행전용=\(account.isPublishOnly)")
                 }
                 Console.out("진행 중인 런은 시작 시점의 인벤토리를 그대로 쓴다 — 이 변경은 다음 런부터 적용된다.")
                 return .success
@@ -210,10 +223,10 @@ enum AccountCommands {
             Console.out("인벤토리 없음: \(listing.path) (계정 라우팅 꺼짐)")
             return .success
         }
-        let header = ["ID", "UNATTENDED", "RESERVED", "CONFIG_DIR", "LABEL"]
+        let header = ["ID", "UNATTENDED", "RESERVED", "CONFIG_DIR", "LABEL", "PUBLISH_ONLY"]
         let rows = listing.accounts.map { account in
             [account.id, account.unattended.rawValue, account.interactiveReserved ? "yes" : "no",
-             account.configDir, account.label]
+             account.configDir, account.label, account.isPublishOnly ? "yes" : "no"]
         }
         for line in table([header] + rows) { Console.out(line) }
         let fatal = listing.violations.filter { !$0.reason.isSoft }
@@ -224,7 +237,7 @@ enum AccountCommands {
             return .refused
         }
         if !soft.isEmpty {
-            Console.err("cc-lane: 경고: interactive_lending 값이 잘못된 계정은 대여에 등록되지 않은 것으로 읽힌다: "
+            Console.err("cc-lane: 경고: 연성 결함이 있는 계정은 대여 등록·발행 전용이 아닌 것으로 읽힌다: "
                         + listing.path)
             for violation in soft { Console.err("  " + render(violation)) }
         }
@@ -274,6 +287,12 @@ enum AccountCommands {
         case .lendingNotReserved:
             return line + " — interactive_lending auto 는 대화형 예약 계정에만 쓴다. "
                 + "`cc-lane account set <id> --interactive-lending off` 로 지운다"
+        case .publishOnly:
+            return line + " — publish_only 는 불리언이다. "
+                + "`cc-lane account set <id> --publish-only false` 로 고친다"
+        case .publishNotIsolated:
+            return line + " — 발행 전용 행은 예약이 아니고 unattended 가 disabled 이며 interactive_lending 이 auto 가 "
+                + "아니어야 한다. `cc-lane account set <id> --publish-only false` 로 표시를 끈다"
         default:
             return line
         }
