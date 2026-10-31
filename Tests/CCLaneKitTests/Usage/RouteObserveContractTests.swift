@@ -7,7 +7,7 @@ import Foundation
 @Suite struct RouteObserveContractTests {
     private static let lineKeys = ["schema", "at", "run_id", "lineage", "event", "kind", "verdict", "basis", "op",
                                    "account", "group", "groups"]
-    private static let groupKeys = ["group", "w7_bp", "u7_bp", "sigma7_bp", "resets_at"]
+    private static let groupKeys = ["group", "w7_bp", "u7_bp", "sigma7_bp", "resets_at", "rho7_bp_d"]
 
     @Test func fixtureIsTwoLinesWithOneTrailingNewline() throws {
         let bytes = try UsageFixture.routeObserveContract()
@@ -37,13 +37,26 @@ import Foundation
         #expect(grant.verdict == "GRANT" && grant.op == "write" && grant.basis == "first")
         #expect(grant.account == "u1" && grant.group == "org:5f3c" && grant.kind == "implement")
         #expect(grant.groups == [
-            RouteObserveGroup(group: "acct:u3", w7Bp: 0, u7Bp: nil, sigma7Bp: 0, resetsAt: nil),
-            RouteObserveGroup(group: "org:5f3c", w7Bp: 1250, u7Bp: 5400, sigma7Bp: 300, resetsAt: 1_792_497_600),
+            RouteObserveGroup(group: "acct:u3", w7Bp: 0, u7Bp: nil, sigma7Bp: 0, resetsAt: nil, rho7BpD: 5120),
+            RouteObserveGroup(group: "org:5f3c", w7Bp: 1250, u7Bp: 5400, sigma7Bp: 300, resetsAt: 1_792_497_600,
+                              rho7BpD: 678),
         ])
         let wait = try #require(lines.last)
         #expect(wait.at == 1_792_109_400)
         #expect(wait.verdict == "WAIT" && wait.op == "none" && wait.basis == nil && wait.account == nil)
         #expect(wait.groups.last?.w7Bp == 1180)
+        #expect(wait.groups.map(\.rho7BpD) == [5120, 650])
+    }
+
+    /// `rho7_bp_d` 키가 없는 지난 줄과 null 인 줄은 모두 `nil` 로 읽는다.
+    @Test func missingAndNullRho7ReadAsNil() {
+        let text = "{\"schema\":\"cc-cmds-route-observe v1\",\"at\":1,\"verdict\":\"GRANT\",\"op\":\"write\",\"groups\":["
+            + "{\"group\":\"acct:a\",\"w7_bp\":0,\"u7_bp\":100,\"sigma7_bp\":0,\"resets_at\":2},"
+            + "{\"group\":\"acct:b\",\"w7_bp\":0,\"u7_bp\":100,\"sigma7_bp\":0,\"resets_at\":2,\"rho7_bp_d\":null}]}\n"
+        let lines = RouteObserveLog.parse(Data(text.utf8))
+        #expect(lines.count == 1)
+        #expect(lines.first?.groups.map(\.group) == ["acct:a", "acct:b"])
+        #expect(lines.first?.groups.map(\.rho7BpD) == [nil, nil])
     }
 
     @Test func queriesReadTheFixture() throws {
@@ -53,6 +66,8 @@ import Foundation
         #expect(RouteObserveLog.lastW7(lines, group: "acct:u3", resetAt: 1_792_497_600) == nil)
         #expect(RouteObserveLog.firstGrant(lines, group: "org:5f3c", notBefore: 1_792_108_800)?.at == 1_792_108_800)
         #expect(RouteObserveLog.firstGrant(lines, group: "org:5f3c", notBefore: 1_792_108_801) == nil)
+        // 두 줄은 10분 간격이라 6시간 구간을 이루지 못한다.
+        #expect(RouteObserveLog.burnJudgment(lines, group: "org:5f3c", resetAt: 1_792_497_600) == .noWindow)
     }
 
     @Test func otherSchemaAndBrokenLinesAreSkipped() {

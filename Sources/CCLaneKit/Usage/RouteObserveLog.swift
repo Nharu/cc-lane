@@ -8,6 +8,24 @@ struct RouteObserveGroup: Equatable, Sendable {
     let sigma7Bp: Int64?
     /// 그 그룹의 주간 `resets_at`. usage.json 의 `resets_at_epoch` 가 그대로 실려 오므로 수로 대조한다.
     let resetsAt: Double?
+    /// 라우터가 그 항목의 W7 과 같은 비용으로 셈한 ρ7(하루당 bp). 키가 없는 지난 줄과 셈할 수 없던 줄은 `nil` 이다.
+    let rho7BpD: Int64?
+}
+
+/// 대조 행 하나의 6시간 소진 판정.
+enum RouteBurnJudgment: Equatable, Sendable {
+    /// 줄 모음에 양수 ρ7 을 가진 줄이 하나도 없다.
+    case noRho7
+    /// ρ7 은 있지만 판정 가능한 구간이 없다.
+    case noWindow
+    /// 판정 가능한 구간 수, 그 가운데 초과 구간 수, 최대 소진비를 양의 무한대 쪽으로 올린 백분의 일 단위 정수.
+    case judged(windows: Int, over: Int, maxRatioCenti: Int64)
+
+    /// 초과 구간이 판정 가능한 구간의 비율 문턱 이하이면 참이다. 판정이 없으면 `nil` 이다.
+    var withinRho7: Bool? {
+        guard case .judged(let windows, let over, _) = self else { return nil }
+        return over * 100 <= windows * RouteObserveLog.overRatioPercent
+    }
 }
 
 /// cc-cmds 라우터 관측 로그의 한 줄, 스키마 `cc-cmds-route-observe v1`.
@@ -59,7 +77,8 @@ struct RouteObserveLog: Sendable {
             groups.append(RouteObserveGroup(group: name, w7Bp: integer(item.get("w7_bp")),
                                             u7Bp: integer(item.get("u7_bp")),
                                             sigma7Bp: integer(item.get("sigma7_bp")),
-                                            resetsAt: number(item.get("resets_at"))))
+                                            resetsAt: number(item.get("resets_at")),
+                                            rho7BpD: integer(item.get("rho7_bp_d"))))
         }
         return RouteObserveLine(at: at, kind: string(object.get("kind")), verdict: verdict,
                                 basis: string(object.get("basis")), op: op, account: string(object.get("account")),
@@ -93,8 +112,79 @@ struct RouteObserveLog: Sendable {
             .min { $0.at < $1.at }
     }
 
-    /// W7 을 고르는 앞섬(6시간).
+    /// W7 을 고르는 앞섬(6시간). 6시간 소진 판정의 구간 길이도 이 값이다.
     static let w7LeadSeconds: Int64 = 21_600
+    /// 사용률 한 칸(bp). 라우터는 `u7_bp` 를 이 단위로 싣는다.
+    static let usageStepBp: Int64 = 100
+    /// 행 판정의 비율 문턱(%). 초과 구간이 판정 가능한 구간의 이 비율을 넘으면 「아니오」다.
+    static let overRatioPercent = 10
+
+    /// 리셋 `R` 의 6시간 소진 판정.
+    ///
+    /// 줄 모음은 그 그룹 항목의 `resets_at` 이 `R` 과 같은 리셋이고 `u7_bp` 가 수이며 `at < R` 인 줄을 `at` 순으로
+    /// (같은 `at` 은 파일 순서로) 늘어놓은 것이다. 양수 ρ7 을 가진 줄 i 마다 `at_j ≥ at_i + 6시간` 인 첫 줄 j 까지를
+    /// 한 구간으로 잡는다. 허용량 A = ρ·(at_j − at_i)/86400 과의 비교는 양변에 86400 을 곱한 정수 셈으로 한다.
+    /// 수로 실리는 `u7_bp` 는 9900 을 넘지 못하므로 `10000 − 2칸 − u_i > A` 인 구간만 판정 가능하고, 구간 안의 줄이
+    /// 그때까지의 최댓값보다 하락 문턱 이상 낮으면 공급 변화가 낀 것이라 뺀다. 소진에서 한 칸을 뺀 값이 A 를
+    /// 넘으면 초과다. 깨진 줄의 값으로 셈이 넘치는 구간은 판정 가능에서 뺀다.
+    static func burnJudgment(_ lines: [RouteObserveLine], group: String, resetAt: Double) -> RouteBurnJudgment {
+        var points: [(at: Int64, u: Int64, rho: Int64?)] = []
+        for line in lines where Double(line.at) < resetAt {
+            guard let item = line.groups.first(where: { $0.group == group }), let itemReset = item.resetsAt,
+                  WeeklyResetRecorder.sameReset(itemReset, resetAt), let u = item.u7Bp
+            else { continue }
+            points.append((line.at, u, item.rho7BpD))
+        }
+        points = points.enumerated().sorted { ($0.element.at, $0.offset) < ($1.element.at, $1.offset) }
+            .map(\.element)
+        guard points.contains(where: { ($0.rho ?? 0) > 0 }) else { return .noRho7 }
+
+        let ceiling = 10_000 - 2 * usageStepBp
+        let dropBp = Int64((ObservationReportCore.dropThreshold * 10_000).rounded())
+        var windows = 0, over = 0
+        var maxRatioCenti: Int64?
+        var end = 0
+        for start in points.indices {
+            end = max(end, start + 1)
+            let (due, late) = points[start].at.addingReportingOverflow(w7LeadSeconds)
+            if late { break }
+            while end < points.count, points[end].at < due { end += 1 }
+            guard end < points.count else { break }
+            guard let rho = points[start].rho, rho > 0,
+                  let span = exact(points[end].at.subtractingReportingOverflow(points[start].at)),
+                  let allowance = exact(rho.multipliedReportingOverflow(by: span)),
+                  let headroom = exact(ceiling.subtractingReportingOverflow(points[start].u)),
+                  let room = exact(headroom.multipliedReportingOverflow(by: 86_400)), room > allowance,
+                  let burn = exact(points[end].u.subtractingReportingOverflow(points[start].u)),
+                  let excess = exact(burn.subtractingReportingOverflow(usageStepBp)),
+                  let used = exact(excess.multipliedReportingOverflow(by: 86_400)),
+                  let scaled = exact(used.multipliedReportingOverflow(by: 100)),
+                  !dropped(points[start...end].map(\.u), by: dropBp)
+            else { continue }
+            windows += 1
+            if used > allowance { over += 1 }
+            var ratio = scaled / allowance
+            if scaled % allowance > 0 { ratio += 1 }
+            maxRatioCenti = max(maxRatioCenti ?? ratio, ratio)
+        }
+        guard let maxRatioCenti else { return .noWindow }
+        return .judged(windows: windows, over: over, maxRatioCenti: maxRatioCenti)
+    }
+
+    /// 첫 값부터 따라가는 최댓값보다 `threshold` 이상 낮은 값이 뒤에 있는가.
+    private static func dropped(_ values: [Int64], by threshold: Int64) -> Bool {
+        guard var peak = values.first else { return false }
+        for value in values.dropFirst() {
+            let (floor, below) = peak.subtractingReportingOverflow(threshold)
+            if !below, value <= floor { return true }
+            peak = max(peak, value)
+        }
+        return false
+    }
+
+    private static func exact(_ result: (partialValue: Int64, overflow: Bool)) -> Int64? {
+        result.overflow ? nil : result.partialValue
+    }
 
     // MARK: - 판독 보조
 
