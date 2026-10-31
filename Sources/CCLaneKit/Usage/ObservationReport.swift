@@ -46,8 +46,24 @@ package struct ObservationReportCore: Sendable {
         case .unavailable, .oversize:
             return ObservationReport(exitCode: 1, out: [], err: ["cc-lane: 거부: 주간 리셋 대조 행을 읽지 못했다(\(file.path))"])
         }
+        // 관측 로그를 읽지 못해도 거부하지 않는다 — 거부하면 6시간 소진 판정과 무관한 「W7 이상」 판정까지 끊긴다.
+        let observe: [RouteObserveLine]?
+        let observeFile = environment.routeObserveFile
+        if rows.isEmpty {
+            observe = []
+        } else {
+            switch BoundedFileRead.read(observeFile, limit: RouteObserveLog.readLimit) {
+            case .contents(let data):
+                observe = RouteObserveLog.parse(data)
+            case .unavailable where !FileManager.default.fileExists(atPath: observeFile.path):
+                observe = []
+            case .unavailable, .oversize:
+                observe = nil
+            }
+        }
         var out: [String] = []
         var judged = 0, atLeast = 0, missingW7 = 0, zeroW7 = 0, staleW7 = 0, stale = 0
+        var burnJudged = 0, burnWithin = 0, noRho7 = 0, noWindow = 0
         for row in rows {
             let members = row.members.isEmpty ? "(구성 계정 없음)" : row.members.joined(separator: ", ")
             var parts = ["구성 계정 \(members)", "리셋 \(time(row.resetAt))"]
@@ -65,8 +81,9 @@ package struct ObservationReportCore: Sendable {
                 missingW7 += 1
                 parts.append("W7 이상 판정 제외(W7 기록 없음)")
             } else if row.w7Bp == 0 {
-                // 라우터는 비용표에 양의 5시간 비용이 없을 때도 W7 을 계산하지 않고 0 을 내며, 예측 0 이라 해도
-                // `leftover_bp ≥ 0` 은 늘 참이라 판정력이 없다.
+                // 5시간 비용은 바닥값 아래로 내려가지 않아 라우터의 기본값 0 분기는 대조 행이 고른 줄에서 생기지
+                // 않는다. 여기의 0 은 남은 양보다 ρ7·t 가 커서 0 으로 잘린 계산값이고, 그러면 `leftover_bp ≥ 0` 이
+                // 늘 참이라 판정력이 없다.
                 zeroW7 += 1
                 parts.append("W7 이상 판정 제외(W7 0)")
             } else if row.resetAt - Double(row.w7At ?? Int64.min) > Self.w7StaleSeconds {
@@ -84,12 +101,36 @@ package struct ObservationReportCore: Sendable {
                 stale += 1
                 parts.append("W7 이상 판정 제외(관측 낡음)")
             }
+            if let observe {
+                let burn = RouteObserveLog.burnJudgment(observe, group: row.group, resetAt: row.resetAt)
+                switch burn {
+                case .noRho7:
+                    noRho7 += 1
+                    parts.append("6시간 소진 판정 제외(ρ7 기록 없음)")
+                case .noWindow:
+                    noWindow += 1
+                    parts.append("6시간 소진 판정 제외(대조 구간 없음)")
+                case .judged(let windows, let over, let maxRatioCenti):
+                    burnJudged += 1
+                    let within = burn.withinRho7 == true
+                    if within { burnWithin += 1 }
+                    parts.append("6시간 소진 ρ7 이하 \(within ? "예" : "아니오") (구간 \(windows) · 초과 \(over) · "
+                                 + "최대 소진비 \(centi(maxRatioCenti)))")
+                }
+            } else {
+                parts.append("6시간 소진 판정 제외(관측 로그 판독 불가)")
+            }
             out.append(parts.joined(separator: " · "))
         }
         if rows.isEmpty {
             out.append("기록 없음")
         } else {
             out.append("판정 가능한 \(judged)번 중 \(atLeast)번이 W7 이상 (W7 기록 없음 \(missingW7), W7 0 \(zeroW7), W7 낡음 \(staleW7), 관측 낡음 \(stale))")
+            if observe == nil {
+                out.append("6시간 소진 판정 불가 — 관측 로그를 읽지 못했다(\(observeFile.path))")
+            } else {
+                out.append("6시간 소진 판정 가능한 \(burnJudged)번 중 \(burnWithin)번이 ρ7 이하 (ρ7 기록 없음 \(noRho7), 대조 구간 없음 \(noWindow))")
+            }
         }
         return ObservationReport(exitCode: 0, out: out + sources(), err: [])
     }
@@ -212,6 +253,13 @@ package struct ObservationReportCore: Sendable {
 
     private func percent(bp: Int64) -> String {
         String(format: "%.2f%%", Double(bp) / 100)
+    }
+
+    /// 백분의 일 단위 정수를 부호째 소수 둘째 자리로. 0 은 부호 없이 `0.00` 이다.
+    private func centi(_ value: Int64) -> String {
+        let magnitude = value.magnitude
+        let fraction = magnitude % 100 < 10 ? "0\(magnitude % 100)" : "\(magnitude % 100)"
+        return (value < 0 ? "-" : "") + "\(magnitude / 100).\(fraction)"
     }
 
     private func ratio(_ u: Double) -> String {

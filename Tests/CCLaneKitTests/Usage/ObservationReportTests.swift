@@ -26,13 +26,19 @@ import Foundation
     // MARK: - w7-report
 
     private static func row(members: [String], leftover: Int64, observedAgo: Int64, w7: Int64?,
-                            w7Ago: Int64 = 21_600) -> String {
+                            w7Ago: Int64 = 21_600, group: String = "org:5f3c") -> String {
         let w7Fields = w7.map { "\"w7_bp\":\($0),\"w7_at\":\(reset - w7Ago),\"w7_kind\":\"implement\"" }
             ?? "\"w7_bp\":null,\"w7_at\":null,\"w7_kind\":null"
         let list = members.map { "\"\($0)\"" }.joined(separator: ",")
-        return "{\"schema\":\"cc-lane-weekly-reset v1\",\"group\":\"org:5f3c\",\"reset_at\":\(reset),"
+        return "{\"schema\":\"cc-lane-weekly-reset v1\",\"group\":\"\(group)\",\"reset_at\":\(reset),"
             + "\"detected_at\":\(reset + 30),\"members\":[\(list)],\"leftover_bp\":\(leftover),"
             + "\"leftover_observed_at\":\(reset - observedAgo),\(w7Fields)}\n"
+    }
+
+    private func writeRows(_ fixture: UsageFixture, _ text: String) throws {
+        try FileManager.default.createDirectory(at: fixture.weeklyResetsFile.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try Data(text.utf8).write(to: fixture.weeklyResetsFile)
     }
 
     @Test func w7ReportJudgesEachRowAndSummarises() throws {
@@ -46,31 +52,31 @@ import Foundation
             + Self.row(members: ["u8"], leftover: 5400, observedAgo: 60, w7: 1250, w7Ago: 43_201)
             + Self.row(members: ["u9"], leftover: 5400, observedAgo: 60, w7: 1250, w7Ago: 43_200)
             + "broken\n"
-        try FileManager.default.createDirectory(at: fixture.weeklyResetsFile.deletingLastPathComponent(),
-                                                withIntermediateDirectories: true)
-        try Data(text.utf8).write(to: fixture.weeklyResetsFile)
+        try writeRows(fixture, text)
 
         let report = core(fixture).w7Report()
         #expect(report.exitCode == 0)
         #expect(report.err.isEmpty)
+        let burn = " · 6시간 소진 판정 제외(ρ7 기록 없음)"
         #expect(report.out == [
             "구성 계정 u1, u2 · 리셋 2026-10-20 12:00 · W7 12.50% (2026-10-20 06:00 산출) · "
-                + "리셋 직전 잔여 54.00% (2026-10-20 11:59 관측) · W7 이상 예",
+                + "리셋 직전 잔여 54.00% (2026-10-20 11:59 관측) · W7 이상 예" + burn,
             "구성 계정 u3 · 리셋 2026-10-20 12:00 · W7 12.50% (2026-10-20 06:00 산출) · "
-                + "리셋 직전 잔여 10.00% (2026-10-20 11:30 관측) · W7 이상 아니오",
+                + "리셋 직전 잔여 10.00% (2026-10-20 11:30 관측) · W7 이상 아니오" + burn,
             "구성 계정 u4 · 리셋 2026-10-20 12:00 · W7 기록 없음 · "
-                + "리셋 직전 잔여 30.00% (2026-10-20 11:59 관측) · W7 이상 판정 제외(W7 기록 없음)",
+                + "리셋 직전 잔여 30.00% (2026-10-20 11:59 관측) · W7 이상 판정 제외(W7 기록 없음)" + burn,
             "구성 계정 u5 · 리셋 2026-10-20 12:00 · W7 9.00% (2026-10-20 06:00 산출) · "
-                + "리셋 직전 잔여 30.00% (2026-10-20 11:29 관측) · W7 이상 판정 제외(관측 낡음)",
+                + "리셋 직전 잔여 30.00% (2026-10-20 11:29 관측) · W7 이상 판정 제외(관측 낡음)" + burn,
             "구성 계정 u6 · 리셋 2026-10-20 12:00 · W7 0.00% (2026-10-20 06:00 산출) · "
-                + "리셋 직전 잔여 30.00% (2026-10-20 11:59 관측) · W7 이상 판정 제외(W7 0)",
+                + "리셋 직전 잔여 30.00% (2026-10-20 11:59 관측) · W7 이상 판정 제외(W7 0)" + burn,
             "구성 계정 u7 · 리셋 2026-10-20 12:00 · W7 0.00% (2026-10-20 06:00 산출) · "
-                + "리셋 직전 잔여 30.00% (2026-10-20 11:29 관측) · W7 이상 판정 제외(W7 0)",
+                + "리셋 직전 잔여 30.00% (2026-10-20 11:29 관측) · W7 이상 판정 제외(W7 0)" + burn,
             "구성 계정 u8 · 리셋 2026-10-20 12:00 · W7 12.50% (2026-10-19 23:59 산출) · "
-                + "리셋 직전 잔여 54.00% (2026-10-20 11:59 관측) · W7 이상 판정 제외(W7 낡음)",
+                + "리셋 직전 잔여 54.00% (2026-10-20 11:59 관측) · W7 이상 판정 제외(W7 낡음)" + burn,
             "구성 계정 u9 · 리셋 2026-10-20 12:00 · W7 12.50% (2026-10-20 00:00 산출) · "
-                + "리셋 직전 잔여 54.00% (2026-10-20 11:59 관측) · W7 이상 예",
+                + "리셋 직전 잔여 54.00% (2026-10-20 11:59 관측) · W7 이상 예" + burn,
             "판정 가능한 3번 중 2번이 W7 이상 (W7 기록 없음 1, W7 0 2, W7 낡음 1, 관측 낡음 1)",
+            "6시간 소진 판정 가능한 0번 중 0번이 ρ7 이하 (ρ7 기록 없음 8, 대조 구간 없음 0)",
         ] + sources(fixture))
         #expect(!report.out.joined().contains("5f3c"))
     }
@@ -80,6 +86,201 @@ import Foundation
         let report = core(fixture).w7Report()
         #expect(report.exitCode == 0)
         #expect(report.out == ["기록 없음"] + sources(fixture))
+    }
+
+    // MARK: - w7-report 의 6시간 소진 판정
+
+    /// 리셋 한 주 전. 관측 줄은 이 시각부터 쓴다.
+    private static let week: Int64 = reset - 604_800
+    /// 하루 ρ7 4000 bp 를 6시간에 적용한 허용량은 1000 bp 다.
+    private static let rho: Int64 = 4000
+
+    /// 그룹 항목 하나를 지닌 관측 줄. `rho` 가 `nil` 이면 `rho7_bp_d` 키를 싣지 않는다.
+    private static func burn(_ at: Int64, u: Int64?, rho: Int64? = nil, group: String = "org:5f3c",
+                             resetsAt: Int64 = reset) -> String {
+        let rhoField = rho.map { ",\"rho7_bp_d\":\($0)" } ?? ""
+        return "{\"schema\":\"cc-cmds-route-observe v1\",\"at\":\(at),\"run_id\":\"r\",\"lineage\":\"I1\","
+            + "\"event\":\"first\",\"kind\":\"implement\",\"verdict\":\"WAIT\",\"basis\":null,\"op\":\"none\","
+            + "\"account\":null,\"group\":\"\(group)\",\"groups\":[{\"group\":\"\(group)\",\"w7_bp\":0,"
+            + "\"u7_bp\":\(u.map { "\($0)" } ?? "null"),\"sigma7_bp\":0,\"resets_at\":\(resetsAt)\(rhoField)}]}\n"
+    }
+
+    private static func judge(_ lines: String...) -> RouteBurnJudgment {
+        RouteObserveLog.burnJudgment(RouteObserveLog.parse(Data(lines.joined().utf8)), group: "org:5f3c",
+                                     resetAt: Double(reset))
+    }
+
+    /// 행 하나와 관측 로그로 리포트를 낸다.
+    private func burnReport(_ observe: String) throws -> ObservationReport {
+        let fixture = try UsageFixture(trash: trash)
+        try writeRows(fixture, Self.row(members: ["u1"], leftover: 5400, observedAgo: 60, w7: 1250))
+        try fixture.writeRouteObserve(Data(observe.utf8))
+        let report = core(fixture).w7Report()
+        #expect(report.exitCode == 0)
+        return report
+    }
+
+    private static let rowHead = "구성 계정 u1 · 리셋 2026-10-20 12:00 · W7 12.50% (2026-10-20 06:00 산출) · "
+        + "리셋 직전 잔여 54.00% (2026-10-20 11:59 관측) · W7 이상 예 · "
+
+    @Test func burnWithinAllowanceSaysYes() throws {
+        let report = try burnReport(Self.burn(Self.week, u: 1000, rho: Self.rho)
+            + Self.burn(Self.week + 21_600, u: 1500))
+        #expect(Array(report.out.prefix(3)) == [
+            Self.rowHead + "6시간 소진 ρ7 이하 예 (구간 1 · 초과 0 · 최대 소진비 0.40)",
+            "판정 가능한 1번 중 1번이 W7 이상 (W7 기록 없음 0, W7 0 0, W7 낡음 0, 관측 낡음 0)",
+            "6시간 소진 판정 가능한 1번 중 1번이 ρ7 이하 (ρ7 기록 없음 0, 대조 구간 없음 0)",
+        ])
+    }
+
+    @Test func burnOverAllowanceSaysNo() throws {
+        let report = try burnReport(Self.burn(Self.week, u: 1000, rho: Self.rho)
+            + Self.burn(Self.week + 21_600, u: 2200))
+        #expect(report.out.first == Self.rowHead + "6시간 소진 ρ7 이하 아니오 (구간 1 · 초과 1 · 최대 소진비 1.10)")
+        #expect(report.out.dropFirst(2).first
+                == "6시간 소진 판정 가능한 1번 중 0번이 ρ7 이하 (ρ7 기록 없음 0, 대조 구간 없음 0)")
+    }
+
+    /// 6시간 간격 줄 n+1 개로 구간 n 개를 만들고, 마지막 구간만 초과시킨다.
+    private static func steps(_ count: Int) -> String {
+        (0...count).map { k in
+            Self.burn(Self.week + Int64(k) * 21_600, u: k == count ? 2200 : 1000, rho: Self.rho)
+        }.joined()
+    }
+
+    @Test func overRatioAtTenPercentStillSaysYes() throws {
+        let ten = try burnReport(Self.steps(10))
+        #expect(ten.out.first == Self.rowHead + "6시간 소진 ρ7 이하 예 (구간 10 · 초과 1 · 최대 소진비 1.10)")
+        let nine = try burnReport(Self.steps(9))
+        #expect(nine.out.first == Self.rowHead + "6시간 소진 ρ7 이하 아니오 (구간 9 · 초과 1 · 최대 소진비 1.10)")
+    }
+
+    @Test func linesWithoutPositiveRho7HaveNoRecord() {
+        #expect(Self.judge(Self.burn(Self.week, u: 1000), Self.burn(Self.week + 21_600, u: 2200)) == .noRho7)
+        #expect(Self.judge(Self.burn(Self.week, u: 1000, rho: 0), Self.burn(Self.week + 21_600, u: 2200, rho: 0))
+                == .noRho7)
+    }
+
+    /// 9800 − u_i 가 허용량 이하이면 9900 까지 올라도 넘을 수 없어 판정 가능에서 빠진다.
+    @Test func windowsThatCannotExceedAreNotTestable() {
+        #expect(Self.judge(Self.burn(Self.week, u: 9000, rho: Self.rho), Self.burn(Self.week + 21_600, u: 9900))
+                == .noWindow)
+        #expect(Self.judge(Self.burn(Self.week, u: 8800, rho: Self.rho), Self.burn(Self.week + 21_600, u: 9900))
+                == .noWindow)
+        #expect(Self.judge(Self.burn(Self.week, u: 8700, rho: Self.rho), Self.burn(Self.week + 21_600, u: 9900))
+                == .judged(windows: 1, over: 1, maxRatioCenti: 110))
+    }
+
+    @Test func dropWithinWindowExcludesIt() {
+        let start = Self.burn(Self.week, u: 3000, rho: Self.rho)
+        let end = Self.burn(Self.week + 21_600, u: 3000)
+        #expect(Self.judge(start, Self.burn(Self.week + 10_000, u: 2500), end) == .noWindow)
+        #expect(Self.judge(start, Self.burn(Self.week + 10_000, u: 2501), end)
+                == .judged(windows: 1, over: 0, maxRatioCenti: -10))
+        #expect(Self.judge(start, Self.burn(Self.week + 5000, u: 2700), Self.burn(Self.week + 10_000, u: 2400), end)
+                == .noWindow)
+        // 하락은 그때까지의 최댓값에서 잰다: 올랐다가 500 낮아진 끝 줄도 빠진다.
+        #expect(Self.judge(start, Self.burn(Self.week + 10_000, u: 3600), Self.burn(Self.week + 21_600, u: 3100))
+                == .noWindow)
+    }
+
+    @Test func otherResetLaterLinesAndOtherGroupsAreNotCounted() {
+        let judged = Self.judge(
+            Self.burn(Self.week, u: 1000, rho: Self.rho),
+            Self.burn(Self.week + 5000, u: 5000, resetsAt: Self.reset + 604_800),
+            Self.burn(Self.week + 6000, u: 5000, group: "org:9e1d"),
+            Self.burn(Self.week + 21_600, u: 1500, rho: Self.rho),
+            Self.burn(Self.reset, u: 9000),
+            Self.burn(Self.reset + 100, u: 9000))
+        #expect(judged == .judged(windows: 1, over: 0, maxRatioCenti: 40))
+    }
+
+    @Test func endLineIsTheFirstAtLeastSixHoursLater() {
+        #expect(Self.judge(Self.burn(Self.week, u: 1000, rho: Self.rho), Self.burn(Self.week + 21_599, u: 1000),
+                           Self.burn(Self.week + 21_600, u: 2200), Self.burn(Self.week + 30_000, u: 1100))
+                == .judged(windows: 1, over: 1, maxRatioCenti: 110))
+        #expect(Self.judge(Self.burn(Self.week, u: 1000, rho: Self.rho), Self.burn(Self.week + 21_599, u: 2200))
+                == .noWindow)
+    }
+
+    /// 같은 `at` 의 두 줄은 파일 순서를 지키고, 파일 순서가 시각 순이 아니어도 시각 순으로 놓인다.
+    @Test func sameTimeLinesKeepFileOrder() {
+        #expect(Self.judge(Self.burn(Self.week + 21_600, u: 2200), Self.burn(Self.week, u: 1000, rho: Self.rho),
+                           Self.burn(Self.week + 21_600, u: 1500))
+                == .judged(windows: 1, over: 1, maxRatioCenti: 110))
+        #expect(Self.judge(Self.burn(Self.week + 21_600, u: 1500), Self.burn(Self.week, u: 1000, rho: Self.rho),
+                           Self.burn(Self.week + 21_600, u: 2200))
+                == .judged(windows: 1, over: 0, maxRatioCenti: 40))
+    }
+
+    /// `u7_bp` 가 null 인 줄은 빠져 그 앞뒤 줄이 이웃이 되고, 허용량은 실제 길이로 셈한다.
+    @Test func nullUsageLineIsSkipped() {
+        // 30000초의 허용량은 4000 × 30000 / 86400 ≈ 1388.9 bp, 소진비는 400 / 1388.9 ≈ 0.288 이다.
+        #expect(Self.judge(Self.burn(Self.week, u: 1000, rho: Self.rho), Self.burn(Self.week + 21_600, u: nil),
+                           Self.burn(Self.week + 30_000, u: 1500))
+                == .judged(windows: 1, over: 0, maxRatioCenti: 29))
+    }
+
+    @Test func excessEqualToAllowanceIsNotOver() {
+        #expect(Self.judge(Self.burn(Self.week, u: 1000, rho: Self.rho), Self.burn(Self.week + 21_600, u: 2100))
+                == .judged(windows: 1, over: 0, maxRatioCenti: 100))
+        #expect(Self.judge(Self.burn(Self.week, u: 1000, rho: Self.rho), Self.burn(Self.week + 21_600, u: 2101))
+                == .judged(windows: 1, over: 1, maxRatioCenti: 101))
+    }
+
+    @Test func maxRatioRoundsTowardPositiveInfinity() throws {
+        let negative = try burnReport(Self.burn(Self.week, u: 2000, rho: Self.rho)
+            + Self.burn(Self.week + 21_600, u: 1800))
+        #expect(negative.out.first == Self.rowHead + "6시간 소진 ρ7 이하 예 (구간 1 · 초과 0 · 최대 소진비 -0.30)")
+        let above = try burnReport(Self.burn(Self.week, u: 1000, rho: Self.rho)
+            + Self.burn(Self.week + 21_600, u: 2104))
+        #expect(above.out.first == Self.rowHead + "6시간 소진 ρ7 이하 아니오 (구간 1 · 초과 1 · 최대 소진비 1.01)")
+        let nearZero = try burnReport(Self.burn(Self.week, u: 1000, rho: Self.rho)
+            + Self.burn(Self.week + 21_600, u: 1096))
+        #expect(nearZero.out.first == Self.rowHead + "6시간 소진 ρ7 이하 예 (구간 1 · 초과 0 · 최대 소진비 0.00)")
+    }
+
+    @Test func unreadableObserveLogIsReportedNotRefused() throws {
+        let fixture = try UsageFixture(trash: trash)
+        try writeRows(fixture, Self.row(members: ["u1"], leftover: 5400, observedAgo: 60, w7: 1250)
+            + Self.row(members: ["u2"], leftover: 5400, observedAgo: 60, w7: nil))
+        try FileManager.default.createDirectory(at: fixture.routeObserveFile, withIntermediateDirectories: true)
+        let report = core(fixture).w7Report()
+        #expect(report.exitCode == 0)
+        #expect(report.err.isEmpty)
+        #expect(Array(report.out.prefix(4)) == [
+            Self.rowHead + "6시간 소진 판정 제외(관측 로그 판독 불가)",
+            "구성 계정 u2 · 리셋 2026-10-20 12:00 · W7 기록 없음 · 리셋 직전 잔여 54.00% (2026-10-20 11:59 관측) · "
+                + "W7 이상 판정 제외(W7 기록 없음) · 6시간 소진 판정 제외(관측 로그 판독 불가)",
+            "판정 가능한 1번 중 1번이 W7 이상 (W7 기록 없음 1, W7 0 0, W7 낡음 0, 관측 낡음 0)",
+            "6시간 소진 판정 불가 — 관측 로그를 읽지 못했다(\(fixture.routeObserveFile.path))",
+        ])
+    }
+
+    @Test func burnSummaryCountsEachOutcome() throws {
+        let fixture = try UsageFixture(trash: trash)
+        try writeRows(fixture, Self.row(members: ["u1"], leftover: 5400, observedAgo: 60, w7: 1250)
+            + Self.row(members: ["u2"], leftover: 5400, observedAgo: 60, w7: 1250, group: "org:1a2b")
+            + Self.row(members: ["u3"], leftover: 5400, observedAgo: 60, w7: 1250, group: "org:3c4d")
+            + Self.row(members: ["u4"], leftover: 5400, observedAgo: 60, w7: 1250, group: "org:5e6f"))
+        try fixture.writeRouteObserve(Data((
+            Self.burn(Self.week, u: 1000, rho: Self.rho) + Self.burn(Self.week + 21_600, u: 1500)
+            + Self.burn(Self.week, u: 1000, rho: Self.rho, group: "org:1a2b")
+            + Self.burn(Self.week + 21_600, u: 2200, group: "org:1a2b")
+            + Self.burn(Self.week, u: 1000, group: "org:3c4d")
+            + Self.burn(Self.week + 21_600, u: 2200, group: "org:3c4d")
+            + Self.burn(Self.week, u: 1000, rho: Self.rho, group: "org:5e6f")
+            + Self.burn(Self.week + 600, u: 2200, group: "org:5e6f")).utf8))
+        let report = core(fixture).w7Report()
+        #expect(report.exitCode == 0)
+        #expect(report.out.map { $0.components(separatedBy: "W7 이상 예 · ").last ?? "" }.prefix(4) == [
+            "6시간 소진 ρ7 이하 예 (구간 1 · 초과 0 · 최대 소진비 0.40)",
+            "6시간 소진 ρ7 이하 아니오 (구간 1 · 초과 1 · 최대 소진비 1.10)",
+            "6시간 소진 판정 제외(ρ7 기록 없음)",
+            "6시간 소진 판정 제외(대조 구간 없음)",
+        ])
+        #expect(report.out.dropFirst(5).first
+                == "6시간 소진 판정 가능한 2번 중 1번이 ρ7 이하 (ρ7 기록 없음 1, 대조 구간 없음 1)")
     }
 
     // MARK: - pass-trace
