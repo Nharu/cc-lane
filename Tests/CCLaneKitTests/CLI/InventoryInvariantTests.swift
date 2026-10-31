@@ -19,9 +19,10 @@ import Foundation
 
     private func doc(_ accounts: String...) -> String { InventoryFixture.document(accounts) }
     private func account(_ id: String, _ configDir: String? = nil, reserved: Bool = false,
-                         unattended: String = "disabled", lending: String? = nil) -> String {
+                         unattended: String = "disabled", lending: String? = nil,
+                         publishOnly: String? = nil) -> String {
         InventoryFixture.account(id, configDir ?? Self.prefix + id, reserved: reserved, unattended: unattended,
-                                 lending: lending)
+                                 lending: lending, publishOnly: publishOnly)
     }
 
     /// cc-cmds 라우터와 같은 바이트로 나눠 갖는 판정 말뭉치.
@@ -210,16 +211,93 @@ import Foundation
             ran += 1
         }
         #expect(ran == lines.count)
-        #expect(ran == 23)
+        #expect(ran == 28)
     }
 
-    @Test func softReasonsAreTheLastTwoAndNeitherRouterNorStructural() {
+    @Test func softReasonsAreTheLastFourAndNeitherRouterNorStructural() {
         let all = InventoryReason.allCases
-        #expect(all.filter(\.isSoft) == [.interactiveLending, .lendingNotReserved])
-        #expect(Array(all.suffix(2)) == [.interactiveLending, .lendingNotReserved])
+        let soft: [InventoryReason] = [.interactiveLending, .lendingNotReserved, .publishOnly, .publishNotIsolated]
+        #expect(all.filter(\.isSoft) == soft)
+        #expect(Array(all.suffix(4)) == soft)
         #expect(InventoryReason.interactiveLending.rawValue == "interactive-lending")
         #expect(InventoryReason.lendingNotReserved.rawValue == "lending-not-reserved")
+        #expect(InventoryReason.publishOnly.rawValue == "publish-only")
+        #expect(InventoryReason.publishNotIsolated.rawValue == "publish-not-isolated")
+        for reason in [InventoryReason.publishOnly, .publishNotIsolated] {
+            #expect(reason.isSoft && !reason.isRouterChecked && !reason.isStructural, "\(reason.rawValue)")
+        }
         #expect(!all.contains { $0.isSoft && ($0.isRouterChecked || $0.isStructural) })
+    }
+
+    // MARK: - 발행 전용 행
+
+    @Test func publishOnlyValueOutsideBooleanIsSoft() throws {
+        for value in ["\"yes\"", "\"true\"", "1", "null", "{}", "[]"] {
+            let text = doc(account("cc", reserved: true), account("p", publishOnly: value))
+            #expect(try violations(text) == [.init(reason: .publishOnly, account: "p")], "\(value)")
+            #expect(try verdict(text) == "ok", "\(value)")
+            let root = try CanonJSON.parse(Data(text.utf8))
+            #expect(InventoryValidator.fatalViolations(of: root, prefix: Self.prefix).isEmpty, "\(value)")
+        }
+        for value in ["true", "false"] {
+            #expect(try violations(doc(account("cc", reserved: true), account("p", publishOnly: value))).isEmpty,
+                    "\(value)")
+        }
+    }
+
+    @Test func publishOnlyRowMustBeIsolated() throws {
+        let enabled = doc(account("p", unattended: "enabled", publishOnly: "true"))
+        #expect(try violations(enabled) == [.init(reason: .publishNotIsolated, account: "p")])
+        let draining = doc(account("p", unattended: "draining", publishOnly: "true"))
+        #expect(try violations(draining) == [.init(reason: .publishNotIsolated, account: "p")])
+        let reserved = doc(account("p", reserved: true, publishOnly: "true"))
+        #expect(try violations(reserved) == [.init(reason: .publishNotIsolated, account: "p")])
+        // 예약 아닌 행의 대여 auto 는 대여 규칙이 먼저 잡는다.
+        let lending = doc(account("p", lending: "\"auto\"", publishOnly: "true"))
+        #expect(try violations(lending) == [.init(reason: .lendingNotReserved, account: "p"),
+                                            .init(reason: .publishNotIsolated, account: "p")])
+        #expect(InventoryValidator.softVerdict(try violations(lending)) == "lending-not-reserved")
+        // 표시가 꺼진 행에는 격리 조건이 없다.
+        #expect(try violations(doc(account("p", unattended: "enabled", publishOnly: "false"))).isEmpty)
+    }
+
+    /// 새 연성 토큰도 규칙 우선 순서다 — 계정 순서와 상관없이 대여 둘 뒤에 발행 전용 둘이 온다.
+    @Test func publishSoftRulesFollowLendingRulesInRuleOrder() throws {
+        let text = doc(account("q", unattended: "enabled", publishOnly: "true"),
+                       account("p", publishOnly: "\"yes\""),
+                       account("work", unattended: "enabled", lending: "\"auto\""))
+        #expect(try violations(text) == [.init(reason: .lendingNotReserved, account: "work"),
+                                         .init(reason: .publishOnly, account: "p"),
+                                         .init(reason: .publishNotIsolated, account: "q")])
+        #expect(InventoryValidator.softVerdict(try violations(text)) == "lending-not-reserved")
+        let publishOnly = doc(account("q", unattended: "enabled", publishOnly: "true"),
+                              account("p", publishOnly: "\"yes\""))
+        #expect(InventoryValidator.softVerdict(try violations(publishOnly)) == "publish-only")
+    }
+
+    @Test func publishOnlyIsReadTotally() throws {
+        func read(_ publishOnly: String?, reserved: Bool = false, unattended: String = "disabled",
+                  lending: String? = nil) throws -> InventoryAccount {
+            let root = try CanonJSON.parse(Data(InventoryFixture.account("p", Self.prefix + "p", reserved: reserved,
+                                                                         unattended: unattended, lending: lending,
+                                                                         publishOnly: publishOnly).utf8))
+            guard case .object(let object) = root else { throw InventoryReadFailure() }
+            return try #require(InventoryAccount(object))
+        }
+        // 정상 행.
+        #expect(try read("true").publishOnly)
+        #expect(try read("true").isPublishOnly)
+        // 키 없음·거짓·결함 값은 모두 거짓이고, 결함 값도 항목을 만든다.
+        for value: String? in [nil, "false", "\"yes\"", "\"true\"", "1", "null"] {
+            #expect(try !read(value).publishOnly, "\(value ?? "없음")")
+            #expect(try !read(value).isPublishOnly, "\(value ?? "없음")")
+        }
+        // 키가 참이어도 격리되지 않은 행은 발행 전용이 아니다.
+        #expect(try !read("true", reserved: true).isPublishOnly)
+        #expect(try !read("true", unattended: "enabled").isPublishOnly)
+        #expect(try !read("true", unattended: "draining").isPublishOnly)
+        #expect(try !read("true", lending: "\"auto\"").isPublishOnly)
+        #expect(try read("true", lending: "\"off\"").isPublishOnly)
     }
 
     @Test func lendingValueOutsideAutoOffIsSoft() throws {

@@ -7,15 +7,22 @@ package enum AccountGuidance {
     /// 무인 사용을 켜라는 안내는 **이 도구가 준비한 디렉터리에만** 낸다. `--config-dir` 로 채택한
     /// 디렉터리는 공유 링크를 만들지 않았고 준비 상태를 이 도구가 모르므로, 채택했다는 사실과 예약
     /// 여부만 알린다.
+    ///
+    /// 발행 전용 행(``InventoryAccount/isPublishOnly``)에는 두 갈래 모두 무인 사용 안내 대신 같은 계정(cc)으로
+    /// 로그인하고 무인 사용을 켜지 않는다는 안내를 낸다. 채택 갈래는 채택 사실 줄을 남기고 그 뒤에 더한다.
     package static func added(_ result: AccountAddResult) -> [String] {
         let account = result.account
+        let publish = "다음: 사람이 \(account.configDir) 안에서 같은 계정(cc)으로 로그인한다 — "
+            + "발행 전용 행이라 무인 사용은 켜지 않는다"
         guard result.provisioning != nil else {
             let check = result.driftInspected
                 ? "`cc-lane account check` 가 드리프트를 본다"
                 : "`cc-lane account check` 의 드리프트 검사 대상이 아니다"
-            return ["채택함: cc-lane 이 준비한 디렉터리가 아니다 — 공유 링크를 만들지 않았고 \(check). "
-                    + "interactive_reserved=\(account.interactiveReserved)"]
+            let adopted = "채택함: cc-lane 이 준비한 디렉터리가 아니다 — 공유 링크를 만들지 않았고 \(check). "
+                + "interactive_reserved=\(account.interactiveReserved)"
+            return account.isPublishOnly ? [adopted, publish] : [adopted]
         }
+        if account.isPublishOnly { return [publish] }
         guard account.unattended == .disabled, !account.interactiveReserved else { return [] }
         return ["다음: 사람이 \(account.configDir) 안에서 로그인한 뒤 "
                 + "`cc-lane account set \(account.id) --unattended enabled`"]
