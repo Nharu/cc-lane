@@ -46,6 +46,10 @@ import Foundation
                   "source": "tracker"
                 }
               },
+              "five_hour_limit": {
+                "state": "limited",
+                "source": "auto"
+              },
               "reset_passes": {
                 "held": [],
                 "reserve": {
@@ -64,6 +68,10 @@ import Foundation
               "windows": {
                 "five_hour": null,
                 "seven_day": null
+              },
+              "five_hour_limit": {
+                "state": "unknown",
+                "source": "auto"
               },
               "reset_passes": {
                 "held": [],
@@ -121,9 +129,13 @@ import Foundation
               case .present(.object(let window)) = windows.get("five_hour")
         else { Issue.record("계정 모양이 다르다"); return }
         #expect(account.keys == ["id", "config_dir", "org_hash", "login", "status", "exhausted_until_epoch", "windows",
-                                 "reset_passes"])
+                                 "five_hour_limit", "reset_passes"])
         #expect(windows.keys == ["five_hour", "seven_day"])
         #expect(window.keys == ["utilization", "resets_at_epoch", "observed_at_epoch", "source"])
+        guard case .present(.object(let limit)) = account.get("five_hour_limit") else {
+            Issue.record("five_hour_limit 모양이 다르다"); return
+        }
+        #expect(limit.keys == ["state", "source"])
         guard case .present(.object(let resetPasses)) = account.get("reset_passes"),
               case .present(.object(let reserve)) = resetPasses.get("reserve")
         else { Issue.record("reset_passes 모양이 다르다"); return }
@@ -212,7 +224,7 @@ import Foundation
         try fixture.publisher().publishOnce(now: UsageFixture.now)
         #expect(try text(fixture) == golden(fixture))
         let entries = try FileManager.default.contentsOfDirectory(atPath: fixture.environment.usageDirectory.path)
-        #expect(entries.sorted() == [".usage.json.lock", "usage-history", "usage.json"])
+        #expect(entries.sorted() == [".usage.json.lock", "five-hour-limit-state.json", "usage-history", "usage.json"])
         #expect(try fixture.inventory.permissions(fixture.usageFile.path) == 0o600)
     }
 
@@ -603,7 +615,7 @@ extension UsagePublisherTests {
         private let trash = FixtureTrash()
         private static let now = Int64(UsageFixture.nowEpoch)
         private static let contractKeys = ["id", "config_dir", "org_hash", "login", "status",
-                                           "exhausted_until_epoch", "windows", "reset_passes"]
+                                           "exhausted_until_epoch", "windows", "five_hour_limit", "reset_passes"]
 
         private func enrolled(ccWeekly: String = "45", ccSession: String = "12.5") throws -> UsageFixture {
             let fixture = try UsageFixture(trash: trash)
@@ -720,6 +732,212 @@ extension UsagePublisherTests {
                 #expect(state.trip == LendingTrip(eventEpoch: Self.now, untilEpoch: Self.now + 3600), "\(round)")
                 #expect(state.samples.contains { $0.at == Self.now + 600 && !$0.lent }, "\(round)")
             }
+        }
+    }
+}
+
+extension UsagePublisherTests {
+    /// 계정마다의 5시간 한도 유효 상태. 인벤토리 수동 지정, 조직 판정, 차용 중 cc 행의 기증자 상태를 본다.
+    @Suite(.offPool) struct FiveHourLimits {
+        private let trash = FixtureTrash()
+        private static let orgAHash = UsageFixture.orgAHash
+        private static let orgBHash = OrgHash(organizationUUID: UsageFixture.orgB).value
+
+        /// 5시간 창이 고정 0 인 트래커 행(사용률 0, 리셋 = 관측 + 18060초).
+        private static func fixedZero(org: String, name: String, weekly: String = "30") -> String {
+            UsageFixture.profile(org: org, name: name, weekly: weekly, session: "0", sessionResetIn: 18_000)
+        }
+
+        private static func flowing(org: String, name: String, session: String = "10",
+                                    weekly: String = "30") -> String {
+            UsageFixture.profile(org: org, name: name, weekly: weekly, session: session)
+        }
+
+        /// 차용 기록 한 벌. `home` 이 없으면 차용 없음으로 되돌린 기록 모양이다.
+        private static func record(home: String?, donorID: String?) -> BorrowRecordRead {
+            .valid(BorrowRecord(phase: home == nil ? .none : .borrowed(.steady), laneConfigDir: "/fixture/cc",
+                                donor: donorID.map { BorrowRecordDonor(id: $0, configDir: "/fixture/\($0)", group: []) },
+                                triggerWindow: home == nil ? nil : .fiveHour, homeWindows: .unknown, home: home,
+                                sinceEpoch: 0, nonce: "fixture", writtenAtEpoch: 0, notBeforeEpoch: nil, attempt: 0))
+        }
+
+        @discardableResult
+        private func publish(_ fixture: UsageFixture, sources: LendingSources) throws -> UsagePublishReport {
+            try fixture.publisher(sources: sources).publishOnce(now: UsageFixture.now)
+        }
+
+        private func limit(_ fixture: UsageFixture, _ id: String) throws -> [String] {
+            let pair = try #require(try fixture.publishedFiveHourLimit(id))
+            return [pair.state, pair.source]
+        }
+
+        // MARK: - 수동 지정과 판정
+
+        @Test func manualSettingWinsOverTheVerdictAndDisagreementWarnsOnce() throws {
+            let fixture = try UsageFixture(trash: trash)
+            try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgA, others: [
+                ("u1", UsageFixture.orgB, "\"unlimited\""),
+            ])
+            try fixture.writeTracker("[\(Self.flowing(org: UsageFixture.orgA, name: "cc")), "
+                                     + "\(Self.flowing(org: UsageFixture.orgB, name: "u1"))]")
+            let report = try publish(fixture, sources: fixture.lendingSources())
+            #expect(try limit(fixture, "u1") == ["unlimited", "manual"])
+            #expect(try limit(fixture, "cc") == ["limited", "auto"])
+            let warnings = report.sideWarnings.filter { $0.hasPrefix("five-hour-limit-") }
+            #expect(warnings == ["five-hour-limit-manual-disagrees u1 manual=unlimited auto=limited — 수동 지정을 쓴다"])
+            #expect(report.sideWarnings.allSatisfy { !$0.contains(Self.orgAHash) && !$0.contains(Self.orgBHash) })
+        }
+
+        @Test func manualLimitedOverAnUnlimitedVerdictDoesNotWarn() throws {
+            let fixture = try UsageFixture(trash: trash)
+            try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgA, others: [
+                ("u1", UsageFixture.orgB, "\"limited\""), ("u2", UsageFixture.orgB, nil),
+            ])
+            try fixture.writeFiveHourLimitState(UsageFixture.fiveHourLimitState([(Self.orgBHash, "unlimited")]))
+            try fixture.writeTracker("[\(Self.flowing(org: UsageFixture.orgA, name: "cc")), "
+                                     + "\(Self.fixedZero(org: UsageFixture.orgB, name: "u1"))]")
+            let report = try publish(fixture, sources: fixture.lendingSources())
+            #expect(try limit(fixture, "u1") == ["limited", "manual"])
+            #expect(try limit(fixture, "u2") == ["unlimited", "auto"])
+            #expect(report.sideWarnings.isEmpty)
+        }
+
+        /// 한도 없는 계정의 `exhausted_until_epoch` 는 주간 창만 본다. 5시간 사용률 1.0 은 소진이 아니다.
+        @Test func unlimitedAccountIgnoresAnExhaustedFiveHourWindow() throws {
+            let fixture = try UsageFixture(trash: trash)
+            try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgA, others: [
+                ("u1", UsageFixture.orgB, "\"unlimited\""),
+            ])
+            try fixture.writeTracker("[\(Self.flowing(org: UsageFixture.orgA, name: "cc", session: "100")), "
+                                     + "\(Self.flowing(org: UsageFixture.orgB, name: "u1", session: "100"))]")
+            try publish(fixture, sources: fixture.lendingSources())
+            #expect(try fixture.publishedExhaustedUntil("u1") == nil)
+            #expect(try fixture.publishedExhaustedUntil("cc") == UsageFixture.nowEpoch + 3600)
+            let window = try #require(try fixture.publishedRow("u1")?.get("windows"))
+            guard case .present(.object(let windows)) = window,
+                  case .present(.object(let fiveHour)) = windows.get("five_hour"),
+                  case .present(.number(let utilization)) = fiveHour.get("utilization")
+            else { Issue.record("5시간 창이 그대로 실리지 않았다"); return }
+            #expect(utilization.doubleValue == 1)
+        }
+
+        // MARK: - 차용 중 cc 행
+
+        /// 기록이 없으면 바인딩 홈 조직으로 차용 중을 가른다. 차용 중 cc 행은 cc 의 수동 지정 대신 같은 조직의
+        /// 첫 cc 아닌 행의 유효 상태를 싣는다.
+        @Test func borrowingCcRowCarriesTheDonorRowByBinding() throws {
+            let fixture = try UsageFixture(trash: trash)
+            try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgB, ccLimit: "\"limited\"", others: [
+                ("u0", UsageFixture.orgA, nil), ("u1", UsageFixture.orgB, "\"unlimited\""),
+                ("u2", UsageFixture.orgB, "\"limited\""),
+            ])
+            try fixture.writeTracker("[\(Self.flowing(org: UsageFixture.orgA, name: "u0")), "
+                                     + "\(Self.fixedZero(org: UsageFixture.orgB, name: "u1"))]")
+            let report = try publish(fixture, sources: fixture.lendingSources(homeOrg: Self.orgAHash))
+            #expect(try limit(fixture, "cc") == ["unlimited", "manual"])
+            #expect(report.sideWarnings.filter { $0.hasPrefix("five-hour-limit-") }.isEmpty)
+        }
+
+        /// 차용 기록이 있으면 바인딩이 기증자를 가리켜도 기록의 `home` 으로 차용 중을 가르고, 기록의 `donor.id`
+        /// 로 기증자 행을 고른다.
+        @Test func borrowRecordHomeDecidesBorrowingAndItsDonorPicksTheRow() throws {
+            let fixture = try UsageFixture(trash: trash)
+            try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgB, ccLimit: "\"limited\"", others: [
+                ("u1", UsageFixture.orgB, nil), ("u2", UsageFixture.orgB, "\"unlimited\""),
+            ])
+            try fixture.writeTracker("[\(Self.flowing(org: UsageFixture.orgB, name: "u1"))]")
+            let orgA = Self.orgAHash
+            let borrowing = fixture.lendingSources(homeOrg: Self.orgBHash,
+                                                   borrowRecord: Self.record(home: "home", donorID: "u2"),
+                                                   homeOrgForSlug: { $0 == "home" ? orgA : nil })
+            try publish(fixture, sources: borrowing)
+            #expect(try limit(fixture, "cc") == ["unlimited", "manual"])
+
+            let missingDonor = fixture.lendingSources(homeOrg: Self.orgBHash,
+                                                      borrowRecord: Self.record(home: "home", donorID: "gone"),
+                                                      homeOrgForSlug: { $0 == "home" ? orgA : nil })
+            try publish(fixture, sources: missingDonor)
+            #expect(try limit(fixture, "cc") == ["limited", "auto"])
+
+            try publish(fixture, sources: fixture.lendingSources(homeOrg: Self.orgBHash))
+            #expect(try limit(fixture, "cc") == ["limited", "manual"])
+        }
+
+        /// `home` 이 없는 기록(차용 없음으로 되돌린 기록)은 기록 없음이고 바인딩 값으로 읽는다.
+        @Test func recordWithoutHomeFallsBackToTheBinding() throws {
+            let fixture = try UsageFixture(trash: trash)
+            try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgA, ccLimit: "\"unlimited\"", others: [
+                ("u1", UsageFixture.orgA, "\"limited\""),
+            ])
+            try fixture.writeTracker("[\(Self.fixedZero(org: UsageFixture.orgA, name: "cc"))]")
+            let orgB = Self.orgBHash
+            try publish(fixture, sources: fixture.lendingSources(homeOrg: Self.orgAHash,
+                                                                 borrowRecord: Self.record(home: nil, donorID: nil),
+                                                                 homeOrgForSlug: { _ in orgB }))
+            #expect(try limit(fixture, "cc") == ["unlimited", "manual"])
+        }
+
+        /// 기록이 손상이거나 홈 조직·cc 행의 조직을 모르면 차용 여부를 가를 수 없어 cc 행의 수동 지정을 쓰지
+        /// 않고, 그 사실을 경고 한 줄로 낸다.
+        @Test func undecidableBorrowingIgnoresTheCcManualSettingAndWarns() throws {
+            let expected = "five-hour-limit-manual-unused cc manual=unlimited — "
+                + "홈 조직이나 cc 행의 조직을 몰라 차용 여부를 가를 수 없어 수동 지정을 쓰지 않았다"
+            for (ccOrg, homeOrg, record) in [
+                (UsageFixture.orgA as String?, Self.orgAHash as String?, BorrowRecordRead.corrupt),
+                (UsageFixture.orgA, nil, .absent),
+                (nil, Self.orgAHash, .absent),
+            ] {
+                let fixture = try UsageFixture(trash: trash)
+                try fixture.writeFiveHourLimitInventory(ccOrg: ccOrg, ccLimit: "\"unlimited\"", others: [])
+                try fixture.writeTracker("[\(Self.flowing(org: UsageFixture.orgA, name: "cc"))]")
+                let report = try publish(fixture, sources: fixture.lendingSources(homeOrg: homeOrg,
+                                                                                  borrowRecord: record))
+                let auto = ccOrg == nil ? "unknown" : "limited"
+                #expect(try limit(fixture, "cc") == [auto, "auto"], "\(record)")
+                #expect(report.sideWarnings.filter { $0.hasPrefix("five-hour-limit-") } == [expected], "\(record)")
+            }
+        }
+
+        /// 조직 해시가 없는 행은 기증자 행이 되지 않는다. 기증자 행이 없으면 cc 행 조직의 판정을 `auto` 로 싣는다.
+        @Test func rowWithoutOrgIsNeverTheDonor() throws {
+            let fixture = try UsageFixture(trash: trash)
+            try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgB, ccLimit: "\"unlimited\"", others: [
+                ("u1", nil, "\"unlimited\""),
+            ])
+            try fixture.writeTracker("[\(Self.flowing(org: UsageFixture.orgB, name: "cc"))]")
+            try publish(fixture, sources: fixture.lendingSources(homeOrg: Self.orgAHash))
+            #expect(try limit(fixture, "u1") == ["unlimited", "manual"])
+            #expect(try limit(fixture, "cc") == ["limited", "auto"])
+        }
+
+        // MARK: - 판정 기억과 원천 판독
+
+        /// 판정 기억을 읽지 못해도 발행은 계속되고, 그 회차의 자동 판정은 모두 모름이다.
+        @Test func unreadableStateFileWarnsAndPublishesUnknown() throws {
+            let fixture = try UsageFixture(trash: trash)
+            try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgA, others: [
+                ("u1", UsageFixture.orgB, "\"limited\""),
+            ])
+            try fixture.writeTracker("[\(Self.flowing(org: UsageFixture.orgA, name: "cc"))]")
+            try fixture.writeFiveHourLimitState(Data("{".utf8))
+            let report = try publish(fixture, sources: fixture.lendingSources())
+            #expect(report.accountCount == 2)
+            #expect(try limit(fixture, "cc") == ["unknown", "auto"])
+            #expect(try limit(fixture, "u1") == ["limited", "manual"])
+            let warnings = report.sideWarnings.filter { $0.contains(fixture.fiveHourLimitStateFile.path) }
+            #expect(warnings.count == 1)
+            #expect(warnings.first?.hasPrefix("5시간 한도 판정 기억 파일을 읽지 못했다") == true)
+        }
+
+        /// 바인딩 홈 조직은 한 회차에 한 번만 읽는다 — 유효 상태와 대여 갈래가 같은 값을 쓴다.
+        @Test func bindingHomeOrgIsReadOncePerPublish() throws {
+            let counted = try UsageFixture(trash: trash)
+            try counted.writeLendingInventory()
+            try counted.writeLendingTracker()
+            let reads = ReadCounter()
+            try publish(counted, sources: counted.lendingSources(homeOrgReads: reads))
+            #expect(reads.count == 1)
+            #expect(try counted.publishedLending("cc") != nil)
         }
     }
 }

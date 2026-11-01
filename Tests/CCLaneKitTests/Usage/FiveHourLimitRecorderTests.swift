@@ -5,7 +5,7 @@ import Foundation
 /// 5시간 한도 판정기. 조직마다 고정 0 관측(5시간 사용률 0, 남은 시간 17990초 이상)이 이어지는 구간을 기억하고,
 /// 그 구간 안에서 같은 주간 회차의 주간 사용률이 200bp 이상 오르면 `unlimited`, 5시간 사용률이 양수거나 창이
 /// 흐르면 `limited` 다.
-@Suite struct FiveHourLimitRecorderTests {
+@Suite(.offPool) struct FiveHourLimitRecorderTests {
     private let trash = FixtureTrash()
 
     /// 첫 관측 시각과 그 회차의 주간 리셋 시각.

@@ -182,10 +182,11 @@ package struct UsagePublisher: Sendable {
         }
     }
 
-    /// 잠금 아래에서 대여 갈래를 돌리고, 직전 문서를 읽고, usage.json 을 바꿔 쓴 뒤, 이력과 대조 행을
-    /// 덧붙인다. 대조 행은 직전 문서의 관측을 그룹별 리셋 기억에 합친 뒤 그 기억에서 정하고, 기억 파일도 같은
-    /// 잠금 아래에서 읽고 쓴다. 돌려주는 것은 대여 갈래와 부수 기록의 경고 줄이다. usage.json 쓰기가 실패하면
-    /// 던지고 부수 기록은 하지 않는다.
+    /// 잠금 아래에서 5시간 한도를 판정해 계정마다 유효 상태를 달고, 대여 갈래를 돌리고, 직전 문서를 읽고,
+    /// usage.json 을 바꿔 쓴 뒤, 이력과 대조 행을 덧붙인다. 차용 기록과 바인딩 홈 조직 해시는 여기서 한 번씩
+    /// 읽고, 대여 갈래는 그 바인딩 값을 받는다. 대조 행은 직전 문서의 관측을 그룹별 리셋 기억에 합친 뒤 그
+    /// 기억에서 정하고, 기억 파일도 같은 잠금 아래에서 읽고 쓴다. 돌려주는 것은 판정기·유효 상태·대여 갈래와
+    /// 부수 기록의 경고 줄이다. usage.json 쓰기가 실패하면 던지고 부수 기록은 하지 않는다.
     private func write(_ base: UsageDocument, enrolled: InventoryAccount?,
                        inventory: [InventoryAccount]) throws(UsagePublishError) -> [String] {
         let directory = environment.usageDirectory
@@ -200,10 +201,17 @@ package struct UsagePublisher: Sendable {
         defer { close(fd) }
         try acquire(fd, path: lockPath)
         defer { _ = flock(fd, LOCK_UN) }
-        var document = base
+        let verdicts = FiveHourLimitRecorder(stateFile: environment.fiveHourLimitStateFile)
+            .record(base.accounts, now: base.writtenAtEpoch)
+        let bindingHomeOrg = lendingSources.homeOrg()
+        let home = FiveHourLimitComposer.home(record: lendingSources.borrowRecord(), bindingHomeOrg: bindingHomeOrg,
+                                              homeOrgForSlug: lendingSources.homeOrgForSlug)
+        var (document, limitWarnings) = FiveHourLimitComposer.compose(
+            base, inventory: inventory, verdicts: verdicts, home: home, laneConfigDir: enrolled?.configDir)
         var lendingWarnings: [String] = []
         if let enrolled {
-            (document, lendingWarnings) = lendingPass(base, enrolled: enrolled, inventory: inventory)
+            (document, lendingWarnings) = lendingPass(document, enrolled: enrolled, inventory: inventory,
+                                                      homeOrg: bindingHomeOrg)
         }
         let file = environment.usageFile
         let previous = WeeklyResetRecorder.previousDocument(at: file)
@@ -218,7 +226,7 @@ package struct UsagePublisher: Sendable {
         let recorder = WeeklyResetRecorder(rowsFile: environment.weeklyResetsFile,
                                            observeLog: RouteObserveLog(file: environment.routeObserveFile),
                                            stateFile: environment.weeklyResetStateFile)
-        return lendingWarnings + history.append(document: document)
+        return verdicts.warnings + limitWarnings + lendingWarnings + history.append(document: document)
             + recorder.record(previous: previous, now: document.writtenAtEpoch)
     }
 
@@ -226,9 +234,10 @@ package struct UsagePublisher: Sendable {
     ///
     /// 상태를 읽고 이번 관측을 보탠 뒤 결정하고, 상태를 쓴 다음 등록 행에 결정을 단 문서를 돌려준다. 상태가
     /// 깨졌으면 새 상태에서 시작해 쓰고 이번 결정은 싣지 않는다. 임대 표를 판정할 수 없거나 상태 쓰기가 실패해도
-    /// 결정을 싣지 않는다. 어느 경우에도 나머지 행과 다른 계정은 그대로 발행된다.
+    /// 결정을 싣지 않는다. 어느 경우에도 나머지 행과 다른 계정은 그대로 발행된다. `homeOrg` 는 같은 잠금
+    /// 구간에서 이미 읽은 바인딩 홈 조직 해시이고 다시 읽지 않는다.
     private func lendingPass(_ document: UsageDocument, enrolled: InventoryAccount,
-                             inventory: [InventoryAccount]) -> (UsageDocument, [String]) {
+                             inventory: [InventoryAccount], homeOrg: String?) -> (UsageDocument, [String]) {
         guard let index = document.accounts.firstIndex(where: { $0.id == enrolled.id }) else { return (document, []) }
         let row = document.accounts[index]
         let now = document.writtenAtEpoch
@@ -261,7 +270,6 @@ package struct UsagePublisher: Sendable {
         var decision: LendingDecision?
         if publishable, let lentLive {
             let snapshot = BorrowUsageSnapshot.decode(document.bytes)
-            let homeOrg = lendingSources.homeOrg()
             let loggedIn = Set(document.accounts.filter { $0.login == .ok }.map(\.id))
             let input = LendingInput(
                 now: now, fiveHour: fiveHour, sevenDay: sevenDay, ccOrgHash: row.orgHash?.value,
@@ -313,8 +321,12 @@ struct LendingSources: Sendable {
     var borrowEnabled: @Sendable () -> Bool
     /// 차용 인터록이 읽는 인벤토리. 읽지 못했거나 치명 위반이면 `nil`.
     var borrowInventory: @Sendable () -> [InventoryAccount]?
-    /// cc 레인 홈 계정의 조직 해시. 모르면 `nil`.
+    /// 금고의 cc 바인딩이 가리키는 신원의 조직 해시. 모르면 `nil`. 차용 중에는 기증자의 조직을 가리킨다.
     var homeOrg: @Sendable () -> String?
+    /// 차용 기록(사용량 디렉터리의 `borrow.json`) 판독.
+    var borrowRecord: @Sendable () -> BorrowRecordRead
+    /// 금고 슬러그 하나가 가리키는 신원의 조직 해시. 모르면 `nil`.
+    var homeOrgForSlug: @Sendable (_ slug: String) -> String?
     /// 그 계정에 부여된 살아 있는 임대 수. 임대 표를 판정할 수 없으면 `nil`.
     var lentLive: @Sendable (_ accountID: String) -> Int64?
 
@@ -328,6 +340,7 @@ struct LendingSources: Sendable {
         let borrowSwitch = BorrowSwitch(file: ccLane.appendingPathComponent("cc-swap.config.json"))
         let inventory = BorrowInventoryFile(environment: environment.inventory)
         let table = BorrowAssembly.leaseTable(environment)
+        let records = BorrowRecordFile(url: environment.usageDirectory.appendingPathComponent("borrow.json"))
         return LendingSources(
             borrowEnabled: { borrowSwitch.isEnabled() },
             borrowInventory: { inventory.accounts() },
@@ -337,6 +350,8 @@ struct LendingSources: Sendable {
                 else { return nil }
                 return BorrowVaultHomeOrg(layout: vault).orgHash(homeSlug: slug)
             },
+            borrowRecord: { records.read() },
+            homeOrgForSlug: { slug in BorrowVaultHomeOrg(layout: vault).orgHash(homeSlug: slug) },
             lentLive: { accountID in
                 switch table.read() {
                 case .undecidable:
@@ -347,6 +362,97 @@ struct LendingSources: Sendable {
                     }.count)
                 }
             })
+    }
+}
+
+/// 계정마다 5시간 한도의 유효 상태를 정한다. I/O 가 없다 — 판정 결과와 판독 값은 발행기가 잠금 안에서 읽어 넘긴다.
+///
+/// 인벤토리 `five_hour_limit` 가 `unlimited`·`limited` 면 그 값(`manual`), 아니면 그 계정 조직의 판정
+/// (`auto`)이다. 레인 루트 cc 행은 차용 중이면 기증자 행의 유효 상태를 싣고, cc 행의 수동 지정은 cc 행의 조직이
+/// 홈 조직과 같을 때만 쓴다. 홈 조직이나 cc 행의 조직을 모르면 차용 여부를 가를 수 없으므로 cc 행의 수동 지정을
+/// 쓰지 않는다. 경고 줄은 계정 id 와 값 토큰만 싣고 조직 해시는 싣지 않는다.
+enum FiveHourLimitComposer {
+    /// 차용 여부를 가르는 홈 조직과 차용 기록의 기증자.
+    struct Home: Equatable, Sendable {
+        /// 홈 조직 해시. 모르면 `nil`.
+        let orgHash: String?
+        /// 유효한 차용 기록의 기증자 id. 기록이 없거나 기증자가 없으면 `nil`.
+        let donorID: String?
+    }
+
+    /// 홈 조직 해시를 정한다. 유효한 차용 기록(`home` 이 있는 기록)이면 그 `home` 슬러그에서, 기록이 없거나
+    /// `home` 이 없는 기록이면 바인딩 값에서 읽는다. 기록이 손상이면 모른다.
+    static func home(record: BorrowRecordRead, bindingHomeOrg: String?,
+                     homeOrgForSlug: (String) -> String?) -> Home {
+        switch record {
+        case .valid(let borrow):
+            guard let slug = borrow.home else { return Home(orgHash: bindingHomeOrg, donorID: nil) }
+            return Home(orgHash: homeOrgForSlug(slug), donorID: borrow.donor?.id)
+        case .absent:
+            return Home(orgHash: bindingHomeOrg, donorID: nil)
+        case .corrupt:
+            return Home(orgHash: nil, donorID: nil)
+        }
+    }
+
+    /// 문서의 계정마다 유효 상태를 단다. `laneConfigDir` 는 대여 등록 행의 `config_dir` 이고, 없으면 cc 행은
+    /// id `cc` 인 행이다.
+    static func compose(_ document: UsageDocument, inventory: [InventoryAccount],
+                        verdicts: FiveHourLimitRecorder.Outcome, home: Home,
+                        laneConfigDir: String?) -> (UsageDocument, [String]) {
+        var warnings: [String] = []
+        let settings = Dictionary(inventory.map { ($0.id, $0.fiveHourLimit) }, uniquingKeysWith: { first, _ in first })
+        let ccIndex = laneConfigDir.flatMap { dir in document.accounts.firstIndex { $0.configDir == dir } }
+            ?? document.accounts.firstIndex { $0.id == LaneID.cc.rawValue }
+
+        func auto(_ account: UsageAccount) -> FiveHourLimit {
+            FiveHourLimit(state: verdicts.state(of: account.orgHash?.value), source: .auto)
+        }
+        func effective(_ account: UsageAccount) -> FiveHourLimit {
+            let setting = settings[account.id] ?? .auto
+            guard let manual = state(of: setting) else { return auto(account) }
+            if manual == .unlimited, verdicts.state(of: account.orgHash?.value) == .limited {
+                warnings.append("five-hour-limit-manual-disagrees \(account.id) manual=unlimited auto=limited — "
+                                + "수동 지정을 쓴다")
+            }
+            return FiveHourLimit(state: manual, source: .manual)
+        }
+
+        var accounts = document.accounts
+        for index in accounts.indices where index != ccIndex {
+            accounts[index].fiveHourLimit = effective(accounts[index])
+        }
+        if let ccIndex {
+            let cc = accounts[ccIndex]
+            if let ccOrg = cc.orgHash?.value, let homeOrg = home.orgHash {
+                if ccOrg == homeOrg {
+                    accounts[ccIndex].fiveHourLimit = effective(cc)
+                } else {
+                    let donor = home.donorID.flatMap { id in
+                        accounts.indices.first { $0 != ccIndex && accounts[$0].id == id }
+                    } ?? accounts.indices.first { $0 != ccIndex && accounts[$0].orgHash?.value == ccOrg }
+                    accounts[ccIndex].fiveHourLimit = donor.map { accounts[$0].fiveHourLimit } ?? auto(cc)
+                }
+            } else {
+                let setting = settings[cc.id] ?? .auto
+                if setting != .auto {
+                    warnings.append("five-hour-limit-manual-unused \(cc.id) manual=\(setting.rawValue) — "
+                                    + "홈 조직이나 cc 행의 조직을 몰라 차용 여부를 가를 수 없어 수동 지정을 쓰지 않았다")
+                }
+                accounts[ccIndex].fiveHourLimit = auto(cc)
+            }
+        }
+        return (UsageDocument(writtenAtEpoch: document.writtenAtEpoch,
+                              publishIntervalSeconds: document.publishIntervalSeconds, accounts: accounts), warnings)
+    }
+
+    /// 수동 지정의 상태. `auto` 는 지정이 아니다.
+    private static func state(of setting: FiveHourLimitSetting) -> FiveHourLimitState? {
+        switch setting {
+        case .auto: return nil
+        case .unlimited: return .unlimited
+        case .limited: return .limited
+        }
     }
 }
 
