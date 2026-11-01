@@ -87,6 +87,11 @@ package struct UsageEnvironment: Sendable, Equatable {
         usageDirectory.appendingPathComponent(Self.weeklyResetStateFileName)
     }
 
+    /// 조직마다의 5시간 한도 판정과 진행 중인 고정 0 구간. 판정기만 쓰고, 사용량 파일의 잠금 아래에서만 읽고 쓴다.
+    var fiveHourLimitStateFile: URL {
+        usageDirectory.appendingPathComponent(Self.fiveHourLimitStateFileName)
+    }
+
     /// cc-cmds 라우터의 관측 로그. 임대 표 디렉터리의 형제 `observe/` 에 있다. 읽기만 한다.
     var routeObserveFile: URL {
         inventory.leasesDirectory.deletingLastPathComponent()
@@ -100,6 +105,7 @@ package struct UsageEnvironment: Sendable, Equatable {
     static let usageHistoryDirectoryName = "usage-history"
     static let weeklyResetsFileName = "weekly-resets.jsonl"
     static let weeklyResetStateFileName = "weekly-reset-state.json"
+    static let fiveHourLimitStateFileName = "five-hour-limit-state.json"
     static let routeObserveDirectoryName = "observe"
     static let routeObserveFileName = "route.jsonl"
     /// 홈 아래 트래커 plist 의 기본 자리. `fleet.sh` 의 `TRACKER_PLIST` 기본값과 같은 철자다.

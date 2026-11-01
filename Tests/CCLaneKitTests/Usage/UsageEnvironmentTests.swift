@@ -27,11 +27,13 @@ import Foundation
         #expect(plain.usageHistoryDirectory.path == "/fixture/home/.local/state/cc-lane/usage-history")
         #expect(plain.weeklyResetsFile.path == "/fixture/home/.local/state/cc-lane/weekly-resets.jsonl")
         #expect(plain.weeklyResetStateFile.path == "/fixture/home/.local/state/cc-lane/weekly-reset-state.json")
+        #expect(plain.fiveHourLimitStateFile.path == "/fixture/home/.local/state/cc-lane/five-hour-limit-state.json")
         #expect(plain.routeObserveFile.path == "/fixture/home/.local/state/cc-cmds/pace/observe/route.jsonl")
         let moved = try UsageEnvironment.resolve(home: Self.home, xdgConfigHome: nil, xdgStateHome: "/x/state")
         #expect(moved.usageHistoryDirectory.path == "/x/state/cc-lane/usage-history")
         #expect(moved.weeklyResetsFile.path == "/x/state/cc-lane/weekly-resets.jsonl")
         #expect(moved.weeklyResetStateFile.path == "/x/state/cc-lane/weekly-reset-state.json")
+        #expect(moved.fiveHourLimitStateFile.path == "/x/state/cc-lane/five-hour-limit-state.json")
         #expect(moved.routeObserveFile.path == "/x/state/cc-cmds/pace/observe/route.jsonl")
     }
 
