@@ -6,7 +6,7 @@ import Foundation
 /// 이 순서로 훑어 첫 위반 하나만 내므로, 이 열거의 선언 순서가 곧 두 판정이 같은 답을 내는 조건이다.
 /// 그다음 다섯은 라우터가 보지 않는 기록자 쪽 검사이고, 라우터 토큰을 전부 통과한 뒤에만 첫 위반이
 /// 된다 — 그래서 이 기록자가 통과시킨 파일은 라우터도 통과시킨다.
-/// 마지막 넷은 연성 토큰이다(``isSoft``). 치명 규칙을 모두 본 뒤 이 순서로 검사하고, 인벤토리 전체의
+/// 마지막 다섯은 연성 토큰이다(``isSoft``). 치명 규칙을 모두 본 뒤 이 순서로 검사하고, 인벤토리 전체의
 /// 유효성을 바꾸지 않는다 — 읽는 쪽은 ``InventoryValidator/fatalViolations(of:prefix:)`` 로 거르고,
 /// 쓰는 쪽은 연성 위반도 새로 만들지 않게 모든 위반으로 거부한다.
 package enum InventoryReason: String, CaseIterable, Sendable {
@@ -44,12 +44,15 @@ package enum InventoryReason: String, CaseIterable, Sendable {
     /// `publish_only` 가 참인데 `interactive_reserved` 가 참이거나, `unattended` 가 `disabled` 가 아니거나,
     /// `interactive_lending` 이 `"auto"` 다.
     case publishNotIsolated = "publish-not-isolated"
+    /// `five_hour_limit` 이 있는데 문자열 `"auto"`·`"unlimited"`·`"limited"` 가 아니다(문자열 아닌 값과 `null`
+    /// 포함).
+    case fiveHourLimit = "five-hour-limit"
 
     /// 라우터도 같은 토큰으로 판정하는 검사인지.
     package var isRouterChecked: Bool {
         switch self {
         case .idCharset, .label, .addedAt, .configDirName, .configDirReserved,
-             .interactiveLending, .lendingNotReserved, .publishOnly, .publishNotIsolated:
+             .interactiveLending, .lendingNotReserved, .publishOnly, .publishNotIsolated, .fiveHourLimit:
             return false
         case .notObject, .schema, .accounts, .accountNotObject, .id, .idDuplicate, .configDir,
              .configDirControl, .configDirPrefix, .configDirTrailingSlash, .configDirDuplicate,
@@ -67,16 +70,16 @@ package enum InventoryReason: String, CaseIterable, Sendable {
         case .id, .idDuplicate, .configDir, .configDirControl, .configDirPrefix, .configDirTrailingSlash,
              .configDirDuplicate, .unattended, .interactiveReserved, .reservedNotDisabled,
              .idCharset, .label, .addedAt, .configDirName, .configDirReserved,
-             .interactiveLending, .lendingNotReserved, .publishOnly, .publishNotIsolated:
+             .interactiveLending, .lendingNotReserved, .publishOnly, .publishNotIsolated, .fiveHourLimit:
             return false
         }
     }
 
-    /// 연성 위반인지. 연성 위반만 있는 인벤토리는 유효하고, 결함 값은 대여 등록 아님·발행 전용 아님으로
-    /// 읽힌다.
+    /// 연성 위반인지. 연성 위반만 있는 인벤토리는 유효하고, 결함 값은 대여 등록 아님·발행 전용 아님·5시간
+    /// 한도 자동으로 읽힌다.
     package var isSoft: Bool {
         switch self {
-        case .interactiveLending, .lendingNotReserved, .publishOnly, .publishNotIsolated:
+        case .interactiveLending, .lendingNotReserved, .publishOnly, .publishNotIsolated, .fiveHourLimit:
             return true
         case .notObject, .schema, .accounts, .accountNotObject, .id, .idDuplicate, .configDir,
              .configDirControl, .configDirPrefix, .configDirTrailingSlash, .configDirDuplicate,
@@ -104,7 +107,8 @@ package struct InventoryViolation: Equatable, Sendable {
 /// 불변식 셋 — (1) `config_dir` 가 `$HOME/.claude-` 로 시작하고 끝 슬래시·제어 문자가 없다, (2) `id` 와
 /// `config_dir` 가 각각 유일하다, (3) `interactive_reserved` 는 `unattended: disabled` 를 함의한다 — 과
 /// 그 앞의 타입 검사를 라우터와 같은 규칙 순서로 적용한다. 기록자 쪽 검사(id 문자 집합·`label`·
-/// `added_at`·디렉터리 이름·예약 이름)는 그 뒤에 붙고, 연성 검사(`interactive_lending`·`publish_only`)는 맨
+/// `added_at`·디렉터리 이름·예약 이름)는 그 뒤에 붙고, 연성 검사(`interactive_lending`·`publish_only`·
+/// `five_hour_limit`)는 맨
 /// 뒤에 붙는다.
 ///
 /// **첫 위반에서 멈추지 않고 규칙별로 전부 모은다.** `account check` 가 한 번에 보고해야 사람이 한 번에
@@ -216,6 +220,11 @@ enum InventoryValidator {
                 && (bool(object, "interactive_reserved") == true
                     || string(object, "unattended") != UnattendedState.disabled.rawValue
                     || string(object, AccountField.interactiveLending) == InteractiveLending.auto.rawValue)
+        }
+        each(.fiveHourLimit) { object in
+            guard case .present(let value) = object.get(AccountField.fiveHourLimit) else { return false }
+            guard case .string(let text) = value else { return true }
+            return FiveHourLimitSetting(rawValue: text.value) == nil
         }
         return out
     }

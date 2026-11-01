@@ -33,11 +33,13 @@ enum AccountCommands {
         사용법:
           cc-lane account add <id> [--config-dir <경로>] [--label <이름>] [--interactive-reserved]
                                    [--unattended enabled|draining|disabled] [--publish-only]
+                                   [--five-hour-limit auto|unlimited|limited]
           cc-lane account list
           cc-lane account check
           cc-lane account set <id> [--unattended enabled|draining|disabled]
                                    [--interactive-reserved true|false] [--label <이름>]
                                    [--interactive-lending auto|off] [--publish-only true|false]
+                                   [--five-hour-limit auto|unlimited|limited]
           cc-lane account retire <id>
           cc-lane usage publish [--tracker-plist <절대 경로>]
           cc-lane usage w7-report
@@ -53,6 +55,9 @@ enum AccountCommands {
         --publish-only 는 같은 계정(cc)으로 로그인한 두 번째 디렉터리를 발행 전용 행으로 올린다. 발행 전용
         행은 예약이 아니고 무인 사용이 꺼져 있어야 하며, 그 행에 예약·무인 사용·대여 auto 를 거는 변경은
         거부된다. 퇴역하려면 set --publish-only false 로 먼저 끈다.
+        --five-hour-limit 는 계정의 5시간 한도를 사람이 정한다. unlimited 는 한도 없음, limited 는 한도 있음,
+        auto 는 usage publish 의 자동 판정을 따른다(키가 없을 때와 같다). 손으로 고친 잘못된 값은
+        set --five-hour-limit auto 로 고친다.
         retire 는 draining 계정만 받고, 인벤토리 항목만 뺀다. 디렉터리와 키체인 슬롯은 draining 전에
         시작한 자동 운행 런이 모두 끝난 뒤에 사람이 치운다.
         usage publish 는 트래커 plist 를 한 번 읽어 인벤토리 계정마다 사용량 창을 usage.json 에 쓴다.
@@ -99,7 +104,7 @@ enum AccountCommands {
         case list
         case check
         case set(id: String, unattended: UnattendedState?, interactiveReserved: Bool?, label: String?,
-                 interactiveLending: InteractiveLending?, publishOnly: Bool?)
+                 interactiveLending: InteractiveLending?, publishOnly: Bool?, fiveHourLimit: FiveHourLimitSetting?)
         case retire(id: String)
 
         static func parse(_ subcommand: String, _ rest: [String]) throws(UsageError) -> Command {
@@ -107,7 +112,8 @@ enum AccountCommands {
             case "help", "-h", "--help":
                 return .help
             case "add":
-                let parsed = try CommandLineParsing.parse(rest, valued: ["--config-dir", "--label", "--unattended"],
+                let parsed = try CommandLineParsing.parse(rest, valued: ["--config-dir", "--label", "--unattended",
+                                                                         "--five-hour-limit"],
                                                           flags: ["--interactive-reserved", "--publish-only"])
                 return .add(AccountAddRequest(
                     id: try parsed.single("<id>"),
@@ -115,7 +121,8 @@ enum AccountCommands {
                     label: parsed.values["--label"],
                     interactiveReserved: parsed.flags.contains("--interactive-reserved"),
                     unattended: try parsed.values["--unattended"].map(state),
-                    publishOnly: parsed.flags.contains("--publish-only")))
+                    publishOnly: parsed.flags.contains("--publish-only"),
+                    fiveHourLimit: try parsed.values["--five-hour-limit"].map(fiveHourLimit) ?? .auto))
             case "list":
                 try CommandLineParsing.parse(rest, valued: [], flags: []).none()
                 return .list
@@ -125,7 +132,7 @@ enum AccountCommands {
             case "set":
                 let parsed = try CommandLineParsing.parse(
                     rest, valued: ["--unattended", "--interactive-reserved", "--label", "--interactive-lending",
-                                   "--publish-only"],
+                                   "--publish-only", "--five-hour-limit"],
                     flags: [])
                 let id = try parsed.single("<id>")
                 let unattended = try parsed.values["--unattended"].map(state)
@@ -133,13 +140,15 @@ enum AccountCommands {
                 let label = parsed.values["--label"]
                 let lending = try parsed.values["--interactive-lending"].map(lendingMode)
                 let publishOnly = try parsed.values["--publish-only"].map(boolean("--publish-only"))
+                let limit = try parsed.values["--five-hour-limit"].map(fiveHourLimit)
                 guard unattended != nil || reserved != nil || label != nil || lending != nil || publishOnly != nil
+                        || limit != nil
                 else {
                     throw UsageError(message: "set 에는 --unattended·--interactive-reserved·--label·"
-                                     + "--interactive-lending·--publish-only 중 하나 이상이 필요하다")
+                                     + "--interactive-lending·--publish-only·--five-hour-limit 중 하나 이상이 필요하다")
                 }
                 return .set(id: id, unattended: unattended, interactiveReserved: reserved, label: label,
-                            interactiveLending: lending, publishOnly: publishOnly)
+                            interactiveLending: lending, publishOnly: publishOnly, fiveHourLimit: limit)
             case "retire":
                 let parsed = try CommandLineParsing.parse(rest, valued: [], flags: [])
                 return .retire(id: try parsed.single("<id>"))
@@ -172,6 +181,13 @@ enum AccountCommands {
             }
             return value
         }
+
+        static func fiveHourLimit(_ raw: String) throws(UsageError) -> FiveHourLimitSetting {
+            guard let value = FiveHourLimitSetting(rawValue: raw) else {
+                throw UsageError(message: "--five-hour-limit 는 auto·unlimited·limited 중 하나다: \(raw)")
+            }
+            return value
+        }
     }
 
     static func execute(_ command: Command, _ engine: AccountLifecycle) -> ExitCode {
@@ -193,9 +209,10 @@ enum AccountCommands {
                 return list(try engine.list())
             case .check:
                 return check(engine.check())
-            case .set(let id, let unattended, let reserved, let label, let lending, let publishOnly):
+            case .set(let id, let unattended, let reserved, let label, let lending, let publishOnly, let limit):
                 let account = try engine.set(id: id, unattended: unattended, interactiveReserved: reserved, label: label,
-                                             interactiveLending: lending, publishOnly: publishOnly)
+                                             interactiveLending: lending, publishOnly: publishOnly,
+                                             fiveHourLimit: limit)
                 Console.out("바꿈: \(row(account))")
                 if lending != nil {
                     Console.out("interactive_lending=\(account.interactiveLending.rawValue) "
@@ -203,6 +220,10 @@ enum AccountCommands {
                 }
                 if publishOnly != nil {
                     Console.out("publish_only=\(account.publishOnly) 발행전용=\(account.isPublishOnly)")
+                }
+                if limit != nil {
+                    Console.out("five_hour_limit=\(account.fiveHourLimit.rawValue) "
+                                + "5시간한도=\(fiveHourLimitLabel(account.fiveHourLimit))")
                 }
                 Console.out("진행 중인 런은 시작 시점의 인벤토리를 그대로 쓴다 — 이 변경은 다음 런부터 적용된다.")
                 return .success
@@ -237,8 +258,8 @@ enum AccountCommands {
             return .refused
         }
         if !soft.isEmpty {
-            Console.err("cc-lane: 경고: 연성 결함이 있는 계정은 대여 등록·발행 전용이 아닌 것으로 읽힌다: "
-                        + listing.path)
+            Console.err("cc-lane: 경고: 연성 결함이 있는 계정은 대여 등록·발행 전용이 아닌 것으로, "
+                        + "five_hour_limit 결함은 auto 로 읽힌다: " + listing.path)
             for violation in soft { Console.err("  " + render(violation)) }
         }
         return .success
@@ -293,8 +314,20 @@ enum AccountCommands {
         case .publishNotIsolated:
             return line + " — 발행 전용 행은 예약이 아니고 unattended 가 disabled 이며 interactive_lending 이 auto 가 "
                 + "아니어야 한다. `cc-lane account set <id> --publish-only false` 로 표시를 끈다"
+        case .fiveHourLimit:
+            return line + " — five_hour_limit 은 \"auto\"·\"unlimited\"·\"limited\" 중 하나다. "
+                + "`cc-lane account set <id> --five-hour-limit auto` 로 고친다"
         default:
             return line
+        }
+    }
+
+    /// `five_hour_limit` 값의 사람용 표기.
+    static func fiveHourLimitLabel(_ setting: FiveHourLimitSetting) -> String {
+        switch setting {
+        case .auto: return "자동"
+        case .unlimited: return "없음"
+        case .limited: return "있음"
         }
     }
 

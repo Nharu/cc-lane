@@ -20,9 +20,9 @@ import Foundation
     private func doc(_ accounts: String...) -> String { InventoryFixture.document(accounts) }
     private func account(_ id: String, _ configDir: String? = nil, reserved: Bool = false,
                          unattended: String = "disabled", lending: String? = nil,
-                         publishOnly: String? = nil) -> String {
+                         publishOnly: String? = nil, fiveHourLimit: String? = nil) -> String {
         InventoryFixture.account(id, configDir ?? Self.prefix + id, reserved: reserved, unattended: unattended,
-                                 lending: lending, publishOnly: publishOnly)
+                                 lending: lending, publishOnly: publishOnly, fiveHourLimit: fiveHourLimit)
     }
 
     /// cc-cmds 라우터와 같은 바이트로 나눠 갖는 판정 말뭉치.
@@ -214,16 +214,18 @@ import Foundation
         #expect(ran == 28)
     }
 
-    @Test func softReasonsAreTheLastFourAndNeitherRouterNorStructural() {
+    @Test func softReasonsAreTheLastFiveAndNeitherRouterNorStructural() {
         let all = InventoryReason.allCases
-        let soft: [InventoryReason] = [.interactiveLending, .lendingNotReserved, .publishOnly, .publishNotIsolated]
+        let soft: [InventoryReason] = [.interactiveLending, .lendingNotReserved, .publishOnly, .publishNotIsolated,
+                                       .fiveHourLimit]
         #expect(all.filter(\.isSoft) == soft)
-        #expect(Array(all.suffix(4)) == soft)
+        #expect(Array(all.suffix(5)) == soft)
         #expect(InventoryReason.interactiveLending.rawValue == "interactive-lending")
         #expect(InventoryReason.lendingNotReserved.rawValue == "lending-not-reserved")
         #expect(InventoryReason.publishOnly.rawValue == "publish-only")
         #expect(InventoryReason.publishNotIsolated.rawValue == "publish-not-isolated")
-        for reason in [InventoryReason.publishOnly, .publishNotIsolated] {
+        #expect(InventoryReason.fiveHourLimit.rawValue == "five-hour-limit")
+        for reason in [InventoryReason.publishOnly, .publishNotIsolated, .fiveHourLimit] {
             #expect(reason.isSoft && !reason.isRouterChecked && !reason.isStructural, "\(reason.rawValue)")
         }
         #expect(!all.contains { $0.isSoft && ($0.isRouterChecked || $0.isStructural) })
@@ -298,6 +300,52 @@ import Foundation
         #expect(try !read("true", unattended: "draining").isPublishOnly)
         #expect(try !read("true", lending: "\"auto\"").isPublishOnly)
         #expect(try read("true", lending: "\"off\"").isPublishOnly)
+    }
+
+    // MARK: - 5시간 한도 지정
+
+    @Test func fiveHourLimitValueOutsideSetIsSoft() throws {
+        for value in ["\"none\"", "\"AUTO\"", "\"\"", "true", "1", "null", "{}", "[]"] {
+            let text = doc(account("cc", reserved: true), account("w", fiveHourLimit: value))
+            #expect(try violations(text) == [.init(reason: .fiveHourLimit, account: "w")], "\(value)")
+            #expect(try verdict(text) == "ok", "\(value)")
+            let root = try CanonJSON.parse(Data(text.utf8))
+            #expect(InventoryValidator.fatalViolations(of: root, prefix: Self.prefix).isEmpty, "\(value)")
+            #expect(InventoryValidator.softVerdict(try violations(text)) == "five-hour-limit", "\(value)")
+        }
+        for value: String? in [nil, "\"auto\"", "\"unlimited\"", "\"limited\""] {
+            #expect(try violations(doc(account("cc", reserved: true), account("w", fiveHourLimit: value))).isEmpty,
+                    "\(value ?? "없음")")
+        }
+    }
+
+    /// 새 토큰은 규칙 우선 순서의 맨 끝이라, 같은 문서에 다른 연성 결함이 있으면 연성 판정은 그 앞 토큰이다.
+    @Test func fiveHourLimitIsTheLastSoftRule() throws {
+        let text = doc(account("w", fiveHourLimit: "\"none\""),
+                       account("p", publishOnly: "\"yes\""))
+        #expect(try violations(text) == [.init(reason: .publishOnly, account: "p"),
+                                         .init(reason: .fiveHourLimit, account: "w")])
+        #expect(InventoryValidator.softVerdict(try violations(text)) == "publish-only")
+        let same = doc(account("w", publishOnly: "\"yes\"", fiveHourLimit: "1"))
+        #expect(try violations(same) == [.init(reason: .publishOnly, account: "w"),
+                                         .init(reason: .fiveHourLimit, account: "w")])
+        #expect(InventoryValidator.softVerdict(try violations(same)) == "publish-only")
+    }
+
+    @Test func fiveHourLimitIsReadTotally() throws {
+        func read(_ value: String?) throws -> InventoryAccount {
+            let root = try CanonJSON.parse(Data(InventoryFixture.account("w", Self.prefix + "w",
+                                                                         fiveHourLimit: value).utf8))
+            guard case .object(let object) = root else { throw InventoryReadFailure() }
+            return try #require(InventoryAccount(object))
+        }
+        #expect(try read("\"unlimited\"").fiveHourLimit == .unlimited)
+        #expect(try read("\"limited\"").fiveHourLimit == .limited)
+        #expect(try read("\"auto\"").fiveHourLimit == .auto)
+        // 키 없음·결함 값은 모두 자동이고, 결함 값도 항목을 만든다.
+        for value: String? in [nil, "\"none\"", "\"UNLIMITED\"", "true", "1", "null", "{}"] {
+            #expect(try read(value).fiveHourLimit == .auto, "\(value ?? "없음")")
+        }
     }
 
     @Test func lendingValueOutsideAutoOffIsSoft() throws {

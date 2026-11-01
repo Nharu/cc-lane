@@ -89,12 +89,15 @@ struct InventoryFixture {
 
     /// 계정 하나를 JSON 조각으로. 불변식 픽스처를 손으로 쓰기 위한 것이다. `lending` 은
     /// `interactive_lending` 값의 JSON 조각 그대로다(`"\"auto\""`, `"true"`, `"null"`). 주지 않으면 키가 없다.
-    /// `publishOnly` 도 `publish_only` 값의 JSON 조각 그대로이고(`"true"`, `"\"yes\""`), 주면 맨 끝 키로 붙는다.
+    /// `publishOnly` 도 `publish_only` 값의 JSON 조각 그대로이고(`"true"`, `"\"yes\""`), 주면 그 뒤 키로 붙는다.
+    /// `fiveHourLimit` 도 `five_hour_limit` 값의 JSON 조각 그대로이고(`"\"unlimited\""`, `"1"`), 주면 맨 끝 키로
+    /// 붙는다.
     static func account(_ id: String, _ configDir: String, reserved: Bool = false,
                         unattended: String = "disabled", lending: String? = nil,
-                        publishOnly: String? = nil) -> String {
+                        publishOnly: String? = nil, fiveHourLimit: String? = nil) -> String {
         let tail = (lending.map { ", \"interactive_lending\": \($0)" } ?? "")
             + (publishOnly.map { ", \"publish_only\": \($0)" } ?? "")
+            + (fiveHourLimit.map { ", \"five_hour_limit\": \($0)" } ?? "")
         return """
             {"id": "\(id)", "config_dir": "\(configDir)", "label": "\(id)", \
             "interactive_reserved": \(reserved), "unattended": "\(unattended)", "added_at": "2026-09-26T10:00:00Z"\(tail)}
