@@ -128,6 +128,22 @@ import Foundation
         #expect(outcome.state(of: Self.orgA.value) == .unlimited)
     }
 
+    @Test func positiveOrFlowingObservationTurnsUnlimitedBackToLimited() throws {
+        for (percent, resetIn) in [(0.5, 18_000.0), (0, 17_000)] {
+            let recorder = try recorder()
+            observe(recorder, Self.fixedZero(45, at: 0), at: 0)
+            #expect(observe(recorder, Self.fixedZero(47, at: 600), at: 600).state(of: Self.orgA.value) == .unlimited)
+            let observed = Self.start + 1200
+            let outcome = observe(recorder, Self.account(fiveHour: Self.window(percent, resetIn: resetIn,
+                                                                               observedAt: observed),
+                                                         sevenDay: Self.weekly(48, observedAt: observed)), at: 1200)
+            #expect(outcome.state(of: Self.orgA.value) == .limited)
+            let entry = try #require(try stored(recorder).orgs.first)
+            #expect(entry.decidedAt == Int64(observed))
+            #expect(entry.run == nil)
+        }
+    }
+
     // MARK: - 구간 재기준
 
     @Test func weeklyResetMovingPastToleranceStartsANewRun() throws {
