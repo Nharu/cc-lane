@@ -52,8 +52,10 @@ package enum ResetPassRecordStatus: String, Equatable, Sendable {
 /// 동시에 뜬 두 발행기가 서로의 파일을 반쯤 덮지 않게, 그리고 판독기가 옛 파일이나 새 파일만 보게.
 ///
 /// 같은 잠금 안에서 쓰기가 끝난 뒤 사용량 이력(``UsageHistory``)과 주간 리셋 대조 행(``WeeklyResetRecorder``)을
-/// 덧붙인다. 대조 행이 쓰는 직전 문서는 바꿔 쓰기 전에 읽는다. 두 부수 기록의 실패는 보고의 경고 줄로만 남고
-/// 발행의 성공과 usage.json 바이트를 바꾸지 않는다.
+/// 덧붙인다. 대조 행이 쓰는 직전 문서는 바꿔 쓰기 전에 읽는다. 대조 행 기록자는 관측 없이 지난 리셋을 세면 그
+/// 사건을 놓친 리셋 기록(`weekly-reset-misses.jsonl`)에도 남긴다. 부수 기록의 실패는 보고의 경고 줄로만 남고
+/// 발행의 성공과 usage.json 바이트를 바꾸지 않는다. 대조 행 보충(``WeeklyResetBackfill``)도 같은 잠금 파일을
+/// 같은 함수(``lock(_:budget:)``)로 잡고 행 파일을 읽고 덧붙인다.
 ///
 /// 인벤토리에 대여 등록 행이 있으면 같은 잠금 구간 안에서 대여 상태 판독, 덮어쓰기 판독, 살아 있는 대여 임대
 /// 수, 결정, 상태 쓰기를 usage.json 쓰기보다 먼저 한다 — 겹친 두 발행이 같은 옛 상태를 읽고 서로의 변경을
@@ -77,7 +79,10 @@ package struct UsagePublisher: Sendable {
         self.lendingSources = lendingSources
     }
 
-    var lockFile: URL {
+    var lockFile: URL { Self.lockFile(environment) }
+
+    /// 사용량 파일 곁의 잠금 파일. 발행기와 대조 행 보충이 같은 파일을 잠근다.
+    static func lockFile(_ environment: UsageEnvironment) -> URL {
         environment.usageDirectory.appendingPathComponent(".\(environment.usageFile.lastPathComponent).lock")
     }
 
@@ -195,11 +200,8 @@ package struct UsagePublisher: Sendable {
         } catch {
             throw .directoryUnavailable(path: directory.path, reason: error.localizedDescription)
         }
-        let lockPath = lockFile.path
-        let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
-        if fd < 0 { throw .lockFailed(path: lockPath, errno: errno) }
+        let fd = try Self.lock(lockFile, budget: lockBudget)
         defer { close(fd) }
-        try acquire(fd, path: lockPath)
         defer { _ = flock(fd, LOCK_UN) }
         let verdicts = FiveHourLimitRecorder(stateFile: environment.fiveHourLimitStateFile)
             .record(base.accounts, now: base.writtenAtEpoch)
@@ -225,7 +227,8 @@ package struct UsagePublisher: Sendable {
         let history = UsageHistory(directory: environment.usageHistoryDirectory)
         let recorder = WeeklyResetRecorder(rowsFile: environment.weeklyResetsFile,
                                            observeLog: RouteObserveLog(file: environment.routeObserveFile),
-                                           stateFile: environment.weeklyResetStateFile)
+                                           stateFile: environment.weeklyResetStateFile,
+                                           missesFile: environment.weeklyResetMissesFile)
         return verdicts.warnings + limitWarnings + lendingWarnings + history.append(document: document)
             + recorder.record(previous: previous, now: document.writtenAtEpoch)
     }
@@ -300,8 +303,23 @@ package struct UsagePublisher: Sendable {
                               publishIntervalSeconds: document.publishIntervalSeconds, accounts: accounts), warnings)
     }
 
-    private func acquire(_ fd: Int32, path: String) throws(UsagePublishError) {
-        let deadline = Date().addingTimeInterval(lockBudget.publisherSeconds)
+    /// 잠금 파일을 열고(없으면 모드 600 으로 만든다) 예산 안에서 배타 잠금을 잡는다. 돌려준 기술자는 호출자가
+    /// 풀고 닫는다. 잡지 못하면 기술자를 닫고 던진다 — 예산이 지나면 `lockTimedOut`, 그 밖의 실패는 `lockFailed`.
+    static func lock(_ file: URL, budget: Duration) throws(UsagePublishError) -> Int32 {
+        let path = file.path
+        let fd = Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        if fd < 0 { throw .lockFailed(path: path, errno: errno) }
+        do throws(UsagePublishError) {
+            try acquire(fd, path: path, budget: budget)
+        } catch {
+            close(fd)
+            throw error
+        }
+        return fd
+    }
+
+    private static func acquire(_ fd: Int32, path: String, budget: Duration) throws(UsagePublishError) {
+        let deadline = Date().addingTimeInterval(budget.publisherSeconds)
         while true {
             if flock(fd, LOCK_EX | LOCK_NB) == 0 { return }
             let captured = errno

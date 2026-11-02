@@ -11,6 +11,10 @@ package struct ObservationReport: Equatable, Sendable {
 ///
 /// 출력에는 계정 id 와 시각만 싣는다 — 그룹은 구성 계정 id 로 보이고, 조직 식별자와 설정 디렉터리는 싣지
 /// 않는다. 파일이 없으면 빈 자료로 보고 「기록 없음」을 보인다. 마지막에 원자료 경로를 한 줄씩 보인다.
+///
+/// w7-report 는 한 그룹의 이웃 두 행이 1.5주 넘게 벌어진 곳마다 「주차 빈칸」 줄을 행 줄들 뒤에 싣고, 빈칸이 하나라도
+/// 있으면 놓친 리셋 기록의 경로와 보충 명령을 담은 요약 한 줄을 원자료 줄 앞에 싣는다. 빈칸이 없으면 두 줄 모두
+/// 없다. 놓친 리셋 기록 파일은 읽지 않는다.
 package struct ObservationReportCore: Sendable {
     let environment: UsageEnvironment
     let timeZone: TimeZone
@@ -122,6 +126,12 @@ package struct ObservationReportCore: Sendable {
             }
             out.append(parts.joined(separator: " · "))
         }
+        let gaps = Self.weeklyGaps(rows)
+        for gap in gaps {
+            let members = gap.next.members.isEmpty ? "(구성 계정 없음)" : gap.next.members.joined(separator: ", ")
+            out.append("주차 빈칸 · 구성 계정 \(members) · 리셋 \(time(gap.previous.resetAt)) ~ \(time(gap.next.resetAt)) "
+                       + "사이 대조 행 없음")
+        }
         if rows.isEmpty {
             out.append("기록 없음")
         } else {
@@ -132,7 +142,34 @@ package struct ObservationReportCore: Sendable {
                 out.append("6시간 소진 판정 가능한 \(burnJudged)번 중 \(burnWithin)번이 ρ7 이하 (ρ7 기록 없음 \(noRho7), 대조 구간 없음 \(noWindow))")
             }
         }
+        if !gaps.isEmpty {
+            out.append("주차 빈칸 \(gaps.count)곳 — 놓친 리셋 기록 \(environment.weeklyResetMissesFile.path), "
+                       + "이력이 남아 있으면 cc-lane usage backfill-resets 로 보충한다")
+        }
         return ObservationReport(exitCode: 0, out: out + sources(), err: [])
+    }
+
+    /// 그룹마다 행을 리셋 시각 순으로 놓았을 때 이웃 두 행의 리셋 시각 차가 놓친 리셋 문턱(1.5주)을 넘는 곳.
+    /// 순서는 그룹이 행 파일에 처음 나온 순, 그 안에서는 시각 순이다. 같은 리셋의 두 행은 차가 허용 오차 안이라
+    /// 빈칸이 되지 않는다. 그룹의 첫 행 앞과 마지막 행 뒤는 보지 않는다.
+    static func weeklyGaps(_ rows: [WeeklyResetRow]) -> [(previous: WeeklyResetRow, next: WeeklyResetRow)] {
+        var order: [String] = []
+        var byGroup: [String: [WeeklyResetRow]] = [:]
+        for row in rows {
+            if byGroup[row.group] == nil { order.append(row.group) }
+            byGroup[row.group, default: []].append(row)
+        }
+        var gaps: [(previous: WeeklyResetRow, next: WeeklyResetRow)] = []
+        for group in order {
+            let sorted = (byGroup[group] ?? []).enumerated()
+                .sorted { ($0.element.resetAt, $0.offset) < ($1.element.resetAt, $1.offset) }
+                .map(\.element)
+            for index in sorted.indices.dropFirst()
+            where sorted[index].resetAt - sorted[index - 1].resetAt > WeeklyResetRecorder.missedResetSeconds {
+                gaps.append((sorted[index - 1], sorted[index]))
+            }
+        }
+        return gaps
     }
 
     // MARK: - pass-trace
@@ -251,7 +288,7 @@ package struct ObservationReportCore: Sendable {
         return formatter.string(from: Date(timeIntervalSince1970: epoch))
     }
 
-    private func percent(bp: Int64) -> String {
+    func percent(bp: Int64) -> String {
         String(format: "%.2f%%", Double(bp) / 100)
     }
 

@@ -14,14 +14,24 @@ import Foundation
 /// 구성 계정 가운데 관측 시각이 가장 늦은 것(같으면 사용률이 큰 것)이다. 행 파일은 정리하지 않고, 기억은
 /// 리셋 시각이 보존 기한보다 오래된 항목을 지운다.
 ///
+/// 새로 관측한 리셋이 기억된 리셋보다 1.5주 넘게 뒤면 그 사이의 리셋 하나가 관측 없이 지나 행을 쓰지 못한 것이다.
+/// 그때는 경고 줄과 함께 그 그룹의 사건 한 줄을 놓친 리셋 기록(`weekly-reset-misses.jsonl`, 스키마
+/// `cc-lane-weekly-reset-miss v1`)에 덧붙인다 — 발행 로그는 순환으로 지워지지만 이 기록은 정리하지 않는다. 줄은
+/// 그룹·구성 계정·바꾸기 전 기억된 리셋 시각(`last_reset_at`)·새로 관측한 리셋 시각(`next_reset_at`)·발행 시각
+/// (`detected_at`)이고, 놓친 리셋은 두 리셋 시각 사이에 있다. 같은 그룹이고 두 리셋 시각이 각각 같은 리셋인 줄이
+/// 이미 있으면 쓰지 않으므로, 기억 쓰기가 실패해 다음 발행이 같은 놓침을 다시 세어도 줄은 하나다.
+///
 /// 실패는 던지지 않는다 — 경고 문자열로 돌려주고, 발행의 성공과 usage.json 은 그대로다.
 struct WeeklyResetRecorder: Sendable {
     let rowsFile: URL
     let observeLog: RouteObserveLog
     /// 그룹별 리셋 기억. 발행기가 쥔 usage.json 잠금 구간 안에서만 읽고 쓴다.
     let stateFile: URL
+    /// 놓친 리셋 기록. 발행기가 쥔 usage.json 잠금 구간 안에서만 읽고 덧붙인다.
+    let missesFile: URL
 
     static let schema = "cc-lane-weekly-reset v1"
+    static let missSchema = "cc-lane-weekly-reset-miss v1"
     /// 직전 usage.json 과 행 파일의 판독 상한(16 MiB).
     static let readLimit = 16 * 1024 * 1024
     /// 새로 관측한 리셋 시각이 기억된 것보다 이만큼(1.5주) 넘게 뒤면 그 사이의 리셋 하나가 관측 없이 지난 것이다.
@@ -76,8 +86,8 @@ struct WeeklyResetRecorder: Sendable {
         }
     }
 
-    /// 기억을 읽고, 직전 문서의 관측을 합치고, 쓸 행을 정해 덧붙인 뒤, 오래된 항목을 지우고 기억을 쓴다.
-    /// 돌려주는 것은 경고 줄이고, 순서는 기억 판독·놓친 리셋·행 파일·기억 쓰기다.
+    /// 기억을 읽고, 직전 문서의 관측을 합치고(놓친 리셋은 기록에 남긴다), 쓸 행을 정해 덧붙인 뒤, 오래된 항목을
+    /// 지우고 기억을 쓴다. 돌려주는 것은 경고 줄이고, 순서는 기억 판독·놓친 리셋·놓친 리셋 기록·행 파일·기억 쓰기다.
     ///
     /// 후보는 합치기 전과 합친 뒤 기억 양쪽에서 모은다. 합친 뒤만 보면 기억 파일이 없던 첫 발행에서도 직전 문서의
     /// 리셋을 잡고, 합치기 전도 보면 지난 발행이 행을 쓰지 못한 채 직전 문서가 이미 다음 리셋을 보일 때 한 번 더
@@ -99,11 +109,13 @@ struct WeeklyResetRecorder: Sendable {
         }
         let moment = Double(now)
         var candidates = memory.filter { $0.resetAt <= moment }
-        var missed = 0
+        var misses: [(last: Due, next: Due)] = []
         if let previous {
             for seen in Self.observed(previous: previous) {
                 if let index = memory.firstIndex(where: { $0.group == seen.group }) {
-                    if seen.resetAt - memory[index].resetAt > Self.missedResetSeconds { missed += 1 }
+                    if seen.resetAt - memory[index].resetAt > Self.missedResetSeconds {
+                        misses.append((memory[index], seen))
+                    }
                     memory[index] = seen
                 } else {
                     memory.append(seen)
@@ -115,8 +127,11 @@ struct WeeklyResetRecorder: Sendable {
                 candidates.append(due)
             }
         }
-        if missed > 0 {
-            warnings.append("주간 리셋을 관측하지 못하고 지난 그룹 \(missed)개 — 대조 행을 쓰지 못했다(\(rowsFile.path))")
+        if !misses.isEmpty {
+            warnings.append("주간 리셋을 관측하지 못하고 지난 그룹 \(misses.count)개 — 대조 행을 쓰지 못했다(\(rowsFile.path))")
+            if let warning = appendMisses(misses, now: now) {
+                warnings.append(warning)
+            }
         }
         if !candidates.isEmpty, let warning = append(candidates, now: now) {
             warnings.append(warning)
@@ -165,6 +180,67 @@ struct WeeklyResetRecorder: Sendable {
         return nil
     }
 
+    /// 기록에 아직 없는 놓친 리셋마다 한 줄을 덧붙인다. 돌려주는 것은 실패의 경고 줄이다. 읽지 못하면 쓰지 않는다.
+    private func appendMisses(_ misses: [(last: Due, next: Due)], now: Int64) -> String? {
+        let existing: [(group: String, lastResetAt: Double, nextResetAt: Double)]
+        switch BoundedFileRead.read(missesFile, limit: Self.readLimit) {
+        case .contents(let data):
+            existing = Self.recordedMisses(data)
+        case .unavailable where !FileManager.default.fileExists(atPath: missesFile.path):
+            existing = []
+        case .unavailable, .oversize:
+            return "놓친 리셋 기록 파일을 읽지 못했다(\(missesFile.path))"
+        }
+        let fresh = misses.filter { miss in
+            !existing.contains {
+                $0.group == miss.next.group && Self.sameReset($0.lastResetAt, miss.last.resetAt)
+                    && Self.sameReset($0.nextResetAt, miss.next.resetAt)
+            }
+        }
+        guard !fresh.isEmpty else { return nil }
+        var bytes = Data()
+        for miss in fresh {
+            var object = JSONObject()
+            object.set("schema", .mint(Self.missSchema))
+            object.set("group", .mint(miss.next.group))
+            object.set("members", .array(miss.next.members.map { .mint($0) }))
+            object.set("last_reset_at", UsageDocument.number(miss.last.resetAt) ?? .null)
+            object.set("next_reset_at", UsageDocument.number(miss.next.resetAt) ?? .null)
+            object.set("detected_at", .mint(now))
+            bytes.append(contentsOf: CanonJSON.encode(.object(object), .compact))
+            bytes.append(0x0A)
+        }
+        do {
+            try StoreIO.ensureDirectory(at: missesFile.deletingLastPathComponent())
+        } catch {
+            return "놓친 리셋 기록 디렉터리를 만들지 못했다(\(missesFile.deletingLastPathComponent().path))"
+        }
+        if let code = JSONLineAppend.append(bytes, to: missesFile) {
+            return "놓친 리셋 기록 덧붙이기 실패 errno=\(code)(\(missesFile.path))"
+        }
+        return nil
+    }
+
+    /// 놓친 리셋 기록에 이미 있는 `(group, last_reset_at, next_reset_at)`. 스키마가 다르거나 깨진 줄은 건너뛴다.
+    static func recordedMisses(_ data: Data) -> [(group: String, lastResetAt: Double, nextResetAt: Double)] {
+        data.split(separator: 0x0A, omittingEmptySubsequences: true).compactMap { line in
+            guard case .object(let object)? = try? CanonJSON.parse(Data(line)),
+                  case .present(.string(let schema)) = object.get("schema"), schema.value == missSchema,
+                  case .present(.string(let group)) = object.get("group"),
+                  case .present(.number(let last)) = object.get("last_reset_at"),
+                  let lastValue = last.doubleValue, lastValue.isFinite,
+                  case .present(.number(let next)) = object.get("next_reset_at"),
+                  let nextValue = next.doubleValue, nextValue.isFinite
+            else { return nil }
+            return (group.value, lastValue, nextValue)
+        }
+    }
+
+    /// 리셋 직전 잔여(bp). 사용률을 만분율로 반올림해 10000 에서 뺀다.
+    static func leftoverBp(_ utilization: Double) -> Int64 {
+        10_000 - Int64((utilization * 10_000).rounded())
+    }
+
     /// 행 한 줄. 키 순서는 이 함수가 고정한다.
     static func row(_ due: Due, now: Int64, observe: [RouteObserveLine]) -> JSONObject {
         var object = JSONObject()
@@ -173,7 +249,7 @@ struct WeeklyResetRecorder: Sendable {
         object.set("reset_at", UsageDocument.number(due.resetAt) ?? .null)
         object.set("detected_at", .mint(now))
         object.set("members", .array(due.members.map { .mint($0) }))
-        object.set("leftover_bp", .mint(10_000 - Int64((due.utilization * 10_000).rounded())))
+        object.set("leftover_bp", .mint(leftoverBp(due.utilization)))
         object.set("leftover_observed_at", UsageDocument.number(due.observedAt) ?? .null)
         let w7 = RouteObserveLog.lastW7(observe, group: due.group, resetAt: due.resetAt)
         object.set("w7_bp", w7.map { .mint($0.w7Bp) } ?? .null)

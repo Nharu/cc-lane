@@ -37,6 +37,13 @@ import Foundation
         #expect(moved.routeObserveFile.path == "/x/state/cc-cmds/pace/observe/route.jsonl")
     }
 
+    @Test func weeklyResetMissesFileFollowsStateRoot() throws {
+        let plain = try UsageEnvironment.resolve(home: Self.home, xdgConfigHome: nil, xdgStateHome: nil)
+        #expect(plain.weeklyResetMissesFile.path == "/fixture/home/.local/state/cc-lane/weekly-reset-misses.jsonl")
+        let moved = try UsageEnvironment.resolve(home: Self.home, xdgConfigHome: nil, xdgStateHome: "/x/state")
+        #expect(moved.weeklyResetMissesFile.path == "/x/state/cc-lane/weekly-reset-misses.jsonl")
+    }
+
     @Test func emptyXDGIsUnset() throws {
         let environment = try UsageEnvironment.resolve(home: Self.home, xdgConfigHome: "", xdgStateHome: "",
                                                        trackerPlist: "")

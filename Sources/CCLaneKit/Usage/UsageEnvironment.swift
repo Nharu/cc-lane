@@ -87,6 +87,11 @@ package struct UsageEnvironment: Sendable, Equatable {
         usageDirectory.appendingPathComponent(Self.weeklyResetStateFileName)
     }
 
+    /// 놓친 주간 리셋 사건 기록. 덧붙이기만 하고 정리하지 않으며, 대조 행 기록자가 사용량 파일의 잠금 아래에서만 쓴다.
+    var weeklyResetMissesFile: URL {
+        usageDirectory.appendingPathComponent(Self.weeklyResetMissesFileName)
+    }
+
     /// 조직마다의 5시간 한도 판정과 진행 중인 고정 0 구간. 판정기만 쓰고, 사용량 파일의 잠금 아래에서만 읽고 쓴다.
     var fiveHourLimitStateFile: URL {
         usageDirectory.appendingPathComponent(Self.fiveHourLimitStateFileName)
@@ -105,6 +110,7 @@ package struct UsageEnvironment: Sendable, Equatable {
     static let usageHistoryDirectoryName = "usage-history"
     static let weeklyResetsFileName = "weekly-resets.jsonl"
     static let weeklyResetStateFileName = "weekly-reset-state.json"
+    static let weeklyResetMissesFileName = "weekly-reset-misses.jsonl"
     static let fiveHourLimitStateFileName = "five-hour-limit-state.json"
     static let routeObserveDirectoryName = "observe"
     static let routeObserveFileName = "route.jsonl"

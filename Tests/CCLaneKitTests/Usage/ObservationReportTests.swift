@@ -88,6 +88,43 @@ import Foundation
         #expect(report.out == ["기록 없음"] + sources(fixture))
     }
 
+    /// W7 기록 없는 대조 행 하나. 리셋 시각을 정해 쓴다.
+    private static func row(resetAt: Int64, members: [String], group: String) -> String {
+        let list = members.map { "\"\($0)\"" }.joined(separator: ",")
+        return "{\"schema\":\"cc-lane-weekly-reset v1\",\"group\":\"\(group)\",\"reset_at\":\(resetAt),"
+            + "\"detected_at\":\(resetAt + 30),\"members\":[\(list)],\"leftover_bp\":3000,"
+            + "\"leftover_observed_at\":\(resetAt - 60),\"w7_bp\":null,\"w7_at\":null,\"w7_kind\":null}\n"
+    }
+
+    /// 한 그룹의 이웃한 두 행이 두 주 떨어져 있으면 그 사이에 주차 빈칸 한 줄과 요약 한 줄이 나온다.
+    /// 한 주 간격인 그룹에는 빈칸 줄이 없다.
+    @Test func w7ReportShowsAWeeklyGap() throws {
+        let fixture = try UsageFixture(trash: trash)
+        let week: Int64 = 604_800
+        try writeRows(fixture, Self.row(resetAt: Self.reset, members: ["u1"], group: "org:aaaa")
+            + Self.row(resetAt: Self.reset, members: ["u3"], group: "org:bbbb")
+            + Self.row(resetAt: Self.reset + week, members: ["u3"], group: "org:bbbb")
+            + Self.row(resetAt: Self.reset + 2 * week, members: ["u1", "u2"], group: "org:aaaa"))
+        let report = core(fixture).w7Report()
+        #expect(report.exitCode == 0)
+        #expect(report.err.isEmpty)
+        let gap = "주차 빈칸 · 구성 계정 u1, u2 · 리셋 2026-10-20 12:00 ~ 2026-11-03 12:00 사이 대조 행 없음"
+        let summary = "주차 빈칸 1곳 — 놓친 리셋 기록 \(fixture.weeklyResetMissesFile.path), "
+            + "이력이 남아 있으면 cc-lane usage backfill-resets 로 보충한다"
+        let out = report.out
+        #expect(out.filter { $0.hasPrefix("주차 빈칸 · ") } == [gap])
+        let gapIndex = try #require(out.firstIndex(of: gap))
+        let lastRow = try #require(out.lastIndex { $0.hasPrefix("구성 계정 ") })
+        let judged = try #require(out.firstIndex { $0.hasPrefix("판정 가능한 ") })
+        #expect(out.filter { $0.hasPrefix("구성 계정 ") }.count == 4)
+        #expect(lastRow < gapIndex && gapIndex < judged)
+        let summaryIndex = try #require(out.firstIndex(of: summary))
+        let burnSummary = try #require(out.firstIndex { $0.hasPrefix("6시간 소진 판정 가능한 ") })
+        #expect(summaryIndex == burnSummary + 1)
+        #expect(Array(out.suffix(from: summaryIndex + 1)) == sources(fixture))
+        #expect(!out.contains { $0.contains("u3") && $0.hasPrefix("주차 빈칸") })
+    }
+
     // MARK: - w7-report 의 6시간 소진 판정
 
     /// 리셋 한 주 전. 관측 줄은 이 시각부터 쓴다.

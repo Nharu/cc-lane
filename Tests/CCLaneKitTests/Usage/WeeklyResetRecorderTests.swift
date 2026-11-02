@@ -364,6 +364,47 @@ import Foundation
         #expect(!next.sideWarnings.contains { $0.hasPrefix(prefix) })
     }
 
+    /// 놓친 리셋을 세면 그 사건 한 줄이 놓친 리셋 기록에 남고 경고 줄도 그대로다. 기억을 R0 를 기억한 바이트로
+    /// 되돌려 같은 놓침을 다시 세어도 줄은 하나다. 한 주 뒤 리셋만 관측한 그룹에서는 기록 파일이 생기지 않는다.
+    @Test func skippedResetLeavesOneMissLine() throws {
+        let prefix = "주간 리셋을 관측하지 못하고 지난 그룹"
+        let r0 = Self.reset
+        let skipped = try UsageFixture(trash: trash)
+        try publish(skipped, at: r0 - 600, [
+            UsageFixture.usageAccount("u1", orgHash: "5f3c", weekly: "0.46", resetsAt: r0, observedAt: r0 - 660),
+        ])
+        let remembered = try Data(contentsOf: skipped.weeklyResetStateFile)
+        let late = r0 + Self.week + 3600
+        let next = r0 + 2 * Self.week
+        let skippedDocument = [
+            UsageFixture.usageAccount("u1", orgHash: "5f3c", weekly: "0.2", resetsAt: next, observedAt: late - 60),
+        ]
+        let report = try publish(skipped, at: late, skippedDocument)
+        #expect(report.sideWarnings.filter { $0.hasPrefix(prefix + " 1개") }.count == 1)
+        #expect(!report.sideWarnings.contains { $0.contains(skipped.weeklyResetMissesFile.path) })
+        let expected = "{\"schema\":\"cc-lane-weekly-reset-miss v1\",\"group\":\"org:5f3c\",\"members\":[\"u1\"],"
+            + "\"last_reset_at\":\(Int64(r0)),\"next_reset_at\":\(Int64(next)),\"detected_at\":\(Int64(late))}\n"
+        #expect(try String(contentsOf: skipped.weeklyResetMissesFile, encoding: .utf8) == expected)
+        let mode = try FileManager.default.attributesOfItem(atPath: skipped.weeklyResetMissesFile.path)[.posixPermissions]
+            as? NSNumber
+        #expect(mode?.intValue == 0o600)
+
+        try skipped.writeWeeklyResetState(remembered)
+        let again = try publish(skipped, at: late + 60, skippedDocument)
+        #expect(again.sideWarnings.filter { $0.hasPrefix(prefix + " 1개") }.count == 1)
+        #expect(try String(contentsOf: skipped.weeklyResetMissesFile, encoding: .utf8) == expected)
+
+        let normal = try UsageFixture(trash: trash)
+        try publish(normal, at: r0 - 600, [
+            UsageFixture.usageAccount("u1", orgHash: "5f3c", weekly: "0.46", resetsAt: r0, observedAt: r0 - 660),
+        ])
+        try publish(normal, at: r0 + 3600, [
+            UsageFixture.usageAccount("u1", orgHash: "5f3c", weekly: "0.2", resetsAt: r0 + Self.week,
+                                      observedAt: r0 + 3540),
+        ])
+        #expect(!FileManager.default.fileExists(atPath: normal.weeklyResetMissesFile.path))
+    }
+
     /// 기억 파일이 깨졌으면 경고 한 줄을 남기고 빈 기억에서 시작한다. 직전 문서의 리셋은 그대로 행이 되고, 기억
     /// 파일은 새로 쓰여 다시 읽힌다.
     @Test func corruptStateFileIsWarnedAndRewritten() throws {
