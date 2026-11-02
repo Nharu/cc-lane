@@ -183,6 +183,8 @@ struct UsageHistoryLine: Equatable, Sendable {
     struct Window: Equatable, Sendable {
         let u: Double
         let resetsAt: Double?
+        /// 트래커가 그 창을 갱신한 시각. 줄에 없거나 유한한 수가 아니면 `nil` 이다.
+        var observedAt: Double? = nil
     }
 
     let at: Int64
@@ -225,7 +227,12 @@ struct UsageHistoryLine: Equatable, Sendable {
            double.isFinite {
             resetsAt = double
         }
-        return Window(u: value, resetsAt: resetsAt)
+        var observedAt: Double?
+        if case .present(.number(let observed)) = object.get("observed_at"), let double = observed.doubleValue,
+           double.isFinite {
+            observedAt = double
+        }
+        return Window(u: value, resetsAt: resetsAt, observedAt: observedAt)
     }
 }
 

@@ -49,6 +49,7 @@ import Foundation
     private static let requiredUsageFiles: Set<String> = [
         "UsageLogin.swift", "UsagePublisher.swift", "TrackerIngest.swift", "BoundedFileRead.swift",
         "UsageHistory.swift", "WeeklyResetRecorder.swift", "RouteObserveLog.swift", "ObservationReport.swift",
+        "WeeklyResetBackfill.swift",
     ]
 
     /// 부분 문자열로 찾는 금지 낱말.

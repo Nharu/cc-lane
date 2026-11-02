@@ -32,6 +32,15 @@ enum UsageCommands {
                 let id = try parsePassTrace(Array(arguments.dropFirst()))
                 let now = Int64(Date().timeIntervalSince1970.rounded(.down))
                 return observe(environment: environment) { $0.passTrace(id: id, now: now) }
+            case "backfill-resets":
+                let parsed = try CommandLineParsing.parse(Array(arguments.dropFirst()), valued: [],
+                                                          flags: ["--dry-run"])
+                try parsed.none()
+                let dryRun = parsed.flags.contains("--dry-run")
+                let now = Int64(Date().timeIntervalSince1970.rounded(.down))
+                return report(environment: environment) {
+                    WeeklyResetBackfill(environment: $0, timeZone: .current).run(now: now, dryRun: dryRun)
+                }
             default:
                 throw UsageError(message: "모르는 하위 명령: usage \(verb)")
             }
@@ -111,6 +120,12 @@ enum UsageCommands {
     /// 대조 명령 한 번. 환경을 해석해 코어를 부르고 줄을 낸다. 읽기만 한다.
     static func observe(environment: (_ trackerPlist: String?) throws(UsageEnvironmentError) -> UsageEnvironment,
                         _ body: (ObservationReportCore) -> ObservationReport) -> ExitCode {
+        report(environment: environment) { body(ObservationReportCore(environment: $0, timeZone: .current)) }
+    }
+
+    /// 환경을 해석해 코어를 부르고 보고의 줄과 종료 코드를 낸다. 환경 해석이 실패하면 환경 오류 줄과 거부다.
+    static func report(environment: (_ trackerPlist: String?) throws(UsageEnvironmentError) -> UsageEnvironment,
+                       _ body: (UsageEnvironment) -> ObservationReport) -> ExitCode {
         let resolved: UsageEnvironment
         do throws(UsageEnvironmentError) {
             resolved = try environment(nil)
@@ -118,7 +133,7 @@ enum UsageCommands {
             Console.err("cc-lane: 환경 오류: \(render(error))")
             return .refused
         }
-        let report = body(ObservationReportCore(environment: resolved, timeZone: .current))
+        let report = body(resolved)
         for line in report.out { Console.out(line) }
         for line in report.err { Console.err(line) }
         return ExitCode(rawValue: report.exitCode) ?? .refused
