@@ -226,13 +226,21 @@ struct UsageFixture {
     }
 
     /// 가짜 대여 원천. 차용 스위치는 켜졌고, 인터록은 임시 홈의 인벤토리를 제품 판독으로 읽고, 홈 조직은 조직
-    /// A 다. 볼트·라우터 임대 표에 닿지 않는다.
+    /// A 다. 차용 기록은 기본으로 없고, 슬러그의 조직은 기본으로 모른다. 볼트·라우터 임대 표에 닿지 않는다.
+    /// `homeOrgReads` 를 주면 바인딩 홈 조직을 읽을 때마다 하나씩 센다.
     func lendingSources(homeOrg: String? = orgAHash,
+                        borrowRecord: BorrowRecordRead = .absent,
+                        homeOrgForSlug: @escaping @Sendable (String) -> String? = { _ in nil },
+                        homeOrgReads: ReadCounter? = nil,
                         lentLive: @escaping @Sendable (String) -> Int64? = { _ in 0 }) -> LendingSources {
         let environment = inventory.environment
         return LendingSources(borrowEnabled: { true },
                               borrowInventory: { BorrowInventoryFile(environment: environment).accounts() },
-                              homeOrg: { homeOrg }, lentLive: lentLive)
+                              homeOrg: {
+                                  homeOrgReads?.increment()
+                                  return homeOrg
+                              },
+                              borrowRecord: { borrowRecord }, homeOrgForSlug: homeOrgForSlug, lentLive: lentLive)
     }
 
     func publisher(interval: Int64 = 60, sources: LendingSources) -> UsagePublisher {
@@ -268,6 +276,77 @@ struct UsageFixture {
         guard case .present(.object(let lending))? = try publishedRow(id)?.get("lending") else { return nil }
         return lending
     }
+
+    // MARK: - 5시간 한도
+
+    var fiveHourLimitStateFile: URL { environment.fiveHourLimitStateFile }
+
+    /// 5시간 한도 판정 기억 파일 자리에 원시 바이트를 둔다.
+    func writeFiveHourLimitState(_ bytes: Data) throws {
+        try FileManager.default.createDirectory(at: fiveHourLimitStateFile.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try bytes.write(to: fiveHourLimitStateFile)
+    }
+
+    /// 조직 해시마다 판정 하나를 실은 판정 기억(진행 중 구간 없음).
+    static func fiveHourLimitState(_ states: [(orgHash: String, state: String)]) -> Data {
+        let orgs = states.map {
+            "{\"org_hash\": \"\($0.orgHash)\", \"state\": \"\($0.state)\", \"decided_at\": null, \"run\": null}"
+        }
+        return Data(("{\"schema\": \"cc-lane-five-hour-limit-state v1\", \"orgs\": [\(orgs.joined(separator: ", "))]}\n")
+            .utf8)
+    }
+
+    /// 대여에 등록된 cc(예약·무인 꺼짐·`auto`)와 무인 계정들의 계정 디렉터리와 인벤토리. 계정마다 조직(`nil` 이면
+    /// 로그인 기록 없음)과 `five_hour_limit` 값의 JSON 조각(`nil` 이면 키 없음)을 준다.
+    func writeFiveHourLimitInventory(ccOrg: String?, ccLimit: String? = nil,
+                                     others: [(id: String, org: String?, limit: String?)]) throws {
+        let cc = try account("cc", org: ccOrg)
+        var rows = [InventoryFixture.account("cc", cc, reserved: true, lending: "\"auto\"", fiveHourLimit: ccLimit)]
+        for other in others {
+            let directory = try account(other.id, org: other.org)
+            rows.append(InventoryFixture.account(other.id, directory, unattended: "enabled", fiveHourLimit: other.limit))
+        }
+        try inventory.write(InventoryFixture.document(rows))
+    }
+
+    /// 발행된 계정 행의 `five_hour_limit` 를 `(state, source)` 로. 키가 없으면 `nil`.
+    func publishedFiveHourLimit(_ id: String) throws -> (state: String, source: String)? {
+        guard case .present(.object(let limit))? = try publishedRow(id)?.get("five_hour_limit"),
+              case .present(.string(let state)) = limit.get("state"),
+              case .present(.string(let source)) = limit.get("source")
+        else { return nil }
+        return (state.value, source.value)
+    }
+
+    /// 발행된 계정 행의 `exhausted_until_epoch`. `null` 이면 `nil`.
+    func publishedExhaustedUntil(_ id: String) throws -> Double? {
+        guard case .present(.number(let value))? = try publishedRow(id)?.get("exhausted_until_epoch") else {
+            return nil
+        }
+        return value.doubleValue
+    }
+}
+
+/// 원천 호출 횟수. 발행기가 한 회차에 원천을 몇 번 읽는지 단언한다.
+final class ReadCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    func increment() {
+        lock.lock()
+        defer { lock.unlock() }
+        value += 1
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
+extension UsageFixture {
 
     private static func token(_ value: Double) -> String {
         value == value.rounded() ? String(Int64(value)) : String(value)

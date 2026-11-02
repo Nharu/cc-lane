@@ -63,10 +63,13 @@ struct UsageAccount: Equatable, Sendable {
     let resetPasses: ResetPassSummary?
     /// 대여 결정. 대여에 등록된 행에만 있고, 없으면 키 자체를 싣지 않는다.
     var lending: LendingDecision? = nil
+    /// 5시간 한도의 유효 상태. 모든 계정이 싣는다. 발행기가 잠금 안에서 판정과 인벤토리 지정으로 단다.
+    var fiveHourLimit: FiveHourLimit = .unknownAuto
 
-    /// 소진된 창 가운데 리셋 시각을 아는 것의 가장 늦은 리셋. 그런 창이 없으면 `nil`.
+    /// 소진된 창 가운데 리셋 시각을 아는 것의 가장 늦은 리셋. 그런 창이 없으면 `nil`. 5시간 한도가 없는
+    /// 계정은 주간 창만 본다 — 그 계정의 5시간 창은 소진되어도 쓰는 것을 막지 않는다.
     var exhaustedUntil: UsageWindow? {
-        [fiveHour, sevenDay].compactMap { $0 }
+        (fiveHourLimit.state == .unlimited ? [sevenDay] : [fiveHour, sevenDay]).compactMap { $0 }
             .filter { $0.isExhausted && $0.resetsAtEpoch != nil }
             .max { ($0.resetsAtEpoch ?? 0) < ($1.resetsAtEpoch ?? 0) }
     }
@@ -77,11 +80,35 @@ struct UsageAccount: Equatable, Sendable {
     var isObserved: Bool { fiveHour != nil || sevenDay != nil }
 }
 
+/// 계정의 5시간 한도 유효 상태와 그 출처. 발행본의 `five_hour_limit` 객체다.
+struct FiveHourLimit: Equatable, Sendable {
+    /// 상태를 정한 곳 — 판정기(`auto`) 또는 인벤토리의 수동 지정(`manual`).
+    enum Source: String, Equatable, Sendable {
+        case auto
+        case manual
+    }
+
+    let state: FiveHourLimitState
+    let source: Source
+
+    /// 판정도 지정도 없는 계정의 값.
+    static let unknownAuto = FiveHourLimit(state: .unknown, source: .auto)
+
+    /// 키 순서는 `state`, `source`.
+    var value: JSONValue {
+        var object = JSONObject()
+        object.set("state", .mint(state.rawValue))
+        object.set("source", .mint(source.rawValue))
+        return .object(object)
+    }
+}
+
 /// `usage.json`, 스키마 `cc-lane-usage v1`.
 ///
 /// 키 순서는 이 타입이 고정한다. 봉투는 `schema`·`written_at_epoch`·`publish_interval_s` 다음에
 /// `accounts` 이고, 판독기의 파일 신선도 규칙이 앞의 둘을 잰다. 시각 키는 언제나 `_epoch` 접미 철자다.
-/// 대여에 등록된 행만 `reset_passes` 다음에 `lending` 을 더 싣는다.
+/// 계정 키는 `id`·`config_dir`·`org_hash`·`login`·`status`·`exhausted_until_epoch`·`windows`·
+/// `five_hour_limit`·`reset_passes` 순서이고, 대여에 등록된 행만 `reset_passes` 다음에 `lending` 을 더 싣는다.
 struct UsageDocument: Equatable, Sendable {
     let writtenAtEpoch: Int64
     let publishIntervalSeconds: Int64
@@ -117,6 +144,7 @@ struct UsageDocument: Equatable, Sendable {
         windows.set("five_hour", window(account.fiveHour))
         windows.set("seven_day", window(account.sevenDay))
         object.set("windows", .object(windows))
+        object.set("five_hour_limit", account.fiveHourLimit.value)
         object.set("reset_passes", account.resetPasses.map(resetPasses) ?? .null)
         if let lending = account.lending { object.set("lending", lending.value) }
         return .object(object)

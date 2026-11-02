@@ -12,16 +12,19 @@ package struct AccountAddRequest: Equatable, Sendable {
     package var unattended: UnattendedState?
     /// 참이면 `publish_only: true` 를 일곱째 키로 싣는다. 거짓이면 그 키를 싣지 않는다.
     package var publishOnly: Bool
+    /// `auto` 가 아니면 `five_hour_limit` 를 맨 끝 키로 싣는다. `auto` 면 그 키를 싣지 않는다.
+    package var fiveHourLimit: FiveHourLimitSetting
 
     package init(id: String, configDir: String? = nil, label: String? = nil,
                  interactiveReserved: Bool = false, unattended: UnattendedState? = nil,
-                 publishOnly: Bool = false) {
+                 publishOnly: Bool = false, fiveHourLimit: FiveHourLimitSetting = .auto) {
         self.id = id
         self.configDir = configDir
         self.label = label
         self.interactiveReserved = interactiveReserved
         self.unattended = unattended
         self.publishOnly = publishOnly
+        self.fiveHourLimit = fiveHourLimit
     }
 }
 
@@ -137,6 +140,9 @@ package struct AccountLifecycle: Sendable {
         object.set(AccountField.unattended, .mint((request.unattended ?? .disabled).rawValue))
         object.set(AccountField.addedAt, .mint(Self.timestamp(now())))
         if request.publishOnly { object.set(AccountField.publishOnly, .mint(true)) }
+        if request.fiveHourLimit != .auto {
+            object.set(AccountField.fiveHourLimit, .mint(request.fiveHourLimit.rawValue))
+        }
 
         let provisioning = try store.mutate { (draft: inout InventoryDraft) throws(InventoryError) -> AccountDriftSummary? in
             draft.accounts.append(object)
@@ -232,13 +238,14 @@ package struct AccountLifecycle: Sendable {
     /// 행에 `auto` 를 쓰는 변경은 거부되고, 손으로 넣은 연성 결함이 남은 인벤토리에서는 그 결함을 지우는
     /// 변경(`interactiveLending: .off` 등)만 통과한다. 발행 전용 키도 같다 — `publish_only` 가 참인 행에
     /// 예약·무인 사용(`enabled`·`draining`)·대여 `auto` 를 거는 변경은 `publish-not-isolated` 로 거부된다.
-    /// `publishOnly: false` 는 키를 지우지 않고 `false` 를 쓴다.
+    /// `publishOnly: false` 는 키를 지우지 않고 `false` 를 쓴다. `fiveHourLimit` 도 받은 값을 `auto` 까지
+    /// 그대로 쓰고 키를 지우지 않는다.
     package func set(id: String, unattended: UnattendedState? = nil, interactiveReserved: Bool? = nil,
                      label: String? = nil, interactiveLending: InteractiveLending? = nil,
-                     publishOnly: Bool? = nil)
+                     publishOnly: Bool? = nil, fiveHourLimit: FiveHourLimitSetting? = nil)
         throws(InventoryError) -> InventoryAccount {
         guard unattended != nil || interactiveReserved != nil || label != nil || interactiveLending != nil
-                || publishOnly != nil
+                || publishOnly != nil || fiveHourLimit != nil
         else { throw .nothingToSet }
         let object = try store.mutate { (draft: inout InventoryDraft) throws(InventoryError) -> JSONObject in
             guard let index = draft.index(of: id) else { throw .unknownAccount(id) }
@@ -251,6 +258,9 @@ package struct AccountLifecycle: Sendable {
                 draft.accounts[index].set(AccountField.interactiveLending, .mint(interactiveLending.rawValue))
             }
             if let publishOnly { draft.accounts[index].set(AccountField.publishOnly, .mint(publishOnly)) }
+            if let fiveHourLimit {
+                draft.accounts[index].set(AccountField.fiveHourLimit, .mint(fiveHourLimit.rawValue))
+            }
             return draft.accounts[index]
         }
         guard let account = InventoryAccount(object) else { throw .wouldViolate([]) }

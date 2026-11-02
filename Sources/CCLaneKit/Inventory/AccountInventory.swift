@@ -16,6 +16,16 @@ package enum InteractiveLending: String, CaseIterable, Sendable {
     case off
 }
 
+/// 계정의 5시간 한도를 사람이 어떻게 지정했는지. 키가 없으면 `auto` 다 — 발행기의 자동 판정을 따른다.
+package enum FiveHourLimitSetting: String, CaseIterable, Sendable {
+    /// 자동 판정을 따른다.
+    case auto
+    /// 5시간 한도가 없다.
+    case unlimited
+    /// 5시간 한도가 있다.
+    case limited
+}
+
 /// 인벤토리의 계정 한 항목을 타입으로 읽은 것. 불변식을 통과한 문서에서만 만든다.
 package struct InventoryAccount: Equatable, Sendable {
     package let id: String
@@ -34,6 +44,10 @@ package struct InventoryAccount: Equatable, Sendable {
     /// 값·`null`)이면 거짓이다. 결함 값은 연성 위반이라 이 항목을 만들지 못하게 하면 읽는 쪽의 개수 대조가
     /// 닫힌다.
     package let publishOnly: Bool
+    /// **총함수 판독이다.** 값이 `"auto"`·`"unlimited"`·`"limited"` 가운데 하나인 문자열일 때만 그 값이고,
+    /// 키가 없거나 결함 값(값 밖 문자열·문자열 아닌 값·`null`)이면 `.auto` 다. 결함 값은 연성 위반이라 이
+    /// 항목을 만들지 못하게 하면 읽는 쪽의 개수 대조가 닫힌다.
+    package let fiveHourLimit: FiveHourLimitSetting
 
     /// 대여에 등록됐는지 — `auto` 이고, 대화형 예약이고, 무인 꺼짐일 때만.
     package var isLendingEnrolled: Bool {
@@ -65,6 +79,8 @@ package struct InventoryAccount: Equatable, Sendable {
             InventoryValidator.string(object, AccountField.interactiveLending) == InteractiveLending.auto.rawValue
             ? .auto : .off
         self.publishOnly = InventoryValidator.bool(object, AccountField.publishOnly) == true
+        self.fiveHourLimit = InventoryValidator.string(object, AccountField.fiveHourLimit)
+            .flatMap(FiveHourLimitSetting.init(rawValue:)) ?? .auto
     }
 }
 
@@ -78,6 +94,7 @@ enum AccountField {
     static let addedAt = "added_at"
     static let interactiveLending = "interactive_lending"
     static let publishOnly = "publish_only"
+    static let fiveHourLimit = "five_hour_limit"
 }
 
 /// 인벤토리 파일 판독의 결과.

@@ -469,6 +469,78 @@ import Darwin
         #expect(try engine.list().accounts.isEmpty)
     }
 
+    // MARK: - 5시간 한도 지정
+
+    /// `auto` 가 아닐 때만 `five_hour_limit` 를 맨 끝 키로 싣는다.
+    @Test func addFiveHourLimitWritesTheKeyOnlyWhenNotAuto() throws {
+        let f = try fixture()
+        let engine = f.lifecycle()
+        let unlimited = try engine.add(AccountAddRequest(id: "free", fiveHourLimit: .unlimited))
+        #expect(unlimited.account.fiveHourLimit == .unlimited)
+        let free = try #require(try storedAccount(f, "free"))
+        #expect(free.keys == ["id", "config_dir", "label", "interactive_reserved", "unattended", "added_at",
+                              "five_hour_limit"])
+        #expect(free.get("five_hour_limit") == .present(.mint("unlimited")))
+
+        let limited = try engine.add(AccountAddRequest(id: "capped", publishOnly: true, fiveHourLimit: .limited))
+        #expect(limited.account.fiveHourLimit == .limited)
+        let capped = try #require(try storedAccount(f, "capped"))
+        #expect(capped.keys == ["id", "config_dir", "label", "interactive_reserved", "unattended", "added_at",
+                                "publish_only", "five_hour_limit"])
+        #expect(capped.get("five_hour_limit") == .present(.mint("limited")))
+
+        let auto = try engine.add(AccountAddRequest(id: "work", fiveHourLimit: .auto))
+        #expect(auto.account.fiveHourLimit == .auto)
+        let work = try #require(try storedAccount(f, "work"))
+        #expect(work.keys == ["id", "config_dir", "label", "interactive_reserved", "unattended", "added_at"])
+        #expect(InventoryValidator.violations(of: try f.root(), prefix: f.prefix).isEmpty)
+        #expect(try engine.list().accounts.map(\.fiveHourLimit) == [.unlimited, .limited, .auto])
+    }
+
+    /// `auto` 까지 받은 값을 그대로 쓰고 키를 지우지 않으며, 다른 키는 그대로다.
+    @Test func setFiveHourLimitWritesEveryValueAndKeepsOtherKeys() throws {
+        let f = try fixture()
+        let engine = f.lifecycle()
+        _ = try engine.add(AccountAddRequest(id: "pub", label: "발행", publishOnly: true))
+        #expect(try storedValue(f, "pub", "five_hour_limit") == nil)
+        let before = try #require(try storedAccount(f, "pub"))
+
+        let on = try engine.set(id: "pub", fiveHourLimit: .unlimited)
+        #expect(on.fiveHourLimit == .unlimited && on.isPublishOnly && on.label == "발행")
+        #expect(try storedValue(f, "pub", "five_hour_limit") == .mint("unlimited"))
+        #expect(try engine.set(id: "pub", fiveHourLimit: .limited).fiveHourLimit == .limited)
+        #expect(try storedValue(f, "pub", "five_hour_limit") == .mint("limited"))
+
+        let auto = try engine.set(id: "pub", fiveHourLimit: .auto)
+        #expect(auto.fiveHourLimit == .auto)
+        #expect(try storedValue(f, "pub", "five_hour_limit") == .mint("auto"))
+        let after = try #require(try storedAccount(f, "pub"))
+        #expect(after.keys == before.keys + ["five_hour_limit"])
+        for key in before.keys { #expect(after.get(key) == before.get(key), "\(key)") }
+        #expect(engine.check().state == .checked(violations: [], routerVerdict: "ok"))
+    }
+
+    /// 손으로 넣은 `five_hour_limit` 결함이 남은 인벤토리에서는 그 결함을 지우는 변경만 통과한다.
+    @Test func fiveHourLimitFaultBlocksOtherWritesUntilCleared() throws {
+        let f = try fixture()
+        let engine = f.lifecycle()
+        try f.write(InventoryFixture.document([
+            InventoryFixture.account("work", f.accountDirectory("work"), unattended: "enabled",
+                                     fiveHourLimit: "\"none\""),
+        ]))
+        let listing = try engine.list()
+        #expect(listing.accounts.first?.fiveHourLimit == .auto)
+        #expect(listing.violations == [.init(reason: .fiveHourLimit, account: "work")])
+        #expect(engine.check().isValid)
+
+        let label = try refusal(f) { () throws(InventoryError) in _ = try engine.set(id: "work", label: "업무") }
+        #expect(label == .wouldViolate([.init(reason: .fiveHourLimit, account: "work")]))
+
+        #expect(try engine.set(id: "work", fiveHourLimit: .unlimited).fiveHourLimit == .unlimited)
+        #expect(engine.check().state == .checked(violations: [], routerVerdict: "ok"))
+        #expect(try engine.set(id: "work", label: "업무").label == "업무")
+    }
+
     @Test func mutationsRefuseBrokenOrUnreadableDocuments() throws {
         let f = try fixture()
         let engine = f.lifecycle()
