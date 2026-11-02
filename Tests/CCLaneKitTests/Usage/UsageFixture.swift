@@ -143,6 +143,7 @@ struct UsageFixture {
     var weeklyResetsFile: URL { environment.weeklyResetsFile }
     var routeObserveFile: URL { environment.routeObserveFile }
     var weeklyResetStateFile: URL { environment.weeklyResetStateFile }
+    var weeklyResetMissesFile: URL { environment.weeklyResetMissesFile }
 
     /// 주간 리셋 기억 파일 자리에 원시 바이트를 둔다.
     func writeWeeklyResetState(_ bytes: Data) throws {
