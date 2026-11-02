@@ -733,6 +733,71 @@ extension UsagePublisherTests {
                 #expect(state.samples.contains { $0.at == Self.now + 600 && !$0.lent }, "\(round)")
             }
         }
+
+        /// 대여에 등록된 cc 와 무인 u1. cc 의 `five_hour_limit` 수동 지정은 JSON 조각(`nil` 이면 키 없음)이고,
+        /// 리셋 10시간 뒤의 강제 열기를 둬 표본 이력·지평·여유 조건을 건너뛴다 — 5시간 조건만 남는다.
+        private func forcedOpen(ccLimit: String?, ccSession: String) throws -> UsageFixture {
+            let fixture = try UsageFixture(trash: trash)
+            try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgA, ccLimit: ccLimit,
+                                                    others: [("u1", UsageFixture.orgB, nil)])
+            try fixture.writeLendingTracker(ccSession: ccSession, ccWeeklyResetIn: 10 * 3600)
+            try LendingOverrideStore(file: fixture.environment.lendingOverrideFile)
+                .writeOpen(untilEpoch: Self.now + 3600, setAtEpoch: Self.now)
+            return fixture
+        }
+
+        /// cc 행이 한도 없음으로 발행되면 u5 60% 여도 5시간 상한으로 닫히지 않는다. 한도 있는 cc 행은 지금처럼
+        /// 상한으로 닫힌다.
+        @Test func unlimitedCcRowIsNotClosedByTheFiveHourCap() throws {
+            let unlimited = try forcedOpen(ccLimit: "\"unlimited\"", ccSession: "60")
+            try publish(unlimited)
+            #expect(try unlimited.publishedFiveHourLimit("cc")?.state == "unlimited")
+            let lending = try #require(try unlimited.publishedLending("cc"))
+            #expect(LendingCommandCore.token(lending.get("state")) == "open")
+            #expect(LendingCommandCore.token(lending.get("reason")) == "-")
+
+            let limited = try forcedOpen(ccLimit: "\"limited\"", ccSession: "60")
+            try publish(limited)
+            #expect(try reason(limited) == "five-hour-cap")
+        }
+
+        /// 대여 중 cc 의 5시간이 소진돼도 한도 없는 cc 행이면 트립와이어를 세우지 않는다. 한도 있는 cc 행은
+        /// 같은 발행으로 다음 5시간 리셋까지 세운다.
+        @Test func unlimitedCcRowDoesNotTripWhileLent() throws {
+            let unlimited = try forcedOpen(ccLimit: "\"unlimited\"", ccSession: "100")
+            try publish(unlimited, lentLive: { _ in 1 })
+            guard case .present(let unlimitedState) = unlimited.lendingState() else {
+                Issue.record("상태 파일이 없다"); return
+            }
+            #expect(unlimitedState.trip == nil)
+            #expect(unlimitedState.samples.last?.u5 == 10_000)
+
+            let limited = try forcedOpen(ccLimit: "\"limited\"", ccSession: "100")
+            try publish(limited, lentLive: { _ in 1 })
+            guard case .present(let limitedState) = limited.lendingState() else {
+                Issue.record("상태 파일이 없다"); return
+            }
+            #expect(limitedState.trip == LendingTrip(eventEpoch: Self.now, untilEpoch: Self.now + 3600))
+        }
+
+        /// 발행본 판독은 cc 행의 한도 없음을 옮기고, `cc-lane lending` 상태 줄은 그 행의 5시간 상한을 적용하지
+        /// 않는다고 낸다.
+        @Test func statusSaysTheFiveHourCapDoesNotApplyToAnUnlimitedRow() throws {
+            let unlimited = try forcedOpen(ccLimit: "\"unlimited\"", ccSession: "60")
+            try publish(unlimited)
+            let row = try #require(LendingPublishedRow.read(usageFile: unlimited.environment.usageFile, id: "cc"))
+            #expect(row.fiveHourUnlimited)
+            let status = LendingCommandCore(environment: unlimited.environment).status(now: Self.now)
+            #expect(status.out.contains("5시간: 한도 없음 (상한 적용 안 함)"))
+            #expect(!status.out.contains { $0.hasPrefix("5시간: u5=") })
+
+            let limited = try forcedOpen(ccLimit: nil, ccSession: "60")
+            try publish(limited)
+            #expect(LendingPublishedRow.read(usageFile: limited.environment.usageFile, id: "cc")?.fiveHourUnlimited
+                    == false)
+            #expect(LendingCommandCore(environment: limited.environment).status(now: Self.now).out
+                        .contains("5시간: u5=6000 bp / 상한 5000"))
+        }
     }
 }
 

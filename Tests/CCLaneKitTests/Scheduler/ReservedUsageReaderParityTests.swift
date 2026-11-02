@@ -163,6 +163,37 @@ import Foundation
         #expect(UsageRules.classify(edge, now: Self.now) == .known(utilization: 0.1, resetsAt: nil))
     }
 
+    /// `five_hour_limit.state` 가 `unlimited` 인 행만 참이다. 키가 없거나 객체가 아니거나 다른 값이면 거짓이고,
+    /// 창의 분류는 그 키와 상관없이 앱 판독기와 같다.
+    @Test func fiveHourUnlimitedReadsOnlyTheUnlimitedState() {
+        let text = Self.file(accounts: """
+            [
+              {"id":"fresh","windows":{"five_hour":{"utilization":0,"resets_at_epoch":\(Self.now + 18_000),"observed_at_epoch":\(Self.now - 5),"source":"tracker"},
+                                       "seven_day":{"utilization":0.3,"observed_at_epoch":\(Self.now - 5),"source":"tracker"}},
+               "five_hour_limit":{"state":"unlimited","source":"manual"}},
+              {"id":"stale","windows":{"five_hour":null},"five_hour_limit":{"state":"unlimited","source":"auto"}},
+              {"id":"sources","five_hour_limit":{"state":"limited","source":"auto"}},
+              {"id":"shapes","five_hour_limit":{"state":"unknown","source":"auto"}},
+              {"id":"numbers","five_hour_limit":"unlimited"},
+              {"id":"missing-utilization","five_hour_limit":{"state":true,"source":"manual"}},
+              {"id":"no-windows"}
+            ]
+            """)
+        let facts = ReservedUsageReader.decode(Data(text.utf8))
+        let flags = ["fresh", "stale", "sources", "shapes", "numbers", "missing-utilization", "no-windows"]
+            .map { facts.account(id: $0)?.fiveHourUnlimited }
+        #expect(flags == [true, true, false, false, false, false, false])
+        assertParity(text)
+    }
+
+    /// 새 키가 없는 기존 픽스처의 모든 행은 거짓이다.
+    @Test func rowsWithoutTheLimitKeyReadLimited() {
+        let facts = ReservedUsageReader.decode(Data(Self.file(accounts: Self.windows).utf8))
+        for id in Self.ids {
+            #expect(facts.account(id: id)?.fiveHourUnlimited != true, "id \(id)")
+        }
+    }
+
     // MARK: - 파일 입출력
 
     @Test func missingAndOversizeFilesAreUnusable() throws {

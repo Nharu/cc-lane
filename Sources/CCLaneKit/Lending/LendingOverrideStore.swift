@@ -283,7 +283,8 @@ package struct LendingCommandCore: Sendable {
             report.out.append("lending: 닫힘(결정 없음) account=\(enrolled.id)")
             return report
         }
-        report.out += Self.statusLines(lending, fiveHourUtilization: row.fiveHourUtilization, account: enrolled.id)
+        report.out += Self.statusLines(lending, fiveHourUtilization: row.fiveHourUtilization, account: enrolled.id,
+                                       fiveHourUnlimited: row.fiveHourUnlimited)
         return report
     }
 
@@ -343,14 +344,19 @@ package struct LendingCommandCore: Sendable {
         }
     }
 
-    static func statusLines(_ lending: JSONObject, fiveHourUtilization: Double?, account: String) -> [String] {
+    /// 대여 상태 줄. `fiveHourUnlimited` 가 참이면 5시간 줄은 상한을 적용하지 않는다고 낸다.
+    static func statusLines(_ lending: JSONObject, fiveHourUtilization: Double?, account: String,
+                            fiveHourUnlimited: Bool = false) -> [String] {
         let u5 = fiveHourUtilization.map { String(LendingPolicy.basisPoints($0)) } ?? "-"
+        let fiveHourLine = fiveHourUnlimited
+            ? "5시간: 한도 없음 (상한 적용 안 함)"
+            : "5시간: u5=\(u5) bp / 상한 \(LendingPolicyConfig.fiveHourCapBp)"
         var lines = [
             decisionLine(lending, account: account) + " mode=\(token(lending.get("mode")))",
             "keep: \(token(lending.get("keep_bp"))) bp = P \(token(lending.get("p_bp"))) + M \(token(lending.get("m_bp")))"
                 + " (r=\(token(lending.get("rate_bp_per_h"))) bp/h source=\(token(lending.get("rate_source"))))"
                 + " ceiling=\(token(lending.get("ceiling_bp"))) lendable=\(token(lending.get("lendable_bp")))",
-            "5시간: u5=\(u5) bp / 상한 \(LendingPolicyConfig.fiveHourCapBp)",
+            fiveHourLine,
             "대여 임대: lent_live=\(token(lending.get("lent_live")))",
             "net_armed=\(token(lending.get("net_armed"))) donor_ready=\(token(lending.get("donor_ready")))",
             "트립와이어: trip_until_epoch=\(token(lending.get("trip_until_epoch")))",
@@ -386,6 +392,8 @@ struct LendingPublishedRow: Equatable, Sendable {
     let lending: JSONObject?
     let fiveHourUtilization: Double?
     let sevenDayResetsAt: Double?
+    /// 그 행의 `five_hour_limit.state` 가 `unlimited` 인가.
+    var fiveHourUnlimited = false
 
     /// 파일을 읽지 못했거나 그 행이 없으면 `nil`.
     static func read(usageFile: URL, id: String) -> LendingPublishedRow? {
@@ -399,7 +407,8 @@ struct LendingPublishedRow: Equatable, Sendable {
             if case .present(.object(let object)) = account.get("lending") { lending = object }
             let row = BorrowUsageSnapshot.decode(data)?.row(id: id)
             return LendingPublishedRow(lending: lending, fiveHourUtilization: row?.fiveHour?.utilization,
-                                       sevenDayResetsAt: row?.sevenDay?.resetsAtEpoch)
+                                       sevenDayResetsAt: row?.sevenDay?.resetsAtEpoch,
+                                       fiveHourUnlimited: row?.fiveHourUnlimited ?? false)
         }
         return nil
     }

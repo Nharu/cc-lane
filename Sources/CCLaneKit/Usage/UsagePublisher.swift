@@ -265,8 +265,11 @@ package struct UsagePublisher: Sendable {
         }
         let fiveHour = row.fiveHour.map(LendingWindow.init)
         let sevenDay = row.sevenDay.map(LendingWindow.init)
+        // 같은 잠금 구간에서 이미 단 유효 상태다 — 수동 지정이 판정보다 앞선다.
+        let unlimited = row.fiveHourLimit.state == .unlimited
         state = state.advanced(LendingObservation(now: now, publishIntervalSeconds: publishIntervalSeconds,
-                                                  fiveHour: fiveHour, sevenDay: sevenDay, lentLive: lentLive))
+                                                  fiveHour: fiveHour, sevenDay: sevenDay, lentLive: lentLive,
+                                                  fiveHourUnlimited: unlimited))
         var decision: LendingDecision?
         if publishable, let lentLive {
             let snapshot = BorrowUsageSnapshot.decode(document.bytes)
@@ -281,7 +284,8 @@ package struct UsagePublisher: Sendable {
                     homeOrg: homeOrg, now: now, homeTriggerSeenEpoch: state.homeTriggerSeenEpoch,
                     publishIntervalSeconds: publishIntervalSeconds),
                 unattendedHeadroomBp: LendingPolicy.unattendedHeadroomBp(inventory: inventory, snapshot: snapshot,
-                                                                         now: now))
+                                                                         now: now),
+                fiveHourUnlimited: unlimited)
             let decided = LendingPolicy.decide(input)
             state.headroomOpen = decided.headroomOpen
             state.lastDecision = decided.value

@@ -332,6 +332,88 @@ import Foundation
         #expect(!InteractiveSwapPolicy.precedes(unknown, known))
     }
 
+    // MARK: - 5시간 한도 없음
+
+    private static func row(_ id: String, configDir: String, org: String, five: WindowFacts, seven: Double,
+                            unlimited: Bool) -> AccountUsageFacts {
+        AccountUsageFacts(id: id, configDir: configDir, orgHash: org, login: "ok", status: nil, exhaustedUntilEpoch: nil,
+                          fiveHour: five, sevenDay: Scenario.window(seven), fiveHourUnlimited: unlimited)
+    }
+
+    /// 한도 없는 레인 행의 5시간 0.98 은 발동시키지 않는다. 주간이 문턱을 넘으면 주간 창으로 선다. 한도 있는
+    /// 행은 같은 5시간으로 지금처럼 선다.
+    @Test func unlimitedLaneRowTriggersOnTheWeeklyWindowOnly() {
+        var scenario = Scenario()
+        scenario.laneRow = Self.row("a", configDir: Self.laneRoot, org: "g1", five: Scenario.window(0.98), seven: 0.4,
+                                    unlimited: true)
+        #expect(holdReason(scenario.evaluate()) == .belowTrigger)
+
+        scenario.laneRow = Self.row("a", configDir: Self.laneRoot, org: "g1", five: .malformed, seven: 0.4,
+                                    unlimited: true)
+        #expect(holdReason(scenario.evaluate()) == .belowTrigger)
+
+        scenario.laneRow = Self.row("a", configDir: Self.laneRoot, org: "g1", five: Scenario.window(0.98), seven: 0.98,
+                                    unlimited: true)
+        guard case .proceed(_, _, .hard, let window) = scenario.evaluate() else {
+            Issue.record("주간 0.98 이면 한도 없는 행도 하드 트리거다")
+            return
+        }
+        #expect(window.kind == .sevenDay)
+
+        scenario.laneRow = Self.row("a", configDir: Self.laneRoot, org: "g1", five: Scenario.window(0.98), seven: 0.4,
+                                    unlimited: false)
+        guard case .proceed(_, _, .hard, let limited) = scenario.evaluate() else {
+            Issue.record("한도 있는 행은 5시간 0.98 로 하드 트리거다")
+            return
+        }
+        #expect(limited.kind == .fiveHour)
+    }
+
+    /// 한도 없는 후보는 5시간이 이력 문턱 이상이거나 모름이어도 승인되고, 한도 있는 후보는 지금처럼 빠진다.
+    @Test func unlimitedCandidateIsAdmittedOnTheWeeklyWindow() {
+        var scenario = Scenario()
+        scenario.rows["b"] = Self.row("b", configDir: "/acct/b", org: "g2", five: Scenario.window(0.99), seven: 0.2,
+                                      unlimited: true)
+        #expect(candidateIDs(scenario.evaluate()) == ["b"])
+
+        scenario.rows["b"] = Self.row("b", configDir: "/acct/b", org: "g2", five: .malformed, seven: 0.2,
+                                      unlimited: true)
+        #expect(candidateIDs(scenario.evaluate()) == ["b"])
+
+        scenario.rows["b"] = Self.row("b", configDir: "/acct/b", org: "g2", five: Scenario.window(0.2), seven: 0.75,
+                                      unlimited: true)
+        #expect(holdReason(scenario.evaluate()) == .noCandidate)
+
+        scenario.rows["b"] = Self.row("b", configDir: "/acct/b", org: "g2", five: Scenario.window(0.99), seven: 0.2,
+                                      unlimited: false)
+        #expect(holdReason(scenario.evaluate()) == .noCandidate)
+    }
+
+    /// 한도 없는 후보의 피크는 주간이고 5시간 리셋은 없음이라, 같은 피크면 리셋을 아는 한도 있는 후보 뒤에 선다.
+    @Test func unlimitedCandidateRanksByWeeklyPeakWithNoFiveHourReset() {
+        var scenario = Scenario()
+        for id in ["c", "d"] {
+            scenario.inventory.append(ReservedAccountFacts(id: id, configDir: "/acct/\(id)", interactiveReserved: true,
+                                                           unattended: .disabled))
+        }
+        scenario.pool = .present(slugs: ["a", "b", "c", "d"])
+        // b: 한도 없음, 5시간 0.6 은 피크에 들지 않아 피크 0.2. c: 한도 있음, 피크 0.3, 리셋 1800초 뒤.
+        // d: 한도 없음, 피크 0.3, 5시간 리셋 600초 뒤지만 없음으로 정렬된다.
+        scenario.rows["b"] = Self.row("b", configDir: "/acct/b", org: "g2", five: Scenario.window(0.6), seven: 0.2,
+                                      unlimited: true)
+        scenario.rows["c"] = Self.row("c", configDir: "/acct/c", org: "g3", five: Scenario.window(0.3, resetsIn: 1800),
+                                      seven: 0.1, unlimited: false)
+        scenario.rows["d"] = Self.row("d", configDir: "/acct/d", org: "g3", five: Scenario.window(0.1, resetsIn: 600),
+                                      seven: 0.3, unlimited: true)
+        guard case .proceed(let candidates, _, _, _) = scenario.evaluate() else {
+            Issue.record("세 후보가 모두 승인된다")
+            return
+        }
+        #expect(candidates.map(\.id) == ["b", "c", "d"])
+        #expect(candidates.map(\.peak) == [0.2, 0.3, 0.3])
+        #expect(candidates.map(\.fiveHourResetsAt) == [nil, Self.now + 1800, nil])
+    }
+
     // MARK: - B단계
 
     private func proceeding(_ ids: [String]) -> PolicyDecision {
