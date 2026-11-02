@@ -225,3 +225,64 @@ import Foundation
         #expect(!String(decoding: BorrowRecordCodec.encode(reverted), as: UTF8.self).contains("\"share\""))
     }
 }
+
+/// 홈이 5시간 한도 없음이었음을 남기는 선택 키 `home_five_hour_unlimited`.
+@Suite(.offPool) struct BorrowRecordHomeUnlimitedTests {
+    private let trash = FixtureTrash()
+
+    private func store() throws -> BorrowRecordFile {
+        let root = testTemporaryRoot
+            .appendingPathComponent("cc-lane-borrow-home-unlimited-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        trash.track(root)
+        return BorrowRecordFile(url: root.appendingPathComponent("borrow.json"))
+    }
+
+    private static func unlimited(_ phase: BorrowPhase) -> BorrowRecord {
+        var record = BorrowRecordTests.record(phase)
+        record.homeFiveHourUnlimited = true
+        return record
+    }
+
+    @Test func trueRoundTripsWithTheKey() throws {
+        let file = try store()
+        let record = Self.unlimited(.borrowed(.steady))
+        try file.write(record)
+        #expect(file.read() == .valid(record))
+        guard case .object(let object) = try CanonJSON.parse(BorrowRecordCodec.encode(record)) else {
+            Issue.record("객체여야 한다"); return
+        }
+        #expect(object.get("home_five_hour_unlimited") == .present(.bool(true)))
+    }
+
+    /// 거짓은 싣지 않아 기존 기록의 바이트가 그대로이고, 없는 키는 거짓으로 읽는다.
+    @Test func falseIsOmittedAndAbsentReadsFalse() throws {
+        let file = try store()
+        let record = BorrowRecordTests.record(.borrowed(.steady))
+        #expect(!String(decoding: BorrowRecordCodec.encode(record), as: UTF8.self)
+            .contains("\"home_five_hour_unlimited\""))
+        try file.write(record)
+        guard case .valid(let read) = file.read() else { Issue.record("유효해야 한다"); return }
+        #expect(!read.homeFiveHourUnlimited)
+    }
+
+    /// 있는데 불리언이 아니면 손상이다.
+    @Test func nonBooleanReadsCorrupt() throws {
+        let file = try store()
+        for value: JSONValue in [.mint("true"), .mint(Int64(1)), .null] {
+            guard case .object(var object) = try CanonJSON.parse(
+                BorrowRecordCodec.encode(Self.unlimited(.borrowed(.steady)))) else {
+                Issue.record("객체여야 한다"); return
+            }
+            object.set("home_five_hour_unlimited", value)
+            try StoreIO.writeAtomic(CanonJSON.encodeToData(.object(object), .pretty), to: file.url)
+            #expect(file.read() == .corrupt, "\(value)")
+        }
+    }
+
+    /// 철회는 이 값을 지운다.
+    @Test func revertDropsTheValue() {
+        let reverted = Self.unlimited(.intent(.admit)).revertedToNone(at: 1_790_416_900)
+        #expect(!reverted.homeFiveHourUnlimited)
+    }
+}

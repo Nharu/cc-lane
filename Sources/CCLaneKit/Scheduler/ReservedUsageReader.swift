@@ -42,6 +42,10 @@ struct ReservedUsageReader: Sendable {
                   case .present(.string(let id)) = row.get("id"), !id.value.isEmpty else { continue }
             var windows: JSONObject?
             if case .present(.object(let object)) = row.get("windows") { windows = object }
+            var unlimited = false
+            if case .present(.object(let limit)) = row.get("five_hour_limit") {
+                unlimited = string(limit.get("state")) == "unlimited"
+            }
             accounts.append(AccountUsageFacts(
                 id: id.value,
                 configDir: string(row.get("config_dir")),
@@ -50,7 +54,8 @@ struct ReservedUsageReader: Sendable {
                 status: string(row.get("status")),
                 exhaustedUntilEpoch: number(row.get("exhausted_until_epoch")),
                 fiveHour: window(windows?.get(UsageWindowKind.fiveHour.rawValue) ?? .absent),
-                sevenDay: window(windows?.get(UsageWindowKind.sevenDay.rawValue) ?? .absent)))
+                sevenDay: window(windows?.get(UsageWindowKind.sevenDay.rawValue) ?? .absent),
+                fiveHourUnlimited: unlimited))
         }
         return .present(writtenAtEpoch: writtenAt, publishIntervalSeconds: interval, accounts: accounts)
     }

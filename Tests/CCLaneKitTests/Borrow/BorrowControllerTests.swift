@@ -233,6 +233,37 @@ import Testing
         #expect(submitted.fields["donor"] == .string("d1"))
     }
 
+    /// 한도 없는 계정만 남은 판독에서 — 기증자 후보의 5시간 창이 없어도 — 주간 순위로 기증자가 서고, 한도 없는
+    /// 홈의 표시가 기증자 인자에 실린다. 한도 없는 홈의 5시간 1.0 은 트리거가 아니다.
+    @Test func unlimitedOnlyReadingStillYieldsAWeeklyRankedDonor() async throws {
+        let rig = Self.rig(accounts: [F.ccAccount, F.account("d1"), F.account("d2")])
+        let seen = Double(F.now - 15)
+        rig.setUsage(F.snapshot(writtenAt: F.now - 5, [
+            F.row("cc", org: Self.ccOrg, five: F.window(1.0, observed: seen), seven: F.window(0.3, observed: seen),
+                  fiveHourUnlimited: true),
+            F.row("d1", org: "o1", five: nil, seven: F.window(0.4, observed: seen), fiveHourUnlimited: true),
+            F.row("d2", org: "o2", five: F.window(0, observed: seen, resets: seen + 18_000),
+                  seven: F.window(0.2, observed: seen), fiveHourUnlimited: true),
+        ]))
+        let controller = rig.controller()
+        await controller.tick(now: F.now)
+        #expect(rig.submitted.isEmpty)
+
+        rig.setUsage(F.snapshot(writtenAt: F.now + 55, [
+            F.row("cc", org: Self.ccOrg, five: F.window(0, observed: seen + 60), seven: F.window(1.0, observed: seen + 60),
+                  fiveHourUnlimited: true),
+            F.row("d1", org: "o1", five: nil, seven: F.window(0.4, observed: seen + 60), fiveHourUnlimited: true),
+            F.row("d2", org: "o2", five: F.window(0, observed: seen + 60, resets: seen + 18_060),
+                  seven: F.window(0.2, observed: seen + 60), fiveHourUnlimited: true),
+        ]))
+        await controller.tick(now: F.now + 60)
+        let request = try #require(rig.submitted.first)
+        guard case .borrow(_, let donor) = request.intent else { Issue.record("차용 의도 기대"); return }
+        #expect(donor.id == "d2")
+        #expect(donor.triggerWindow == .sevenDay)
+        #expect(donor.homeFiveHourUnlimited)
+    }
+
     @Test func candidateFiltersSkipToSecond() async throws {
         let rig = Self.rig(accounts: [F.ccAccount, F.account("d1"), F.account("d2"), F.account("d3")])
         // d1 이 1순위, d2 가 2순위, d3 이 3순위. d1 은 센서스에서, d2 는 임대 표에서 떨어진다.
@@ -1058,6 +1089,30 @@ import Testing
         let report = try await Self.tickReport(rig.controller())
         #expect(report.homeResetsAtEpoch == given.expected)
         #expect(report.homeResetWindow == given.window)
+    }
+
+    /// 홈이 5시간 한도 없음으로 기록된 차용은 5시간 리셋을 버리고 주간 리셋을 쓴다 — 트리거 창이 5시간이어도 같다.
+    @Test(arguments: [BorrowTriggerWindow.fiveHour, .sevenDay, .manual, .rejected])
+    func reportHomeResetUsesWeeklyWhenHomeIsFiveHourUnlimited(_ trigger: BorrowTriggerWindow) async throws {
+        let home = BorrowHomeWindows(fiveHour: BorrowWindowReading(utilizationBP: 0, resetsAtEpoch: F.now + 400),
+                                     sevenDay: BorrowWindowReading(utilizationBP: 5000, resetsAtEpoch: F.now + 9000))
+        var record = Self.record(.intent(.park), written: F.now - 1, trigger: trigger, home: home)
+        record.homeFiveHourUnlimited = true
+        let rig = Self.rig(.valid(record))
+        let report = try await Self.tickReport(rig.controller())
+        #expect(report.homeResetsAtEpoch == F.now + 9000)
+        #expect(report.homeResetWindow == .sevenDay)
+    }
+
+    /// 주간 리셋을 모르면 한도 없는 홈의 기록은 재개 시각이 없다 — 5시간 리셋으로 돌아가지 않는다.
+    @Test func reportHomeResetIsNilWhenUnlimitedHomeLacksWeeklyReset() async throws {
+        let home = BorrowHomeWindows(fiveHour: BorrowWindowReading(utilizationBP: 0, resetsAtEpoch: F.now + 400),
+                                     sevenDay: .unknown)
+        var record = Self.record(.intent(.park), written: F.now - 1, trigger: .fiveHour, home: home)
+        record.homeFiveHourUnlimited = true
+        let rig = Self.rig(.valid(record))
+        let report = try await Self.tickReport(rig.controller())
+        #expect(report.homeResetsAtEpoch == nil && report.homeResetWindow == nil)
     }
 
     @Test func reportInteractiveAccountIDIsReservedRow() async throws {

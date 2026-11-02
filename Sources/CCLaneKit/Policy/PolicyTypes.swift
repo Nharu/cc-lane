@@ -89,9 +89,12 @@ struct AccountUsageFacts: Sendable, Equatable {
     let exhaustedUntilEpoch: Double?
     let fiveHour: WindowFacts
     let sevenDay: WindowFacts
+    /// `five_hour_limit.state` 가 `unlimited` 인가. 참인 계정은 교체 정책이 주간 창만 본다.
+    let fiveHourUnlimited: Bool
 
     init(id: String, configDir: String?, orgHash: String?, login: String?, status: String?,
-         exhaustedUntilEpoch: Double?, fiveHour: WindowFacts, sevenDay: WindowFacts) {
+         exhaustedUntilEpoch: Double?, fiveHour: WindowFacts, sevenDay: WindowFacts,
+         fiveHourUnlimited: Bool = false) {
         self.id = id
         self.configDir = configDir
         self.orgHash = orgHash
@@ -100,6 +103,7 @@ struct AccountUsageFacts: Sendable, Equatable {
         self.exhaustedUntilEpoch = exhaustedUntilEpoch
         self.fiveHour = fiveHour
         self.sevenDay = sevenDay
+        self.fiveHourUnlimited = fiveHourUnlimited
     }
 
     func window(_ kind: UsageWindowKind) -> WindowFacts {

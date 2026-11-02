@@ -410,7 +410,8 @@ import Testing
 
     /// 360초 간격 표본 열. 평가 시각 T=36 에서 u7 이 3000 이고 `rate` bp/h 로 오른다(한 칸 `rate / 10`). 열은
     /// 그보다 24시간 앞에서 시작한다.
-    private static func replay(rate: Int64) -> [LendingReplayPoint] {
+    private static func replay(rate: Int64, fiveHour: LendingWindow? = Self.fiveHour,
+                               fiveHourUnlimited: Bool = false) -> [LendingReplayPoint] {
         let reset = replayReset
         let start = reset - 129_600 - 86_400
         let series = stride(from: start, through: reset - 3600, by: 360).map { at in
@@ -419,7 +420,8 @@ import Testing
         }
         let template = LendingInput(now: now, fiveHour: fiveHour, sevenDay: nil, ccOrgHash: org, homeOrgHash: org,
                                     override: .auto, state: state(headroomOpen: true), lentLive: 0,
-                                    netArmed: true, donorReady: true, unattendedHeadroomBp: 0)
+                                    netArmed: true, donorReady: true, unattendedHeadroomBp: 0,
+                                    fiveHourUnlimited: fiveHourUnlimited)
         return LendingPolicy.replay(series: series, evaluateAt: replaySeconds.map { reset - $0 }, template: template,
                                     burstRateBpPerHour: 100)
     }
@@ -460,5 +462,78 @@ import Testing
             ReplayCase(seconds: 108_000, keep: 4500, ceiling: 5500, end: 8500),
             ReplayCase(seconds: 129_600, keep: 5400, ceiling: 4600, end: 8200),
         ])
+    }
+
+    /// 재생은 템플릿의 한도 없음 표시를 평가 시각마다 옮긴다 — 5시간 0.6 으로도 한도 없는 cc 는 같은 시각에
+    /// 열리고, 한도 있는 cc 는 모든 시각에서 5시간 상한으로 닫힌다.
+    @Test func replayCarriesTheFiveHourUnlimitedMark() {
+        let high = Self.window(0.6, resetsIn: 3600)
+        let unlimited = Self.replay(rate: 100, fiveHour: high, fiveHourUnlimited: true)
+        #expect(unlimited.map(\.at) == Self.replay(rate: 100).map(\.at))
+        #expect(unlimited.count == 4)
+        #expect(Self.replay(rate: 100, fiveHour: high).isEmpty)
+        #expect(Self.replay(rate: 100, fiveHour: nil, fiveHourUnlimited: true).count == 4)
+    }
+
+    // MARK: 5시간 한도 없음
+
+    private static func unlimited(_ input: LendingInput) -> LendingInput {
+        var input = input
+        input.fiveHourUnlimited = true
+        return input
+    }
+
+    /// 한도 없는 cc 는 5시간 창이 없거나, u5 가 상한 이상이거나, 5시간 관측이 오래돼도 열린다. 7일 창의 요구와
+    /// 신선도는 그대로다. 한도 있는 cc 는 같은 입력에서 지금처럼 닫힌다.
+    @Test func unlimitedCcSkipsTheFiveHourConditions() {
+        let base = Self.v35()
+        func input(fiveHour: LendingWindow?, sevenDay: LendingWindow? = base.sevenDay) -> LendingInput {
+            Self.input(fiveHour: fiveHour, sevenDay: sevenDay, state: base.state)
+        }
+        let high = Self.window(0.6, resetsIn: 3600)
+        let stale = Self.window(0.1, resetsIn: 3600, observedAgo: 301)
+        #expect(LendingPolicy.decide(Self.unlimited(input(fiveHour: nil))).reason == nil)
+        #expect(LendingPolicy.decide(Self.unlimited(input(fiveHour: high))).state == .open)
+        #expect(LendingPolicy.decide(Self.unlimited(input(fiveHour: stale))).reason == nil)
+
+        #expect(LendingPolicy.decide(input(fiveHour: nil)).reason == .windowUnknown)
+        #expect(LendingPolicy.decide(input(fiveHour: high)).reason == .fiveHourCap)
+        #expect(LendingPolicy.decide(input(fiveHour: stale)).reason == .windowStale)
+
+        let staleSeven = Self.window(Self.bp(4800), resetsIn: 66_600, observedAgo: 301)
+        #expect(LendingPolicy.decide(Self.unlimited(input(fiveHour: nil, sevenDay: staleSeven))).reason == .windowStale)
+        #expect(LendingPolicy.decide(Self.unlimited(input(fiveHour: nil, sevenDay: nil))).reason == .windowUnknown)
+    }
+
+    /// 대여 중 u5 가 포화 문턱을 넘어도 한도 없는 cc 는 트립와이어를 세우지 않는다. 표본의 u5 와 홈 트리거
+    /// 확인은 그대로 남는다. 한도 있는 cc 는 같은 관측으로 지금처럼 선다.
+    @Test func unlimitedCcDoesNotTripOnFiveHourExhaustion() {
+        func observe(unlimited: Bool) -> LendingState {
+            LendingState.empty.advanced(LendingObservation(
+                now: Self.now, publishIntervalSeconds: 60, fiveHour: Self.window(1.0, resetsIn: 3600),
+                sevenDay: Self.window(0.48, resetsIn: 66_600), lentLive: 1, fiveHourUnlimited: unlimited))
+        }
+        let unlimited = observe(unlimited: true)
+        #expect(unlimited.trip == nil)
+        #expect(unlimited.samples.last?.u5 == 10_000)
+        #expect(unlimited.homeTriggerSeenEpoch == Self.now)
+        #expect(observe(unlimited: false).trip == LendingTrip(eventEpoch: Self.now, untilEpoch: Self.now + 3600))
+    }
+
+    /// 한도 없는 기증자만 남아도 — 5시간 창이 없어도 — 차용의 후보 선별이 주간으로 세우므로 기증자가 있다.
+    @Test func donorReadyStandsWithOnlyFiveHourUnlimitedDonors() {
+        func ready(unlimited: Bool, five: BorrowUsageWindow?) -> Bool {
+            let snapshot = F.snapshot(writtenAt: F.now, [
+                F.row("cc", org: "o-cc", five: Self.observed(0.2), seven: Self.observed(0.2)),
+                F.row("u1", org: "o-u1", five: five, seven: Self.observed(0.1), fiveHourUnlimited: unlimited),
+            ])
+            return LendingPolicy.donorReady(inventory: [F.ccAccount, F.account("u1")], snapshot: snapshot,
+                                            loggedIn: ["u1"], laneConfigDir: "/acct/cc", homeOrg: "o-cc", now: F.now,
+                                            homeTriggerSeenEpoch: nil, publishIntervalSeconds: 60)
+        }
+        #expect(ready(unlimited: true, five: nil))
+        #expect(ready(unlimited: true, five: Self.observed(0.95)))
+        #expect(!ready(unlimited: false, five: nil))
+        #expect(!ready(unlimited: false, five: Self.observed(0.95)))
     }
 }

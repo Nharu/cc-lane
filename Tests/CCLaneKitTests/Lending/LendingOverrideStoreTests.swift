@@ -236,6 +236,36 @@ import Testing
         #expect(report.out == ["덮어쓰기: auto", "lending: 닫힘(결정 없음) account=cc"])
     }
 
+    /// 상태 줄의 5시간 줄. 한도 없음이면 상한을 적용하지 않는다고 내고, 기본(거짓)이면 지금 문구다.
+    @Test func statusLinesNameTheFiveHourLimitState() {
+        var lending = JSONObject()
+        lending.set("state", .mint("open"))
+        let limited = LendingCommandCore.statusLines(lending, fiveHourUtilization: 0.6, account: "cc")
+        #expect(limited[2] == "5시간: u5=6000 bp / 상한 5000")
+        let unlimited = LendingCommandCore.statusLines(lending, fiveHourUtilization: 0.6, account: "cc",
+                                                       fiveHourUnlimited: true)
+        #expect(unlimited[2] == "5시간: 한도 없음 (상한 적용 안 함)")
+        #expect(unlimited.count == limited.count)
+        #expect(LendingCommandCore.statusLines(lending, fiveHourUtilization: nil, account: "cc",
+                                               fiveHourUnlimited: true)[2] == "5시간: 한도 없음 (상한 적용 안 함)")
+    }
+
+    /// 발행본 판독은 행의 `five_hour_limit.state` 가 `unlimited` 일 때만 한도 없음으로 옮긴다.
+    @Test func publishedRowReadsTheFiveHourLimitState() throws {
+        let fixture = try UsageFixture(trash: trash)
+        let file = fixture.environment.usageFile
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("""
+            {"schema":"cc-lane-usage v1","written_at_epoch":\(Self.now),"publish_interval_s":60,"accounts":[
+              {"id":"a","five_hour_limit":{"state":"unlimited","source":"manual"},"lending":{"state":"open"}},
+              {"id":"b","five_hour_limit":{"state":"limited","source":"auto"}},
+              {"id":"c","five_hour_limit":{"state":"unknown","source":"auto"}},
+              {"id":"d"}]}
+            """.utf8).write(to: file)
+        let flags = ["a", "b", "c", "d"].map { LendingPublishedRow.read(usageFile: file, id: $0)?.fiveHourUnlimited }
+        #expect(flags == [true, false, false, false])
+    }
+
     @Test func statusNamesAnUnreadableOverride() throws {
         let fixture = try enrolled()
         try writeRaw(fixture, "{")

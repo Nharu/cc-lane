@@ -183,11 +183,14 @@ package struct BorrowTickReport: Equatable, Sendable {
 
     /// 기록의 홈 창에서 리셋 시각을 고른다. 트리거 창이 5시간·7일이면 그 창, 수동·거부면 리셋을 아는 둘 중
     /// 이른 쪽이고, 그 밖이나 고른 창을 모르면 둘 다 `nil` 이다.
+    ///
+    /// 홈이 5시간 한도 없음으로 기록된 차용은 5시간 리셋 시각을 버린다 — 트리거 창이 5시간이어도 주간 창이다.
     static func homeReset(_ record: BorrowRecord) -> (epoch: Int64, window: BorrowTriggerWindow)? {
-        let five = record.homeWindows.fiveHour.resetsAtEpoch
+        let five = record.homeFiveHourUnlimited ? nil : record.homeWindows.fiveHour.resetsAtEpoch
         let seven = record.homeWindows.sevenDay.resetsAtEpoch
         switch record.triggerWindow {
         case .fiveHour?:
+            if record.homeFiveHourUnlimited { return seven.map { ($0, .sevenDay) } }
             return five.map { ($0, .fiveHour) }
         case .sevenDay?:
             return seven.map { ($0, .sevenDay) }

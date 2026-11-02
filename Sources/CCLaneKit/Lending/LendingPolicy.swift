@@ -76,6 +76,8 @@ struct LendingInput: Equatable, Sendable {
     let donorReady: Bool
     /// 무인 여유 H_u(bp).
     let unattendedHeadroomBp: Int64
+    /// cc 행이 5시간 한도 없음인가. 참이면 열림 조건에서 5시간 창 요구·5시간 신선도·5시간 상한을 뺀다.
+    var fiveHourUnlimited = false
 }
 
 /// cc 행의 `lending` 객체.
@@ -279,6 +281,9 @@ enum LendingPolicy {
     }
 
     /// 열림 조건 표를 순서대로 보아 처음 거짓인 조건의 이유. 모두 참이면 `nil`.
+    ///
+    /// cc 행이 5시간 한도 없음이면 5시간 창이 없어도 창을 아는 것으로 보고, 5시간 창의 신선도와 5시간 상한을
+    /// 따지지 않는다. 7일 창의 요구와 신선도는 그대로다.
     private static func firstFailing(_ input: LendingInput, numbers: KeepNumbers?, forced: Bool,
                                      headroomOpen: Bool, tripActive: Bool) -> LendingReason? {
         switch input.override {
@@ -289,11 +294,12 @@ enum LendingPolicy {
         if tripActive { return .tripWire }
         if !input.netArmed { return .netDisarmed }
         if !input.donorReady { return .noDonor }
-        guard let five = input.fiveHour, let numbers else { return .windowUnknown }
+        let five = input.fiveHourUnlimited ? nil : input.fiveHour
+        guard input.fiveHourUnlimited || five != nil, let numbers else { return .windowUnknown }
         let now = Double(input.now)
+        let fiveStale = five.map { now - $0.observedAtEpoch > LendingPolicyConfig.staleSeconds } ?? false
         if let seven = input.sevenDay,
-           now - five.observedAtEpoch > LendingPolicyConfig.staleSeconds
-            || now - seven.observedAtEpoch > LendingPolicyConfig.staleSeconds {
+           fiveStale || now - seven.observedAtEpoch > LendingPolicyConfig.staleSeconds {
             return .windowStale
         }
         guard let cc = input.ccOrgHash, let home = input.homeOrgHash, cc == home else { return .orgMismatch }
@@ -301,7 +307,7 @@ enum LendingPolicy {
         if numbers.historyShort && !numbers.pWaived { return .historyShort }
         if !headroomOpen && !forced { return .headroom }
         if numbers.lendable < LendingPolicyConfig.lendableFloorBp && !forced { return .nothingToLend }
-        if five.bp >= LendingPolicyConfig.fiveHourCapBp { return .fiveHourCap }
+        if let five, five.bp >= LendingPolicyConfig.fiveHourCapBp { return .fiveHourCap }
         return nil
     }
 
@@ -374,7 +380,8 @@ enum LendingPolicy {
                                      override: template.override.effective(now: now), state: state,
                                      lentLive: template.lentLive, netArmed: template.netArmed,
                                      donorReady: template.donorReady,
-                                     unattendedHeadroomBp: template.unattendedHeadroomBp)
+                                     unattendedHeadroomBp: template.unattendedHeadroomBp,
+                                     fiveHourUnlimited: template.fiveHourUnlimited)
             let decision = decide(input)
             guard decision.state == .open else { continue }
             let seconds = max(0, Double(current.resetsAt) - Double(now))

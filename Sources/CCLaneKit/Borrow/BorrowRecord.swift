@@ -59,10 +59,13 @@ package struct BorrowDonor: Sendable, Equatable {
     /// 공유 차용 — 기증자 디렉터리에서 단계 세션이 도는 계정을 고른 3단 기증자다. 메커니즘은 기증자 슬롯을
     /// 비우지 않고 cc 에 사본만 넣는다. 1단·2단과 수동 경로는 거짓이다. **메모리에만 산다.**
     package let share: Bool
+    /// 차용을 시작하는 판독에서 cc 행(홈)이 5시간 한도 없음이었는가. 입장이 기록으로 옮긴다.
+    package let homeFiveHourUnlimited: Bool
 
     package init(id: String, configDir: String, triggerWindow: BorrowTriggerWindow,
                  homeWindows: BorrowHomeWindows, toleratedGrantsWrittenBy: Int64? = nil,
-                 toleratedGrantHolders: [BorrowGroupMember] = [], share: Bool = false) {
+                 toleratedGrantHolders: [BorrowGroupMember] = [], share: Bool = false,
+                 homeFiveHourUnlimited: Bool = false) {
         self.id = id
         self.configDir = configDir
         self.triggerWindow = triggerWindow
@@ -70,6 +73,7 @@ package struct BorrowDonor: Sendable, Equatable {
         self.toleratedGrantsWrittenBy = toleratedGrantsWrittenBy
         self.toleratedGrantHolders = toleratedGrantHolders
         self.share = share
+        self.homeFiveHourUnlimited = homeFiveHourUnlimited
     }
 }
 
@@ -182,11 +186,14 @@ package struct BorrowRecord: Sendable, Equatable {
     package var attempt: Int64
     /// 공유 차용. 입장에서 반환 끝까지 실려 반환의 되쓰기가 공유였음을 안다. 옮김으로 전환하면 지워진다.
     package var share: Bool
+    /// 차용을 시작할 때 홈이 5시간 한도 없음이었는가. 반환 하한과 재개 시각이 이 값이 참이면 주간 창만 본다.
+    /// 차용 동안 홈 판정이 바뀌어도 시작 때 값을 유지한다.
+    package var homeFiveHourUnlimited: Bool
 
     package init(phase: BorrowPhase, laneConfigDir: String, donor: BorrowRecordDonor?,
                  triggerWindow: BorrowTriggerWindow?, homeWindows: BorrowHomeWindows, home: String?,
                  sinceEpoch: Int64, nonce: String, writtenAtEpoch: Int64, notBeforeEpoch: Int64?,
-                 attempt: Int64, share: Bool = false) {
+                 attempt: Int64, share: Bool = false, homeFiveHourUnlimited: Bool = false) {
         self.phase = phase
         self.laneConfigDir = laneConfigDir
         self.donor = donor
@@ -199,6 +206,7 @@ package struct BorrowRecord: Sendable, Equatable {
         self.notBeforeEpoch = notBeforeEpoch
         self.attempt = attempt
         self.share = share
+        self.homeFiveHourUnlimited = homeFiveHourUnlimited
     }
 
     /// 차용 없음으로 되돌린 기록. 레인 디렉터리와 nonce 만 남기고 차용 값을 모두 지운다.
@@ -275,6 +283,7 @@ enum BorrowRecordCodec {
         static let notBeforeEpoch = "not_before_epoch"
         static let attempt = "attempt"
         static let share = "share"
+        static let homeFiveHourUnlimited = "home_five_hour_unlimited"
         static let id = "id"
         static let configDir = "config_dir"
         static let group = "group"
@@ -301,11 +310,13 @@ enum BorrowRecordCodec {
         object.set(Key.attempt, .mint(record.attempt))
         // 선택 키라 참일 때만 싣는다 — 공유가 아닌 기록의 바이트는 이 키 전과 같다.
         if record.share { object.set(Key.share, .bool(true)) }
+        // 같은 이유로 참일 때만 싣는다 — 홈이 한도 없음이 아니었던 기록의 바이트는 이 키 전과 같다.
+        if record.homeFiveHourUnlimited { object.set(Key.homeFiveHourUnlimited, .bool(true)) }
         return CanonJSON.encodeToData(.object(object), .pretty)
     }
 
-    /// 모르는 키는 무시한다. 아는 키가 빠졌거나 형이 틀리면 손상이다. 선택 키 `share` 는 없으면 거짓이고,
-    /// 있는데 불리언이 아니면 손상이다.
+    /// 모르는 키는 무시한다. 아는 키가 빠졌거나 형이 틀리면 손상이다. 선택 키 `share`·`home_five_hour_unlimited`
+    /// 는 없으면 거짓이고, 있는데 불리언이 아니면 손상이다.
     static func decode(_ data: Data) -> BorrowRecordRead {
         guard let parsed = try? CanonJSON.parse(data), case .object(let object) = parsed,
               string(object, Key.schema) == BorrowRecord.schema,
@@ -325,12 +336,14 @@ enum BorrowRecordCodec {
               let writtenAt = int(object, Key.writtenAtEpoch),
               let notBefore = nullable(object, Key.notBeforeEpoch, int64Value),
               let attempt = int(object, Key.attempt),
-              let share = optionalBool(object, Key.share)
+              let share = optionalBool(object, Key.share),
+              let homeUnlimited = optionalBool(object, Key.homeFiveHourUnlimited)
         else { return .corrupt }
         return .valid(BorrowRecord(phase: phase, laneConfigDir: laneConfigDir, donor: donor,
                                    triggerWindow: trigger, homeWindows: windows, home: home,
                                    sinceEpoch: since, nonce: nonce, writtenAtEpoch: writtenAt,
-                                   notBeforeEpoch: notBefore, attempt: attempt, share: share))
+                                   notBeforeEpoch: notBefore, attempt: attempt, share: share,
+                                   homeFiveHourUnlimited: homeUnlimited))
     }
 
     /// 없어도 되는 불리언 키. 없으면 거짓, 불리언이 아니면 `nil`(손상)이다.

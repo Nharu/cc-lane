@@ -34,6 +34,8 @@ struct LendingObservation: Equatable, Sendable {
     let sevenDay: LendingWindow?
     /// 살아 있는 대여 임대 수. 임대 표를 판정할 수 없으면 `nil`.
     let lentLive: Int64?
+    /// cc 행이 5시간 한도 없음인가. 참이면 5시간 창 소진으로 트립와이어를 세우지 않는다.
+    var fiveHourUnlimited = false
 }
 
 /// 발행기의 대여 상태(`lending-state.json`, 스키마 `cc-lane-lending-state v1`).
@@ -66,7 +68,8 @@ struct LendingState: Equatable, Sendable {
     /// 있거나 임대 표를 판정할 수 없으면 그 표본을 대여 표본으로 남기고, 이어지는 대여 구간을 지금까지 늘리거나
     /// 새로 연다(직전 구간의 끝이 지평 `3 × 발행 간격` 안이면 이어진다). cc 의 어느 창이든 홈 트리거 확인 문턱
     /// 이상이면 그 시각을 남긴다. 기한이 지난 트립와이어를 지우고, 대여가 살아 있다고 판정된 발행에서 5시간
-    /// 창이 소진됐으면 다음 5시간 리셋까지의 트립와이어를 세운다.
+    /// 창이 소진됐으면 다음 5시간 리셋까지의 트립와이어를 세운다. cc 행이 5시간 한도 없음이면 트립와이어를
+    /// 세우지 않는다 — 표본의 u5 와 홈 트리거 확인은 그대로 남긴다.
     func advanced(_ observation: LendingObservation) -> LendingState {
         var next = self
         let now = observation.now
@@ -94,7 +97,7 @@ struct LendingState: Equatable, Sendable {
             next.homeTriggerSeenEpoch = now
         }
         if let trip = next.trip, trip.untilEpoch <= now { next.trip = nil }
-        if lent, next.trip == nil, let five = observation.fiveHour,
+        if lent, next.trip == nil, !observation.fiveHourUnlimited, let five = observation.fiveHour,
            five.utilization >= BorrowPolicyConfig.saturationThreshold {
             let until = five.resetsAtEpoch.map { Int64($0.rounded(.up)) } ?? now + Self.tripFallbackSeconds
             next.trip = LendingTrip(eventEpoch: now, untilEpoch: until)

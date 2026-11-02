@@ -80,6 +80,30 @@ import Testing
         #expect(snapshot.rows[0].sevenDay == nil)
     }
 
+    @Test func fiveHourUnlimitedReadsOnlyTheUnlimitedState() throws {
+        let snapshot = try #require(Self.decode("""
+        {"schema":"cc-lane-usage v1","written_at_epoch":5,"publish_interval_s":60,"accounts":[
+          {"id":"u1","windows":{"five_hour":null,"seven_day":null},
+           "five_hour_limit":{"state":"unlimited","source":"auto"}},
+          {"id":"u2","five_hour_limit":{"state":"limited","source":"manual"}},
+          {"id":"u3","five_hour_limit":{"state":"unknown","source":"auto"}},
+          {"id":"u4"},
+          {"id":"u5","five_hour_limit":"unlimited"},
+          {"id":"u6","five_hour_limit":{"state":true,"source":"auto"}},
+          {"id":"u7","five_hour_limit":{"source":"manual"}}]}
+        """))
+        #expect(snapshot.rows.map(\.fiveHourUnlimited) == [true, false, false, false, false, false, false])
+    }
+
+    @Test func fixtureEncodingRoundTripsTheUnlimitedFlag() throws {
+        let original = BorrowPolicyFixture.snapshot(writtenAt: 9, [
+            BorrowPolicyFixture.row("u1", org: "a", five: nil, seven: nil, fiveHourUnlimited: true),
+            BorrowPolicyFixture.row("u2", org: "b", five: nil, seven: nil),
+        ])
+        let decoded = try #require(BorrowUsageSnapshot.decode(BorrowPolicyFixture.encode(original)))
+        #expect(decoded.rows.map(\.fiveHourUnlimited) == [true, false])
+    }
+
     @Test func ccRowPrefersLaneDirectoryThenInventoryID() {
         let snapshot = BorrowPolicyFixture.snapshot(writtenAt: 1, [
             BorrowPolicyFixture.row("cc", org: "id", five: nil, seven: nil, configDir: "/elsewhere"),

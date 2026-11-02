@@ -834,6 +834,158 @@ import Testing
     }
 }
 
+/// 5시간 한도 없는 행 — 표본·후보·반환이 5시간 축을 빼고 주간 축만 본다. 한도 여부를 모르는 행과 한도 있는
+/// 행은 두 축 그대로다.
+@Suite(.offPool) struct BorrowPolicyFiveHourUnlimitedTests {
+    private typealias F = BorrowPolicyFixture
+
+    /// 관측은 기준 시각 10초 전. `five` 가 `nil` 이면 5시간 창이 없다. `fiveResets` 의 기본은 관측+5h 다.
+    private static func row(_ id: String, five: Double?, seven: Double?, unlimited: Bool,
+                            fiveResets: Double? = nil) -> BorrowUsageRow {
+        let observed = Double(F.now - 10)
+        return F.row(id, org: "o\(id)",
+                     five: five.map { F.window($0, observed: observed, resets: fiveResets ?? observed + 18_000) },
+                     seven: seven.map { F.window($0, observed: observed) },
+                     fiveHourUnlimited: unlimited)
+    }
+
+    private static func screen(_ rows: [BorrowUsageRow]) -> BorrowCandidateScreen {
+        BorrowPolicy.screenCandidates(inventory: rows.compactMap(\.id).map { F.account($0) },
+                                      snapshot: F.snapshot(writtenAt: F.now, rows), now: F.now,
+                                      excludedGroups: BorrowExcludedGroups(), excludedIDs: [])
+    }
+
+    /// 한도 없는 계정만 남아도 — 5시간 0·관측+5h 인 행과 5시간 창이 없는 행 모두 — 주간 순위로 후보가 선다.
+    /// 한도 없는 행의 5시간 0.95 는 후보 바닥에 걸리지 않고 순위에도 들지 않는다.
+    @Test func unlimitedOnlyCandidatesRankByWeekly() {
+        let screen = Self.screen([
+            Self.row("a", five: 0, seven: 0.3, unlimited: true),
+            Self.row("b", five: nil, seven: 0.1, unlimited: true),
+            Self.row("c", five: 0.95, seven: 0.5, unlimited: true),
+        ])
+        #expect(screen.ranked.map(\.id) == ["b", "a", "c"])
+        #expect(screen.tokens.isEmpty)
+    }
+
+    /// 한도 없는 행의 주간 바닥과 주간 창 요구는 그대로이고, 모르는 행은 5시간 창이 없으면 모름, 한도 있는 행은
+    /// 5시간 바닥에 걸린다.
+    @Test func otherRowsKeepBothAxes() {
+        let screen = Self.screen([
+            Self.row("limited", five: 0.75, seven: 0.1, unlimited: false),
+            Self.row("unknown", five: nil, seven: 0.1, unlimited: false),
+            Self.row("full", five: 0, seven: 0.95, unlimited: true),
+            Self.row("noweek", five: 0, seven: nil, unlimited: true),
+            Self.row("ok", five: 0.1, seven: 0.2, unlimited: false),
+        ])
+        #expect(screen.ranked.map(\.id) == ["ok"])
+        #expect(screen.tokens == ["limited": .fiveHourFloor, "unknown": .windowUnknown, "full": .sevenDayFloor,
+                                  "noweek": .windowUnknown])
+    }
+
+    /// 한도 없는 행과 한도 있는 행이 섞이면 한도 없는 행은 `1 − u7`, 한도 있는 행은 `min(1 − u5, 1 − u7)` 로 견준다.
+    @Test func mixedRankingUsesEachRowsAxes() {
+        let screen = Self.screen([
+            Self.row("limited", five: 0.5, seven: 0.1, unlimited: false),   // 0.5
+            Self.row("free", five: 0.9, seven: 0.4, unlimited: true),       // 0.6
+        ])
+        #expect(screen.ranked.map(\.id) == ["free", "limited"])
+    }
+
+    /// 표본은 한도 없는 행의 5시간 창을 담지 않는다 — 5시간 1.0 은 홈 트리거도 기증자 경보도 세우지 않는다.
+    @Test func sampleDropsTheFiveHourWindowOfUnlimitedRows() {
+        let t = F.now
+        let unlimited = Self.row("cc", five: 1.0, seven: 0.2, unlimited: true)
+        let limited = Self.row("cc", five: 1.0, seven: 0.2, unlimited: false)
+        let sample = BorrowPolicy.sample(unlimited, writtenAt: t, now: t, horizon: 180)
+        #expect(sample?.windows[.fiveHour] == nil)
+        #expect(sample?.windows[.sevenDay] != nil)
+        #expect(BorrowPolicy.sample(Self.row("cc", five: 1.0, seven: nil, unlimited: true),
+                                    writtenAt: t, now: t, horizon: 180) == nil)
+
+        for (row, triggered) in [(unlimited, false), (limited, true)] {
+            var history = BorrowTriggerHistory()
+            let snapshot = F.snapshot(writtenAt: t, [row])
+            #expect(history.observe(snapshot, row: snapshot.ccRow(laneConfigDir: nil), now: t + 5,
+                                    confirm: BorrowPolicyConfig.homeConfirm).isTriggered == triggered)
+            var alarm = BorrowTriggerHistory()
+            #expect(alarm.observe(snapshot, row: snapshot.ccRow(laneConfigDir: nil), now: t + 5,
+                                  confirm: BorrowPolicyConfig.donorAlarmConfirm).isTriggered == triggered)
+        }
+    }
+
+    /// `donor()` 가 같은 판독 cc 행의 한도 상태를 넘긴다.
+    @Test func donorCarriesTheCcRowLimitState() {
+        let t = F.now
+        for unlimited in [true, false] {
+            let snapshot = F.snapshot(writtenAt: t, [
+                F.row("cc", org: "home", five: F.window(0, observed: Double(t - 5)),
+                      seven: F.window(0.5, observed: Double(t - 5)), configDir: "/acct/cc", fiveHourUnlimited: unlimited),
+            ])
+            let donor = BorrowPolicy.donor(F.account("u3"), triggerWindow: .sevenDay, snapshot: snapshot,
+                                           laneConfigDir: "/acct/cc", now: t)
+            #expect(donor.homeFiveHourUnlimited == unlimited)
+        }
+        let empty = F.snapshot(writtenAt: t, [])
+        #expect(!BorrowPolicy.donor(F.account("u3"), triggerWindow: .manual, snapshot: empty,
+                                    laneConfigDir: nil, now: t).homeFiveHourUnlimited)
+    }
+
+    private static func record(trigger: BorrowTriggerWindow?, home: BorrowHomeWindows,
+                               unlimited: Bool) -> BorrowRecord {
+        BorrowRecord(phase: .borrowed(.steady), laneConfigDir: "/acct/cc",
+                     donor: BorrowRecordDonor(id: "u1", configDir: "/acct/u1",
+                                              group: [BorrowGroupMember(id: "u1", configDir: "/acct/u1")]),
+                     triggerWindow: trigger, homeWindows: home, home: "home-slug", sinceEpoch: F.now - 3600,
+                     nonce: "n1", writtenAtEpoch: F.now - 3600, notBeforeEpoch: nil, attempt: 0,
+                     homeFiveHourUnlimited: unlimited)
+    }
+
+    private static func home(fiveResets: Int64?, sevenResets: Int64?) -> BorrowHomeWindows {
+        BorrowHomeWindows(fiveHour: BorrowWindowReading(utilizationBP: 9500, resetsAtEpoch: fiveResets),
+                          sevenDay: BorrowWindowReading(utilizationBP: 3000, resetsAtEpoch: sevenResets))
+    }
+
+    /// 홈 한도 없음 기록은 반환 하한을 주간만 보고, 트리거 창이 5시간이어도 리셋 조건을 주간 리셋으로 본다.
+    /// 기록이 거짓이면 지금 동작 그대로다.
+    @Test func returnConditionsLookOnlyAtTheWeeklyAxis() {
+        let t = F.now
+        let live = BorrowHomeLive(fiveHour: 0.95, sevenDay: 0.5)
+        let weeklyPassed = Self.home(fiveResets: t + 600, sevenResets: t - 1)
+        #expect(BorrowPolicy.returnConditions(record: Self.record(trigger: .fiveHour, home: weeklyPassed, unlimited: true),
+                                              live: live, now: t).isMet)
+        #expect(!BorrowPolicy.returnConditions(record: Self.record(trigger: .fiveHour, home: weeklyPassed, unlimited: false),
+                                               live: live, now: t).isMet)
+
+        let weeklyAhead = Self.home(fiveResets: t - 1, sevenResets: t + 600)
+        let ahead = BorrowPolicy.returnConditions(record: Self.record(trigger: .fiveHour, home: weeklyAhead, unlimited: true),
+                                                  live: live, now: t)
+        #expect(!ahead.resetPassed && ahead.homeBelow)
+        #expect(!BorrowPolicy.returnConditions(record: Self.record(trigger: .sevenDay, home: weeklyPassed, unlimited: true),
+                                               live: BorrowHomeLive(fiveHour: 0.1, sevenDay: 0.9), now: t).isMet)
+    }
+
+    /// 따질 리셋이 없으면(수동·거부·리셋 모름) 한도 없음 기록은 주간 실시간 창만 요구한다.
+    @Test(arguments: [BorrowTriggerWindow.manual, .rejected])
+    func withoutAResetOnlyTheWeeklyLiveWindowIsNeeded(trigger: BorrowTriggerWindow) {
+        let t = F.now
+        let home = Self.home(fiveResets: nil, sevenResets: nil)
+        let unlimited = Self.record(trigger: trigger, home: home, unlimited: true)
+        #expect(BorrowPolicy.returnConditions(record: unlimited, live: BorrowHomeLive(fiveHour: nil, sevenDay: 0.5),
+                                              now: t).isMet)
+        #expect(BorrowPolicy.returnConditions(record: unlimited, live: BorrowHomeLive(fiveHour: 0.99, sevenDay: 0.5),
+                                              now: t).isMet)
+        #expect(!BorrowPolicy.returnConditions(record: unlimited, live: BorrowHomeLive(fiveHour: 0.1, sevenDay: nil),
+                                               now: t).isMet)
+        let limited = Self.record(trigger: trigger, home: home, unlimited: false)
+        #expect(!BorrowPolicy.returnConditions(record: limited, live: BorrowHomeLive(fiveHour: nil, sevenDay: 0.5),
+                                               now: t).isMet)
+        let fiveUnknown = Self.record(trigger: .fiveHour, home: Self.home(fiveResets: t - 1, sevenResets: nil),
+                                      unlimited: true)
+        #expect(BorrowPolicy.returnConditions(record: fiveUnknown, live: BorrowHomeLive(fiveHour: nil, sevenDay: 0.5),
+                                              now: t).isMet)
+    }
+}
+
 /// 공유 단 — 1단·2단이 고르지 못했을 때 기증자 디렉터리가 쓰이는 중인 계정을 고른다.
 @Suite(.offPool) struct BorrowPolicyShareTests {
     private typealias F = BorrowPolicyFixture

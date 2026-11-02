@@ -227,9 +227,10 @@ struct UsageFixture {
     }
 
     /// 가짜 대여 원천. 차용 스위치는 켜졌고, 인터록은 임시 홈의 인벤토리를 제품 판독으로 읽고, 홈 조직은 조직
-    /// A 다. 차용 기록은 기본으로 없고, 슬러그의 조직은 기본으로 모른다. 볼트·라우터 임대 표에 닿지 않는다.
-    /// `homeOrgReads` 를 주면 바인딩 홈 조직을 읽을 때마다 하나씩 센다.
+    /// A 다. 바인딩 슬러그는 기본으로 모르고, 차용 기록은 기본으로 없고, 슬러그의 조직은 기본으로 모른다.
+    /// 볼트·라우터 임대 표에 닿지 않는다. `homeOrgReads` 를 주면 바인딩을 읽을 때마다 하나씩 센다.
     func lendingSources(homeOrg: String? = orgAHash,
+                        bindingSlug: String? = nil,
                         borrowRecord: BorrowRecordRead = .absent,
                         homeOrgForSlug: @escaping @Sendable (String) -> String? = { _ in nil },
                         homeOrgReads: ReadCounter? = nil,
@@ -237,9 +238,9 @@ struct UsageFixture {
         let environment = inventory.environment
         return LendingSources(borrowEnabled: { true },
                               borrowInventory: { BorrowInventoryFile(environment: environment).accounts() },
-                              homeOrg: {
+                              binding: {
                                   homeOrgReads?.increment()
-                                  return homeOrg
+                                  return LendingSources.Binding(slug: bindingSlug, homeOrg: homeOrg)
                               },
                               borrowRecord: { borrowRecord }, homeOrgForSlug: homeOrgForSlug, lentLive: lentLive)
     }

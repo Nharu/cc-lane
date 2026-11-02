@@ -118,6 +118,11 @@ enum InteractiveSwapPolicy {
         case fire(TriggerKind, TriggerWindow)
     }
 
+    /// 정책이 보는 창. 5시간 한도 없는 계정은 주간 창만 본다 — 그 계정의 5시간 창은 발동·승인·순위에 들지 않는다.
+    static func judgedKinds(_ row: AccountUsageFacts) -> [UsageWindowKind] {
+        row.fiveHourUnlimited ? [.sevenDay] : UsageWindowKind.allCases
+    }
+
     private static func triggerState(_ row: AccountUsageFacts?, facts: PolicyFacts,
                                      confirmation: inout TriggerConfirmation) -> TriggerState {
         guard let row else {
@@ -126,7 +131,7 @@ enum InteractiveSwapPolicy {
         }
         var anyUnknown = false
         var peak: (kind: UsageWindowKind, utilization: Double, resetsAt: Double?)?
-        for kind in UsageWindowKind.allCases {
+        for kind in judgedKinds(row) {
             switch UsageRules.usage(row, kind, in: facts.usage, now: facts.now, wakeEpoch: facts.wakeEpoch) {
             case .known(let utilization, let resetsAt):
                 if peak == nil || utilization > peak!.utilization {
@@ -175,7 +180,7 @@ enum InteractiveSwapPolicy {
         guard row.login == LoginToken.ok.rawValue else { return false }
         guard let group = row.orgHash, let boundGroup, group != boundGroup else { return false }
         if let exhausted = row.exhaustedUntilEpoch, exhausted > facts.now { return false }
-        for kind in UsageWindowKind.allCases {
+        for kind in judgedKinds(row) {
             switch UsageRules.usage(row, kind, in: facts.usage, now: facts.now, wakeEpoch: facts.wakeEpoch) {
             case .known(let utilization, _):
                 guard utilization < TimingRules.hysteresis else { return false }
@@ -188,11 +193,12 @@ enum InteractiveSwapPolicy {
         return true
     }
 
+    /// 5시간 한도 없는 계정은 주간 창만으로 피크를 잡고 5시간 리셋은 없음(정렬에서 가장 늦음)이다.
     private static func rank(_ account: ReservedAccountFacts, facts: PolicyFacts) -> RankedCandidate? {
         guard let row = facts.usage.account(id: account.id) else { return nil }
         var peak = 0.0
         var fiveHourResetsAt: Double?
-        for kind in UsageWindowKind.allCases {
+        for kind in judgedKinds(row) {
             switch UsageRules.usage(row, kind, in: facts.usage, now: facts.now, wakeEpoch: facts.wakeEpoch) {
             case .known(let utilization, let resetsAt):
                 peak = max(peak, utilization)
