@@ -727,8 +727,9 @@ enum BorrowPolicyFixture {
     }
 
     static func row(_ id: String, org: String?, five: BorrowUsageWindow?, seven: BorrowUsageWindow?,
-                    configDir: String? = nil) -> BorrowUsageRow {
-        BorrowUsageRow(id: id, configDir: configDir ?? "/acct/\(id)", orgHash: org, fiveHour: five, sevenDay: seven)
+                    configDir: String? = nil, fiveHourUnlimited: Bool = false) -> BorrowUsageRow {
+        BorrowUsageRow(id: id, configDir: configDir ?? "/acct/\(id)", orgHash: org, fiveHour: five, sevenDay: seven,
+                       fiveHourUnlimited: fiveHourUnlimited)
     }
 
     static func snapshot(writtenAt: Int64, interval: Int64? = 60, _ rows: [BorrowUsageRow]) -> BorrowUsageSnapshot {
@@ -780,6 +781,8 @@ enum BorrowPolicyFixture {
             ]
             if let id = row.id { object["id"] = id }
             if let dir = row.configDir { object["config_dir"] = dir }
+            // 한도 없는 행만 싣는다 — 거짓인 행의 바이트는 이 키 전과 같다.
+            if row.fiveHourUnlimited { object["five_hour_limit"] = ["state": "unlimited", "source": "manual"] }
             return object
         }
         return try! JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])

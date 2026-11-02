@@ -19,6 +19,9 @@ struct BorrowUsageRow: Sendable, Equatable {
     /// 창이 `null` 이거나 객체가 아니면 `nil`.
     let fiveHour: BorrowUsageWindow?
     let sevenDay: BorrowUsageWindow?
+    /// `five_hour_limit.state` 가 `unlimited` 일 때만 참. 키가 없거나 객체가 아니거나 다른 값이면 거짓이다.
+    /// 참인 행은 정책이 5시간 축을 빼고 주간 축만으로 판정한다.
+    var fiveHourUnlimited = false
 
     func window(_ kind: BorrowWindowKind) -> BorrowUsageWindow? {
         switch kind {
@@ -66,8 +69,13 @@ struct BorrowUsageSnapshot: Sendable, Equatable {
             sevenDay = window(windows.get("seven_day"))
         }
         let orgHash = string(object.get("org_hash")).flatMap { $0.isEmpty ? nil : $0 }
+        var unlimited = false
+        if case .present(.object(let limit)) = object.get("five_hour_limit") {
+            unlimited = string(limit.get("state")) == "unlimited"
+        }
         return BorrowUsageRow(id: string(object.get("id")), configDir: string(object.get("config_dir")),
-                              orgHash: orgHash, fiveHour: fiveHour, sevenDay: sevenDay)
+                              orgHash: orgHash, fiveHour: fiveHour, sevenDay: sevenDay,
+                              fiveHourUnlimited: unlimited)
     }
 
     private static func window(_ slot: Slot) -> BorrowUsageWindow? {

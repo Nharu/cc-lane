@@ -310,10 +310,12 @@ enum BorrowPolicy {
         return BorrowKnownWindow(utilization: utilization, observedAtEpoch: observed, resetsAtEpoch: resets)
     }
 
-    /// 아는 창이 하나라도 있으면 표본이다.
+    /// 아는 창이 하나라도 있으면 표본이다. 5시간 한도 없는 행은 5시간 창을 표본에 넣지 않는다 — 그 행의
+    /// 홈 확인과 기증자 경보는 주간 창만 본다.
     static func sample(_ row: BorrowUsageRow, writtenAt: Int64, now: Int64, horizon: Int64) -> BorrowSample? {
         var windows: [BorrowWindowKind: BorrowKnownWindow] = [:]
         for kind in BorrowWindowKind.allCases {
+            if kind == .fiveHour && row.fiveHourUnlimited { continue }
             if let window = known(row.window(kind), now: now, horizon: horizon) { windows[kind] = window }
         }
         guard !windows.isEmpty else { return nil }
@@ -386,6 +388,9 @@ enum BorrowPolicy {
     /// 검사 순서: 무인 켜짐, 예약 아님, 제외 id 아님, 두 창을 지평 안에서 앎, 5시간 하한 미만, 주간 하한
     /// 미만, 제외 그룹 아님. 파일이 신선하지 않으면 모든 계정이 창을 모른다.
     /// 순위는 `min(1 − u5, 1 − u7)` 이 큰 순, 같으면 id 순이다.
+    ///
+    /// 5시간 한도 없는 행은 주간 창만 지평 안에서 알면 되고(5시간 창이 없어도 후보에 남는다), 5시간 하한을
+    /// 검사하지 않으며, 순위는 `1 − u7` 이다. 한도 여부를 모르는 행은 두 창을 모두 알아야 한다.
     static func screenCandidates(inventory: [InventoryAccount], snapshot: BorrowUsageSnapshot, now: Int64,
                                  excludedGroups: BorrowExcludedGroups, excludedIDs: Set<String>) -> BorrowCandidateScreen {
         var tokens: [String: BorrowCandidateToken] = [:]
@@ -403,16 +408,18 @@ enum BorrowPolicy {
             } else if excludedIDs.contains(account.id) {
                 token = .refusedDwell
             } else if let row = snapshot.row(id: account.id),
-                      let five = known(row.fiveHour, now: now, horizon: horizon),
-                      let seven = known(row.sevenDay, now: now, horizon: horizon) {
-                if five.utilization >= BorrowPolicyConfig.candidateFloor.fiveHour {
+                      let seven = known(row.sevenDay, now: now, horizon: horizon),
+                      row.fiveHourUnlimited || known(row.fiveHour, now: now, horizon: horizon) != nil {
+                let five = row.fiveHourUnlimited ? nil : known(row.fiveHour, now: now, horizon: horizon)
+                if let five, five.utilization >= BorrowPolicyConfig.candidateFloor.fiveHour {
                     token = .fiveHourFloor
                 } else if seven.utilization >= BorrowPolicyConfig.candidateFloor.sevenDay {
                     token = .sevenDayFloor
                 } else if let excluded = excludedGroups.token(for: groupKey(orgHash: row.orgHash, id: account.id)) {
                     token = excluded
                 } else {
-                    ranked.append((account, min(1 - five.utilization, 1 - seven.utilization)))
+                    let headroom = five.map { min(1 - $0.utilization, 1 - seven.utilization) } ?? 1 - seven.utilization
+                    ranked.append((account, headroom))
                     continue
                 }
             } else {
@@ -619,24 +626,29 @@ enum BorrowPolicy {
     /// 하한 미만이었거나 그 창의 리셋이 지났을 때 선다. 트리거 창이 `manual`·`rejected` 이거나 없거나,
     /// 기록된 트리거 창의 리셋을 모르면 따질 리셋이 없으므로 리셋 조건은 선 것으로 보고, 두 실시간 창을
     /// 모두 알고 둘 다 하한 미만이어야 한다.
+    ///
+    /// 홈이 5시간 한도 없음으로 기록된 차용은 홈 하한을 주간 창만으로 보고, 따질 리셋이 없을 때도 주간 실시간
+    /// 창만 요구한다. 트리거 창이 `fiveHour` 여도(체인 차용이 이전 기록의 트리거 창을 넘긴 경우) 리셋 조건은
+    /// 주간 창의 리셋이다.
     static func returnConditions(record: BorrowRecord, live: BorrowHomeLive, now: Int64) -> BorrowReturnConditions {
         let dwellMet = now - record.sinceEpoch >= BorrowPolicyConfig.dwellSeconds
+        let axes: [BorrowWindowKind] = record.homeFiveHourUnlimited ? [.sevenDay] : BorrowWindowKind.allCases
         let kind: BorrowWindowKind?
         if record.triggerWindow == .fiveHour {
-            kind = .fiveHour
+            kind = record.homeFiveHourUnlimited ? .sevenDay : .fiveHour
         } else if record.triggerWindow == .sevenDay {
             kind = .sevenDay
         } else {
             kind = nil
         }
         guard let kind, let resets = reading(record.homeWindows, kind).resetsAtEpoch else {
-            let below = BorrowWindowKind.allCases.allSatisfy { kind in
+            let below = axes.allSatisfy { kind in
                 live.utilization(kind).map { $0 < BorrowPolicyConfig.returnFloor.value(kind) } ?? false
             }
             return BorrowReturnConditions(resetPassed: true, homeBelow: below, dwellMet: dwellMet)
         }
         let resetPassed = resets <= now
-        let homeBelow = BorrowWindowKind.allCases.allSatisfy { kind in
+        let homeBelow = axes.allSatisfy { kind in
             let floor = BorrowPolicyConfig.returnFloor.value(kind)
             if let utilization = live.utilization(kind) { return utilization < floor }
             let recorded = reading(record.homeWindows, kind)
@@ -698,7 +710,7 @@ enum BorrowPolicy {
 
     /// `.borrow` 의 기증자 인자. `homeWindows` 는 같은 판독의 cc 행 두 창이다. 경계와 구성원 집합은 2단과
     /// 공유 단 기증자만 싣는다 — 1단과 수동 경로는 기본값이라 살아 있는 임대 하나로 입장이 거부된다. `share` 는
-    /// 공유 단 기증자만 참이다.
+    /// 공유 단 기증자만 참이다. `homeFiveHourUnlimited` 는 같은 판독의 cc 행이 5시간 한도 없음인지다.
     static func donor(_ account: InventoryAccount, triggerWindow: BorrowTriggerWindow, snapshot: BorrowUsageSnapshot,
                       laneConfigDir: String?, now: Int64, toleratingGrantsWrittenBy bound: Int64? = nil,
                       toleratedGrantHolders holders: [BorrowGroupMember] = [], share: Bool = false) -> BorrowDonor {
@@ -708,7 +720,7 @@ enum BorrowPolicy {
                                      sevenDay: reading(cc?.sevenDay, now: now, horizon: horizon))
         return BorrowDonor(id: account.id, configDir: account.configDir, triggerWindow: triggerWindow,
                            homeWindows: home, toleratedGrantsWrittenBy: bound, toleratedGrantHolders: holders,
-                           share: share)
+                           share: share, homeFiveHourUnlimited: cc?.fiveHourUnlimited ?? false)
     }
 
     // MARK: - 증인

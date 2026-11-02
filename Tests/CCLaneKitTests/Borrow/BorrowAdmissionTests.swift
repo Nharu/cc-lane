@@ -73,6 +73,21 @@ import Foundation
         #expect(record.homeWindows == Self.donor.homeWindows)
         #expect(record.sinceEpoch == Self.epoch && record.writtenAtEpoch == Self.epoch)
         #expect(store.writes == [record])
+        #expect(!record.homeFiveHourUnlimited)
+    }
+
+    /// 기증자 인자에 실린 홈 한도 없음이 기록으로 옮겨진다.
+    @Test func admitCarriesTheHomeFiveHourUnlimitedMark() throws {
+        let r = try rig()
+        let store = InMemoryBorrowRecordStore()
+        let donor = BorrowDonor(id: Self.donor.id, configDir: Self.donor.configDir,
+                                triggerWindow: Self.donor.triggerWindow, homeWindows: Self.donor.homeWindows,
+                                homeFiveHourUnlimited: true)
+        guard case .success(let record) = admit(r.admission(store), donor: donor) else {
+            Issue.record("허용되어야 한다"); return
+        }
+        #expect(record.homeFiveHourUnlimited)
+        #expect(store.writes == [record])
     }
 
     /// 파일 저장소에서도 같은 기록이 디스크에 남는다.

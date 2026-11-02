@@ -58,7 +58,8 @@ struct BorrowAdmission {
             phase: .intent(.admit), laneConfigDir: laneConfigDir,
             donor: BorrowRecordDonor(id: donor.id, configDir: donor.configDir, group: group),
             triggerWindow: donor.triggerWindow, homeWindows: donor.homeWindows, home: home,
-            sinceEpoch: at, nonce: nonce(), writtenAtEpoch: at, notBeforeEpoch: nil, attempt: 0, share: donor.share)
+            sinceEpoch: at, nonce: nonce(), writtenAtEpoch: at, notBeforeEpoch: nil, attempt: 0, share: donor.share,
+            homeFiveHourUnlimited: donor.homeFiveHourUnlimited)
         do { try store.write(record) } catch { return .failure(.recordWriteFailed) }
         afterRename()
 
