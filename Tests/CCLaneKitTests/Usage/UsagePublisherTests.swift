@@ -761,6 +761,20 @@ extension UsagePublisherTests {
             #expect(try reason(limited) == "five-hour-cap")
         }
 
+        /// cc 행에 수동 `unlimited` 를 적은 채 대화형 교체가 바인딩을 5시간 한도가 있는 예약 계정 r1 로 옮기면,
+        /// 발행된 cc 행은 r1 행의 `limited` 를 싣고 u5 60% 에서 대여는 5시간 상한으로 닫힌다.
+        @Test func swappedInLimitedReservedAccountKeepsTheFiveHourCap() throws {
+            let fixture = try forcedOpen(ccLimit: "\"unlimited\"", ccSession: "60")
+            try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgA, ccLimit: "\"unlimited\"", others: [
+                ("u1", UsageFixture.orgB, nil), ("r1", UsageFixture.orgA, "\"limited\""),
+            ])
+            try fixture.publisher(sources: fixture.lendingSources(bindingSlug: "r1")).publishOnce(now: UsageFixture.now)
+            let state = try #require(try fixture.publishedFiveHourLimit("cc")?.state)
+            #expect(state != "unlimited")
+            #expect(state == "limited")
+            #expect(try reason(fixture) == "five-hour-cap")
+        }
+
         /// 대여 중 cc 의 5시간이 소진돼도 한도 없는 cc 행이면 트립와이어를 세우지 않는다. 한도 있는 cc 행은
         /// 같은 발행으로 다음 5시간 리셋까지 세운다.
         @Test func unlimitedCcRowDoesNotTripWhileLent() throws {
@@ -973,6 +987,79 @@ extension UsagePublisherTests {
             try publish(fixture, sources: fixture.lendingSources(homeOrg: Self.orgAHash))
             #expect(try limit(fixture, "u1") == ["unlimited", "manual"])
             #expect(try limit(fixture, "cc") == ["limited", "auto"])
+        }
+
+        // MARK: - 교체 회전 뒤 cc 행
+
+        private static func superseded(manual: String, carried: String) -> String {
+            "five-hour-limit-manual-superseded cc manual=\(manual) carried=\(carried) — "
+                + "홈 슬러그가 가리키는 행의 상태를 실어 cc 행의 수동 지정을 쓰지 않았다"
+        }
+
+        /// 대화형 교체가 바인딩을 예약 계정 r1 로 옮긴 레인. 차용 기록이 없고 cc 행의 조직이 홈과 같아도 cc 행은
+        /// 자신의 수동 `unlimited` 대신 r1 행의 수동 `limited` 를 싣고, 쓰지 않은 지정을 경고 한 줄로 낸다.
+        @Test func swappedInRowManualSettingReplacesTheCcManualSetting() throws {
+            let fixture = try UsageFixture(trash: trash)
+            try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgA, ccLimit: "\"unlimited\"", others: [
+                ("r1", UsageFixture.orgA, "\"limited\""),
+            ])
+            try fixture.writeTracker("[\(Self.flowing(org: UsageFixture.orgA, name: "cc"))]")
+            let report = try publish(fixture, sources: fixture.lendingSources(homeOrg: Self.orgAHash,
+                                                                              bindingSlug: "r1"))
+            #expect(try limit(fixture, "cc") == ["limited", "manual"])
+            #expect(report.sideWarnings.filter { $0.hasPrefix("five-hour-limit-") }
+                        == [Self.superseded(manual: "unlimited", carried: "r1")])
+            #expect(report.sideWarnings.allSatisfy { !$0.contains(Self.orgAHash) })
+        }
+
+        /// 바인딩된 예약 계정 행이 `auto` 면 cc 행은 그 행의 자동 판정을 싣는다 — cc 행 자신의 수동 `limited` 가
+        /// 아니다.
+        @Test func swappedInRowAutoVerdictReplacesTheCcManualSetting() throws {
+            let fixture = try UsageFixture(trash: trash)
+            try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgA, ccLimit: "\"limited\"", others: [
+                ("r1", UsageFixture.orgA, nil),
+            ])
+            try fixture.writeFiveHourLimitState(UsageFixture.fiveHourLimitState([(Self.orgAHash, "unlimited")]))
+            try fixture.writeTracker("[\(Self.fixedZero(org: UsageFixture.orgA, name: "cc"))]")
+            let report = try publish(fixture, sources: fixture.lendingSources(homeOrg: Self.orgAHash,
+                                                                              bindingSlug: "r1"))
+            #expect(try limit(fixture, "r1") == ["unlimited", "auto"])
+            #expect(try limit(fixture, "cc") == ["unlimited", "auto"])
+            #expect(report.sideWarnings.filter { $0.hasPrefix("five-hour-limit-") }
+                        == [Self.superseded(manual: "limited", carried: "r1")])
+        }
+
+        /// 바인딩 슬러그가 cc 행 아닌 인벤토리 행을 가리키지 않으면(없는 id, 또는 cc 행 자신) cc 행 자신의 수동
+        /// 지정을 쓰고 경고하지 않는다.
+        @Test func bindingSlugWithoutAnotherRowKeepsTheCcManualSetting() throws {
+            for slug in ["elsewhere", "cc"] {
+                let fixture = try UsageFixture(trash: trash)
+                try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgA, ccLimit: "\"unlimited\"", others: [
+                    ("r1", UsageFixture.orgA, "\"limited\""),
+                ])
+                try fixture.writeTracker("[\(Self.fixedZero(org: UsageFixture.orgA, name: "cc"))]")
+                let report = try publish(fixture, sources: fixture.lendingSources(homeOrg: Self.orgAHash,
+                                                                                  bindingSlug: slug))
+                #expect(try limit(fixture, "cc") == ["unlimited", "manual"], "\(slug)")
+                #expect(report.sideWarnings.filter { $0.hasPrefix("five-hour-limit-") }.isEmpty, "\(slug)")
+            }
+        }
+
+        /// 유효한 차용 기록이 있으면 홈 슬러그는 바인딩이 아니라 기록의 `home` 이다. cc 행의 조직이 그 홈과
+        /// 같으면 cc 행은 기록의 `home` 과 id 가 같은 예약 계정 행의 상태를 싣는다.
+        @Test func borrowRecordHomeSlugPicksTheCarriedRow() throws {
+            let fixture = try UsageFixture(trash: trash)
+            try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgA, ccLimit: "\"unlimited\"", others: [
+                ("r1", UsageFixture.orgA, "\"limited\""), ("d1", UsageFixture.orgB, "\"unlimited\""),
+            ])
+            try fixture.writeTracker("[\(Self.flowing(org: UsageFixture.orgA, name: "cc"))]")
+            let orgA = Self.orgAHash
+            let report = try publish(fixture, sources: fixture.lendingSources(
+                homeOrg: Self.orgBHash, bindingSlug: "d1", borrowRecord: Self.record(home: "r1", donorID: "d1"),
+                homeOrgForSlug: { $0 == "r1" ? orgA : nil }))
+            #expect(try limit(fixture, "cc") == ["limited", "manual"])
+            #expect(report.sideWarnings.filter { $0.hasPrefix("five-hour-limit-") }
+                        == [Self.superseded(manual: "unlimited", carried: "r1")])
         }
 
         // MARK: - 판정 기억과 원천 판독
