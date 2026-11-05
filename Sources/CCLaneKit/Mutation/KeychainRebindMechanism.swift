@@ -52,6 +52,7 @@ final class KeychainRebindMechanism: MutationMechanism {
     private let keychain: any KeychainStore
     private let liveSlots: [LaneID: KeychainSlot]
     private let cacheFiles: [String]
+    private let credentialsSignal: LaneCredentialsSignal
     /// 이번 프로세스에서 시작한 apply 가 vault·키체인·문서 중 무엇이든 썼는지. 쓰기 전에 실패한
     /// apply 의 자동 롤백이 **앞선** 재바인딩의 기록을 되돌리지 않게 하는 유일한 표지다.
     private let attempts = OSAllocatedUnfairLock<[LaneID: Bool]>(initialState: [:])
@@ -62,14 +63,16 @@ final class KeychainRebindMechanism: MutationMechanism {
     ///   - cacheFiles: 재바인딩 뒤 레인 설정 디렉터리에서 지울 파일 이름. 기본은 비어 있다.
     ///     경로 구분자나 `.`·`..` 를 담은 이름은 받지 않는다 — 지우기는 레인 디렉터리 바로 아래로만
     ///     닿아야 한다.
+    ///   - credentialsSignal: 라이브 슬롯 쓰기가 성공할 때마다 레인 자격 파일의 수정 시각을 올리고 기록한다.
     init(env: EngineEnv, keychain: any KeychainStore, liveSlots: [LaneID: KeychainSlot],
-         cacheFiles: [String] = []) {
+         cacheFiles: [String] = [], credentialsSignal: LaneCredentialsSignal = .disabled) {
         precondition(cacheFiles.allSatisfy { !$0.isEmpty && !$0.contains("/") && $0 != "." && $0 != ".." },
                      "레인 캐시 파일은 레인 설정 디렉터리 바로 아래의 이름이어야 한다")
         self.env = env
         self.keychain = keychain
         self.liveSlots = liveSlots
         self.cacheFiles = cacheFiles
+        self.credentialsSignal = credentialsSignal
     }
 
     private var store: AccountSnapshotStore { AccountSnapshotStore(layout: env.vault) }
@@ -94,6 +97,8 @@ final class KeychainRebindMechanism: MutationMechanism {
         guard let target = AccountSlug(targetRaw) else { throw RebindMechanismError.invalidSlug(targetRaw) }
         let liveSlot = try liveSlot(lane)
         let documentURL = try documentFile(lane)
+        // 첫 쓰기 전에 구해 두어 라이브 슬롯 쓰기 뒤의 갱신 단계가 던질 일이 없게 한다.
+        let configDir = try laneConfigDir(lane)
         let layout = env.vault
         try vault { () throws(VaultError) in try VaultBootstrap.ensure(layout) }
         var pool = try vault { () throws(VaultError) in try store.loadPool() }
@@ -125,7 +130,8 @@ final class KeychainRebindMechanism: MutationMechanism {
         let targetParking = parkingSlot(target, liveSlot)
         let targetObject = try credentialObject(try await read(targetParking), slot: targetParking)
         let injected = Self.injectingOAuth(from: targetObject, into: liveObject)
-        try await write(CanonJSON.encodeToData(.object(injected), .compact), to: liveSlot)
+        try await writeLive(CanonJSON.encodeToData(.object(injected), .compact), to: liveSlot, lane: lane,
+                            configDir: configDir)
 
         // 4. 계정 키와 generation — 한 번의 쓰기.
         let rewritten = LaneGenerationWriter.write(after, into: targetSnapshot.restore(into: document))
@@ -144,6 +150,8 @@ final class KeychainRebindMechanism: MutationMechanism {
 
     func rollback(_ lane: LaneID, spawn: BoundChildSpawner) async throws -> RollbackEffect {
         let documentURL = try documentFile(lane)
+        // 첫 쓰기 전에 구해 두어 라이브 슬롯 쓰기 뒤의 갱신 단계가 던질 일이 없게 한다.
+        let configDir = try laneConfigDir(lane)
         let wroteNothing = attempts.withLock { state -> Bool in
             defer { state[lane] = nil }
             return state[lane] == false
@@ -210,7 +218,8 @@ final class KeychainRebindMechanism: MutationMechanism {
                 try await write(CanonJSON.encodeToData(.object(parked), .compact), to: targetParking)
             }
             let restoredLive = Self.injectingOAuth(from: previousObject, into: liveObject)
-            try await write(CanonJSON.encodeToData(.object(restoredLive), .compact), to: liveSlot)
+            try await writeLive(CanonJSON.encodeToData(.object(restoredLive), .compact), to: liveSlot, lane: lane,
+                                configDir: configDir)
         }
 
         // 문서 — generation 은 되돌리지 않고 앞으로 올린다. 되돌리면 같은 generation 값이 다른
@@ -367,6 +376,19 @@ final class KeychainRebindMechanism: MutationMechanism {
 
     private func write(_ blob: Data, to slot: KeychainSlot) async throws(RebindMechanismError) {
         do { try await keychain.write(blob, to: slot) } catch { throw .keychain(error) }
+    }
+
+    /// 레인 라이브 슬롯 쓰기. 쓰기가 성공한 직후 레인 자격 파일의 수정 시각을 올려 떠 있는 세션이 키체인을
+    /// 다시 읽게 한다. 쓰기가 던지면 갱신하지 않는다. 신호는 던지지 않으므로 재결속의 성패를 바꾸지 않는다.
+    private func writeLive(_ blob: Data, to slot: KeychainSlot, lane: LaneID,
+                           configDir: String) async throws(RebindMechanismError) {
+        try await write(blob, to: slot)
+        credentialsSignal.send(lane: lane, configDir: configDir)
+    }
+
+    /// 레인 설정 디렉터리 경로. 캐시 지우기와 같은 유도·같은 오류다.
+    private func laneConfigDir(_ lane: LaneID) throws(RebindMechanismError) -> String {
+        do { return try env.laneConfigRoot(lane.rawValue).path } catch { throw .unknownLane(lane.rawValue) }
     }
 
     private func vault<T>(_ body: () throws(VaultError) -> T) throws(RebindMechanismError) -> T {

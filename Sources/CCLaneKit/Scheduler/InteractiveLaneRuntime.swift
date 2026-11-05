@@ -105,16 +105,20 @@ package final class InteractiveLaneCore: Sendable {
         if accountHome.hasPrefix("/") {
             borrowCensus.install(BorrowProcessCensus(census: DirLivenessCensus(accountHome: accountHome)))
         }
+        // 레인 라이브 슬롯을 쓰는 두 기전이 같은 자격 파일 신호를 쓴다. 앱 핵심의 변형은 스케줄러 행위자로 남긴다.
+        let credentialsSignal = LaneCredentialsSignal(touching: LaneCredentialsUtimesTouch(), audit: audit,
+                                                      actor: .scheduler)
         let wiring = BorrowAssembly.wiring(env: env, store: keychain, liveSlot: ccSlot, account: account,
                                            usageEnvironment: usage, records: records, usage: borrowUsage,
                                            inventory: inventory, homeOrg: homeOrg, leaseTable: leaseTable,
-                                           clock: clock, census: borrowCensus)
+                                           clock: clock, census: borrowCensus, credentialsSignal: credentialsSignal)
         // 탐침 포장은 조정자에 넘기기 전에 만든다. 포장이 부르는 것은 새 기술자를 여는 탐침뿐이라, 같은
         // 인스턴스를 조정자가 쥐어도 두 쪽이 가변 상태를 나누지 않는다.
         let probe = BorrowLaneLockProbe(laneLock)
         self.coordinator = MutationCoordinator.production(
             env: env, laneLock: laneLock,
-            mechanism: KeychainRebindMechanism(env: env, keychain: keychain, liveSlots: liveSlots),
+            mechanism: KeychainRebindMechanism(env: env, keychain: keychain, liveSlots: liveSlots,
+                                               credentialsSignal: credentialsSignal),
             audit: audit, borrow: wiring)
         self.env = env
         self.usage = usage
