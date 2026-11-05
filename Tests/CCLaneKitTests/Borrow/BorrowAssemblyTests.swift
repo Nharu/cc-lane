@@ -371,6 +371,72 @@ import Testing
         #expect(await causes()?.contains(.queryNonexistent) == true)
     }
 
+    // MARK: 자격 파일 신호
+
+    /// 레인 핵심의 조정자로 낸 재결속은 레인 라이브 슬롯을 쓴 뒤 자격 파일 수정 시각을 올리고, 요청자와 무관하게
+    /// 스케줄러 행위자로 남긴다. 두 레인 모두 같은 신호를 쓴다.
+    @Test(.offPool, arguments: [LaneID.cc, .cci])
+    func appCoreSignalsLaneSwapsAsTheScheduler(lane: LaneID) async throws {
+        let fixture = try RebindFixture(trash: trash, cci: true)
+        let account = LoginKeychainAccount(environmentUser: nil, systemUserName: NSUserName()).name
+        let slots = try InteractiveLaneCore.liveSlots(env: fixture.env, account: account)
+        let keychain = InMemoryKeychain(seed: [
+            try #require(slots[.cc]): Data(RebindFixture.liveBlob.utf8),
+            try #require(slots[.cci]): Data(RebindFixture.liveBlob.utf8),
+            VaultSlotNaming.accountSlot(slug: RebindFixture.slug("a"), account: account): Data(RebindFixture.parkingA.utf8),
+            VaultSlotNaming.accountSlot(slug: RebindFixture.slug("b"), account: account): Data(RebindFixture.parkingB.utf8),
+        ])
+        let inventory = InventoryEnvironment(home: fixture.root.path,
+                                             inventoryFile: fixture.root.appendingPathComponent("accounts.json"),
+                                             leasesDirectory: fixture.root.appendingPathComponent("leases", isDirectory: true))
+        let usage = UsageEnvironment(inventory: inventory, usageFile: fixture.root.appendingPathComponent("usage.json"),
+                                     trackerPlist: fixture.root.appendingPathComponent("tracker.plist"))
+        let credentials = URL(fileURLWithPath: loginCredentialsPath(forConfigDir: fixture.laneDirectory(lane).path))
+        let past = Date(timeIntervalSince1970: 1_000_000_000)
+        try Data("{}".utf8).write(to: credentials)
+        try FileManager.default.setAttributes([.modificationDate: past], ofItemAtPath: credentials.path)
+        let audit = InMemoryAuditLog()
+        let core = try InteractiveLaneCore(env: fixture.env, usage: usage, audit: audit, keychain: keychain)
+
+        let handle = core.coordinator.submit(MutationRequest(
+            intent: .rebind(lane: lane, targetSlug: "b"), precondition: .expect(slug: "a", generation: 3),
+            actor: .menubar, coalescingKey: .rebind(lane)))
+        let sink = OutcomeSink()
+        OffPool.observe { sink.set(await handle.outcome) }
+        let outcome = await sink.wait(upTo: 30)
+        guard case .applied? = outcome else {
+            Issue.record("재결속이 끝나야 한다: \(String(describing: outcome))")
+            return
+        }
+
+        let touches = audit.recorded().filter { $0.event == LaneCredentialsSignal.event }
+        #expect(touches == [AuditEvent(event: LaneCredentialsSignal.event, actor: .scheduler, fields: [
+            "lane": .string(lane.rawValue), "outcome": .string("touched"), "live_session_signal": .bool(true)])])
+        let modified = try FileManager.default.attributesOfItem(atPath: credentials.path)[.modificationDate] as? Date
+        #expect(modified != past)
+    }
+
+    /// CLI 팩토리의 차용 배선은 CLI 행위자의 신호를 받는다. 그 배선은 로그인 키체인 파일을 여는 저장소를 쓰므로
+    /// 시험은 조립 원문으로 확인한다. 앱 핵심은 스케줄러 행위자의 신호를 두 기전에 함께 넘긴다.
+    @Test func factoriesFixTheSignalActor() throws {
+        let root = packageRootDirectory()
+        let assembly = try String(contentsOf: root
+            .appendingPathComponent("Sources/CCLaneKit/Borrow/BorrowAssembly.swift"), encoding: .utf8)
+        let cli = try #require(assembly.range(of: "extension BorrowCommandCore {"))
+        let signal = #"credentialsSignal: LaneCredentialsSignal\(touching: LaneCredentialsUtimesTouch\(\), audit: audit,\s+actor: \.(\w+)\)"#
+        let cliFactory = String(assembly[cli.upperBound...])
+        let cliMatch = try #require(cliFactory.firstMatch(of: try Regex(signal)))
+        #expect(cliMatch.output[1].substring == "cli")
+        #expect(String(assembly[..<cli.lowerBound]).firstMatch(of: try Regex(signal)) == nil)
+
+        let core = try String(contentsOf: root
+            .appendingPathComponent("Sources/CCLaneKit/Scheduler/InteractiveLaneRuntime.swift"), encoding: .utf8)
+        #expect(core.firstMatch(of: try Regex(
+            #"let credentialsSignal = LaneCredentialsSignal\(touching: LaneCredentialsUtimesTouch\(\), audit: audit,\s+actor: \.scheduler\)"#)) != nil)
+        #expect(core.contains("clock: clock, census: borrowCensus, credentialsSignal: credentialsSignal)"))
+        #expect(core.contains("liveSlots: liveSlots,\n                                               credentialsSignal: credentialsSignal)"))
+    }
+
     // MARK: CLI 팩토리
 
     private func cliCore(_ inputs: Inputs, audit: InMemoryAuditLog) -> BorrowCommandCore {

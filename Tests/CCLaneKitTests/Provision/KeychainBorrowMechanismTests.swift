@@ -6,13 +6,16 @@ import Testing
 /// `ScriptedBorrowKeychain` 이다 — 로그인 키체인과 실제 설정 디렉터리에 닿는 경로가 없다.
 ///
 /// 레인 `cc` 는 풀 계정 `work` 에 generation 3 으로 묶여 있고, 기증자는 인벤토리 계정 `u1` 이다. 풀에는
-/// 리바인드 시험용 계정 `alt` 도 있다.
+/// 리바인드 시험용 계정 `alt` 도 있다. `secondDonor` 를 켜면 다른 조직의 인벤토리 계정 `u2` 가 두 번째
+/// 기증자로 더해진다.
 struct BorrowFixture {
     static let epoch: Int64 = 1_790_420_000
 
     let root: URL
     let env: EngineEnv
     let donorDirectory: String
+    /// 두 번째 기증자 `u2` 의 설정 디렉터리. `secondDonor` 를 켰을 때만 만들어진다.
+    let secondDonorDirectory: String
     let keychain: ScriptedBorrowKeychain
     let records: InMemoryBorrowRecordStore
     let clock: TestEpochClock
@@ -21,6 +24,8 @@ struct BorrowFixture {
     let census = FixtureBorrowCensus()
     let liveSlot = KeychainSlot(service: "Claude Code-credentials-d470192e", account: "tester")
     let donorSlot = KeychainSlot(service: "Claude Code-credentials-0d0n0r01", account: "tester")
+    let secondDonorSlot = KeychainSlot(service: "Claude Code-credentials-0d0n0r02", account: "tester")
+    private let hasSecondDonor: Bool
 
     static func credential(access: String, refresh: String, expiresAt: Int64, extra: String = "") -> String {
         #"{"claudeAiOauth":{"accessToken":"\#(access)","refreshToken":"\#(refresh)","expiresAt":\#(expiresAt)}\#(extra)}"#
@@ -36,16 +41,24 @@ struct BorrowFixture {
                    extra: #","mcpOAuth":{"donor":"stays"}"#)
     }
 
-    init(trash: FixtureTrash, homeBlob: String = BorrowFixture.homeBlob, seedParking: Bool = true) throws {
+    static var secondDonorBlob: String {
+        credential(access: "donor2-acc", refresh: "donor2-ref", expiresAt: (epoch + 3_600) * 1000)
+    }
+
+    init(trash: FixtureTrash, homeBlob: String = BorrowFixture.homeBlob, seedParking: Bool = true,
+         secondDonor: Bool = false) throws {
         let fm = FileManager.default
         root = testTemporaryRoot.appendingPathComponent("cc-lane-borrow-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         trash.track(root)
         let laneRoot = root.appendingPathComponent("lane-cc", isDirectory: true)
         let donorRoot = root.appendingPathComponent("donor-u1", isDirectory: true)
+        let secondDonorRoot = root.appendingPathComponent("donor-u2", isDirectory: true)
         try fm.createDirectory(at: laneRoot, withIntermediateDirectories: true)
         try fm.createDirectory(at: donorRoot, withIntermediateDirectories: true)
         donorDirectory = donorRoot.path
+        secondDonorDirectory = secondDonorRoot.path
+        hasSecondDonor = secondDonor
         env = EngineEnv(vaultRoot: root.appendingPathComponent("vault", isDirectory: true),
                         runStateRoot: root.appendingPathComponent("run", isDirectory: true),
                         laneConfigRoots: ["cc": laneRoot])
@@ -70,11 +83,22 @@ struct BorrowFixture {
         try Data("""
             {"oauthAccount": {"accountUuid": "uuid-donor", "emailAddress": "d@example.test"}, "userID": "user-d"}
             """.utf8).write(to: donorRoot.appendingPathComponent(".claude.json"))
+        var secondRow = ""
+        if secondDonor {
+            try fm.createDirectory(at: secondDonorRoot, withIntermediateDirectories: true)
+            try Data("""
+                {"oauthAccount": {"accountUuid": "uuid-donor2", "emailAddress": "e@example.test"}, "userID": "user-e"}
+                """.utf8).write(to: secondDonorRoot.appendingPathComponent(".claude.json"))
+            secondRow = """
+                ,
+                  {"id": "u2", "config_dir": "\(secondDonorRoot.path)", "org_hash": "\(QuotaGroupMapTests.orgB.value)", "login": "ok"}
+                """
+        }
 
         let usage = """
             {"schema": "cc-lane-usage v1", "written_at_epoch": 1790416800, "publish_interval_s": 300, "accounts": [
               {"id": "u1", "config_dir": "\(donorRoot.path)", "org_hash": "\(QuotaGroupMapTests.orgA.value)", "login": "ok"},
-              {"id": "work", "config_dir": "\(laneRoot.path)", "org_hash": "\(QuotaGroupMapTests.orgHome.value)", "login": "ok"}
+              {"id": "work", "config_dir": "\(laneRoot.path)", "org_hash": "\(QuotaGroupMapTests.orgHome.value)", "login": "ok"}\(secondRow)
             ]}
             """
         try Data(usage.utf8).write(to: root.appendingPathComponent("usage.json"))
@@ -87,6 +111,9 @@ struct BorrowFixture {
         ]
         if seedParking {
             seed[VaultSlotNaming.accountSlot(slug: RebindFixture.slug("work"), account: "tester")] = Data(#"{"claudeAiOauth":{}}"#.utf8)
+        }
+        if secondDonor {
+            seed[secondDonorSlot] = Data(Self.secondDonorBlob.utf8)
         }
         keychain = ScriptedBorrowKeychain(seed: seed)
         records = InMemoryBorrowRecordStore()
@@ -110,7 +137,9 @@ struct BorrowFixture {
     }
 
     var inventory: [InventoryAccount] {
-        [("u1", donorDirectory), ("work", laneDirectory)].compactMap { id, dir in
+        let accounts = [("u1", donorDirectory), ("work", laneDirectory)]
+            + (hasSecondDonor ? [("u2", secondDonorDirectory)] : [])
+        return accounts.compactMap { id, dir in
             guard case .object(let object)? = try? CanonJSON.parse(Data(InventoryFixture.account(id, dir).utf8))
             else { return nil }
             return InventoryAccount(object)
@@ -121,24 +150,32 @@ struct BorrowFixture {
         BorrowDonor(id: "u1", configDir: donorDirectory, triggerWindow: .fiveHour, homeWindows: .unknown)
     }
 
-    func mechanism() -> KeychainBorrowMechanism {
+    /// 두 번째 기증자. `secondDonor` 를 켠 픽스처에서만 차용할 수 있다.
+    var secondDonor: BorrowDonor {
+        BorrowDonor(id: "u2", configDir: secondDonorDirectory, triggerWindow: .fiveHour, homeWindows: .unknown)
+    }
+
+    func mechanism(credentialsSignal: LaneCredentialsSignal = .disabled) -> KeychainBorrowMechanism {
         let donorSlot = donorSlot
+        let secondDonorSlot = secondDonorSlot
         let donorDirectory = donorDirectory
+        let secondDonorDirectory = secondDonorDirectory
         let laneDirectory = laneDirectory
         let inventory = inventory
         let clock = clock
         return KeychainBorrowMechanism(
             env: env, keychain: keychain, liveSlots: [.cc: liveSlot],
-            donorSlot: { _ in donorSlot }, records: records,
+            donorSlot: { dir in dir == secondDonorDirectory ? secondDonorSlot : donorSlot }, records: records,
             leases: RouterLeaseTable(leasesDirectory: root.appendingPathComponent("leases", isDirectory: true),
                                      probe: FakeProcessProbe(alive: [], starts: [:]), bootEpoch: { nil }),
             usageFile: root.appendingPathComponent("usage.json"), inventory: { inventory },
             identity: { dir in
                 dir == donorDirectory ? QuotaGroupMapTests.orgA
+                    : dir == secondDonorDirectory ? QuotaGroupMapTests.orgB
                     : dir == laneDirectory ? QuotaGroupMapTests.orgHome : nil
             },
             publisher: publisher, now: { clock.now }, nonce: { "0123456789abcdef0123456789abcdef" },
-            census: census)
+            census: census, credentialsSignal: credentialsSignal)
     }
 
     var spawn: BoundChildSpawner { BoundChildSpawner(spawner: NoopChildSpawner(), timeout: .seconds(2)) }
@@ -167,15 +204,14 @@ struct BorrowFixture {
 
     /// 정방향 차용을 끝까지 돌린다.
     @discardableResult
-    func borrow() async throws -> BorrowTransition {
-        guard case .borrowTransitioned(let transition) = try await mechanism()
-            .apply(.borrow(lane: .cc, donor: donor), spawn: spawn)
-        else { throw RebindFixture.FixtureError.notAnObject }
-        return transition
+    func borrow(credentialsSignal: LaneCredentialsSignal = .disabled) async throws -> BorrowTransition {
+        try await run(.borrow(lane: .cc, donor: donor), credentialsSignal: credentialsSignal)
     }
 
-    func run(_ intent: MutationIntent) async throws -> BorrowTransition {
-        guard case .borrowTransitioned(let transition) = try await mechanism().apply(intent, spawn: spawn)
+    func run(_ intent: MutationIntent,
+             credentialsSignal: LaneCredentialsSignal = .disabled) async throws -> BorrowTransition {
+        guard case .borrowTransitioned(let transition) = try await mechanism(credentialsSignal: credentialsSignal)
+            .apply(intent, spawn: spawn)
         else { throw RebindFixture.FixtureError.notAnObject }
         return transition
     }

@@ -77,11 +77,14 @@ enum BorrowAssembly {
     /// 조정자에 넣는 차용 배선. 앱과 CLI 의 조정자가 같은 기구·기록·반환 증인을 쓴다 — 그래서 CLI 의 복구
     /// 경로도 증인 발행 뒤에만 `none` 을 쓴다. 센서스는 공유 점검이 기증자 디렉터리를 다시 재는 데 쓴다. 앱은
     /// 프로세스 센서스를 넘기고, CLI 는 공유를 고르지 않으므로 늘 판정불가인 기본값을 쓴다.
+    ///
+    /// 자격 파일 신호는 기본값 없이 받는다 — 운영 호출자가 빠뜨리면 컴파일이 멈춘다. 행위자는 호출자가 고정한다.
     static func wiring(env: EngineEnv, store: any KeychainStore, liveSlot: KeychainSlot, account: String,
                        usageEnvironment: UsageEnvironment, records: BorrowRecordFile, usage: BorrowUsageFile,
                        inventory: BorrowInventoryFile, homeOrg: BorrowVaultHomeOrg, leaseTable: RouterLeaseTable,
                        clock: @escaping @Sendable () -> Int64,
-                       census: any BorrowCensusSource = UndeterminableBorrowCensus()) -> BorrowWiring {
+                       census: any BorrowCensusSource = UndeterminableBorrowCensus(),
+                       credentialsSignal: LaneCredentialsSignal) -> BorrowWiring {
         let witness = PublishedHomeWitness(usage: usage, records: records, homeOrg: homeOrg)
         let mechanism = KeychainBorrowMechanism(
             env: env, keychain: store, liveSlots: [.cc: liveSlot],
@@ -91,7 +94,8 @@ enum BorrowAssembly {
                 ?? KeychainSlot(service: "", account: account) },
             records: records, leases: leaseTable, usageFile: usageEnvironment.usageFile,
             inventory: { inventory.accounts() ?? [] }, publisher: witness, now: clock,
-            nonce: { UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() }, census: census)
+            nonce: { UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() }, census: census,
+            credentialsSignal: credentialsSignal)
         return BorrowWiring(mechanism: mechanism, recordStore: records,
                             exclusion: BorrowExclusion(poolFile: env.vault.poolFile), recordFile: records.url,
                             usageFile: usageEnvironment.usageFile,
@@ -351,7 +355,9 @@ extension BorrowCommandCore {
                 records: records, usage: usage, inventory: inventory, homeOrg: BorrowVaultHomeOrg(layout: env.vault),
                 leaseTable: BorrowAssembly.leaseTable(usageEnvironment), clock: clock,
                 // 명령 경로는 공유를 고르지 않고 주기 점검도 없다 — 센서스를 판정불가로 둬 전환이 서지 않는다.
-                census: UndeterminableBorrowCensus())
+                census: UndeterminableBorrowCensus(),
+                credentialsSignal: LaneCredentialsSignal(touching: LaneCredentialsUtimesTouch(), audit: audit,
+                                                         actor: .cli))
             let mechanism = HomeBindingMechanism(env: env, keychain: store, liveSlot: liveSlot,
                                                  inventory: { inventory.accounts() })
             return .coordinator(MutationCoordinator.production(env: env, laneLock: laneLock, mechanism: mechanism,

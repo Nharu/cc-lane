@@ -45,19 +45,22 @@ final class KeychainBorrowMechanism: MutationMechanism {
     private let now: @Sendable () -> Int64
     private let nonce: @Sendable () -> String
     private let census: any BorrowCensusSource
+    private let credentialsSignal: LaneCredentialsSignal
 
     /// - Parameters:
     ///   - liveSlots: 레인별 라이브 자격 증명 슬롯. 조립 지점이 계산해 넘긴다.
     ///   - donorSlot: 기증자 설정 디렉터리(축자)에서 그 자격 증명 슬롯을 계산한다. 조립 지점이 넘긴다.
     ///   - now: 벽시계 epoch 초.
     ///   - census: 공유 점검이 기증자 디렉터리를 다시 재는 센서스. 늘 판정불가면 공유는 옮김으로 전환하지 않는다.
+    ///   - credentialsSignal: 라이브 슬롯 쓰기가 성공할 때마다 레인 자격 파일의 수정 시각을 올리고 기록한다.
     init(env: EngineEnv, keychain: any KeychainStore, liveSlots: [LaneID: KeychainSlot],
          donorSlot: @escaping @Sendable (String) -> KeychainSlot, records: any BorrowRecordStoring,
          leases: RouterLeaseTable, usageFile: URL, inventory: @escaping @Sendable () -> [InventoryAccount],
          identity: @escaping @Sendable (String) -> OrgHash? = { AccountIdentity.read(configDir: $0).orgHash },
          publisher: any BorrowPublishing, now: @escaping @Sendable () -> Int64,
          nonce: @escaping @Sendable () -> String,
-         census: any BorrowCensusSource = UndeterminableBorrowCensus()) {
+         census: any BorrowCensusSource = UndeterminableBorrowCensus(),
+         credentialsSignal: LaneCredentialsSignal = .disabled) {
         self.env = env
         self.keychain = keychain
         self.liveSlots = liveSlots
@@ -72,6 +75,7 @@ final class KeychainBorrowMechanism: MutationMechanism {
         self.now = now
         self.nonce = nonce
         self.census = census
+        self.credentialsSignal = credentialsSignal
     }
 
     private var store: AccountSnapshotStore { AccountSnapshotStore(layout: env.vault) }
@@ -223,7 +227,7 @@ final class KeychainBorrowMechanism: MutationMechanism {
         record = advanced(record, to: .intent(.inject))
         try writeRecord(record)
         let injected = Self.encode(KeychainRebindMechanism.injectingOAuth(from: donorObject, into: ccObject))
-        try await write(injected, to: target.liveSlot)
+        try await writeLive(injected, target: target)
         try rebindDocument(target, to: donorSlug)
 
         // 공유는 `intent/empty` 를 건너뛰고 기증자 슬롯을 그대로 둔 채 정상 상태로 선다.
@@ -419,7 +423,7 @@ final class KeychainBorrowMechanism: MutationMechanism {
                                   target: LaneTarget) async throws {
         let restored = KeychainRebindMechanism.injectingOAuth(from: try object(parked, slot: parking),
                                                               into: try object(current, slot: target.liveSlot))
-        try await write(Self.encode(restored), to: target.liveSlot)
+        try await writeLive(Self.encode(restored), target: target)
     }
 
     /// 재주입이 갱신 잠금을 얻지 못했을 때 기록을 `returning/writeback` 에 둔다. 잠금이 쥐어진 동안 레인 CLI 가
@@ -698,7 +702,7 @@ final class KeychainBorrowMechanism: MutationMechanism {
                 guard again.sync == .donorToLane else { return }
                 let next = Self.encode(KeychainRebindMechanism.injectingOAuth(
                     from: try object(again.s, slot: donorSlot), into: try object(again.c, slot: target.liveSlot)))
-                try await write(next, to: target.liveSlot)
+                try await writeLive(next, target: target)
                 lane = next
                 written = .donorToLane
             }
@@ -737,7 +741,7 @@ final class KeychainBorrowMechanism: MutationMechanism {
             guard reading.convertInject else { return }
             let injected = KeychainRebindMechanism.injectingOAuth(from: try object(reading.s, slot: donorSlot),
                                                                   into: try object(reading.c, slot: target.liveSlot))
-            try await write(Self.encode(injected), to: target.liveSlot)
+            try await writeLive(Self.encode(injected), target: target)
             sync = .donorToLane
         }
         var emptied = false
@@ -1041,6 +1045,13 @@ final class KeychainBorrowMechanism: MutationMechanism {
 
     private func write(_ blob: Data, to slot: KeychainSlot) async throws(BorrowMechanismError) {
         do { try await keychain.write(blob, to: slot) } catch { throw .keychain(error) }
+    }
+
+    /// 레인 라이브 슬롯 쓰기. 쓰기가 성공한 직후 레인 자격 파일의 수정 시각을 올려 떠 있는 세션이 키체인을
+    /// 다시 읽게 한다. 쓰기가 던지면 갱신하지 않는다. 신호는 던지지 않으므로 교체의 성패를 바꾸지 않는다.
+    private func writeLive(_ blob: Data, target: LaneTarget) async throws(BorrowMechanismError) {
+        try await write(blob, to: target.liveSlot)
+        credentialsSignal.send(lane: target.lane, configDir: target.configDir)
     }
 
     private func vault<T>(_ body: () throws(VaultError) -> T) throws(BorrowMechanismError) -> T {
