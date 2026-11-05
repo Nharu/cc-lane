@@ -1623,7 +1623,7 @@ extension BorrowControllerTests {
             usage: BorrowUsageFile(url: inputs.usage.usageFile),
             inventory: BorrowInventoryFile(environment: inputs.usage.inventory),
             homeOrg: BorrowVaultHomeOrg(layout: inputs.env.vault), leaseTable: BorrowAssembly.leaseTable(inputs.usage),
-            clock: clock)
+            clock: clock, credentialsSignal: .disabled)
         return MutationCoordinator.production(env: inputs.env, laneLock: try LaneLock(vaultDirectory: inputs.env.vaultRoot),
                                               mechanism: FakeMutationMechanism(), audit: InMemoryAuditLog(),
                                               borrow: wiring)

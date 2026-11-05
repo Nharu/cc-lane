@@ -4,12 +4,14 @@ import Foundation
 /// 재바인딩 기전 시험의 픽스처. vault·레인 설정 디렉터리는 임시 디렉터리이고 키체인은
 /// `InMemoryKeychain` 이다 — 로그인 키체인과 실제 설정 디렉터리에 닿는 경로가 없다.
 ///
-/// 레인 `cc` 는 계정 `a` 에 generation 3 으로 묶여 있고, 풀에는 `a`·`b` 가 있다.
+/// 레인 `cc` 는 계정 `a` 에 generation 3 으로 묶여 있고, 풀에는 `a`·`b` 가 있다. `cci` 를 켜면 레인
+/// `cci` 도 같은 모양(계정 `a`, generation 3, 자기 라이브 슬롯)으로 더해진다.
 struct RebindFixture {
     let root: URL
     let env: EngineEnv
     let keychain: InMemoryKeychain
     let liveSlot = KeychainSlot(service: "Claude Code-credentials-d470192e", account: "tester")
+    let cciLiveSlot = KeychainSlot(service: "Claude Code-credentials-0cc10cc1", account: "tester")
 
     static let liveBlob = #"{"claudeAiOauth":{"accessToken":"live-a"},"mcpOAuth":{"srv":{"token":"lane-mcp"}}}"#
     static let parkingA = #"{"claudeAiOauth":{"accessToken":"old-a"}}"#
@@ -22,25 +24,33 @@ struct RebindFixture {
     ///     다른 도구가 레인을 바꿔 둔 상태다.
     ///   - snapshotA: 계정 `a` 의 계정 키 스냅샷(uuid-a)을 미리 둘지. 기본은 둠 — 레인의 계정을
     ///     대조할 기준이 있는 계정이다. `false` 면 그 기준이 없는 계정이다.
+    ///   - cci: 레인 `cci` 를 더할지. 기본은 `cc` 하나다.
     init(trash: FixtureTrash, extraDocumentFields: String = "",
          parkingB: String = RebindFixture.parkingB,
-         documentAccountUuid: String = "uuid-a", snapshotA: Bool = true) throws {
+         documentAccountUuid: String = "uuid-a", snapshotA: Bool = true, cci: Bool = false) throws {
         let fm = FileManager.default
         root = testTemporaryRoot.appendingPathComponent("cc-lane-rebind-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         trash.track(root)
         let laneRoot = root.appendingPathComponent("lane-cc", isDirectory: true)
         try fm.createDirectory(at: laneRoot, withIntermediateDirectories: true)
+        var laneRoots = ["cc": laneRoot]
+        if cci {
+            let cciRoot = root.appendingPathComponent("lane-cci", isDirectory: true)
+            try fm.createDirectory(at: cciRoot, withIntermediateDirectories: true)
+            laneRoots["cci"] = cciRoot
+        }
         env = EngineEnv(vaultRoot: root.appendingPathComponent("vault", isDirectory: true),
                         runStateRoot: root.appendingPathComponent("run", isDirectory: true),
-                        laneConfigRoots: ["cc": laneRoot])
+                        laneConfigRoots: laneRoots)
         try VaultBootstrap.ensure(env.vault)
 
         let store = AccountSnapshotStore(layout: env.vault)
         try store.savePool(PoolFile(
             accounts: [PoolFile.Account(slug: "a", label: "A", credentialService: "Claude Code-credentials-acct-a"),
                        PoolFile.Account(slug: "b", label: "B", credentialService: "Claude Code-credentials-acct-b")],
-            bindings: [PoolFile.Binding(lane: "cc", slug: "a", generation: 3)]))
+            bindings: [PoolFile.Binding(lane: "cc", slug: "a", generation: 3)]
+                + (cci ? [PoolFile.Binding(lane: "cci", slug: "a", generation: 3)] : [])))
         try store.captureAndSave(from: Self.object(#"""
             {"oauthAccount":{"accountUuid":"uuid-b","emailAddress":"b@example.test"},
              "userID":"user-b","passesUpsellSeenCount":null}
@@ -61,22 +71,36 @@ struct RebindFixture {
               "ccSwapLaneGeneration": 3\(extra)
             }
             """
-        try Data(document.utf8).write(to: laneRoot.appendingPathComponent(".claude.json"))
-        try fm.setAttributes([.posixPermissions: NSNumber(value: 0o600)],
-                             ofItemAtPath: laneRoot.appendingPathComponent(".claude.json").path)
+        for root in laneRoots.values {
+            try Data(document.utf8).write(to: root.appendingPathComponent(".claude.json"))
+            try fm.setAttributes([.posixPermissions: NSNumber(value: 0o600)],
+                                 ofItemAtPath: root.appendingPathComponent(".claude.json").path)
+        }
 
-        keychain = InMemoryKeychain(seed: [
+        var seed: [KeychainSlot: Data] = [
             liveSlot: Data(Self.liveBlob.utf8),
             VaultSlotNaming.accountSlot(slug: Self.slug("a"), account: "tester"): Data(Self.parkingA.utf8),
             VaultSlotNaming.accountSlot(slug: Self.slug("b"), account: "tester"): Data(parkingB.utf8),
-        ])
+        ]
+        if cci { seed[cciLiveSlot] = Data(Self.liveBlob.utf8) }
+        keychain = InMemoryKeychain(seed: seed)
     }
 
     var documentURL: URL { env.laneConfigRoots["cc"]!.appendingPathComponent(".claude.json") }
     var store: AccountSnapshotStore { AccountSnapshotStore(layout: env.vault) }
 
-    func mechanism(cacheFiles: [String] = []) -> KeychainRebindMechanism {
-        KeychainRebindMechanism(env: env, keychain: keychain, liveSlots: [.cc: liveSlot], cacheFiles: cacheFiles)
+    /// 레인의 라이브 슬롯. `cci` 는 그 레인을 켠 픽스처에서만 키체인에 있다.
+    func liveSlot(of lane: LaneID) -> KeychainSlot { lane == .cci ? cciLiveSlot : liveSlot }
+
+    /// 레인 설정 디렉터리 경로.
+    func laneDirectory(_ lane: LaneID) -> URL { env.laneConfigRoots[lane.rawValue]! }
+
+    func mechanism(cacheFiles: [String] = [],
+                   credentialsSignal: LaneCredentialsSignal = .disabled) -> KeychainRebindMechanism {
+        var slots: [LaneID: KeychainSlot] = [.cc: liveSlot]
+        if env.laneConfigRoots["cci"] != nil { slots[.cci] = cciLiveSlot }
+        return KeychainRebindMechanism(env: env, keychain: keychain, liveSlots: slots, cacheFiles: cacheFiles,
+                                       credentialsSignal: credentialsSignal)
     }
 
     func coordinator(_ mechanism: any MutationMechanism) throws -> MutationCoordinator {
