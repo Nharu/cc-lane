@@ -708,9 +708,10 @@ enum BorrowPolicy {
                                    resetsAtEpoch: Int64(known.resetsAtEpoch.rounded(.down)))
     }
 
-    /// `.borrow` 의 기증자 인자. `homeWindows` 는 같은 판독의 cc 행 두 창이다. 경계와 구성원 집합은 2단과
-    /// 공유 단 기증자만 싣는다 — 1단과 수동 경로는 기본값이라 살아 있는 임대 하나로 입장이 거부된다. `share` 는
-    /// 공유 단 기증자만 참이다. `homeFiveHourUnlimited` 는 같은 판독의 cc 행이 5시간 한도 없음인지다.
+    /// `.borrow` 의 기증자 인자. `homeWindows` 는 같은 판독의 cc 행 두 창이다. 경계와 구성원 집합은 2단·공유 단
+    /// 기증자와 공유를 허용한 수동 경로가 묵은 `grant` 그룹에 낸 기증자만 싣는다 — 1단과 공유를 허용하지 않은
+    /// 수동 경로는 기본값이라 살아 있는 임대 하나로 입장이 거부된다. `share` 는 공유 단 기증자와 그 수동 경로
+    /// 기증자만 참이다. `homeFiveHourUnlimited` 는 같은 판독의 cc 행이 5시간 한도 없음인지다.
     static func donor(_ account: InventoryAccount, triggerWindow: BorrowTriggerWindow, snapshot: BorrowUsageSnapshot,
                       laneConfigDir: String?, now: Int64, toleratingGrantsWrittenBy bound: Int64? = nil,
                       toleratedGrantHolders holders: [BorrowGroupMember] = [], share: Bool = false) -> BorrowDonor {

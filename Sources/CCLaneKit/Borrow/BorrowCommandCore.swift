@@ -74,16 +74,30 @@ package struct BorrowCommandCore: Sendable {
     let flag: any BorrowSwitchControlling
     let inventory: any BorrowInventorySource
     let usage: any BorrowUsageSource
+    /// 공유를 허용한 `start` 가 기증자 그룹의 임대를 분류하는 라우터 임대 표.
+    let leases: any BorrowLeaseSource
+    /// 공유를 허용한 `start` 가 공유를 시작하기 전에 확인하는 앱 차용 컨트롤러의 생존 신호.
+    let controllerSignal: any BorrowControllerSignalSource
+    /// `start` 의 제출 행과 제출 전 거절 행을 쓴다.
+    let audit: any AuditLogWriting
     /// 벽시계(epoch 초).
     let clock: @Sendable () -> Int64
 
+    /// `start` 가 제출 전에 거절했을 때의 감사 사건 이름.
+    static let startRefusedEvent = "borrow_start_refused"
+
     init(submitter: any BorrowSubmitting, records: any BorrowRecordStoring, flag: any BorrowSwitchControlling,
-         inventory: any BorrowInventorySource, usage: any BorrowUsageSource, clock: @escaping @Sendable () -> Int64) {
+         inventory: any BorrowInventorySource, usage: any BorrowUsageSource, leases: any BorrowLeaseSource,
+         controllerSignal: any BorrowControllerSignalSource, audit: any AuditLogWriting,
+         clock: @escaping @Sendable () -> Int64) {
         self.submitter = submitter
         self.records = records
         self.flag = flag
         self.inventory = inventory
         self.usage = usage
+        self.leases = leases
+        self.controllerSignal = controllerSignal
+        self.audit = audit
         self.clock = clock
     }
 
@@ -141,7 +155,15 @@ package struct BorrowCommandCore: Sendable {
     }
 
     /// `<id>` 의 문제는 잠금 없이, 복구보다 먼저 사용법 오류로 끝낸다. 사용량의 문제는 플래그 확인 뒤 거부다.
-    package func start(_ id: String) async -> BorrowCommandReport {
+    ///
+    /// 공유를 허용하지 않으면 기증자는 경계 없이 옮김으로 나가, 살아 있는 임대 하나로 입장이 거부된다. 공유를
+    /// 허용하면 기증자 그룹의 임대를 `지금 − leaseGrantMinAgeSeconds` 경계로 분류한다 — 임대가 없으면 옮김, 묵은
+    /// `grant` 뿐이면 앱 차용 컨트롤러가 살아 있을 때만 그 보유자를 견디는 공유, 그 밖은 제출 없이 거부다. 공유의
+    /// 점검과 전환은 앱 컨트롤러가 하므로, 컨트롤러가 없으면 공유를 시작하지 않는다.
+    ///
+    /// 제출하면 `borrow_submitted` 를, 제출 전에 거절하면 `borrow_start_refused` 를 행위자 `cli` 로 남긴다.
+    /// 사용법 오류는 행을 남기지 않는다.
+    package func start(_ id: String, allowShare: Bool = false) async -> BorrowCommandReport {
         guard id != LaneID.cc.rawValue else { return Self.usageError("cc 는 기증자가 될 수 없다") }
         guard let accounts = inventory.accounts() else {
             return Self.usageError("인벤토리를 읽지 못해 기증자를 확인할 수 없다")
@@ -153,15 +175,69 @@ package struct BorrowCommandCore: Sendable {
             return Self.usageError("대화형 예약 계정은 기증자가 될 수 없다: \(account.id)")
         }
         let step = await recover()
-        if let failure = step.failure { return step.report(failure.exit) }
-        guard flag.isEnabled() else { return step.refused(Self.token(.borrowDisabled)) }
+        func refuse(_ token: String, signal: String? = nil) -> BorrowCommandReport {
+            auditStartRefused(donor: account.id, allowShare: allowShare, token: token, signal: signal)
+            let report = step.refused(token)
+            guard let signal else { return report }
+            return BorrowCommandReport(exit: report.exit, out: report.out,
+                                       err: report.err + [Self.controllerSignalLine(signal)])
+        }
+        // 복구 실패의 거부 줄은 복구가 이미 실었다.
+        if let failure = step.failure {
+            auditStartRefused(donor: account.id, allowShare: allowShare, token: failure.token, signal: nil)
+            return step.report(failure.exit)
+        }
+        guard flag.isEnabled() else { return refuse(Self.token(.borrowDisabled)) }
         guard let snapshot = usage.read().flatMap(BorrowUsageSnapshot.decode), snapshot.row(id: account.id) != nil
-        else { return step.refused(Self.token(.usageUnusable)) }
+        else { return refuse(Self.token(.usageUnusable)) }
         var laneConfigDir: String?
         if case .valid(let record) = records.read() { laneConfigDir = record.laneConfigDir }
-        let donor = BorrowPolicy.donor(account, triggerWindow: .manual, snapshot: snapshot,
-                                       laneConfigDir: laneConfigDir, now: clock())
-        return step.finish(await submit(.borrow(lane: .cc, donor: donor), key: .borrow(.cc)))
+        let now = clock()
+        var donor = BorrowPolicy.donor(account, triggerWindow: .manual, snapshot: snapshot,
+                                       laneConfigDir: laneConfigDir, now: now)
+        if allowShare {
+            let bound = now - BorrowPolicyConfig.leaseGrantMinAgeSeconds
+            let group = BorrowController.group(of: account, usage: snapshot, inventory: accounts)
+            switch leases.classify(group: group, toleratingGrantsWrittenBy: bound) {
+            case .free:
+                break
+            case .agedGrants(let members):
+                if let state = controllerSignal.signal(now: now).state {
+                    return refuse(Self.token(.controllerUnavailable), signal: state)
+                }
+                donor = BorrowPolicy.donor(account, triggerWindow: .manual, snapshot: snapshot,
+                                           laneConfigDir: laneConfigDir, now: now, toleratingGrantsWrittenBy: bound,
+                                           toleratedGrantHolders: members, share: true)
+            case .youngGrant:
+                return refuse(Self.token(.leaseGrantYoung))
+            case .liveWait:
+                return refuse(Self.token(.leaseWait))
+            case .undecidable:
+                return refuse(Self.token(.leaseTableUndecidable))
+            }
+        }
+        let intent = MutationIntent.borrow(lane: .cc, donor: donor)
+        let key = CoalescingKey.borrow(.cc)
+        let outcome = await submit(intent, key: key)
+        audit.append(event: BorrowController.Event.submitted, actor: .cli,
+                     fields: BorrowController.submittedFields(intent: intent, key: key, outcome: outcome))
+        return step.finish(outcome)
+    }
+
+    /// `start` 의 제출 전 거절 행. 생존 신호가 사용 불가였을 때만 그 상태를 `controller_signal` 로 싣는다.
+    private func auditStartRefused(donor id: String, allowShare: Bool, token: String, signal: String?) {
+        var fields: [String: AuditValue] = [
+            "donor": .string(id),
+            "allow_share": .bool(allowShare),
+            "reason": .string(token),
+        ]
+        if let signal { fields["controller_signal"] = .string(signal) }
+        audit.append(event: Self.startRefusedEvent, actor: .cli, fields: fields)
+    }
+
+    /// `controller_unavailable` 거부 줄 다음에 붙는 생존 신호 상태 줄.
+    static func controllerSignalLine(_ state: String) -> String {
+        "cc-lane: 앱 차용 컨트롤러 생존 신호: \(state) — 공유는 앱 컨트롤러가 점검하고 끝내므로 앱이 돌 때만 시작한다"
     }
 
     /// 플래그와 무관하게 `.unborrow` 를 낸다.
@@ -329,6 +405,9 @@ package struct BorrowCommandCore: Sendable {
         case .shareGrantExpiring: return "share_grant_expiring"
         case .homeNotLoggedIn: return "home_not_logged_in"
         case .laneBoundElsewhere: return "lane_bound_elsewhere"
+        case .leaseGrantYoung: return "lease_grant_young"
+        case .leaseWait: return "lease_wait"
+        case .controllerUnavailable: return "controller_unavailable"
         }
     }
 

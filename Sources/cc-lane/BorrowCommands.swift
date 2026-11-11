@@ -16,15 +16,17 @@ enum BorrowCommands {
     static let usage = """
         사용법:
           cc-lane borrow status
-          cc-lane borrow start <계정 id>
+          cc-lane borrow start <계정 id> [--allow-share]
           cc-lane borrow return
           cc-lane borrow enable
           cc-lane borrow disable
 
         status 는 차용 기록·인벤토리·usage.json·플래그를 잠금 없이 읽어 단계, 기증자, 시작 시각, 홈 리셋 시각,
         플래그, 인터록 열림 여부를 보인다. 나머지 넷은 진행 중인 단계가 있으면 먼저 그 단계를 복구한다.
-        start 는 그 계정에서 수동으로 빌려 오고 플래그가 꺼져 있으면 거부한다. return 은 플래그와 무관하게
-        돌려준다. enable 은 레인 cc 를 홈 계정에 결합하고 성공했을 때만 플래그를 켜며, disable 은 플래그만 끈다.
+        start 는 그 계정에서 수동으로 빌려 오고 플래그가 꺼져 있으면 거부한다. --allow-share 를 주면 그 계정의
+        조직 그룹이 300초 넘게 묵은 grant 만 쥐고 있을 때 기증자 슬롯을 비우지 않는 공유로 빌리며, 공유를 점검하고
+        끝낼 메뉴바 앱이 돌고 있지 않으면 거부한다. return 은 플래그와 무관하게 돌려준다.
+        enable 은 레인 cc 를 홈 계정에 결합하고 성공했을 때만 플래그를 켜며, disable 은 플래그만 끈다.
 
         종료 코드: 0 성공 · 1 거부와 롤백 · 2 사용법·환경 오류 · 3 슬롯 분쟁·레인 드리프트 · 4 상태 불명
         """
@@ -44,9 +46,20 @@ enum BorrowCommands {
             return .usage
         }
         let rest = Array(arguments.dropFirst())
-        guard rest.count == (verb == .start ? 1 : 0) else {
-            Console.err(verb == .start ? "cc-lane: borrow start 는 계정 id 하나를 받는다"
-                                       : "cc-lane: 인자를 받지 않는다: \(rest.joined(separator: " "))")
+        var startID = ""
+        var allowShare = false
+        if verb == .start {
+            do throws(UsageError) {
+                let parsed = try CommandLineParsing.parse(rest, valued: [], flags: ["--allow-share"])
+                startID = try parsed.single("계정 id")
+                allowShare = parsed.flags.contains("--allow-share")
+            } catch {
+                Console.err("cc-lane: borrow start: \(error.message)")
+                Console.err(usage)
+                return .usage
+            }
+        } else if !rest.isEmpty {
+            Console.err("cc-lane: 인자를 받지 않는다: \(rest.joined(separator: " "))")
             Console.err(usage)
             return .usage
         }
@@ -54,7 +67,7 @@ enum BorrowCommands {
         let report: BorrowCommandReport
         switch verb {
         case .status: report = core.status()
-        case .start: report = wait { await core.start(rest[0]) }
+        case .start: report = wait { [startID, allowShare] in await core.start(startID, allowShare: allowShare) }
         case .return: report = wait { await core.returnBorrow() }
         case .enable: report = wait { await core.enable() }
         case .disable: report = wait { await core.disable() }

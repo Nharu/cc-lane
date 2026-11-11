@@ -76,7 +76,8 @@ enum BorrowAssembly {
 
     /// 조정자에 넣는 차용 배선. 앱과 CLI 의 조정자가 같은 기구·기록·반환 증인을 쓴다 — 그래서 CLI 의 복구
     /// 경로도 증인 발행 뒤에만 `none` 을 쓴다. 센서스는 공유 점검이 기증자 디렉터리를 다시 재는 데 쓴다. 앱은
-    /// 프로세스 센서스를 넘기고, CLI 는 공유를 고르지 않으므로 늘 판정불가인 기본값을 쓴다.
+    /// 프로세스 센서스를 넘기고, CLI 는 늘 판정불가인 기본값을 쓴다 — CLI 는 공유를 시작만 하고, 공유의 점검과
+    /// 전환은 앱 컨트롤러가 한다.
     ///
     /// 자격 파일 신호는 기본값 없이 받는다 — 운영 호출자가 빠뜨리면 컴파일이 멈춘다. 행위자는 호출자가 고정한다.
     static func wiring(env: EngineEnv, store: any KeychainStore, liveSlot: KeychainSlot, account: String,
@@ -163,8 +164,8 @@ struct BorrowProcessCensus: BorrowCensusSource {
     }
 }
 
-/// 늘 판정불가를 답하는 센서스. 공유를 고르지 않는 경로(`cc-lane borrow` 명령)의 메커니즘이 쓰며, 그 아래의
-/// 공유 점검은 옮김으로 전환하지 않는다.
+/// 늘 판정불가를 답하는 센서스. `cc-lane borrow` 명령의 메커니즘이 쓰며, 그 아래의 공유 점검은 옮김으로
+/// 전환하지 않는다 — CLI 는 공유를 시작만 하고, 공유의 점검과 전환은 앱 컨트롤러가 한다.
 struct UndeterminableBorrowCensus: BorrowCensusSource {
     func liveness(of configDir: String) -> DirLiveness {
         .undeterminable(resolvedPath: nil, counted: DirUsage(bySpelling: [:]), causes: [])
@@ -356,7 +357,8 @@ extension BorrowCommandCore {
                 env: env, store: store, liveSlot: liveSlot, account: account, usageEnvironment: usageEnvironment,
                 records: records, usage: usage, inventory: inventory, homeOrg: BorrowVaultHomeOrg(layout: env.vault),
                 leaseTable: BorrowAssembly.leaseTable(usageEnvironment), clock: clock,
-                // 명령 경로는 공유를 고르지 않고 주기 점검도 없다 — 센서스를 판정불가로 둬 전환이 서지 않는다.
+                // CLI 는 공유를 시작만 하고, 공유의 점검과 전환은 앱 컨트롤러가 한다 — 센서스를 판정불가로 둬
+                // 명령 경로에서 전환이 서지 않는다.
                 census: UndeterminableBorrowCensus(),
                 credentialsSignal: LaneCredentialsSignal(touching: LaneCredentialsUtimesTouch(), audit: audit,
                                                          actor: .cli))
@@ -365,7 +367,11 @@ extension BorrowCommandCore {
             return .coordinator(MutationCoordinator.production(env: env, laneLock: laneLock, mechanism: mechanism,
                                                                audit: audit, borrow: wiring))
         }
-        return BorrowCommandCore(submitter: submitter, records: records, flag: BorrowSwitch(file: policyConfigFile),
-                                 inventory: inventory, usage: usage, clock: clock)
+        return BorrowCommandCore(
+            submitter: submitter, records: records, flag: BorrowSwitch(file: policyConfigFile), inventory: inventory,
+            usage: usage, leases: BorrowRouterLeases(table: BorrowAssembly.leaseTable(usageEnvironment)),
+            controllerSignal: BorrowControllerHeartbeatFile(
+                url: BorrowControllerHeartbeatFile.file(usageDirectory: usageEnvironment.usageDirectory)),
+            audit: audit, clock: clock)
     }
 }

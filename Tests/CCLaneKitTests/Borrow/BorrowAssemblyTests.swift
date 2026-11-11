@@ -471,6 +471,22 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: inputs.policy.path))
     }
 
+    /// CLI 팩토리는 앱 컨트롤러가 쓰는 같은 생존 신호 파일을 읽고, 인벤토리 환경의 라우터 임대 표로 분류하며,
+    /// 받은 감사 기록기에 행을 쓴다.
+    @Test func cliFactoryReadsTheHeartbeatAndTheLeaseTable() throws {
+        let inputs = try inputs()
+        let audit = InMemoryAuditLog()
+        let core = cliCore(inputs, audit: audit)
+        let signal = try #require(core.controllerSignal as? BorrowControllerHeartbeatFile)
+        #expect(BorrowAssembly.samePath(signal.url, BorrowControllerHeartbeatFile.file(
+            usageDirectory: inputs.usage.usageDirectory)))
+        #expect(BorrowAssembly.samePath(signal.url, inputs.usage.usageDirectory
+            .appendingPathComponent("borrow-controller.json")))
+        let leases = try #require(core.leases as? BorrowRouterLeases)
+        #expect(BorrowAssembly.samePath(leases.table.leasesDirectory, inputs.usage.inventory.leasesDirectory))
+        #expect((core.audit as? InMemoryAuditLog) === audit)
+    }
+
     /// 앱 팩토리는 조정자도 레인 잠금도 만들지 않고 레인 핵심의 것을 쓴다. 홈 결합 기구는 CLI 팩토리에만 있고,
     /// 레인 핵심도 그것을 쓰지 않는다.
     @Test func appFactoryBuildsNoCoordinatorOrLock() throws {
