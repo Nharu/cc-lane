@@ -10,7 +10,7 @@ import Testing
     private static let period = BorrowPolicyConfig.tickPeriodSeconds
 
     private func file() throws -> BorrowControllerHeartbeatFile {
-        let directory = trash.track(FileManager.default.temporaryDirectory
+        let directory = trash.track(testTemporaryRoot
             .appendingPathComponent("cc-lane-heartbeat-\(UUID().uuidString)", isDirectory: true))
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return BorrowControllerHeartbeatFile(url: BorrowControllerHeartbeatFile.file(usageDirectory: directory))
