@@ -312,6 +312,42 @@ import Testing
         #expect(Self.borrowDonors(rig) == ["d1", "d2"])
     }
 
+    /// 체류가 지난 `none` 기록에서 임대 거절로 끝난 차용은 체류를 다시 세우지 않는다 — 기록 시각이 그대로라
+    /// 다음 틱이 체류 보류 없이 다음 순위로 제출하고, 거절된 기증자는 재차용 체류 동안 다시 고르지 않는다.
+    /// 거절 결과의 제출 행은 그 토큰을 `reason` 으로 싣고, 성공 행에는 `reason` 이 없다.
+    @Test func admitRefusalMovesToTheNextCandidateWithoutADwellHold() async throws {
+        let written = F.now - BorrowPolicyConfig.dwellSeconds - 100
+        let rig = Self.rig(.valid(Self.record(.none, written: written)),
+                           accounts: [F.ccAccount, F.account("d1"), F.account("d2")])
+        func publish(_ at: Int64) {
+            rig.setUsage(Self.usage(writtenAt: at - 5, [("cc", Self.ccOrg, 0.95, 0.3), ("d1", "o1", 0.1, 0.1),
+                                                         ("d2", "o2", 0.2, 0.2)]))
+        }
+        let refused = MutationOutcome.fault(.borrowRefused(.admitRefused))
+        rig.queueOutcomes([refused, refused])
+        let controller = rig.controller()
+        publish(F.now - 60)
+        await controller.tick(now: F.now - 60)
+        publish(F.now)
+        await controller.tick(now: F.now)
+        #expect(Self.borrowDonors(rig) == ["d1"])
+        publish(F.now + 30)
+        await controller.tick(now: F.now + 30)
+        #expect(Self.borrowDonors(rig) == ["d1", "d2"])
+        #expect(!rig.holds.contains(BorrowHoldRow(stage: "borrow", reason: "trigger_dwell")))
+
+        let lastExcluded = F.now + BorrowPolicyConfig.dwellSeconds - 1
+        publish(lastExcluded)
+        await controller.tick(now: lastExcluded)
+        #expect(Self.borrowDonors(rig) == ["d1", "d2"])
+        publish(lastExcluded + 1)
+        await controller.tick(now: lastExcluded + 1)
+        #expect(Self.borrowDonors(rig) == ["d1", "d2", "d1"])
+
+        let rows = rig.events(BorrowController.Event.submitted)
+        #expect(rows.map { $0.fields["reason"] } == [.string("admit_refused"), .string("admit_refused"), nil])
+    }
+
     @Test func refusedSoleDonorIsRetriedOnlyAfterDwell() async {
         let rig = Self.rig()
         rig.setUsage(Self.usage([("cc", Self.ccOrg, 1.0, 0.3), ("d1", Self.donorOrg, 0.2, 0.2)]))

@@ -833,15 +833,8 @@ package actor BorrowController {
         notes.submitted = BorrowTickReport.Submitted(intent: intent, outcome: outcome, chained: chained)
         // 제출은 두 단계의 보류 에피소드를 모두 끝낸다.
         lastHold = [:]
-        var fields: [String: AuditValue] = [
-            "intent": .string(Self.intentName(key)),
-            "outcome": .string(Self.outcomeName(outcome)),
-        ]
-        if case .borrow(_, let donor) = intent {
-            fields["donor"] = .string(donor.id)
-            fields["tier"] = .string(Self.tierName(donor))
-        }
-        audit.append(event: Event.submitted, actor: .scheduler, fields: fields)
+        audit.append(event: Event.submitted, actor: .scheduler,
+                     fields: Self.submittedFields(intent: intent, key: key, outcome: outcome))
         // 공유 동기화는 방향만 남긴다. 토큰에서 유도한 값은 싣지 않는다.
         if case .borrowTransitioned(let transition) = outcome, let sync = transition.shareSync {
             audit.append(event: Event.shareSync, actor: .scheduler, fields: ["direction": .string(sync.rawValue)])
@@ -873,6 +866,26 @@ package actor BorrowController {
         lastBlocked = reason
         guard let reason else { return }
         audit.append(event: Event.blocked, actor: .scheduler, fields: ["reason": .string(reason.rawValue)])
+    }
+
+    /// `borrow_submitted` 행의 필드. 컨트롤러와 CLI 명령 코어가 같은 구성으로 쓴다.
+    ///
+    /// 차용 제출이면 `donor`·`tier` 를 싣고, 결과가 거부·실패 토큰으로 사상되면 그 토큰을 `reason` 으로 싣는다.
+    /// 성공 결과에는 `reason` 이 없다.
+    static func submittedFields(intent: MutationIntent, key: CoalescingKey,
+                                outcome: MutationOutcome) -> [String: AuditValue] {
+        var fields: [String: AuditValue] = [
+            "intent": .string(intentName(key)),
+            "outcome": .string(outcomeName(outcome)),
+        ]
+        if case .borrow(_, let donor) = intent {
+            fields["donor"] = .string(donor.id)
+            fields["tier"] = .string(tierName(donor))
+        }
+        if let failure = BorrowCommandCore.failure(of: outcome) {
+            fields["reason"] = .string(failure.token)
+        }
+        return fields
     }
 
     /// `borrow_submitted` 의 `tier`. 공유 단이 먼저다 — 공유 기증자도 허용 경계를 싣는다.
