@@ -453,6 +453,8 @@ actor ScriptedBorrowKeychain: KeychainStore {
         var plant: [KeychainSlot: Data] = [:]
         var returning: Data?
         var run: (@Sendable () -> Void)?
+        /// 그 판독 한 번만 항목이 없는 것처럼 실패한다. 존재 확인은 통과한 뒤의 판독 실패를 흉내 낸다.
+        var missing = false
     }
 
     private var store: [KeychainSlot: Data]
@@ -494,7 +496,7 @@ actor ScriptedBorrowKeychain: KeychainStore {
             for (target, data) in hook.plant { store[target] = data }
             hook.run?()
         }
-        guard let data = store[slot] else { throw .entryMissing(slot: slot) }
+        guard hook?.missing != true, let data = store[slot] else { throw .entryMissing(slot: slot) }
         spawnCount += 1
         return hook?.returning ?? data
     }
@@ -818,6 +820,8 @@ final class BorrowControllerRig: @unchecked Sendable {
     /// 보호 판독의 호출 순서별 응답. 다하면 마지막 응답을 되풀이하고, 비어 있으면 보호가 없다.
     private var haltHoldsValue: [[BorrowHaltHold]?] = []
     private var haltHoldReads = 0
+    /// 컨트롤러가 생존 신호로 쓴 틱 시각을 차례대로.
+    private var beatsValue: [Int64] = []
     private var homeOrgValue: String? = "home-org"
     private var lockHeldValue = false
     private var requests: [MutationRequest] = []
@@ -863,6 +867,8 @@ final class BorrowControllerRig: @unchecked Sendable {
     }
     /// 보호 판독이 불린 횟수.
     var haltHoldReadCount: Int { with { haltHoldReads } }
+    /// 생존 신호로 쓰인 틱 시각.
+    var beats: [Int64] { with { beatsValue } }
     func setHomeOrg(_ org: String?) { with { homeOrgValue = org } }
     func setLockHeld(_ held: Bool) { with { lockHeldValue = held } }
     func setOutcome(_ outcome: MutationOutcome) { with { outcomeValue = outcome } }
@@ -903,7 +909,8 @@ final class BorrowControllerRig: @unchecked Sendable {
                                records: records, pool: Pool(rig: self), tracker: Tracker(rig: self),
                                census: Census(rig: self), leases: Leases(rig: self), homeOrg: HomeOrg(rig: self),
                                lock: probe ?? Lock(rig: self), submitter: Submitter(rig: self), audit: audit,
-                               clock: { [clock] in clock.now }, haltHolds: HaltHolds(rig: self))
+                               clock: { [clock] in clock.now }, haltHolds: HaltHolds(rig: self),
+                               heartbeat: Heartbeat(rig: self))
     }
 
     func controller(lock probe: (any BorrowLockProbing)? = nil) -> BorrowController {
@@ -962,6 +969,10 @@ final class BorrowControllerRig: @unchecked Sendable {
                 return rig.haltHoldReads < rig.haltHoldsValue.count ? rig.haltHoldsValue[rig.haltHoldReads] : last
             }
         }
+    }
+    private struct Heartbeat: BorrowControllerHeartbeatWriting {
+        let rig: BorrowControllerRig
+        func beat(at epoch: Int64) { rig.with { rig.beatsValue.append(epoch) } }
     }
     private struct HomeOrg: BorrowHomeOrgSource {
         let rig: BorrowControllerRig

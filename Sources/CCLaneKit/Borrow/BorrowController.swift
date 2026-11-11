@@ -118,6 +118,8 @@ struct BorrowControllerWiring: Sendable {
     let clock: @Sendable () -> Int64
     /// 멈춘 무인 세션의 보호 기록. 초깃값이 있어 멤버별 초기화에서 생략할 수 있고, 생략하면 보호 없이 돈다.
     var haltHolds: any BorrowHaltHoldSource = NoBorrowHaltHolds()
+    /// 앱 컨트롤러 생존 신호의 쓰기 자리. 초깃값이 있어 생략할 수 있고, 생략하면 신호를 쓰지 않는다.
+    var heartbeat: any BorrowControllerHeartbeatWriting = NoBorrowControllerHeartbeat()
 }
 
 // MARK: - 틱 보고
@@ -337,12 +339,15 @@ package actor BorrowController {
     }
 
     /// 한 틱. 진행 중에 온 틱은 버린다. 한 틱은 많아야 하나를 제출하고, 끝에서 그 틱의 보고를 남긴다.
+    ///
+    /// 마친 틱은 그 시각을 생존 신호로 쓴다 — 차용 스위치가 꺼진 틱도 쓴다. 버린 틱과 강등 컨트롤러는 쓰지 않는다.
     package func tick(now: Int64) async {
         guard let wiring, !inFlight else { return }
         inFlight = true
         defer { inFlight = false }
         notes = TickNotes()
         let inventory = await run(wiring, now: now)
+        wiring.heartbeat.beat(at: now)
         lastReport = report(wiring, inventory: inventory, now: now)
     }
 
@@ -828,15 +833,8 @@ package actor BorrowController {
         notes.submitted = BorrowTickReport.Submitted(intent: intent, outcome: outcome, chained: chained)
         // 제출은 두 단계의 보류 에피소드를 모두 끝낸다.
         lastHold = [:]
-        var fields: [String: AuditValue] = [
-            "intent": .string(Self.intentName(key)),
-            "outcome": .string(Self.outcomeName(outcome)),
-        ]
-        if case .borrow(_, let donor) = intent {
-            fields["donor"] = .string(donor.id)
-            fields["tier"] = .string(Self.tierName(donor))
-        }
-        audit.append(event: Event.submitted, actor: .scheduler, fields: fields)
+        audit.append(event: Event.submitted, actor: .scheduler,
+                     fields: Self.submittedFields(intent: intent, key: key, outcome: outcome))
         // 공유 동기화는 방향만 남긴다. 토큰에서 유도한 값은 싣지 않는다.
         if case .borrowTransitioned(let transition) = outcome, let sync = transition.shareSync {
             audit.append(event: Event.shareSync, actor: .scheduler, fields: ["direction": .string(sync.rawValue)])
@@ -868,6 +866,26 @@ package actor BorrowController {
         lastBlocked = reason
         guard let reason else { return }
         audit.append(event: Event.blocked, actor: .scheduler, fields: ["reason": .string(reason.rawValue)])
+    }
+
+    /// `borrow_submitted` 행의 필드. 컨트롤러와 CLI 명령 코어가 같은 구성으로 쓴다.
+    ///
+    /// 차용 제출이면 `donor`·`tier` 를 싣고, 결과가 거부·실패 토큰으로 사상되면 그 토큰을 `reason` 으로 싣는다.
+    /// 성공 결과에는 `reason` 이 없다.
+    static func submittedFields(intent: MutationIntent, key: CoalescingKey,
+                                outcome: MutationOutcome) -> [String: AuditValue] {
+        var fields: [String: AuditValue] = [
+            "intent": .string(intentName(key)),
+            "outcome": .string(outcomeName(outcome)),
+        ]
+        if case .borrow(_, let donor) = intent {
+            fields["donor"] = .string(donor.id)
+            fields["tier"] = .string(tierName(donor))
+        }
+        if let failure = BorrowCommandCore.failure(of: outcome) {
+            fields["reason"] = .string(failure.token)
+        }
+        return fields
     }
 
     /// `borrow_submitted` 의 `tier`. 공유 단이 먼저다 — 공유 기증자도 허용 경계를 싣는다.

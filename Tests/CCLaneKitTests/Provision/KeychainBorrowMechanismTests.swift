@@ -289,6 +289,75 @@ struct BorrowFixture {
         #expect(await parkRename.keychain.totalWriteAttempts == 0)
     }
 
+    /// `intent/park` 에서 철회로 끝나는 쓰기 전 거부.
+    enum ParkWithdrawal: String, CaseIterable, Sendable {
+        case keychainAccessDenied, outgoingTokenExpiring, donorIneligible, laneUnbound, shareGrantExpiring
+    }
+
+    /// 직전 `none` 기록의 기록 시각. 체류가 아직 돌고 있는 값이다.
+    static let priorWrittenAt: Int64 = BorrowFixture.epoch - 600
+
+    /// 사유마다 픽스처를 그 거부에 닿게 꾸미고 차용을 돌려, 던진 거부를 돌려준다.
+    private func withdrawn(_ reason: ParkWithdrawal, prior: BorrowRecord?) async throws -> (BorrowFixture, BorrowRefusal) {
+        let fx: BorrowFixture
+        let refusal: BorrowRefusal
+        var share = false
+        switch reason {
+        case .keychainAccessDenied:
+            fx = try BorrowFixture(trash: trash)
+            await fx.keychain.onRead(fx.liveSlot, occurrence: 1, .init(missing: true))
+            refusal = .keychainAccessDenied
+        case .outgoingTokenExpiring:
+            fx = try BorrowFixture(trash: trash, homeBlob: BorrowFixture.credential(
+                access: "home-acc", refresh: "home-ref", expiresAt: (BorrowFixture.epoch + 599) * 1000))
+            refusal = .outgoingTokenExpiring
+        case .donorIneligible:
+            fx = try BorrowFixture(trash: trash)
+            Self.pointDocument(URL(fileURLWithPath: fx.donorDirectory, isDirectory: true)
+                .appendingPathComponent(".claude.json"), to: "uuid-home")
+            refusal = .donorIneligible
+        case .laneUnbound:
+            fx = try BorrowFixture(trash: trash)
+            Self.pointDocument(fx.documentURL, to: "")
+            refusal = .laneUnbound
+        case .shareGrantExpiring:
+            fx = try BorrowFixture(trash: trash)
+            let expiresAt = (BorrowFixture.epoch + BorrowPolicyConfig.shareStartMarginSeconds - 1) * 1000
+            await fx.keychain.plant(Data(BorrowFixture.credential(access: "donor-acc", refresh: "donor-acc-ref",
+                                                                  expiresAt: expiresAt).utf8), in: fx.donorSlot)
+            refusal = .shareGrantExpiring
+            share = true
+        }
+        if let prior { fx.records.set(.valid(prior)) }
+        let donor = share ? BorrowDonor(id: "u1", configDir: fx.donorDirectory, triggerWindow: .fiveHour,
+                                        homeWindows: .unknown, share: true) : fx.donor
+        await #expect(throws: MutationFault.borrowRefused(refusal)) {
+            _ = try await fx.run(.borrow(lane: .cc, donor: donor))
+        }
+        return (fx, refusal)
+    }
+
+    /// `intent/park` 의 다섯 철회는 되돌린 `none` 에 직전 기록 시각을 그대로 싣는다 — 레인을 건드리기 전에
+    /// 끝난 시도라 체류를 다시 시작하지 않는다.
+    @Test(arguments: ParkWithdrawal.allCases)
+    func parkWithdrawalKeepsThePriorWrittenAt(_ reason: ParkWithdrawal) async throws {
+        let prior = BorrowRecordTests.record(.none).revertedToNone(at: Self.priorWrittenAt)
+        let (fx, _) = try await withdrawn(reason, prior: prior)
+        #expect(fx.records.writes.map(\.phase) == [.intent(.admit), BorrowPhase.none])
+        #expect(fx.records.writes.first?.writtenAtEpoch == BorrowFixture.epoch)
+        guard case .valid(let last) = fx.records.read() else { Issue.record("기록이 있어야 한다"); return }
+        #expect(last.phase == .none && last.writtenAtEpoch == Self.priorWrittenAt)
+        #expect(await fx.keychain.totalWriteAttempts == 0)
+    }
+
+    /// 직전 기록이 없었으면 철회한 `none` 의 기록 시각은 0 이다.
+    @Test(arguments: ParkWithdrawal.allCases)
+    func parkWithdrawalWithoutAPriorRecordWritesZero(_ reason: ParkWithdrawal) async throws {
+        let (fx, _) = try await withdrawn(reason, prior: nil)
+        guard case .valid(let last) = fx.records.read() else { Issue.record("기록이 있어야 한다"); return }
+        #expect(last.phase == .none && last.writtenAtEpoch == 0)
+    }
+
     /// 되쓰기 가드가 반환 때 거부할 쌍.
     enum UnreturnablePair: String, CaseIterable, Sendable {
         /// 기증자 문서가 홈과 같은 계정 — 한 로그인 계정이 두 조직에 속한 경우.

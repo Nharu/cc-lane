@@ -33,16 +33,28 @@ struct BorrowAdmission {
         self.afterRename = afterRename
     }
 
-    /// 성공이면 쓴 `intent/admit` 기록을 돌려준다.
+    /// 입장 성공 값 — 쓴 `intent/admit` 기록과, 그 시도 직전 기록의 체류 기준.
+    struct Admitted: Equatable {
+        let record: BorrowRecord
+        /// 첫 키체인 쓰기 전의 철회가 `none` 기록의 `written_at_epoch` 로 쓰는 값이다. 직전 `none` 기록의
+        /// 기록 시각이고, 직전 기록이 없었으면 0 이다. 0 은 체류가 이미 지났다는 뜻이라 기록이 없을 때와
+        /// 판정이 같다. 거절된 시도는 레인을 건드리지 않았으므로 체류를 다시 시작하지 않는다.
+        let dwellBasis: Int64
+    }
+
+    /// 성공이면 쓴 `intent/admit` 기록과 직전 체류 기준을 돌려준다. 자신의 거절 철회는 그 기준으로 되돌린다.
     func admit(laneConfigDir: String, home: String, donor: BorrowDonor,
-               inventory: [InventoryAccount]) -> Result<BorrowRecord, BorrowRefusal> {
+               inventory: [InventoryAccount]) -> Result<Admitted, BorrowRefusal> {
+        let dwellBasis: Int64
         switch store.read() {
         case .corrupt:
             return .failure(.recordCorrupt)
         case .valid(let record) where record.phase != .none:
             return .failure(.recordBusy)
-        case .absent, .valid:
-            break
+        case .valid(let record):
+            dwellBasis = record.writtenAtEpoch
+        case .absent:
+            dwellBasis = 0
         }
 
         let group: [BorrowGroupMember]
@@ -73,15 +85,15 @@ struct BorrowAdmission {
         let refusal: BorrowRefusal
         switch verdict {
         case .allow:
-            return .success(record)
+            return .success(Admitted(record: record, dwellBasis: dwellBasis))
         case .refusedLiveLease:
             refusal = .admitRefused
         case .refusedUndecidable:
             refusal = .leaseTableUndecidable
         }
         // 철회가 실패해 `intent/admit` 이 남아도 키체인은 손대지 않았으므로, 다음 진행이 그 단계를
-        // 보고 `none` 으로 되돌린다.
-        do { try store.write(record.revertedToNone(at: now())) } catch { return .failure(.recordWriteFailed) }
+        // 보고 `none` 으로 되돌린다. 되돌린 기록은 직전 체류 기준을 그대로 싣는다.
+        do { try store.write(record.revertedToNone(at: dwellBasis)) } catch { return .failure(.recordWriteFailed) }
         return .failure(refusal)
     }
 }

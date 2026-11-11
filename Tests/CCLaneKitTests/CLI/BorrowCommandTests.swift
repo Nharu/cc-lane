@@ -61,11 +61,39 @@ import Testing
         func read() -> Data? { data }
     }
 
+    /// 정한 분류를 돌려주고, 받은 그룹과 경계를 남긴다.
+    private final class FakeLeases: BorrowLeaseSource, @unchecked Sendable {
+        private let lock = NSLock()
+        private let answer: RouterLeaseClassification
+        private var asked: [(group: [BorrowGroupMember], bound: Int64?)] = []
+
+        init(_ answer: RouterLeaseClassification) {
+            self.answer = answer
+        }
+
+        var calls: [(group: [BorrowGroupMember], bound: Int64?)] { lock.withLock { asked } }
+
+        func classify(group: [BorrowGroupMember], toleratingGrantsWrittenBy bound: Int64?) -> RouterLeaseClassification {
+            lock.withLock { asked.append((group, bound)) }
+            return answer
+        }
+
+        func liveWaits() -> [BorrowLiveWait]? { [] }
+    }
+
+    /// 정한 생존 신호를 돌려준다.
+    private struct FakeControllerSignal: BorrowControllerSignalSource {
+        let value: BorrowControllerSignal
+        func signal(now: Int64) -> BorrowControllerSignal { value }
+    }
+
     private struct Rig {
         let core: BorrowCommandCore
         let submitter: ScriptedSubmitter
         let flag: FakeFlag
         let records: InMemoryBorrowRecordStore
+        let leases: FakeLeases
+        let audit: InMemoryAuditLog
     }
 
     private static let inventory = [F.ccAccount, F.account("u3"), F.account("u4"), F.account("me", reserved: true)]
@@ -102,15 +130,19 @@ import Testing
 
     private static func rig(record: BorrowRecordRead = .absent, enabled: Bool = true, flagFails: Bool = false,
                             inventory: [InventoryAccount]? = inventory, usage: Data? = usage,
+                            leases: RouterLeaseClassification = .free, signal: BorrowControllerSignal = .live,
                             respond: @escaping @Sendable (MutationIntent) -> MutationOutcome = defaultOutcome)
         -> Rig {
         let submitter = ScriptedSubmitter(respond)
         let flag = FakeFlag(enabled, failing: flagFails)
         let records = InMemoryBorrowRecordStore(record)
+        let fakeLeases = FakeLeases(leases)
+        let audit = InMemoryAuditLog()
         let core = BorrowCommandCore(submitter: submitter, records: records, flag: flag,
                                      inventory: FakeInventory(rows: inventory), usage: FakeUsage(data: usage),
-                                     clock: { F.now })
-        return Rig(core: core, submitter: submitter, flag: flag, records: records)
+                                     leases: fakeLeases, controllerSignal: FakeControllerSignal(value: signal),
+                                     audit: audit, clock: { F.now })
+        return Rig(core: core, submitter: submitter, flag: flag, records: records, leases: fakeLeases, audit: audit)
     }
 
     /// 결과 하나와 그 기대 토큰·종료 코드. `nil` 토큰은 성공이다.
@@ -555,6 +587,8 @@ import Testing
             (.donorIneligible, "donor_ineligible"), (.keychainAccessDenied, "keychain_access_denied"),
             (.outgoingTokenExpiring, "outgoing_token_expiring"), (.homeNotLoggedIn, "home_not_logged_in"),
             (.laneBoundElsewhere, "lane_bound_elsewhere"), (.shareGrantExpiring, "share_grant_expiring"),
+            (.leaseGrantYoung, "lease_grant_young"), (.leaseWait, "lease_wait"),
+            (.controllerUnavailable, "controller_unavailable"),
         ]
         for (refusal, token) in expected {
             #expect(BorrowCommandCore.token(refusal) == token)
@@ -801,6 +835,135 @@ extension BorrowCommandTests {
         @Test func shareGrantExpiringRefusalMapsToItsToken() {
             #expect(BorrowCommandCore.failure(of: .borrowRefused(.shareGrantExpiring))
                     == .init(token: "share_grant_expiring", exit: 1))
+        }
+    }
+
+    /// `start --allow-share` 의 임대 분류별 분기와 감사 행.
+    @Suite(.offPool) struct AllowShare {
+        private typealias T = BorrowCommandTests
+        private typealias F = BorrowPolicyFixture
+
+        private static let holder = BorrowGroupMember(id: "u3", configDir: F.account("u3").configDir)
+
+        private static func donor(of rig: Rig) -> BorrowDonor? {
+            guard case .borrow(_, let donor)? = rig.submitter.intents.last else { return nil }
+            return donor
+        }
+
+        /// 공유를 허용하지 않으면 임대 원천을 묻지 않고 옮김으로 낸다.
+        @Test func withoutTheFlagTheLeasesAreNotConsulted() async throws {
+            let rig = T.rig(leases: .agedGrants(members: [Self.holder]), signal: .absent)
+            let report = await rig.core.start("u3")
+            #expect(report.exit == 0)
+            #expect(rig.leases.calls.isEmpty)
+            let donor = try #require(Self.donor(of: rig))
+            #expect(!donor.share)
+            #expect(donor.toleratedGrantsWrittenBy == nil)
+        }
+
+        /// 묵은 `grant` 만 있고 컨트롤러가 살아 있으면, 경계와 보유자를 실은 공유 기증자를 낸다.
+        @Test func agedGrantsWithALiveControllerShare() async throws {
+            let rig = T.rig(record: T.record(.none), leases: .agedGrants(members: [Self.holder]), signal: .live)
+            let report = await rig.core.start("u3", allowShare: true)
+            #expect(report.exit == 0)
+            let snapshot = try #require(BorrowUsageSnapshot.decode(T.usage))
+            let call = try #require(rig.leases.calls.first)
+            #expect(rig.leases.calls.count == 1)
+            #expect(call.bound == F.now - BorrowPolicyConfig.leaseGrantMinAgeSeconds)
+            #expect(call.group == BorrowController.group(of: F.account("u3"), usage: snapshot, inventory: T.inventory))
+            let donor = try #require(Self.donor(of: rig))
+            #expect(donor == BorrowPolicy.donor(F.account("u3"), triggerWindow: .manual, snapshot: snapshot,
+                                                laneConfigDir: "/acct/cc", now: F.now,
+                                                toleratingGrantsWrittenBy: F.now - 300,
+                                                toleratedGrantHolders: [Self.holder], share: true))
+            #expect(donor.share)
+            #expect(rig.audit.last(event: BorrowCommandCore.startRefusedEvent) == nil)
+        }
+
+        /// 임대가 없으면 공유를 허용해도 옮김이다.
+        @Test func freeGroupMovesEvenWhenSharingIsAllowed() async throws {
+            let rig = T.rig(leases: .free, signal: .absent)
+            let report = await rig.core.start("u3", allowShare: true)
+            #expect(report.exit == 0)
+            let donor = try #require(Self.donor(of: rig))
+            #expect(!donor.share)
+            #expect(donor.toleratedGrantsWrittenBy == nil)
+        }
+
+        /// 공유할 수 없는 임대는 제출 없이 그 토큰으로 거부하고, 생존 신호 칸 없는 거절 행을 남긴다.
+        @Test(arguments: [
+            (RouterLeaseClassification.youngGrant, "lease_grant_young"),
+            (.liveWait, "lease_wait"),
+            (.undecidable, "lease_table_undecidable"),
+        ])
+        func unshareableLeasesRefuseWithoutSubmitting(_ leases: RouterLeaseClassification, _ token: String) async {
+            let rig = T.rig(leases: leases)
+            let report = await rig.core.start("u3", allowShare: true)
+            #expect(report == BorrowCommandReport(exit: 1, out: [], err: ["cc-lane: 거부: \(token)"]))
+            #expect(rig.submitter.intents.isEmpty)
+            #expect(rig.audit.recorded() == [AuditEvent(
+                event: BorrowCommandCore.startRefusedEvent, actor: .cli,
+                fields: ["donor": .string("u3"), "allow_share": .bool(true), "reason": .string(token)])])
+        }
+
+        /// 묵은 `grant` 뿐이어도 컨트롤러 생존 신호가 없으면 공유를 시작하지 않고, 그 상태를 줄과 행에 싣는다.
+        @Test(arguments: [
+            (BorrowControllerSignal.absent, "absent"),
+            (.corrupt, "corrupt"),
+            (.stale(seconds: 600), "stale:600"),
+        ])
+        func agedGrantsWithoutAControllerRefuse(_ signal: BorrowControllerSignal, _ state: String) async {
+            let rig = T.rig(leases: .agedGrants(members: [Self.holder]), signal: signal)
+            let report = await rig.core.start("u3", allowShare: true)
+            #expect(report == BorrowCommandReport(exit: 1, out: [], err: [
+                "cc-lane: 거부: controller_unavailable", BorrowCommandCore.controllerSignalLine(state),
+            ]))
+            #expect(rig.submitter.intents.isEmpty)
+            #expect(rig.audit.recorded() == [AuditEvent(
+                event: BorrowCommandCore.startRefusedEvent, actor: .cli,
+                fields: ["donor": .string("u3"), "allow_share": .bool(true),
+                         "reason": .string("controller_unavailable"), "controller_signal": .string(state)])])
+        }
+
+        /// 플래그 거부도 제출 전 거절 행을 남기고, 공유 허용 여부를 그대로 싣는다.
+        @Test(arguments: [false, true])
+        func flagRefusalWritesARefusedRow(_ allowShare: Bool) async {
+            let rig = T.rig(enabled: false)
+            _ = await rig.core.start("u3", allowShare: allowShare)
+            #expect(rig.audit.recorded() == [AuditEvent(
+                event: BorrowCommandCore.startRefusedEvent, actor: .cli,
+                fields: ["donor": .string("u3"), "allow_share": .bool(allowShare),
+                         "reason": .string("borrow_disabled")])])
+        }
+
+        /// 제출하면 자동 경로와 같은 필드의 `borrow_submitted` 행을 행위자 `cli` 로 남긴다.
+        @Test func submissionWritesASubmittedRow() async throws {
+            let rig = T.rig(record: T.record(.none))
+            _ = await rig.core.start("u3")
+            let intent = try #require(rig.submitter.intents.last)
+            #expect(rig.audit.recorded() == [AuditEvent(
+                event: BorrowController.Event.submitted, actor: .cli,
+                fields: BorrowController.submittedFields(intent: intent, key: .borrow(.cc),
+                                                         outcome: T.defaultOutcome(intent)))])
+        }
+
+        /// 사용법 오류는 행을 남기지 않는다.
+        @Test(arguments: ["cc", "nobody", "me"])
+        func usageErrorsWriteNoRow(_ id: String) async {
+            let rig = T.rig()
+            let report = await rig.core.start(id, allowShare: true)
+            #expect(report.exit == 2)
+            #expect(rig.audit.recorded().isEmpty)
+        }
+
+        /// CLI 는 `--allow-share` 를 플래그로 받아 계정 id 하나와 함께 코어에 넘긴다.
+        @Test func cliParsesTheAllowShareFlag() throws {
+            let url = packageRootDirectory().appendingPathComponent("Sources/cc-lane/BorrowCommands.swift")
+            let text = try String(contentsOf: url, encoding: .utf8)
+            #expect(text.contains("CommandLineParsing.parse(rest, valued: [], flags: [\"--allow-share\"])"))
+            #expect(text.contains("startID = try parsed.single(\"계정 id\")"))
+            #expect(text.contains("core.start(startID, allowShare: allowShare)"))
+            #expect(text.contains("cc-lane borrow start <계정 id> [--allow-share]"))
         }
     }
 }

@@ -47,8 +47,9 @@ package struct BorrowDonor: Sendable, Equatable {
     package let configDir: String
     package let triggerWindow: BorrowTriggerWindow
     package let homeWindows: BorrowHomeWindows
-    /// 2단 기증자의 허용 경계(epoch 초, 틱 시작 − 300). 입장의 임대 재판독은 이 시각보다 엄격히 먼저 쓰인
-    /// `grant` 만 견딘다. 1단과 수동 경로는 `nil` 이고 그러면 살아 있는 임대 하나로 거부한다.
+    /// 2단·공유 단 기증자와 공유를 허용한 수동 경로의 허용 경계(epoch 초, 시작 시각 − 300). 입장의 임대
+    /// 재판독은 이 시각보다 엄격히 먼저 쓰인 `grant` 만 견딘다. 1단과 공유를 허용하지 않은 수동 경로는 `nil`
+    /// 이고 그러면 살아 있는 임대 하나로 거부한다.
     ///
     /// **메모리에만 산다.** 이 형은 직렬화되지 않고 기록의 기증자는 입장이 따로 만들므로, 재시작이 경계를
     /// 되살려 다른 결정에 적용할 길이 없다.
@@ -56,8 +57,9 @@ package struct BorrowDonor: Sendable, Equatable {
     /// 틱의 센서스가 idle 로 확인한 `grant` 보유 구성원(계정 id 와 인벤토리 디렉터리). 입장은 이 집합 밖의
     /// 구성원이 쥔 `grant` 를 견디지 않는다.
     package let toleratedGrantHolders: [BorrowGroupMember]
-    /// 공유 차용 — 기증자 디렉터리에서 단계 세션이 도는 계정을 고른 3단 기증자다. 메커니즘은 기증자 슬롯을
-    /// 비우지 않고 cc 에 사본만 넣는다. 1단·2단과 수동 경로는 거짓이다. **메모리에만 산다.**
+    /// 공유 차용 — 기증자 디렉터리에서 단계 세션이 도는 계정을 고른 3단 기증자이거나, 공유를 허용한 수동
+    /// 경로가 묵은 `grant` 만 쥔 그룹에 낸 기증자다. 메커니즘은 기증자 슬롯을 비우지 않고 cc 에 사본만 넣는다.
+    /// 1단·2단과 공유를 허용하지 않은 수동 경로는 거짓이다. **메모리에만 산다.**
     package let share: Bool
     /// 차용을 시작하는 판독에서 cc 행(홈)이 5시간 한도 없음이었는가. 입장이 기록으로 옮긴다.
     package let homeFiveHourUnlimited: Bool
@@ -509,7 +511,9 @@ package enum BorrowShareSync: String, Sendable, Equatable {
     case donorToLane = "donor_to_lane"
 }
 
-/// 키체인 쓰기 전의 차용 거부. 닫힌 열거다. 그룹 구성·admit 판정이 `Result` 의 실패로 나른다.
+/// 키체인 쓰기 전의 차용 거부. 닫힌 열거다. 그룹 구성·admit 판정이 `Result` 의 실패로 나르고, 공유를 허용한
+/// 수동 시작의 제출 전 거부 셋(`leaseGrantYoung`·`leaseWait`·`controllerUnavailable`)은 CLI 명령 코어가 직접
+/// 만든다.
 package enum BorrowRefusal: Error, Sendable, Equatable {
     /// 조정자에 차용 배선이 없다.
     case wiringAbsent
@@ -547,6 +551,13 @@ package enum BorrowRefusal: Error, Sendable, Equatable {
     case homeNotLoggedIn
     /// 레인 `cc` 가 홈 아닌 계정에 묶여 있거나, 풀에 없는 홈 슬러그에 묶여 있다.
     case laneBoundElsewhere
+    // 아래는 공유를 허용한 수동 시작의 제출 전 거부다.
+    /// 기증자 그룹의 살아 있는 `grant` 가 견딜 만큼 묵지 않았다.
+    case leaseGrantYoung
+    /// 기증자 그룹을 지명한 살아 있는 대기 예약이 있다.
+    case leaseWait
+    /// 공유를 점검하고 끝낼 앱 차용 컨트롤러의 생존 신호가 살아 있지 않다.
+    case controllerUnavailable
 }
 
 /// 반환·진행의 실패. 단계를 유지하고 다음 진행이 이어 간다.
