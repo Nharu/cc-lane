@@ -1872,3 +1872,45 @@ extension BorrowControllerTests {
         }
     }
 }
+
+// MARK: - 생존 신호
+
+extension BorrowControllerTests {
+    /// 준비된 컨트롤러가 마친 틱마다 쓰는 생존 신호.
+    @Suite(.offPool) struct Heartbeat {
+        private typealias F = BorrowPolicyFixture
+        private typealias T = BorrowControllerTests
+
+        /// 준비된 컨트롤러는 마친 틱마다 그 틱의 시각을 쓴다. 차용 스위치가 꺼진 틱도 쓴다.
+        @Test func readyControllerBeatsEveryTickEvenWhenDisabled() async {
+            let rig = T.rig()
+            let controller = rig.controller()
+            await controller.tick(now: F.now)
+            await controller.tick(now: F.now + 30)
+            rig.setEnabled(false)
+            await controller.tick(now: F.now + 60)
+            #expect(rig.beats == [F.now, F.now + 30, F.now + 60])
+        }
+
+        /// 진행 중이라 버린 틱은 쓰지 않는다 — 진행 중인 틱이 끝날 때 한 번만 쓴다.
+        @Test func droppedTickDoesNotBeat() async throws {
+            let rig = T.rig(.valid(T.record(.returning(.writeback))))
+            rig.holdSubmissions()
+            let controller = rig.controller()
+            // 틱이 끝났다는 표지만 나른다. 값은 보지 않는다.
+            let done = OutcomeSink()
+            OffPool.observe {
+                await controller.tick(now: F.now)
+                done.set(.refreshed(slug: "tick-finished"))
+            }
+            let deadline = Date().addingTimeInterval(5)
+            while rig.submitted.isEmpty && Date() < deadline { await OffPool.pause(.milliseconds(10)) }
+            #expect(rig.submitted.count == 1)
+            await controller.tick(now: F.now + 30)
+            #expect(rig.beats.isEmpty)
+            rig.releaseSubmissions()
+            #expect(await done.wait(upTo: 5) != nil)
+            #expect(rig.beats == [F.now])
+        }
+    }
+}

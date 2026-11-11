@@ -315,6 +315,23 @@ import Testing
         #expect(degraded.haltHoldSourceForTesting == nil)
     }
 
+    /// 운영 컨트롤러는 마친 틱의 시각을 사용량 디렉터리의 `borrow-controller.json` 에 쓴다. 강등 컨트롤러는 쓰지
+    /// 않는다.
+    @Test func factoryWiresTheHeartbeatBesideTheUsageFile() async throws {
+        let inputs = try inputs()
+        try FileManager.default.createDirectory(at: inputs.usage.usageDirectory, withIntermediateDirectories: true)
+        let heartbeat = BorrowControllerHeartbeatFile(
+            url: inputs.usage.usageDirectory.appendingPathComponent("borrow-controller.json"))
+
+        let degraded = build(inputs, audit: InMemoryAuditLog(), menubar: .some(nil))
+        await degraded.tick(now: F.now)
+        #expect(heartbeat.read() == .absent)
+
+        let controller = build(inputs, audit: InMemoryAuditLog())
+        await controller.tick(now: F.now)
+        #expect(heartbeat.read() == .valid(tickedAt: F.now))
+    }
+
     @Test func factoryDegradesOnEachUnusableInput() async throws {
         let inputs = try inputs()
         typealias Reason = BorrowController.WiringFailure

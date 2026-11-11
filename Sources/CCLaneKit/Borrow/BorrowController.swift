@@ -118,6 +118,8 @@ struct BorrowControllerWiring: Sendable {
     let clock: @Sendable () -> Int64
     /// 멈춘 무인 세션의 보호 기록. 초깃값이 있어 멤버별 초기화에서 생략할 수 있고, 생략하면 보호 없이 돈다.
     var haltHolds: any BorrowHaltHoldSource = NoBorrowHaltHolds()
+    /// 앱 컨트롤러 생존 신호의 쓰기 자리. 초깃값이 있어 생략할 수 있고, 생략하면 신호를 쓰지 않는다.
+    var heartbeat: any BorrowControllerHeartbeatWriting = NoBorrowControllerHeartbeat()
 }
 
 // MARK: - 틱 보고
@@ -337,12 +339,15 @@ package actor BorrowController {
     }
 
     /// 한 틱. 진행 중에 온 틱은 버린다. 한 틱은 많아야 하나를 제출하고, 끝에서 그 틱의 보고를 남긴다.
+    ///
+    /// 마친 틱은 그 시각을 생존 신호로 쓴다 — 차용 스위치가 꺼진 틱도 쓴다. 버린 틱과 강등 컨트롤러는 쓰지 않는다.
     package func tick(now: Int64) async {
         guard let wiring, !inFlight else { return }
         inFlight = true
         defer { inFlight = false }
         notes = TickNotes()
         let inventory = await run(wiring, now: now)
+        wiring.heartbeat.beat(at: now)
         lastReport = report(wiring, inventory: inventory, now: now)
     }
 

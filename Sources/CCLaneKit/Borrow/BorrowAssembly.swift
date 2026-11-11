@@ -277,7 +277,9 @@ extension BorrowController {
             leases: BorrowRouterLeases(table: core.leaseTable), homeOrg: core.homeOrg, lock: core.lockProbe,
             submitter: GateReportingSubmitter(coordinator: core.coordinator, gate: gate), audit: audit,
             clock: core.clock,
-            haltHolds: BorrowHaltHolds(table: HaltHoldTable(directory: core.usage.inventory.haltHoldsDirectory))))
+            haltHolds: BorrowHaltHolds(table: HaltHoldTable(directory: core.usage.inventory.haltHoldsDirectory)),
+            heartbeat: BorrowControllerHeartbeatFile(
+                url: BorrowControllerHeartbeatFile.file(usageDirectory: core.usage.usageDirectory))))
     }
 }
 
