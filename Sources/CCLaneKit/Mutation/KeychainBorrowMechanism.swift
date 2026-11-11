@@ -165,46 +165,49 @@ final class KeychainBorrowMechanism: MutationMechanism {
 
         // intent/admit.
         var record: BorrowRecord
+        let dwellBasis: Int64
         switch admission.admit(laneConfigDir: target.configDir, home: home.rawValue, donor: donor,
                                inventory: inventory()) {
         case .failure(let refusal): throw MutationFault.borrowRefused(refusal)
-        case .success(let admitted): record = admitted
+        case .success(let admitted):
+            record = admitted.record
+            dwellBasis = admitted.dwellBasis
         }
 
-        // intent/park — 읽기와 확인은 아직 쓰기 전이다. 거부하면 기록을 `none` 으로 철회한다.
+        // intent/park — 읽기와 확인은 아직 쓰기 전이다. 거부하면 기록을 직전 체류 기준의 `none` 으로 철회한다.
         let ccBlob: Data
         do { ccBlob = try await keychain.read(target.liveSlot) } catch {
-            throw withdraw(record, .keychainAccessDenied)
+            throw withdraw(record, .keychainAccessDenied, dwellBasis: dwellBasis)
         }
         guard case .live(let credential) = LoginCredentialProjection.project(ccBlob),
               credential.expiresAt >= (now() + BorrowRecovery.outgoingMarginSeconds) * 1000
-        else { throw withdraw(record, .outgoingTokenExpiring) }
+        else { throw withdraw(record, .outgoingTokenExpiring, dwellBasis: dwellBasis) }
         guard case .object(let ccObject)? = try? CanonJSON.parse(ccBlob) else {
-            throw withdraw(record, .keychainAccessDenied)
+            throw withdraw(record, .keychainAccessDenied, dwellBasis: dwellBasis)
         }
         guard let donorDocument = try? LaneDocumentIO.read(Self.documentFile(donor.configDir)) else {
-            throw withdraw(record, .donorIneligible)
+            throw withdraw(record, .donorIneligible, dwellBasis: dwellBasis)
         }
         guard let laneDocument = try? LaneDocumentIO.read(target.documentURL) else {
-            throw withdraw(record, .laneUnbound)
+            throw withdraw(record, .laneUnbound, dwellBasis: dwellBasis)
         }
         // 반환의 되쓰기 가드가 요구하는 계정 구별을 여기서 먼저 요구한다 — 통과하지 못하는 쌍은 차용할 수는
         // 있어도 반환할 수 없다. 볼트 사본은 아래에서 이 두 문서로 뜨므로 가드가 볼 홈·기증자 uuid 가 이 값이다.
         let laneAccount = LaneDocumentIO.accountUuid(of: laneDocument)
-        guard !laneAccount.isEmpty else { throw withdraw(record, .laneUnbound) }
+        guard !laneAccount.isEmpty else { throw withdraw(record, .laneUnbound, dwellBasis: dwellBasis) }
         let donorAccount = LaneDocumentIO.accountUuid(of: donorDocument)
         guard !donorAccount.isEmpty, donorAccount != laneAccount else {
-            throw withdraw(record, .donorIneligible)
+            throw withdraw(record, .donorIneligible, dwellBasis: dwellBasis)
         }
         // 공유는 기증자 슬롯을 비우지 않으므로 두 사본이 함께 산다 — 기증자 grant 가 공유 시작 여유를 넘게
         // 남았을 때만 서야, 공유가 레인 CLI 의 갱신 창에 닿기 전에 끝난다.
         if record.share {
             let donorBlob: Data
             do { donorBlob = try await keychain.read(donorSlot) } catch {
-                throw withdraw(record, .keychainAccessDenied)
+                throw withdraw(record, .keychainAccessDenied, dwellBasis: dwellBasis)
             }
             guard BorrowRecovery.shareStartAllowed(donor: donorBlob, now: now()) else {
-                throw withdraw(record, .shareGrantExpiring)
+                throw withdraw(record, .shareGrantExpiring, dwellBasis: dwellBasis)
             }
         }
         record = advanced(record, to: .intent(.park))
@@ -258,10 +261,11 @@ final class KeychainBorrowMechanism: MutationMechanism {
         return transition(lane, before: .none, after: record)
     }
 
-    /// 쓰기 전 거부의 철회. 철회 쓰기가 실패하면 그 실패로 거부한다 — `intent/*` 가 남으면 다음 진행이
-    /// 그 단계를 보고 `none` 으로 되돌린다.
-    private func withdraw(_ record: BorrowRecord, _ refusal: BorrowRefusal) -> MutationFault {
-        do { try records.write(record.revertedToNone(at: now())) } catch {
+    /// 쓰기 전 거부의 철회. 되돌린 `none` 기록은 승인이 돌려준 직전 체류 기준을 기록 시각으로 싣는다 —
+    /// 레인을 건드리기 전에 끝난 시도라 체류를 다시 시작하지 않는다. 철회 쓰기가 실패하면 그 실패로
+    /// 거부한다 — `intent/*` 가 남으면 다음 진행이 그 단계를 보고 `none` 으로 되돌린다.
+    private func withdraw(_ record: BorrowRecord, _ refusal: BorrowRefusal, dwellBasis: Int64) -> MutationFault {
+        do { try records.write(record.revertedToNone(at: dwellBasis)) } catch {
             return .borrowRefused(.recordWriteFailed)
         }
         return .borrowRefused(refusal)

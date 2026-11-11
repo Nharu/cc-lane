@@ -453,6 +453,8 @@ actor ScriptedBorrowKeychain: KeychainStore {
         var plant: [KeychainSlot: Data] = [:]
         var returning: Data?
         var run: (@Sendable () -> Void)?
+        /// 그 판독 한 번만 항목이 없는 것처럼 실패한다. 존재 확인은 통과한 뒤의 판독 실패를 흉내 낸다.
+        var missing = false
     }
 
     private var store: [KeychainSlot: Data]
@@ -494,7 +496,7 @@ actor ScriptedBorrowKeychain: KeychainStore {
             for (target, data) in hook.plant { store[target] = data }
             hook.run?()
         }
-        guard let data = store[slot] else { throw .entryMissing(slot: slot) }
+        guard hook?.missing != true, let data = store[slot] else { throw .entryMissing(slot: slot) }
         spawnCount += 1
         return hook?.returning ?? data
     }

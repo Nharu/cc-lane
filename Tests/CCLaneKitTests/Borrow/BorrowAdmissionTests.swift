@@ -54,6 +54,11 @@ import Foundation
 
     private func admit(_ admission: BorrowAdmission,
                        donor: BorrowDonor = BorrowAdmissionTests.donor) -> Result<BorrowRecord, BorrowRefusal> {
+        admitted(admission, donor: donor).map(\.record)
+    }
+
+    private func admitted(_ admission: BorrowAdmission,
+                          donor: BorrowDonor = BorrowAdmissionTests.donor) -> Result<BorrowAdmission.Admitted, BorrowRefusal> {
         admission.admit(laneConfigDir: Self.laneConfigDir, home: "work", donor: donor,
                         inventory: QuotaGroupMapTests.inventory)
     }
@@ -126,8 +131,7 @@ import Foundation
         let unknown = InMemoryBorrowRecordStore()
         let orphan = BorrowDonor(id: "u3", configDir: QuotaGroupMapTests.dir("u3"), triggerWindow: .manual,
                                  homeWindows: .unknown)
-        #expect(r.admission(unknown).admit(laneConfigDir: Self.laneConfigDir, home: "work", donor: orphan,
-                                           inventory: QuotaGroupMapTests.inventory) == .failure(.donorGroupUnknown))
+        #expect(admit(r.admission(unknown), donor: orphan) == .failure(.donorGroupUnknown))
         #expect(unknown.writeAttempts == 0)
     }
 
@@ -188,6 +192,69 @@ import Foundation
         }
         #expect(admit(admission) == .failure(.leaseTableUndecidable))
         try expectRevertedToNone(store)
+    }
+
+    // MARK: - 거절 뒤 체류 기준
+
+    /// 직전 `none` 기록의 기록 시각. 지금보다 앞서 체류가 아직 돌고 있는 값이다.
+    static let priorWrittenAt: Int64 = epoch - 600
+
+    private static var priorNone: BorrowRecord {
+        BorrowRecordTests.record(.none).revertedToNone(at: priorWrittenAt)
+    }
+
+    /// 성공 값은 직전 `none` 기록의 기록 시각을, 직전 기록이 없으면 0 을 체류 기준으로 싣는다.
+    @Test func admittedCarriesThePriorDwellBasis() throws {
+        let r = try rig()
+        guard case .success(let afterNone) = admitted(r.admission(InMemoryBorrowRecordStore(.valid(Self.priorNone))))
+        else { Issue.record("허용되어야 한다"); return }
+        #expect(afterNone.dwellBasis == Self.priorWrittenAt)
+        #expect(afterNone.record.writtenAtEpoch == Self.epoch)
+
+        guard case .success(let fresh) = admitted(r.admission(InMemoryBorrowRecordStore())) else {
+            Issue.record("허용되어야 한다"); return
+        }
+        #expect(fresh.dwellBasis == 0)
+    }
+
+    /// 살아 있는 임대로 거절하면 되돌린 `none` 의 기록 시각은 직전 값 그대로다.
+    @Test func liveLeaseRefusalKeepsThePriorWrittenAt() throws {
+        let r = try rig()
+        let store = InMemoryBorrowRecordStore(.valid(Self.priorNone))
+        let admission = r.admission(store) { r.dropLease(lineage: "S2", configDir: "/elsewhere/.claude-x", account: "u2") }
+        #expect(admit(admission) == .failure(.admitRefused))
+        try expectRevertedToNone(store)
+        guard case .valid(let last) = store.read() else { Issue.record("기록이 있어야 한다"); return }
+        #expect(last.writtenAtEpoch == Self.priorWrittenAt)
+    }
+
+    /// 직전 기록이 없었으면 되돌린 `none` 의 기록 시각은 0 이다.
+    @Test func liveLeaseRefusalWithoutAPriorRecordWritesZero() throws {
+        let r = try rig()
+        let store = InMemoryBorrowRecordStore()
+        let admission = r.admission(store) { r.dropLease(lineage: "S2", configDir: "/elsewhere/.claude-x", account: "u2") }
+        #expect(admit(admission) == .failure(.admitRefused))
+        guard case .valid(let last) = store.read() else { Issue.record("기록이 있어야 한다"); return }
+        #expect(last.phase == .none && last.writtenAtEpoch == 0)
+    }
+
+    /// 판정불가 거절도 직전 기록 시각을 지키고, 직전 기록이 없으면 0 을 쓴다.
+    @Test(arguments: [true, false])
+    func undecidableRefusalKeepsThePriorWrittenAt(hasPrior: Bool) throws {
+        let r = try rig()
+        let store = hasPrior ? InMemoryBorrowRecordStore(.valid(Self.priorNone)) : InMemoryBorrowRecordStore()
+        let leases = r.fixture.environment.leasesDirectory
+        let admission = r.admission(store) {
+            try? FileManager.default.createDirectory(at: leases, withIntermediateDirectories: true)
+            let broken = leases.appendingPathComponent("run-1+s9.lease")
+            try? Data("{not json".utf8).write(to: broken)
+            try? FileManager.default.setAttributes(
+                [.modificationDate: Date(timeIntervalSince1970: TimeInterval(InventoryFixture.bootEpoch + 60))],
+                ofItemAtPath: broken.path)
+        }
+        #expect(admit(admission) == .failure(.leaseTableUndecidable))
+        guard case .valid(let last) = store.read() else { Issue.record("기록이 있어야 한다"); return }
+        #expect(last.phase == .none && last.writtenAtEpoch == (hasPrior ? Self.priorWrittenAt : 0))
     }
 
     /// 철회 쓰기가 실패하면 `intent/admit` 이 남고 거부 사유는 쓰기 실패다.
