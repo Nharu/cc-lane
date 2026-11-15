@@ -8,15 +8,35 @@ struct RouteObserveGroup: Equatable, Sendable {
     let sigma7Bp: Int64?
     /// 그 그룹의 주간 `resets_at`. usage.json 의 `resets_at_epoch` 가 그대로 실려 오므로 수로 대조한다.
     let resetsAt: Double?
-    /// 라우터가 그 항목의 W7 과 같은 비용으로 셈한 ρ7(하루당 bp). 키가 없는 지난 줄과 셈할 수 없던 줄은 `nil` 이다.
+    /// ρ7(하루당 bp). `m7` 이 있는 줄에서는 5시간 창을 쉬지 않고 채울 때의 하루당 주간 소진 상한
+    /// k × 48000 의 반올림이고, `m7` 이 없는 지난 줄에서는 라우터가 그 항목의 W7 과 같은 비용으로 셈한 선형 속도다.
+    /// 키가 없는 줄과 셈할 수 없던 줄은 `nil` 이다.
     let rho7BpD: Int64?
+    /// 라우터가 W7 을 셈한 최대 소진량의 입력. 키가 없는 지난 줄, null 인 줄, 형이 틀린 줄은 `nil` 이다.
+    let m7: RouteObserveM7?
+    /// 그룹 5시간 창의 `state` 문자열(`unknown` · `known` · `unlimited` 등). 키가 없거나 문자열이 아니면 `nil` 이다.
+    let fiveHourState: String?
+}
+
+/// 관측 줄 그룹 항목의 `m7`: 5시간 소진량 X5 에 곱할 비용비와 X5 를 셈할 5시간 창 값.
+struct RouteObserveM7: Equatable, Sendable {
+    /// 비용비 k × 1000000 의 올림 정수.
+    let kPpm: Int64
+    /// 5시간 창 사용률(bp). 창 상태를 모르면 `nil` 이다.
+    let u5Bp: Int64?
+    /// 5시간 창 리셋까지 남은 초. 창 상태를 모르면 `nil`, 지금 쓰는 창이 없으면 0 이하다.
+    let t5S: Int64?
+    /// 보유한 5시간 리셋권 수.
+    let p5: Int64
 }
 
 /// 대조 행 하나의 6시간 소진 판정.
 enum RouteBurnJudgment: Equatable, Sendable {
-    /// 줄 모음에 양수 ρ7 을 가진 줄이 하나도 없다.
+    /// 줄 모음에 판정할 수 있는 시작점(`m7` 이 있거나 양수 ρ7 을 가진, 5시간 한도 없음이 아닌 줄)이 하나도 없다.
     case noRho7
-    /// ρ7 은 있지만 판정 가능한 구간이 없다.
+    /// 판정할 수 있는 시작점이 없고, 5시간 창 상태가 `unlimited` 인 줄이 있다.
+    case unbounded
+    /// 판정할 수 있는 시작점은 있지만 판정 가능한 구간이 없다.
     case noWindow
     /// 판정 가능한 구간 수, 그 가운데 초과 구간 수, 최대 소진비를 양의 무한대 쪽으로 올린 백분의 일 단위 정수.
     case judged(windows: Int, over: Int, maxRatioCenti: Int64)
@@ -78,7 +98,9 @@ struct RouteObserveLog: Sendable {
                                             u7Bp: integer(item.get("u7_bp")),
                                             sigma7Bp: integer(item.get("sigma7_bp")),
                                             resetsAt: number(item.get("resets_at")),
-                                            rho7BpD: integer(item.get("rho7_bp_d"))))
+                                            rho7BpD: integer(item.get("rho7_bp_d")),
+                                            m7: m7(item.get("m7")),
+                                            fiveHourState: string(item.get("five_hour_state"))))
         }
         return RouteObserveLine(at: at, kind: string(object.get("kind")), verdict: verdict,
                                 basis: string(object.get("basis")), op: op, account: string(object.get("account")),
@@ -122,22 +144,34 @@ struct RouteObserveLog: Sendable {
     /// 리셋 `R` 의 6시간 소진 판정.
     ///
     /// 줄 모음은 그 그룹 항목의 `resets_at` 이 `R` 과 같은 리셋이고 `u7_bp` 가 수이며 `at < R` 인 줄을 `at` 순으로
-    /// (같은 `at` 은 파일 순서로) 늘어놓은 것이다. 양수 ρ7 을 가진 줄 i 마다 `at_j ≥ at_i + 6시간` 인 첫 줄 j 까지를
-    /// 한 구간으로 잡는다. 허용량 A = ρ·(at_j − at_i)/86400 과의 비교는 양변에 86400 을 곱한 정수 셈으로 한다.
+    /// (같은 `at` 은 파일 순서로) 늘어놓은 것이다. 시작 줄 i 마다 `at_j ≥ at_i + 6시간` 인 첫 줄 j 까지를 한 구간으로
+    /// 잡고, 허용량은 시작 줄의 값으로 아래 순서에 따라 정한다.
+    ///
+    /// 1. 5시간 창 상태가 `unlimited` 이면 대조할 최대 속도가 없으므로 건너뛴다.
+    /// 2. `m7` 이 있으면 창 경계를 반영한 허용량 A = k_ppm × X5(span) 을 bp × 10^6 단위로 셈한다. span 은
+    ///    `at_j − at_i`, c(x) 는 ceil(x / 18000) 이다. X5 는 라우터와 같은 세 경우다 — `u5_bp` 나 `t5_s` 를 모르면
+    ///    10000 × (1 + c(span)), `t5_s ≤ 0` 이면 10000 × c(span), 그 밖에는
+    ///    max(0, 10000 − u5) + 10000 × c(max(0, span − t5)). 어느 경우든 10000 × p5 를 더한다.
+    /// 3. `m7` 이 없고 ρ7 이 양수이면 선형 허용량 A = ρ·span/86400 을 쓰고, 비교는 양변에 86400 을 곱한 정수 셈으로 한다.
+    /// 4. 그 밖에는 건너뛴다.
+    ///
     /// 수로 실리는 `u7_bp` 는 9900 을 넘지 못하므로 `10000 − 2칸 − u_i > A` 인 구간만 판정 가능하고, 구간 안의 줄이
     /// 그때까지의 최댓값보다 하락 문턱 이상 낮으면 공급 변화가 낀 것이라 뺀다. 소진에서 한 칸을 뺀 값이 A 를
-    /// 넘으면 초과다. 깨진 줄의 값으로 셈이 넘치는 구간은 판정 가능에서 뺀다.
+    /// 넘으면 초과다. 허용량이 0 이하이거나 깨진 줄의 값으로 셈이 넘치는 구간은 판정 가능에서 뺀다.
+    /// 2번이나 3번에 해당하는 시작점이 하나도 없으면 `unlimited` 인 줄이 있을 때 `.unbounded`, 아니면 `.noRho7` 이다.
     static func burnJudgment(_ lines: [RouteObserveLine], group: String, resetAt: Double) -> RouteBurnJudgment {
-        var points: [(at: Int64, u: Int64, rho: Int64?)] = []
+        var points: [(at: Int64, u: Int64, rho: Int64?, m7: RouteObserveM7?, unlimited: Bool)] = []
         for line in lines where Double(line.at) < resetAt {
             guard let item = line.groups.first(where: { $0.group == group }), let itemReset = item.resetsAt,
                   WeeklyResetRecorder.sameReset(itemReset, resetAt), let u = item.u7Bp
             else { continue }
-            points.append((line.at, u, item.rho7BpD))
+            points.append((line.at, u, item.rho7BpD, item.m7, item.fiveHourState == "unlimited"))
         }
         points = points.enumerated().sorted { ($0.element.at, $0.offset) < ($1.element.at, $1.offset) }
             .map(\.element)
-        guard points.contains(where: { ($0.rho ?? 0) > 0 }) else { return .noRho7 }
+        guard points.contains(where: { !$0.unlimited && ($0.m7 != nil || ($0.rho ?? 0) > 0) }) else {
+            return points.contains(where: \.unlimited) ? .unbounded : .noRho7
+        }
 
         let ceiling = 10_000 - 2 * usageStepBp
         let dropBp = Int64((ObservationReportCore.dropThreshold * 10_000).rounded())
@@ -150,21 +184,22 @@ struct RouteObserveLog: Sendable {
             if late { break }
             while end < points.count, points[end].at < due { end += 1 }
             guard end < points.count else { break }
-            guard let rho = points[start].rho, rho > 0,
+            guard !points[start].unlimited,
                   let span = exact(points[end].at.subtractingReportingOverflow(points[start].at)),
-                  let allowance = exact(rho.multipliedReportingOverflow(by: span)),
+                  let limit = startAllowance(m7: points[start].m7, rho: points[start].rho, span: span),
+                  limit.value > 0,
                   let headroom = exact(ceiling.subtractingReportingOverflow(points[start].u)),
-                  let room = exact(headroom.multipliedReportingOverflow(by: 86_400)), room > allowance,
+                  let room = exact(headroom.multipliedReportingOverflow(by: limit.scale)), room > limit.value,
                   let burn = exact(points[end].u.subtractingReportingOverflow(points[start].u)),
                   let excess = exact(burn.subtractingReportingOverflow(usageStepBp)),
-                  let used = exact(excess.multipliedReportingOverflow(by: 86_400)),
+                  let used = exact(excess.multipliedReportingOverflow(by: limit.scale)),
                   let scaled = exact(used.multipliedReportingOverflow(by: 100)),
                   !dropped(points[start...end].map(\.u), by: dropBp)
             else { continue }
             windows += 1
-            if used > allowance { over += 1 }
-            var ratio = scaled / allowance
-            if scaled % allowance > 0 { ratio += 1 }
+            if used > limit.value { over += 1 }
+            var ratio = scaled / limit.value
+            if scaled % limit.value > 0 { ratio += 1 }
             maxRatioCenti = max(maxRatioCenti ?? ratio, ratio)
         }
         guard let maxRatioCenti else { return .noWindow }
@@ -180,6 +215,50 @@ struct RouteObserveLog: Sendable {
             peak = max(peak, value)
         }
         return false
+    }
+
+    /// 시작 줄의 허용량과 그 단위의 배율. `m7` 이 있으면 창 경계 허용량(bp × 10^6, 배율 10^6), 없고 ρ7 이 양수이면
+    /// 선형 허용량(bp × 86400, 배율 86400)이다. 둘 다 아니거나 셈이 넘치면 `nil` 이다.
+    private static func startAllowance(m7: RouteObserveM7?, rho: Int64?, span: Int64)
+        -> (value: Int64, scale: Int64)? {
+        if let m7 {
+            guard let x5 = fiveHourBurn(m7, span: span),
+                  let value = exact(m7.kPpm.multipliedReportingOverflow(by: x5))
+            else { return nil }
+            return (value, 1_000_000)
+        }
+        guard let rho, rho > 0, let value = exact(rho.multipliedReportingOverflow(by: span)) else { return nil }
+        return (value, 86_400)
+    }
+
+    /// 5시간 창 길이(초)와 창 하나의 소진량(bp).
+    private static let fiveHourSeconds: Int64 = 18_000
+    private static let fiveHourFullBp: Int64 = 10_000
+
+    /// 라우터와 같은 세 경우의 5시간 소진량 X5(span), bp. 셈이 넘치면 `nil` 이다.
+    private static func fiveHourBurn(_ m7: RouteObserveM7, span: Int64) -> Int64? {
+        func windows(_ seconds: Int64) -> Int64 { seconds <= 0 ? 0 : (seconds - 1) / fiveHourSeconds + 1 }
+        let current: Int64, later: Int64
+        if let u5 = m7.u5Bp, let t5 = m7.t5S {
+            if t5 <= 0 {
+                current = 0
+                later = windows(span)
+            } else {
+                guard let left = exact(fiveHourFullBp.subtractingReportingOverflow(u5)),
+                      let after = exact(span.subtractingReportingOverflow(t5))
+                else { return nil }
+                current = max(0, left)
+                later = windows(after)
+            }
+        } else {
+            current = 0
+            guard let count = exact(windows(span).addingReportingOverflow(1)) else { return nil }
+            later = count
+        }
+        guard let windowsAndPasses = exact(later.addingReportingOverflow(m7.p5)),
+              let full = exact(fiveHourFullBp.multipliedReportingOverflow(by: windowsAndPasses))
+        else { return nil }
+        return exact(current.addingReportingOverflow(full))
     }
 
     private static func exact(_ result: (partialValue: Int64, overflow: Bool)) -> Int64? {
@@ -198,6 +277,22 @@ struct RouteObserveLog: Sendable {
         if let whole = value.int64Value { return whole }
         guard let double = value.doubleValue, double.isFinite, double == double.rounded() else { return nil }
         return Int64(exactly: double)
+    }
+
+    /// `m7` 객체. 객체가 아니거나, `k_ppm`·`p5` 가 정수가 아니거나, `u5_bp`·`t5_s` 가 정수도 null 도 아니면 `nil` 이다.
+    private static func m7(_ slot: Slot) -> RouteObserveM7? {
+        guard case .present(.object(let object)) = slot,
+              let kPpm = integer(object.get("k_ppm")), let p5 = integer(object.get("p5")),
+              let u5Bp = nullableInteger(object.get("u5_bp")), let t5S = nullableInteger(object.get("t5_s"))
+        else { return nil }
+        return RouteObserveM7(kPpm: kPpm, u5Bp: u5Bp, t5S: t5S, p5: p5)
+    }
+
+    /// 정수면 `.some(값)`, null 이면 `.some(nil)`, 그 밖(키 없음 포함)은 `nil` 이다.
+    private static func nullableInteger(_ slot: Slot) -> Int64?? {
+        if case .present(.null) = slot { return .some(nil) }
+        guard let value = integer(slot) else { return nil }
+        return .some(value)
     }
 
     private static func number(_ slot: Slot) -> Double? {
