@@ -67,7 +67,7 @@ package struct ObservationReportCore: Sendable {
         }
         var out: [String] = []
         var judged = 0, atLeast = 0, missingW7 = 0, zeroW7 = 0, staleW7 = 0, stale = 0
-        var burnJudged = 0, burnWithin = 0, noRho7 = 0, noWindow = 0
+        var burnJudged = 0, burnWithin = 0, noRho7 = 0, unbounded = 0, noWindow = 0
         for row in rows {
             let members = row.members.isEmpty ? "(구성 계정 없음)" : row.members.joined(separator: ", ")
             var parts = ["구성 계정 \(members)", "리셋 \(time(row.resetAt))"]
@@ -85,9 +85,8 @@ package struct ObservationReportCore: Sendable {
                 missingW7 += 1
                 parts.append("W7 이상 판정 제외(W7 기록 없음)")
             } else if row.w7Bp == 0 {
-                // 5시간 비용은 바닥값 아래로 내려가지 않아 라우터의 기본값 0 분기는 대조 행이 고른 줄에서 생기지
-                // 않는다. 여기의 0 은 남은 양보다 ρ7·t 가 커서 0 으로 잘린 계산값이고, 그러면 `leftover_bp ≥ 0` 이
-                // 늘 참이라 판정력이 없다.
+                // 여기의 0 은 5시간 한도 없음 그룹에 라우터가 싣는 0 이거나, 남은 양보다 최대 소진량이 커서 0 으로
+                // 잘린 계산값이다. 어느 쪽이든 `leftover_bp ≥ 0` 이 늘 참이라 판정력이 없다.
                 zeroW7 += 1
                 parts.append("W7 이상 판정 제외(W7 0)")
             } else if row.resetAt - Double(row.w7At ?? Int64.min) > Self.w7StaleSeconds {
@@ -111,6 +110,9 @@ package struct ObservationReportCore: Sendable {
                 case .noRho7:
                     noRho7 += 1
                     parts.append("6시간 소진 판정 제외(ρ7 기록 없음)")
+                case .unbounded:
+                    unbounded += 1
+                    parts.append("6시간 소진 판정 제외(5시간 한도 없음)")
                 case .noWindow:
                     noWindow += 1
                     parts.append("6시간 소진 판정 제외(대조 구간 없음)")
@@ -139,7 +141,7 @@ package struct ObservationReportCore: Sendable {
             if observe == nil {
                 out.append("6시간 소진 판정 불가 — 관측 로그를 읽지 못했다(\(observeFile.path))")
             } else {
-                out.append("6시간 소진 판정 가능한 \(burnJudged)번 중 \(burnWithin)번이 ρ7 이하 (ρ7 기록 없음 \(noRho7), 대조 구간 없음 \(noWindow))")
+                out.append("6시간 소진 판정 가능한 \(burnJudged)번 중 \(burnWithin)번이 ρ7 이하 (ρ7 기록 없음 \(noRho7), 5시간 한도 없음 \(unbounded), 대조 구간 없음 \(noWindow))")
             }
         }
         if !gaps.isEmpty {

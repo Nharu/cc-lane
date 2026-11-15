@@ -76,7 +76,7 @@ import Foundation
             "구성 계정 u9 · 리셋 2026-10-20 12:00 · W7 12.50% (2026-10-20 00:00 산출) · "
                 + "리셋 직전 잔여 54.00% (2026-10-20 11:59 관측) · W7 이상 예" + burn,
             "판정 가능한 3번 중 2번이 W7 이상 (W7 기록 없음 1, W7 0 2, W7 낡음 1, 관측 낡음 1)",
-            "6시간 소진 판정 가능한 0번 중 0번이 ρ7 이하 (ρ7 기록 없음 8, 대조 구간 없음 0)",
+            "6시간 소진 판정 가능한 0번 중 0번이 ρ7 이하 (ρ7 기록 없음 8, 5시간 한도 없음 0, 대조 구간 없음 0)",
         ] + sources(fixture))
         #expect(!report.out.joined().contains("5f3c"))
     }
@@ -132,14 +132,24 @@ import Foundation
     /// 하루 ρ7 4000 bp 를 6시간에 적용한 허용량은 1000 bp 다.
     private static let rho: Int64 = 4000
 
-    /// 그룹 항목 하나를 지닌 관측 줄. `rho` 가 `nil` 이면 `rho7_bp_d` 키를 싣지 않는다.
-    private static func burn(_ at: Int64, u: Int64?, rho: Int64? = nil, group: String = "org:5f3c",
-                             resetsAt: Int64 = reset) -> String {
+    /// 그룹 항목 하나를 지닌 관측 줄. `rho` 가 `nil` 이면 `rho7_bp_d` 키를, `m7` 이 `nil` 이면 `m7` 키를(값은 JSON
+    /// 그대로 싣는다), `state` 가 `nil` 이면 `five_hour_state` 키를 싣지 않는다.
+    private static func burn(_ at: Int64, u: Int64?, rho: Int64? = nil, m7: String? = nil, state: String? = nil,
+                             group: String = "org:5f3c", resetsAt: Int64 = reset) -> String {
         let rhoField = rho.map { ",\"rho7_bp_d\":\($0)" } ?? ""
+        let m7Field = m7.map { ",\"m7\":\($0)" } ?? ""
+        let stateField = state.map { ",\"five_hour_state\":\"\($0)\"" } ?? ""
         return "{\"schema\":\"cc-cmds-route-observe v1\",\"at\":\(at),\"run_id\":\"r\",\"lineage\":\"I1\","
             + "\"event\":\"first\",\"kind\":\"implement\",\"verdict\":\"WAIT\",\"basis\":null,\"op\":\"none\","
             + "\"account\":null,\"group\":\"\(group)\",\"groups\":[{\"group\":\"\(group)\",\"w7_bp\":0,"
-            + "\"u7_bp\":\(u.map { "\($0)" } ?? "null"),\"sigma7_bp\":0,\"resets_at\":\(resetsAt)\(rhoField)}]}\n"
+            + "\"u7_bp\":\(u.map { "\($0)" } ?? "null"),\"sigma7_bp\":0,\"resets_at\":\(resetsAt)"
+            + "\(rhoField)\(m7Field)\(stateField)}]}\n"
+    }
+
+    /// `m7` 값의 JSON. 비용비 k 는 기본 0.1 이다.
+    private static func m7(k: Int64 = 100_000, u5: Int64?, t5: Int64?, p5: Int64 = 0) -> String {
+        "{\"k_ppm\":\(k),\"u5_bp\":\(u5.map { "\($0)" } ?? "null"),\"t5_s\":\(t5.map { "\($0)" } ?? "null"),"
+            + "\"p5\":\(p5)}"
     }
 
     private static func judge(_ lines: String...) -> RouteBurnJudgment {
@@ -166,7 +176,7 @@ import Foundation
         #expect(Array(report.out.prefix(3)) == [
             Self.rowHead + "6시간 소진 ρ7 이하 예 (구간 1 · 초과 0 · 최대 소진비 0.40)",
             "판정 가능한 1번 중 1번이 W7 이상 (W7 기록 없음 0, W7 0 0, W7 낡음 0, 관측 낡음 0)",
-            "6시간 소진 판정 가능한 1번 중 1번이 ρ7 이하 (ρ7 기록 없음 0, 대조 구간 없음 0)",
+            "6시간 소진 판정 가능한 1번 중 1번이 ρ7 이하 (ρ7 기록 없음 0, 5시간 한도 없음 0, 대조 구간 없음 0)",
         ])
     }
 
@@ -175,7 +185,7 @@ import Foundation
             + Self.burn(Self.week + 21_600, u: 2200))
         #expect(report.out.first == Self.rowHead + "6시간 소진 ρ7 이하 아니오 (구간 1 · 초과 1 · 최대 소진비 1.10)")
         #expect(report.out.dropFirst(2).first
-                == "6시간 소진 판정 가능한 1번 중 0번이 ρ7 이하 (ρ7 기록 없음 0, 대조 구간 없음 0)")
+                == "6시간 소진 판정 가능한 1번 중 0번이 ρ7 이하 (ρ7 기록 없음 0, 5시간 한도 없음 0, 대조 구간 없음 0)")
     }
 
     /// 6시간 간격 줄 n+1 개로 구간 n 개를 만들고, 마지막 구간만 초과시킨다.
@@ -299,7 +309,8 @@ import Foundation
         try writeRows(fixture, Self.row(members: ["u1"], leftover: 5400, observedAgo: 60, w7: 1250)
             + Self.row(members: ["u2"], leftover: 5400, observedAgo: 60, w7: 1250, group: "org:1a2b")
             + Self.row(members: ["u3"], leftover: 5400, observedAgo: 60, w7: 1250, group: "org:3c4d")
-            + Self.row(members: ["u4"], leftover: 5400, observedAgo: 60, w7: 1250, group: "org:5e6f"))
+            + Self.row(members: ["u4"], leftover: 5400, observedAgo: 60, w7: 1250, group: "org:5e6f")
+            + Self.row(members: ["u5"], leftover: 5400, observedAgo: 60, w7: 1250, group: "org:7a8b"))
         try fixture.writeRouteObserve(Data((
             Self.burn(Self.week, u: 1000, rho: Self.rho) + Self.burn(Self.week + 21_600, u: 1500)
             + Self.burn(Self.week, u: 1000, rho: Self.rho, group: "org:1a2b")
@@ -307,17 +318,135 @@ import Foundation
             + Self.burn(Self.week, u: 1000, group: "org:3c4d")
             + Self.burn(Self.week + 21_600, u: 2200, group: "org:3c4d")
             + Self.burn(Self.week, u: 1000, rho: Self.rho, group: "org:5e6f")
-            + Self.burn(Self.week + 600, u: 2200, group: "org:5e6f")).utf8))
+            + Self.burn(Self.week + 600, u: 2200, group: "org:5e6f")
+            + Self.unlimited(Self.week, u: 1000, group: "org:7a8b")
+            + Self.unlimited(Self.week + 21_600, u: 2200, group: "org:7a8b")).utf8))
         let report = core(fixture).w7Report()
         #expect(report.exitCode == 0)
-        #expect(report.out.map { $0.components(separatedBy: "W7 이상 예 · ").last ?? "" }.prefix(4) == [
+        #expect(report.out.map { $0.components(separatedBy: "W7 이상 예 · ").last ?? "" }.prefix(5) == [
             "6시간 소진 ρ7 이하 예 (구간 1 · 초과 0 · 최대 소진비 0.40)",
             "6시간 소진 ρ7 이하 아니오 (구간 1 · 초과 1 · 최대 소진비 1.10)",
             "6시간 소진 판정 제외(ρ7 기록 없음)",
             "6시간 소진 판정 제외(대조 구간 없음)",
+            "6시간 소진 판정 제외(5시간 한도 없음)",
         ])
-        #expect(report.out.dropFirst(5).first
-                == "6시간 소진 판정 가능한 2번 중 1번이 ρ7 이하 (ρ7 기록 없음 1, 대조 구간 없음 1)")
+        #expect(report.out.dropFirst(6).first
+                == "6시간 소진 판정 가능한 2번 중 1번이 ρ7 이하 (ρ7 기록 없음 1, 5시간 한도 없음 1, 대조 구간 없음 1)")
+    }
+
+    @Test func unboundedRowSaysNoFiveHourLimit() throws {
+        let report = try burnReport(Self.unlimited(Self.week, u: 1000) + Self.unlimited(Self.week + 21_600, u: 2200))
+        #expect(Array(report.out.prefix(3)) == [
+            Self.rowHead + "6시간 소진 판정 제외(5시간 한도 없음)",
+            "판정 가능한 1번 중 1번이 W7 이상 (W7 기록 없음 0, W7 0 0, W7 낡음 0, 관측 낡음 0)",
+            "6시간 소진 판정 가능한 0번 중 0번이 ρ7 이하 (ρ7 기록 없음 0, 5시간 한도 없음 1, 대조 구간 없음 0)",
+        ])
+    }
+
+    // MARK: - 창 경계 판정
+
+    /// 라우터가 5시간 한도 없음 그룹에 싣는 모양의 관측 줄: `rho7_bp_d`·`m7` 이 null 이다.
+    private static func unlimited(_ at: Int64, u: Int64, group: String = "org:5f3c") -> String {
+        "{\"schema\":\"cc-cmds-route-observe v1\",\"at\":\(at),\"run_id\":\"r\",\"lineage\":\"I1\","
+            + "\"event\":\"first\",\"kind\":\"implement\",\"verdict\":\"WAIT\",\"basis\":null,\"op\":\"none\","
+            + "\"account\":null,\"group\":\"\(group)\",\"groups\":[{\"group\":\"\(group)\",\"w7_bp\":0,"
+            + "\"u7_bp\":\(u),\"sigma7_bp\":0,\"resets_at\":\(reset),\"rho7_bp_d\":null,\"m7\":null,"
+            + "\"five_hour_state\":\"unlimited\"}]}\n"
+    }
+
+    /// 6시간 구간 하나: 시작 줄은 `m7` 을 싣고, 끝 줄은 사용률만 싣는다.
+    private static func window(_ m7: String, from: Int64, to: Int64, state: String = "known") -> RouteBurnJudgment {
+        judge(burn(week, u: from, rho: 6400, m7: m7, state: state), burn(week + 21_600, u: to))
+    }
+
+    /// 창 상태를 모르면 X5 = 10000 × (1 + ceil(21600/18000)) = 30000 이고 k 0.1 의 허용량은 3000 bp 다.
+    @Test func unknownWindowCountsTheCurrentWindowAndTwoMore() {
+        let m7 = Self.m7(u5: nil, t5: nil)
+        #expect(Self.window(m7, from: 1000, to: 4100, state: "unknown")
+                == .judged(windows: 1, over: 0, maxRatioCenti: 100))
+        #expect(Self.window(m7, from: 1000, to: 4101, state: "unknown")
+                == .judged(windows: 1, over: 1, maxRatioCenti: 101))
+        // u5 와 t5 가운데 하나만 알아도 모르는 경우다.
+        #expect(Self.window(Self.m7(u5: 2500, t5: nil), from: 1000, to: 4101)
+                == .judged(windows: 1, over: 1, maxRatioCenti: 101))
+    }
+
+    /// 지금 쓰는 창이 없으면 X5 = 10000 × ceil(21600/18000) = 20000 이고 허용량은 2000 bp 다.
+    @Test func noCurrentWindowCountsNewWindowsOnly() {
+        #expect(Self.window(Self.m7(u5: 0, t5: 0), from: 1000, to: 3100)
+                == .judged(windows: 1, over: 0, maxRatioCenti: 100))
+        #expect(Self.window(Self.m7(u5: 9000, t5: -30), from: 1000, to: 3101, state: "reset_elapsed")
+                == .judged(windows: 1, over: 1, maxRatioCenti: 101))
+    }
+
+    /// 아는 창은 남은 몫 10000 − u5 에 그 뒤의 창 ceil((span − t5)/18000) 개를 더한다.
+    @Test func knownWindowAddsItsRemainderAndLaterWindows() {
+        // 7500 + 10000 × ceil(14400/18000) = 17500, 허용량 1750 bp.
+        let known = Self.m7(u5: 2500, t5: 7200)
+        #expect(Self.window(known, from: 1000, to: 2850) == .judged(windows: 1, over: 0, maxRatioCenti: 100))
+        #expect(Self.window(known, from: 1000, to: 2851) == .judged(windows: 1, over: 1, maxRatioCenti: 101))
+        // 창이 구간보다 늦게 끝나면 남은 몫만 남는다: 7500, 허용량 750 bp.
+        let long = Self.m7(u5: 2500, t5: 30_000)
+        #expect(Self.window(long, from: 1000, to: 1850) == .judged(windows: 1, over: 0, maxRatioCenti: 100))
+        #expect(Self.window(long, from: 1000, to: 1851) == .judged(windows: 1, over: 1, maxRatioCenti: 101))
+        // 10000 을 넘은 사용률은 남은 몫이 0 이다: 10000 × 1, 허용량 1000 bp.
+        #expect(Self.window(Self.m7(u5: 10_400, t5: 7200), from: 1000, to: 2100, state: "exhausted")
+                == .judged(windows: 1, over: 0, maxRatioCenti: 100))
+    }
+
+    /// 5시간 리셋권 하나는 X5 에 10000 을 더한다: 17500 + 10000 = 27500, 허용량 2750 bp.
+    @Test func fiveHourPassAddsAFullWindow() {
+        let pass = Self.m7(u5: 2500, t5: 7200, p5: 1)
+        #expect(Self.window(pass, from: 1000, to: 3850) == .judged(windows: 1, over: 0, maxRatioCenti: 100))
+        #expect(Self.window(pass, from: 1000, to: 3851) == .judged(windows: 1, over: 1, maxRatioCenti: 101))
+        #expect(Self.window(Self.m7(u5: nil, t5: nil, p5: 2), from: 1000, to: 6100, state: "unknown")
+                == .judged(windows: 1, over: 0, maxRatioCenti: 100))
+    }
+
+    /// `m7` 이 있으면 ρ7 이 있어도 창 경계 허용량으로 판정한다: 선형이면 ρ 6400 의 6시간 허용량 1600 bp 로 초과다.
+    @Test func m7TakesPrecedenceOverRho7() {
+        #expect(Self.window(Self.m7(u5: 0, t5: 0), from: 1000, to: 2800)
+                == .judged(windows: 1, over: 0, maxRatioCenti: 85))
+    }
+
+    /// 9800 − u_s 가 창 경계 허용량 이하인 구간은 판정 가능에서 빠진다.
+    @Test func nearCapWindowsAreNotTestableUnderM7() {
+        let m7 = Self.m7(u5: nil, t5: nil)
+        #expect(Self.window(m7, from: 6800, to: 9900, state: "unknown") == .noWindow)
+        #expect(Self.window(m7, from: 6799, to: 9900, state: "unknown")
+                == .judged(windows: 1, over: 1, maxRatioCenti: 101))
+    }
+
+    /// 허용량이 0 이하이거나 셈이 넘치는 구간은 판정 가능에서 빠진다.
+    @Test func zeroAndOverflowingAllowancesAreNotTestable() {
+        #expect(Self.window(Self.m7(k: 0, u5: 0, t5: 0), from: 1000, to: 3000) == .noWindow)
+        #expect(Self.window(Self.m7(u5: 0, t5: 0, p5: -2), from: 1000, to: 3000) == .noWindow)
+        #expect(Self.window(Self.m7(k: Int64.max, u5: 0, t5: 0), from: 1000, to: 3000) == .noWindow)
+        #expect(Self.window(Self.m7(u5: 0, t5: 0, p5: Int64.max), from: 1000, to: 3000) == .noWindow)
+        #expect(Self.window(Self.m7(u5: Int64.min, t5: 7200), from: 1000, to: 3000) == .noWindow)
+    }
+
+    /// `unlimited` 인 줄만 있는 리셋은 `.unbounded` 이고, `m7` 을 실었어도 시작점에서 건너뛴다.
+    @Test func unlimitedOnlyResetIsUnbounded() {
+        #expect(Self.judge(Self.unlimited(Self.week, u: 1000), Self.unlimited(Self.week + 21_600, u: 9000))
+                == .unbounded)
+        #expect(Self.window(Self.m7(u5: 0, t5: 0), from: 1000, to: 9000, state: "unlimited") == .unbounded)
+        // 판정할 수 있는 시작점이 있으면 `unlimited` 줄이 섞여도 `.unbounded` 가 아니다.
+        #expect(Self.judge(Self.unlimited(Self.week, u: 1000),
+                           Self.burn(Self.week + 600, u: 1000, m7: Self.m7(u5: 0, t5: 0), state: "known"),
+                           Self.unlimited(Self.week + 21_600, u: 1500))
+                == .noWindow)
+    }
+
+    /// 지난 선형 줄, 창 경계 줄, `unlimited` 줄이 한 리셋에 섞이면 각 시작 줄이 자기 판정을 쓴다.
+    @Test func mixedLinesUseEachStartLinesJudgment() {
+        // 선형: 허용량 1000, 소진 400 → 0.40. 창 경계(모름): 허용량 3000, 소진 3400 → 초과, 1.14.
+        // `unlimited` 시작 줄은 건너뛴다.
+        #expect(Self.judge(Self.burn(Self.week, u: 1000, rho: Self.rho),
+                           Self.burn(Self.week + 21_600, u: 1500, m7: Self.m7(u5: nil, t5: nil), state: "unknown"),
+                           Self.unlimited(Self.week + 43_200, u: 5000),
+                           Self.burn(Self.week + 64_800, u: 9000))
+                == .judged(windows: 2, over: 1, maxRatioCenti: 114))
     }
 
     // MARK: - pass-trace
