@@ -802,6 +802,12 @@ enum BorrowPolicyFixture {
     }
 }
 
+/// 정한 시각 고정 목록을 늘 돌려주는 판독기. `nil` 은 표를 읽지 못한 것이다.
+struct FixedVisualPins: BorrowVisualPinSource {
+    let pins: [BorrowVisualPin]?
+    func liveVisualPins() -> [BorrowVisualPin]? { pins }
+}
+
 /// 차용 컨트롤러 시험의 판독·제출 가짜 한 벌. 값은 시험이 직접 놓고, 제출은 기록하며 각본 결과를 돌려준다.
 ///
 /// 기본값은 「차용이 열린 깨끗한 상태」다 — 스위치 켜짐, 인벤토리는 예약 cc 행 하나, 빈 풀, 모든 디렉터리
@@ -820,6 +826,9 @@ final class BorrowControllerRig: @unchecked Sendable {
     /// 보호 판독의 호출 순서별 응답. 다하면 마지막 응답을 되풀이하고, 비어 있으면 보호가 없다.
     private var haltHoldsValue: [[BorrowHaltHold]?] = []
     private var haltHoldReads = 0
+    /// 시각 고정 판독의 호출 순서별 응답. 다하면 마지막 응답을 되풀이하고, 비어 있으면 고정이 없다.
+    private var visualPinsValue: [[BorrowVisualPin]?] = []
+    private var visualPinReads = 0
     /// 컨트롤러가 생존 신호로 쓴 틱 시각을 차례대로.
     private var beatsValue: [Int64] = []
     private var homeOrgValue: String? = "home-org"
@@ -867,6 +876,13 @@ final class BorrowControllerRig: @unchecked Sendable {
     }
     /// 보호 판독이 불린 횟수.
     var haltHoldReadCount: Int { with { haltHoldReads } }
+    /// 시각 고정 판독이 호출마다 차례로 낼 응답. 다하면 마지막 응답을 되풀이한다. 호출 횟수는 처음부터 다시 센다.
+    func setVisualPins(_ responses: [[BorrowVisualPin]?]) {
+        with {
+            visualPinsValue = responses
+            visualPinReads = 0
+        }
+    }
     /// 생존 신호로 쓰인 틱 시각.
     var beats: [Int64] { with { beatsValue } }
     func setHomeOrg(_ org: String?) { with { homeOrgValue = org } }
@@ -910,7 +926,7 @@ final class BorrowControllerRig: @unchecked Sendable {
                                census: Census(rig: self), leases: Leases(rig: self), homeOrg: HomeOrg(rig: self),
                                lock: probe ?? Lock(rig: self), submitter: Submitter(rig: self), audit: audit,
                                clock: { [clock] in clock.now }, haltHolds: HaltHolds(rig: self),
-                               heartbeat: Heartbeat(rig: self))
+                               visualPins: VisualPins(rig: self), heartbeat: Heartbeat(rig: self))
     }
 
     func controller(lock probe: (any BorrowLockProbing)? = nil) -> BorrowController {
@@ -970,6 +986,16 @@ final class BorrowControllerRig: @unchecked Sendable {
             }
         }
     }
+    private struct VisualPins: BorrowVisualPinSource {
+        let rig: BorrowControllerRig
+        func liveVisualPins() -> [BorrowVisualPin]? {
+            rig.with {
+                defer { rig.visualPinReads += 1 }
+                guard let last = rig.visualPinsValue.last else { return [] }
+                return rig.visualPinReads < rig.visualPinsValue.count ? rig.visualPinsValue[rig.visualPinReads] : last
+            }
+        }
+    }
     private struct Heartbeat: BorrowControllerHeartbeatWriting {
         let rig: BorrowControllerRig
         func beat(at epoch: Int64) { rig.with { rig.beatsValue.append(epoch) } }
@@ -1010,12 +1036,17 @@ struct BorrowHoldRow: Equatable, CustomStringConvertible {
     var reason: String?
     var accounts: [String: String]?
     var censusCauses: [String]?
+    var pinnedCandidate: String?
+    var pinRunID: String?
 
-    init(stage: String?, reason: String?, accounts: [String: String]? = nil, censusCauses: [String]? = nil) {
+    init(stage: String?, reason: String?, accounts: [String: String]? = nil, censusCauses: [String]? = nil,
+         pinnedCandidate: String? = nil, pinRunID: String? = nil) {
         self.stage = stage
         self.reason = reason
         self.accounts = accounts
         self.censusCauses = censusCauses
+        self.pinnedCandidate = pinnedCandidate
+        self.pinRunID = pinRunID
     }
 
     init(_ event: AuditEvent) {
@@ -1031,10 +1062,12 @@ struct BorrowHoldRow: Equatable, CustomStringConvertible {
         if case .array(let values) = event.fields["census_causes"] {
             censusCauses = values.compactMap { string($0) }
         }
+        pinnedCandidate = string(event.fields["pinned_candidate"])
+        pinRunID = string(event.fields["pin_run_id"])
     }
 
     var description: String {
         "\(stage ?? "-")/\(reason ?? "-") \(accounts?.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" } ?? []) "
-            + "\(censusCauses ?? [])"
+            + "\(censusCauses ?? []) pin=\(pinnedCandidate ?? "-")@\(pinRunID ?? "-")"
     }
 }

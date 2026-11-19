@@ -512,8 +512,8 @@ package enum BorrowShareSync: String, Sendable, Equatable {
 }
 
 /// 키체인 쓰기 전의 차용 거부. 닫힌 열거다. 그룹 구성·admit 판정이 `Result` 의 실패로 나르고, 공유를 허용한
-/// 수동 시작의 제출 전 거부 셋(`leaseGrantYoung`·`leaseWait`·`controllerUnavailable`)은 CLI 명령 코어가 직접
-/// 만든다.
+/// 수동 시작의 제출 전 거부 셋(`leaseGrantYoung`·`leaseWait`·`controllerUnavailable`)과 수동 시작의 시각 고정
+/// 거부(`visualPin`)는 CLI 명령 코어가 직접 만든다.
 package enum BorrowRefusal: Error, Sendable, Equatable {
     /// 조정자에 차용 배선이 없다.
     case wiringAbsent
@@ -558,6 +558,9 @@ package enum BorrowRefusal: Error, Sendable, Equatable {
     case leaseWait
     /// 공유를 점검하고 끝낼 앱 차용 컨트롤러의 생존 신호가 살아 있지 않다.
     case controllerUnavailable
+    // 아래는 공유 허용 여부와 무관한 수동 시작의 제출 전 거부다.
+    /// 지정한 계정이 살아 있는 런의 시각 발행 고정 그룹에 든다.
+    case visualPin
 }
 
 /// 반환·진행의 실패. 단계를 유지하고 다음 진행이 이어 간다.

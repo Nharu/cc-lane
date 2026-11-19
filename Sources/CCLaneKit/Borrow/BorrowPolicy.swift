@@ -372,6 +372,31 @@ enum BorrowPolicy {
         return groups
     }
 
+    /// 살아 있는 시각 고정 기록이 겨냥하는 그룹 — 고정이 겨냥한(계정 id 가 같은) 인벤토리 계정의 그룹이고, 그
+    /// 계정의 행이 없으면 계정 단위다. 같은 조직의 다른 계정도 같은 그룹 키로 덮인다.
+    static func pinnedGroups(pins: [BorrowVisualPin], inventory: [InventoryAccount],
+                             snapshot: BorrowUsageSnapshot) -> Set<String> {
+        var groups: Set<String> = []
+        for account in inventory where pins.contains(where: { $0.account == account.id }) {
+            groups.insert(groupKey(orgHash: snapshot.row(id: account.id)?.orgHash, id: account.id))
+        }
+        return groups
+    }
+
+    /// 그룹 키 하나를 겨냥한 살아 있는 고정의 런 id, 사전순이고 중복이 없다. 런 id 가 날짜로 시작하므로 첫째가
+    /// 가장 먼저 시작한 런이다.
+    static func pinRuns(pins: [BorrowVisualPin], inventory: [InventoryAccount], snapshot: BorrowUsageSnapshot,
+                        group: String) -> [String] {
+        var runs: Set<String> = []
+        for pin in pins {
+            guard let account = inventory.first(where: { $0.id == pin.account }),
+                  groupKey(orgHash: snapshot.row(id: account.id)?.orgHash, id: account.id) == group
+            else { continue }
+            runs.insert(pin.runID)
+        }
+        return runs.sorted()
+    }
+
     /// 대기가 이 계정을 겨냥하는가 — 계정 id 나 디렉터리가 같다.
     static func targets(_ wait: BorrowLiveWait, id: String, configDir: String) -> Bool {
         wait.account == id || wait.configDir == configDir
@@ -450,10 +475,16 @@ enum BorrowPolicy {
     /// 두 쪽 모두 1단·2단에서 고르지 못했을 때만 3단(공유 단)을 같은 순서로 본다 — 보호받지 않는 쪽, 이어
     /// 보호받는 쪽이다. 기증자 디렉터리가 `live` 이고 임대가 `free` 거나 `agedGrants` 인 계정을 고르며, 기증자
     /// 슬롯을 비우지 않는 공유 차용이 된다. 1단·2단은 이 단과 무관하게 지금과 같다.
+    ///
+    /// `pinned` 가 참인 후보(살아 있는 런의 시각 발행이 고정한 그룹)는 보호 여부와 무관하게 그 모두의 뒤에 선다 —
+    /// 보통 후보와 보호받는 후보를 1단·2단, 이어 공유 단까지 다 본 뒤에도 고르지 못했을 때만 고정 후보를 1단·2단,
+    /// 이어 공유 단으로 본다. 고정 후보의 공유 차용도 기증자 그룹을 대화형 레인의 그룹으로 만들기 때문이다. 빼지는
+    /// 않으므로 고정 후보만 남아도 대화형 레인은 기증자를 얻는다.
     static func firstPassing(_ screen: BorrowCandidateScreen, inventory: [InventoryAccount],
                              lease: (InventoryAccount) -> RouterLeaseClassification,
                              census: (String) -> DirLiveness,
-                             held: (InventoryAccount) -> Bool = { _ in false }) -> BorrowCandidateSelection {
+                             held: (InventoryAccount) -> Bool = { _ in false },
+                             pinned: (InventoryAccount) -> Bool = { _ in false }) -> BorrowCandidateSelection {
         var tokens = screen.tokens
         var causes: Set<String> = []
         /// 디렉터리가 idle 이면 참. 아니면 계정에 센서스 토큰을 단다.
@@ -523,9 +554,11 @@ enum BorrowPolicy {
             }
             return nil
         }
-        let open = screen.ranked.filter { !held($0) }
-        let guarded = screen.ranked.filter(held)
-        if let chosen = tiers(open) ?? tiers(guarded) ?? share(open) ?? share(guarded) {
+        let open = screen.ranked.filter { !held($0) && !pinned($0) }
+        let guarded = screen.ranked.filter { held($0) && !pinned($0) }
+        let fixed = screen.ranked.filter(pinned)
+        if let chosen = tiers(open) ?? tiers(guarded) ?? share(open) ?? share(guarded)
+            ?? tiers(fixed) ?? share(fixed) {
             return chosen
         }
         return BorrowCandidateSelection(chosen: nil, tokens: tokens, censusCauses: causes.sorted())
@@ -666,10 +699,12 @@ enum BorrowPolicy {
         }
     }
 
-    /// 강제 조건 — 기증자의 두 발행 확인과 체류, 기증자 단발(체류를 건너뛴다), 기증자 그룹을 지명한
-    /// 살아 있는 대기와 체류.
-    static func forcing(alarm: BorrowTriggerOutcome, waitNamesDonorGroup: Bool, dwellMet: Bool) -> Bool {
+    /// 강제 조건 — 기증자의 두 발행 확인과 체류, 기증자 단발(체류를 건너뛴다), 기증자 그룹을 겨냥한 살아 있는
+    /// 시각 고정(체류를 건너뛴다), 기증자 그룹을 지명한 살아 있는 대기와 체류.
+    static func forcing(alarm: BorrowTriggerOutcome, waitNamesDonorGroup: Bool, pinNamesDonorGroup: Bool,
+                        dwellMet: Bool) -> Bool {
         if !alarm.saturated.isEmpty { return true }
+        if pinNamesDonorGroup { return true }
         return dwellMet && (!alarm.confirmed.isEmpty || waitNamesDonorGroup)
     }
 

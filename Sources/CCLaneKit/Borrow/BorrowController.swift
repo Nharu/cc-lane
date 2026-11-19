@@ -52,6 +52,22 @@ struct NoBorrowHaltHolds: BorrowHaltHoldSource {
     func liveHaltHolds() -> [BorrowHaltHold]? { [] }
 }
 
+/// 살아 있는 시각 고정 기록 하나 — 런의 시각 발행 단계가 고정한 인벤토리 계정과 그 런.
+struct BorrowVisualPin: Sendable, Equatable {
+    let account: String
+    let runID: String
+}
+
+/// 살아 있는 런의 시각 발행 고정 기록. 읽을 수 없으면 `nil` 이고, 고정 없음으로 다룬다.
+protocol BorrowVisualPinSource: Sendable {
+    func liveVisualPins() -> [BorrowVisualPin]?
+}
+
+/// 시각 고정 기록을 읽지 않는 자리. 고정 판독기를 넘기지 않은 배선의 기본값이다.
+struct NoBorrowVisualPins: BorrowVisualPinSource {
+    func liveVisualPins() -> [BorrowVisualPin]? { [] }
+}
+
 /// 기록의 홈 계정 조직 해시. 얻지 못하면 `nil`.
 protocol BorrowHomeOrgSource: Sendable {
     func orgHash(homeSlug: String) -> String?
@@ -118,6 +134,8 @@ struct BorrowControllerWiring: Sendable {
     let clock: @Sendable () -> Int64
     /// 멈춘 무인 세션의 보호 기록. 초깃값이 있어 멤버별 초기화에서 생략할 수 있고, 생략하면 보호 없이 돈다.
     var haltHolds: any BorrowHaltHoldSource = NoBorrowHaltHolds()
+    /// 살아 있는 런의 시각 고정 기록. 초깃값이 있어 생략할 수 있고, 생략하면 고정 없이 돈다.
+    var visualPins: any BorrowVisualPinSource = NoBorrowVisualPins()
     /// 앱 컨트롤러 생존 신호의 쓰기 자리. 초깃값이 있어 생략할 수 있고, 생략하면 신호를 쓰지 않는다.
     var heartbeat: any BorrowControllerHeartbeatWriting = NoBorrowControllerHeartbeat()
 }
@@ -247,10 +265,13 @@ package actor BorrowController {
         case noCandidate = "no_candidate"
     }
 
-    /// 보류 행의 중복 억제 서명. 센서스 원인은 넣지 않는다.
+    /// 보류 행의 중복 억제 서명. 센서스 원인은 넣지 않는다. 시각 고정 때문에 버린 후보와 그 고정의 런이 바뀌면
+    /// 새 행을 쓴다.
     private struct HoldSignature: Equatable {
         let reason: HoldReason
         let accounts: [String: BorrowCandidateToken]
+        let pinnedCandidate: String?
+        let pinRunID: String?
     }
 
     /// 새 차용을 막는 사유. 바뀔 때만 감사한다.
@@ -321,6 +342,9 @@ package actor BorrowController {
 
     /// 배선의 보호 판독기. 강등 컨트롤러는 `nil` 이다. 생산 배선이 보호를 켜는지 시험이 확인한다.
     package nonisolated var haltHoldSourceForTesting: (any Sendable)? { wiring?.haltHolds }
+
+    /// 배선의 시각 고정 판독기. 강등 컨트롤러는 `nil` 이다. 생산 배선이 고정을 켜는지 시험이 확인한다.
+    package nonisolated var visualPinSourceForTesting: (any Sendable)? { wiring?.visualPins }
 
     /// 강등 컨트롤러. 생성 때 감사 행을 한 번 쓴다.
     init(unavailable reason: String, audit: any AuditLogWriting) {
@@ -539,8 +563,10 @@ package actor BorrowController {
             chainMarker = nil
             return
         }
+        // 고정 후보만 통과하면 그 후보를 빌린다 — 고정은 순위를 미는 것뿐이다.
         let selection = firstCandidate(usage: usage, reading: reading, homeOrg: nil,
-                                       excludedIDs: refusedDonorIDs(now: reading.now), wiring: wiring)
+                                       excludedIDs: refusedDonorIDs(now: reading.now),
+                                       pins: wiring.visualPins.liveVisualPins() ?? [], wiring: wiring)
         guard let candidate = selection.chosen else {
             noteHold(stage, .noCandidate, accounts: selection.tokens, censusCauses: selection.censusCauses)
             chainMarker = nil
@@ -604,8 +630,13 @@ package actor BorrowController {
     /// 선택 앞에서 한 번만 읽으면 그 사이에 쓰기와 반납을 마친 계정이 `free` 로 보이고 보호는 보이지 않는다. 그래서
     /// 선택 뒤에 보호를 다시 읽고, 고른 후보의 그룹이 새로 보호되었으면 새 보호 집합으로 한 번 다시 고른다. 보호를
     /// 읽을 수 없으면 보호 없이 고른다.
+    ///
+    /// 살아 있는 시각 고정의 그룹은 보호 그룹을 포함한 모든 후보의 뒤로 민다. 고정 목록은 부르는 쪽이 그 틱에 한
+    /// 번 읽어 넘긴다 — 한 틱의 강제 판정과 체인 탐색이 같은 고정을 본다. 고정은 런이 끝날 때까지 사는 기록이라
+    /// 보호처럼 선택 뒤에 다시 읽지 않는다.
     private func firstCandidate(usage: BorrowUsageSnapshot, reading: Reading, homeOrg: String?,
-                                excludedIDs: Set<String>, wiring: BorrowControllerWiring) -> BorrowCandidateSelection {
+                                excludedIDs: Set<String>, pins: [BorrowVisualPin],
+                                wiring: BorrowControllerWiring) -> BorrowCandidateSelection {
         let waits = wiring.leases.liveWaits()
         let excluded = BorrowPolicy.excludedGroups(snapshot: usage, laneConfigDir: reading.laneConfigDir,
                                                    homeOrg: homeOrg, waits: waits ?? [],
@@ -620,13 +651,15 @@ package actor BorrowController {
         func groupKey(_ account: InventoryAccount) -> String {
             BorrowPolicy.groupKey(orgHash: usage.row(id: account.id)?.orgHash, id: account.id)
         }
+        let pinned = BorrowPolicy.pinnedGroups(pins: pins, inventory: reading.inventory, snapshot: usage)
         func select(_ held: Set<String>) -> BorrowCandidateSelection {
             BorrowPolicy.firstPassing(screen, inventory: reading.inventory, lease: { account in
                 // 표를 판정할 수 없으면 후보는 빠진다.
                 guard waits != nil else { return .undecidable }
                 return wiring.leases.classify(group: Self.group(of: account, usage: usage, inventory: reading.inventory),
                                               toleratingGrantsWrittenBy: bound)
-            }, census: { wiring.census.liveness(of: $0) }, held: { held.contains(groupKey($0)) })
+            }, census: { wiring.census.liveness(of: $0) }, held: { held.contains(groupKey($0)) },
+               pinned: { pinned.contains(groupKey($0)) })
         }
         let first = heldGroups()
         let selection = select(first)
@@ -665,13 +698,27 @@ package actor BorrowController {
         let conditions = BorrowPolicy.returnConditions(record: record, live: live, now: reading.now)
         // 표를 판정할 수 없으면 대기로 인한 강제는 서지 않는다.
         let waits = wiring.leases.liveWaits() ?? []
+        // 시각 고정은 틱마다 한 번 읽어 강제 판정과 체인 탐색이 함께 쓴다. 읽을 수 없으면 고정 없음이다. 기증자 그룹은
+        // 순위·거부와 같은 그룹 키로 그 틱의 스냅숏에서 내고, 기록에 실린 구성원은 쓰지 않는다. 사용량을 읽지 못한
+        // 틱에는 고정으로 인한 강제가 서지 않는다.
+        let pins = wiring.visualPins.liveVisualPins() ?? []
+        var pinnedGroups: Set<String> = []
+        var pinNamesDonorGroup = false
+        if let usage = reading.usage {
+            pinnedGroups = BorrowPolicy.pinnedGroups(pins: pins, inventory: reading.inventory, snapshot: usage)
+            pinNamesDonorGroup = pinnedGroups.contains(
+                BorrowPolicy.groupKey(orgHash: usage.row(id: donor.id)?.orgHash, id: donor.id))
+        }
         let forcing = BorrowPolicy.forcing(alarm: alarm,
                                            waitNamesDonorGroup: BorrowPolicy.waitNamesGroup(waits, group: donor.group),
+                                           pinNamesDonorGroup: pinNamesDonorGroup,
                                            dwellMet: conditions.dwellMet)
         // 체인을 볼 수 없던 원인. 판정이 닫힘을 부르지 않았으면 강제 조건이 서지 않은 유지다.
         var unavailable: BorrowTickReport.SteadyHold?
         var searched = false
         var empty: BorrowCandidateSelection?
+        /// 고정 그룹이라 버린 체인 후보와 그 그룹을 겨냥한 고정의 첫 런.
+        var pinnedDrop: (candidate: String, runID: String?)?
         let decision = BorrowPolicy.steadyDecision(conditions: conditions, forcing: forcing) {
             guard reading.gateOpen else {
                 unavailable = .gateClosed
@@ -683,9 +730,19 @@ package actor BorrowController {
             }
             let excluded = refusedDonorIDs(now: reading.now).union([donor.id])
             let selection = firstCandidate(usage: usage, reading: reading, homeOrg: homeOrg, excludedIDs: excluded,
-                                           wiring: wiring)
+                                           pins: pins, wiring: wiring)
             searched = true
-            let found = selection.chosen != nil
+            var found = selection.chosen != nil
+            // 고정이 기증자 그룹을 겨냥해 선 강제에서는 고정 그룹 후보를 「후보 없음」으로 본다 — 고정에서 고정으로
+            // 옮기는 헛교체가 없다. 고정 후보는 순위 맨 뒤라, 이 후보가 골렸다면 고정 아닌 후보는 통과하지 않았다.
+            if pinNamesDonorGroup, let chosen = selection.chosen {
+                let group = BorrowPolicy.groupKey(orgHash: usage.row(id: chosen.id)?.orgHash, id: chosen.id)
+                if pinnedGroups.contains(group) {
+                    pinnedDrop = (chosen.id, BorrowPolicy.pinRuns(pins: pins, inventory: reading.inventory,
+                                                                  snapshot: usage, group: group).first)
+                    found = false
+                }
+            }
             if !found {
                 unavailable = .noCandidate
                 empty = selection
@@ -696,7 +753,8 @@ package actor BorrowController {
             // 체인 탐색은 지금 기증자를 제외 id 로 빼므로, 그 토큰은 행에 싣지 않는다.
             var accounts = empty.tokens
             accounts[donor.id] = nil
-            noteHold(.chain, .noCandidate, accounts: accounts, censusCauses: empty.censusCauses)
+            noteHold(.chain, .noCandidate, accounts: accounts, censusCauses: empty.censusCauses,
+                     pinnedCandidate: pinnedDrop?.candidate, pinRunID: pinnedDrop?.runID)
         } else if !searched {
             lastHold[.chain] = nil
         }
@@ -843,10 +901,12 @@ package actor BorrowController {
     }
 
     /// 보류 행. 단계마다 마지막 서명과 같으면 쓰지 않는다. `accounts` 는 후보 없음에만 싣고, 센서스 원인은
-    /// 판정불가 토큰이 있을 때만 싣는다.
+    /// 판정불가 토큰이 있을 때만 싣는다. `pinnedCandidate`·`pinRunID` 는 체인 탐색이 고른 후보를 시각 고정 그룹이라
+    /// 버린 틱에만 값이 있고, 값이 있을 때만 싣는다.
     private func noteHold(_ stage: HoldStage, _ reason: HoldReason, accounts: [String: BorrowCandidateToken] = [:],
-                          censusCauses: [String] = []) {
-        let signature = HoldSignature(reason: reason, accounts: accounts)
+                          censusCauses: [String] = [], pinnedCandidate: String? = nil, pinRunID: String? = nil) {
+        let signature = HoldSignature(reason: reason, accounts: accounts, pinnedCandidate: pinnedCandidate,
+                                      pinRunID: pinRunID)
         guard lastHold[stage] != signature else { return }
         lastHold[stage] = signature
         var fields: [String: AuditValue] = [
@@ -857,6 +917,8 @@ package actor BorrowController {
         if accounts.values.contains(.censusUndeterminable) {
             fields["census_causes"] = .array(censusCauses.map { .string($0) })
         }
+        if let pinnedCandidate { fields["pinned_candidate"] = .string(pinnedCandidate) }
+        if let pinRunID { fields["pin_run_id"] = .string(pinRunID) }
         audit.append(event: Event.hold, actor: .scheduler, fields: fields)
     }
 
