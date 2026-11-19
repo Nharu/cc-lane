@@ -131,6 +131,7 @@ import Testing
     private static func rig(record: BorrowRecordRead = .absent, enabled: Bool = true, flagFails: Bool = false,
                             inventory: [InventoryAccount]? = inventory, usage: Data? = usage,
                             leases: RouterLeaseClassification = .free, signal: BorrowControllerSignal = .live,
+                            pins: [BorrowVisualPin]? = [],
                             respond: @escaping @Sendable (MutationIntent) -> MutationOutcome = defaultOutcome)
         -> Rig {
         let submitter = ScriptedSubmitter(respond)
@@ -141,7 +142,7 @@ import Testing
         let core = BorrowCommandCore(submitter: submitter, records: records, flag: flag,
                                      inventory: FakeInventory(rows: inventory), usage: FakeUsage(data: usage),
                                      leases: fakeLeases, controllerSignal: FakeControllerSignal(value: signal),
-                                     audit: audit, clock: { F.now })
+                                     visualPins: FixedVisualPins(pins: pins), audit: audit, clock: { F.now })
         return Rig(core: core, submitter: submitter, flag: flag, records: records, leases: fakeLeases, audit: audit)
     }
 
@@ -588,7 +589,7 @@ import Testing
             (.outgoingTokenExpiring, "outgoing_token_expiring"), (.homeNotLoggedIn, "home_not_logged_in"),
             (.laneBoundElsewhere, "lane_bound_elsewhere"), (.shareGrantExpiring, "share_grant_expiring"),
             (.leaseGrantYoung, "lease_grant_young"), (.leaseWait, "lease_wait"),
-            (.controllerUnavailable, "controller_unavailable"),
+            (.controllerUnavailable, "controller_unavailable"), (.visualPin, "visual_pin"),
         ]
         for (refusal, token) in expected {
             #expect(BorrowCommandCore.token(refusal) == token)
@@ -807,6 +808,95 @@ import Testing
 }
 
 extension BorrowCommandTests {
+    /// 수동 시작의 시각 고정 거부와 `status` 의 고정 줄.
+    @Suite(.offPool) struct VisualPin {
+        private typealias T = BorrowCommandTests
+        private typealias F = BorrowPolicyFixture
+
+        /// u3 와 u4 가 같은 조직인 사용량.
+        private static var sharedOrgUsage: Data {
+            F.encode(F.snapshot(writtenAt: F.now - 10, [
+                F.row("cc", org: "org-home-hash", five: F.window(0.95, observed: Double(F.now - 10)), seven: nil),
+                F.row("u3", org: "org-donor-hash", five: F.window(0.2, observed: Double(F.now - 10)), seven: nil),
+                F.row("u4", org: "org-donor-hash", five: F.window(0.2, observed: Double(F.now - 10)), seven: nil),
+            ]))
+        }
+
+        private static func refusedRow(allowShare: Bool, run: String) -> AuditEvent {
+            AuditEvent(event: BorrowCommandCore.startRefusedEvent, actor: .cli,
+                       fields: ["donor": .string("u3"), "allow_share": .bool(allowShare),
+                                "reason": .string("visual_pin"), "pin_run_id": .string(run)])
+        }
+
+        /// 지정 계정이 고정되었으면 공유 허용 여부와 무관하게 제출 없이 거부하고, 다음 줄과 거절 행에 런 id 를 싣는다.
+        @Test(arguments: [false, true])
+        func pinnedAccountIsRefused(_ allowShare: Bool) async {
+            let rig = T.rig(record: T.record(.none), leases: .agedGrants(members: []), signal: .absent,
+                            pins: [BorrowVisualPin(account: "u3", runID: "20261022-5ac0f2a9")])
+            let report = await rig.core.start("u3", allowShare: allowShare)
+            #expect(report == BorrowCommandReport(exit: 1, out: [], err: [
+                "cc-lane: 거부: visual_pin",
+                "cc-lane: 시각 발행 고정: 런 20261022-5ac0f2a9 — 그 런이 끝날 때까지 이 그룹은 수동 차용의 기증자가 될 수 없다",
+            ]))
+            #expect(rig.submitter.intents.isEmpty)
+            #expect(rig.leases.calls.isEmpty)
+            #expect(rig.audit.recorded() == [Self.refusedRow(allowShare: allowShare, run: "20261022-5ac0f2a9")])
+        }
+
+        /// 같은 조직의 다른 계정을 겨냥한 고정도 그룹으로 덮는다.
+        @Test func sameOrganizationAccountIsRefused() async {
+            let rig = T.rig(record: T.record(.none), usage: Self.sharedOrgUsage,
+                            pins: [BorrowVisualPin(account: "u4", runID: "20261118-ba495848")])
+            let report = await rig.core.start("u3")
+            #expect(report.exit == 1)
+            #expect(report.err.first == "cc-lane: 거부: visual_pin")
+            #expect(report.err.last == BorrowCommandCore.visualPinLine("20261118-ba495848"))
+            #expect(rig.submitter.intents.isEmpty)
+            #expect(rig.audit.recorded() == [Self.refusedRow(allowShare: false, run: "20261118-ba495848")])
+        }
+
+        /// 같은 그룹을 겨냥한 고정이 둘이면 사전순 첫째 런 id 를 싣는다.
+        @Test func twoPinsOfOneGroupCarryTheFirstRun() async {
+            let rig = T.rig(record: T.record(.none), usage: Self.sharedOrgUsage, pins: [
+                BorrowVisualPin(account: "u3", runID: "20261119-00000002"),
+                BorrowVisualPin(account: "u4", runID: "20261118-00000001"),
+            ])
+            let report = await rig.core.start("u3")
+            #expect(report.err == ["cc-lane: 거부: visual_pin", BorrowCommandCore.visualPinLine("20261118-00000001")])
+            #expect(rig.audit.recorded() == [Self.refusedRow(allowShare: false, run: "20261118-00000001")])
+        }
+
+        /// 다른 그룹의 고정과 읽지 못한 표는 거부하지 않는다.
+        @Test(arguments: [[BorrowVisualPin(account: "u4", runID: "20261118-ba495848")], nil] as [[BorrowVisualPin]?])
+        func otherGroupOrUnreadableTableDoesNotRefuse(_ pins: [BorrowVisualPin]?) async {
+            let rig = T.rig(record: T.record(.none), pins: pins)
+            let report = await rig.core.start("u3")
+            #expect(report == BorrowCommandReport(exit: 0, out: ["none → borrowed/settle (기증자 u3)"], err: []))
+            #expect(rig.submitter.intents.count == 1)
+            #expect(rig.audit.last(event: BorrowCommandCore.startRefusedEvent) == nil)
+        }
+
+        /// `status` 는 `인터록:` 줄 다음, 정체 줄 앞에 살아 있는 고정마다 한 줄을 런 id 사전순으로 낸다.
+        @Test func statusListsLivePinsAfterTheInterlockLine() {
+            let pins = [BorrowVisualPin(account: "u7", runID: "20261119-00000002"),
+                        BorrowVisualPin(account: "u3", runID: "20261118-00000001")]
+            let report = T.rig(record: T.written(.returning(.settle), at: F.now - 1_500), pins: pins).core.status()
+            #expect(report.out.count == 9)
+            #expect(report.out[5] == "인터록: 열림")
+            #expect(Array(report.out[6...7]) == ["시각 고정: u3 — 런 20261118-00000001",
+                                                 "시각 고정: u7 — 런 20261119-00000002"])
+            #expect(report.out[8].hasPrefix("정체: "))
+        }
+
+        /// 고정이 없으면 줄을 더하지 않고, 표를 읽지 못하면 그 사실 한 줄을 더한다.
+        @Test func statusWithoutPinsKeepsSixLinesAndUnreadableAddsOne() {
+            #expect(T.rig(record: T.record(.none), pins: []).core.status().out.count == 6)
+            let unreadable = T.rig(record: T.record(.none), pins: nil).core.status()
+            #expect(unreadable.out.count == 7)
+            #expect(unreadable.out.last == "시각 고정: 표를 읽지 못함")
+        }
+    }
+
     /// 공유 차용의 두 단계와 CLI 동사. CLI 경로는 센서스가 없어 공유하지 않는다.
     @Suite(.offPool) struct Share {
         private typealias T = BorrowCommandTests

@@ -315,6 +315,19 @@ import Testing
         #expect(degraded.haltHoldSourceForTesting == nil)
     }
 
+    /// 운영 배선의 시각 고정 판독기는 기본값(고정 없음)이 아니라 인벤토리 경로에서 계산한 고정 디렉터리를 읽는다.
+    @Test func factoryWiresVisualPinsFromTheInventoryEnvironment() async throws {
+        let inputs = try inputs()
+        let controller = build(inputs, audit: InMemoryAuditLog())
+        let source = try #require(controller.visualPinSourceForTesting as? BorrowVisualPins)
+        #expect(source.table.directory == inputs.usage.inventory.visualPinsDirectory)
+        #expect(source.table.directory == inputs.usage.inventory.leasesDirectory.deletingLastPathComponent()
+            .appendingPathComponent("visual-pins", isDirectory: true))
+        // 강등 컨트롤러에는 배선이 없다.
+        let degraded = build(inputs, audit: InMemoryAuditLog(), core: .failure(.usageEnvironmentUnresolved))
+        #expect(degraded.visualPinSourceForTesting == nil)
+    }
+
     /// 운영 컨트롤러는 마친 틱의 시각을 사용량 디렉터리의 `borrow-controller.json` 에 쓴다. 강등 컨트롤러는 쓰지
     /// 않는다.
     @Test func factoryWiresTheHeartbeatBesideTheUsageFile() async throws {

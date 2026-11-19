@@ -88,11 +88,16 @@ struct HaltHoldTable: Sendable {
     /// 런 디렉터리가 디렉터리로 있고, 그 안의 `done` 표지가 없거나 크기 0 일 때만 산다. 런 디렉터리가 없으면
     /// 그 런은 끝났다 — 수거기는 종단으로 판정된 런만 지운다. 표지의 크기를 재지 못하면 보호하지 않는 쪽으로 읽는다.
     static func isLive(_ record: HaltHoldRecord) -> Bool {
+        isLive(runDirectory: record.runDirectory)
+    }
+
+    /// 런 디렉터리 경로 하나로 낸 생존 판정. 보호 기록과 시각 고정 기록이 같은 규칙을 함께 쓴다.
+    static func isLive(runDirectory: String) -> Bool {
         var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: record.runDirectory, isDirectory: &isDirectory),
+        guard FileManager.default.fileExists(atPath: runDirectory, isDirectory: &isDirectory),
               isDirectory.boolValue
         else { return false }
-        let done = URL(fileURLWithPath: record.runDirectory, isDirectory: true).appendingPathComponent("done").path
+        let done = URL(fileURLWithPath: runDirectory, isDirectory: true).appendingPathComponent("done").path
         guard FileManager.default.fileExists(atPath: done) else { return true }
         guard let size = (try? FileManager.default.attributesOfItem(atPath: done))?[.size] as? NSNumber else {
             return false

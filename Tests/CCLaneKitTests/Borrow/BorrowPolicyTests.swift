@@ -574,6 +574,74 @@ import Testing
         #expect(pick.chosen?.id == "c")
     }
 
+    /// 고정 후보는 보호 후보, 보통 후보의 공유 단, 보호 후보의 공유 단보다 모두 뒤에 선다.
+    @Test func pinnedCandidatesStandBehindEveryOtherTier() {
+        let inventory = ["p", "h", "s", "g"].map { F.account($0) }
+        let screen = BorrowCandidateScreen(ranked: inventory, tokens: [:])
+        let live = DirLiveness.live(resolvedPath: "/x", counted: DirUsage(bySpelling: [.defaulted: [7]]))
+        let pinned: (InventoryAccount) -> Bool = { $0.id == "p" }
+        let held: (InventoryAccount) -> Bool = { $0.id == "h" || $0.id == "g" }
+        // 모두 1단을 통과하면 보통 후보 s 를 고른다 — 순위가 앞선 고정 p 와 보호 h 는 밀린다.
+        let tiers = BorrowPolicy.firstPassing(screen, inventory: inventory, lease: { _ in .free },
+                                              census: { .idle(resolvedPath: $0) }, held: held, pinned: pinned)
+        #expect(tiers.chosen?.id == "s")
+        // s(보통)는 공유 단만, h·g(보호)도 공유 단만, p 는 1단을 통과한다 — 보통 공유 단의 s 가 먼저다.
+        let census: (String) -> DirLiveness = { $0 == "/acct/p" ? .idle(resolvedPath: $0) : live }
+        let shareOpen = BorrowPolicy.firstPassing(screen, inventory: inventory, lease: { _ in .free },
+                                                  census: census, held: held, pinned: pinned)
+        #expect(shareOpen.chosen?.id == "s")
+        #expect(shareOpen.share)
+        // 보통 후보가 없으면 보호 후보의 공유 단(h)이 고정 후보의 1단보다 먼저다.
+        let noOpen = BorrowPolicy.firstPassing(screen, inventory: inventory,
+                                               lease: { $0.id == "s" ? .liveWait : .free },
+                                               census: census, held: held, pinned: pinned)
+        #expect(noOpen.chosen?.id == "h")
+        #expect(noOpen.share)
+        // 고정 후보만 남으면 그 후보를 고른다.
+        let onlyPinned = BorrowPolicy.firstPassing(screen, inventory: inventory,
+                                                   lease: { $0.id == "p" ? .free : .liveWait },
+                                                   census: census, held: held, pinned: pinned)
+        #expect(onlyPinned.chosen?.id == "p")
+        #expect(!onlyPinned.share)
+    }
+
+    /// 고정 쪽 안에서도 1단·2단이 공유 단보다 먼저고, 보호를 겸한 고정 후보도 고정 쪽에 선다.
+    @Test func pinnedSideKeepsTiersBeforeShare() {
+        let inventory = ["a", "b"].map { F.account($0) }
+        let screen = BorrowCandidateScreen(ranked: inventory, tokens: [:])
+        let live = DirLiveness.live(resolvedPath: "/x", counted: DirUsage(bySpelling: [.defaulted: [7]]))
+        let pick = BorrowPolicy.firstPassing(screen, inventory: inventory, lease: { _ in .free },
+                                             census: { $0 == "/acct/a" ? live : .idle(resolvedPath: $0) },
+                                             held: { $0.id == "b" }, pinned: { _ in true })
+        #expect(pick.chosen?.id == "b")
+        #expect(!pick.share)
+        // 보호를 겸한 고정 b 가 보호 쪽으로 가면 고정만인 a 보다 앞서겠지만, 고정 쪽 안에서 원래 순위대로 a 가 먼저다.
+        let ranked = BorrowPolicy.firstPassing(screen, inventory: inventory, lease: { _ in .free },
+                                               census: { .idle(resolvedPath: $0) },
+                                               held: { $0.id == "b" }, pinned: { _ in true })
+        #expect(ranked.chosen?.id == "a")
+    }
+
+    /// 고정 그룹은 고정이 겨냥한 계정의 조직 그룹이고, 그 그룹의 런 id 는 사전순으로 중복 없이 난다.
+    @Test func pinnedGroupsAndRunsCoverOrganisationPeers() {
+        let inventory = ["a", "b", "c"].map { F.account($0) }
+        let rows = [Self.usageRow("a", org: "shared", five: 0.1, seven: 0.1),
+                    Self.usageRow("b", org: "shared", five: 0.2, seven: 0.2),
+                    Self.usageRow("c", org: "other", five: 0.3, seven: 0.3)]
+        let snapshot = F.snapshot(writtenAt: F.now, rows)
+        let pins = [BorrowVisualPin(account: "b", runID: "20261119-00000002"),
+                    BorrowVisualPin(account: "a", runID: "20261118-00000001"),
+                    BorrowVisualPin(account: "a", runID: "20261118-00000001"),
+                    BorrowVisualPin(account: "zz", runID: "20261117-00000000")]
+        #expect(BorrowPolicy.pinnedGroups(pins: pins, inventory: inventory, snapshot: snapshot) == ["org:shared"])
+        #expect(BorrowPolicy.pinRuns(pins: pins, inventory: inventory, snapshot: snapshot, group: "org:shared")
+                == ["20261118-00000001", "20261119-00000002"])
+        #expect(BorrowPolicy.pinRuns(pins: pins, inventory: inventory, snapshot: snapshot, group: "org:other").isEmpty)
+        // 행이 없는 계정은 계정 단위다.
+        #expect(BorrowPolicy.pinnedGroups(pins: [BorrowVisualPin(account: "c", runID: "r")], inventory: inventory,
+                                          snapshot: F.snapshot(writtenAt: F.now, [])) == ["acct:c"])
+    }
+
     /// `held` 를 넘기지 않으면 결과가 지금과 같다 — 넘기되 아무것도 보호하지 않는 경우와 바이트까지 같다.
     @Test func omittedHeldMatchesNothingHeld() {
         let inventory = ["a", "b", "c", "d"].map { F.account($0) }
@@ -708,12 +776,26 @@ import Testing
     @Test func forcingConditions() {
         let confirmed = BorrowTriggerOutcome(saturated: [:], confirmed: [.fiveHour: F.reset])
         let saturated = BorrowTriggerOutcome(saturated: [.sevenDay: F.reset], confirmed: [:])
-        #expect(!BorrowPolicy.forcing(alarm: confirmed, waitNamesDonorGroup: false, dwellMet: false))
-        #expect(BorrowPolicy.forcing(alarm: confirmed, waitNamesDonorGroup: false, dwellMet: true))
-        #expect(BorrowPolicy.forcing(alarm: saturated, waitNamesDonorGroup: false, dwellMet: false))
-        #expect(!BorrowPolicy.forcing(alarm: .none, waitNamesDonorGroup: true, dwellMet: false))
-        #expect(BorrowPolicy.forcing(alarm: .none, waitNamesDonorGroup: true, dwellMet: true))
-        #expect(!BorrowPolicy.forcing(alarm: .none, waitNamesDonorGroup: false, dwellMet: true))
+        #expect(!BorrowPolicy.forcing(alarm: confirmed, waitNamesDonorGroup: false, pinNamesDonorGroup: false,
+                                      dwellMet: false))
+        #expect(BorrowPolicy.forcing(alarm: confirmed, waitNamesDonorGroup: false, pinNamesDonorGroup: false,
+                                     dwellMet: true))
+        #expect(BorrowPolicy.forcing(alarm: saturated, waitNamesDonorGroup: false, pinNamesDonorGroup: false,
+                                     dwellMet: false))
+        #expect(!BorrowPolicy.forcing(alarm: .none, waitNamesDonorGroup: true, pinNamesDonorGroup: false,
+                                      dwellMet: false))
+        #expect(BorrowPolicy.forcing(alarm: .none, waitNamesDonorGroup: true, pinNamesDonorGroup: false,
+                                     dwellMet: true))
+        #expect(!BorrowPolicy.forcing(alarm: .none, waitNamesDonorGroup: false, pinNamesDonorGroup: false,
+                                      dwellMet: true))
+    }
+
+    /// 기증자 그룹을 겨냥한 시각 고정은 체류 없이 강제를 세운다.
+    @Test func pinNamingDonorGroupForcesBeforeDwell() {
+        #expect(BorrowPolicy.forcing(alarm: .none, waitNamesDonorGroup: false, pinNamesDonorGroup: true,
+                                     dwellMet: false))
+        #expect(BorrowPolicy.forcing(alarm: .none, waitNamesDonorGroup: false, pinNamesDonorGroup: true,
+                                     dwellMet: true))
     }
 
     @Test func waitNamingDonorGroup() {

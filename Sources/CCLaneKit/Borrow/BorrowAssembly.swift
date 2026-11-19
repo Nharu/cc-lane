@@ -217,6 +217,15 @@ struct BorrowHaltHolds: BorrowHaltHoldSource {
     }
 }
 
+/// 살아 있는 런의 시각 고정 기록. 디렉터리를 읽을 수 없으면 `nil` 이다.
+struct BorrowVisualPins: BorrowVisualPinSource {
+    let table: VisualPinTable
+
+    func liveVisualPins() -> [BorrowVisualPin]? {
+        table.livePins()?.map { BorrowVisualPin(account: $0.account, runID: $0.runID) }
+    }
+}
+
 /// 기록의 홈 계정 조직 해시. 볼트 스냅숏의 `oauthAccount.organizationUuid` 에서 얻는다.
 struct BorrowVaultHomeOrg: BorrowHomeOrgSource {
     let layout: VaultLayout
@@ -279,6 +288,7 @@ extension BorrowController {
             submitter: GateReportingSubmitter(coordinator: core.coordinator, gate: gate), audit: audit,
             clock: core.clock,
             haltHolds: BorrowHaltHolds(table: HaltHoldTable(directory: core.usage.inventory.haltHoldsDirectory)),
+            visualPins: BorrowVisualPins(table: VisualPinTable(directory: core.usage.inventory.visualPinsDirectory)),
             heartbeat: BorrowControllerHeartbeatFile(
                 url: BorrowControllerHeartbeatFile.file(usageDirectory: core.usage.usageDirectory))))
     }
@@ -372,6 +382,7 @@ extension BorrowCommandCore {
             usage: usage, leases: BorrowRouterLeases(table: BorrowAssembly.leaseTable(usageEnvironment)),
             controllerSignal: BorrowControllerHeartbeatFile(
                 url: BorrowControllerHeartbeatFile.file(usageDirectory: usageEnvironment.usageDirectory)),
+            visualPins: BorrowVisualPins(table: VisualPinTable(directory: usageEnvironment.inventory.visualPinsDirectory)),
             audit: audit, clock: clock)
     }
 }

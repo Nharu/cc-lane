@@ -1950,3 +1950,119 @@ extension BorrowControllerTests {
         }
     }
 }
+
+// MARK: - 시각 고정
+
+extension BorrowControllerTests {
+    /// 살아 있는 런의 시각 발행 고정. 새 차용은 고정 그룹을 순위 맨 뒤로 밀고, 차용 중에는 기증자 그룹을 겨냥한
+    /// 고정이 체류를 기다리지 않고 체인 교체를 부른다.
+    @Suite(.offPool) struct VisualPin {
+        private typealias F = BorrowPolicyFixture
+        private typealias T = BorrowControllerTests
+
+        private static func pin(_ account: String, _ run: String = "run-a") -> BorrowVisualPin {
+            BorrowVisualPin(account: account, runID: run)
+        }
+
+        // MARK: 새 차용
+
+        /// 1순위 d1 의 그룹이 고정이면 d2 를 빌린다.
+        @Test func newBorrowPutsPinnedGroupBehindOthers() async {
+            let rig = T.heldRig()
+            rig.setVisualPins([[Self.pin("d1")]])
+            await rig.controller().tick(now: F.now)
+            #expect(T.borrowDonors(rig) == ["d2"])
+        }
+
+        /// 고정 그룹은 멈춘 세션의 보호 그룹보다도 뒤다.
+        @Test func pinnedGroupStandsBehindHeldGroup() async {
+            let rig = T.heldRig()
+            rig.setVisualPins([[Self.pin("d1")]])
+            rig.setHaltHolds([[T.held("d2")]])
+            await rig.controller().tick(now: F.now)
+            #expect(T.borrowDonors(rig) == ["d2"])
+        }
+
+        /// 고정 후보만 통과하면 그 후보를 빌린다 — 새 차용에서 고정은 순위를 미는 것뿐이다.
+        @Test func onlyPinnedCandidateIsBorrowed() async {
+            let rig = T.rig(accounts: [F.ccAccount, F.account("d1")])
+            rig.setUsage(T.usage([("cc", T.ccOrg, 1.0, 0.3), ("d1", "o1", 0.1, 0.1)]))
+            rig.setVisualPins([[Self.pin("d1")]])
+            await rig.controller().tick(now: F.now)
+            #expect(T.borrowDonors(rig) == ["d1"])
+        }
+
+        /// 고정 표를 읽을 수 없으면 고정 없이 고른다.
+        @Test func unreadablePinsBorrowAsBefore() async {
+            let rig = T.heldRig()
+            rig.setVisualPins([nil])
+            await rig.controller().tick(now: F.now)
+            #expect(T.borrowDonors(rig) == ["d1"])
+        }
+
+        // MARK: 차용 중
+
+        /// 체류 안의 차용이라도 기증자 그룹을 겨냥한 고정이 있고 고정 아닌 후보가 통과하면 첫 틱에 체인 반환을 내고,
+        /// 반환이 `none` 에 닿은 뒤 고정 아닌 후보를 빌린다.
+        @Test func pinOnDonorGroupChainsBeforeDwell() async {
+            let rig = T.steadyRig(home: T.pendingFive, since: F.now - 100)
+            rig.setVisualPins([[Self.pin("d1")]])
+            rig.setOutcome(T.returnStarted)
+            let controller = rig.controller()
+            await controller.tick(now: F.now)
+            #expect(rig.intents == [.unborrow(lane: .cc)])
+            #expect(await controller.chainMarker != nil)
+
+            rig.setRecord(.valid(T.record(.borrowed(.steady)).revertedToNone(at: F.now + 60)))
+            rig.setUsage(T.usage(writtenAt: F.now + 55, [("cc", T.homeOrg, 0.3, 0.3), ("d1", T.donorOrg, 0.1, 0.1),
+                                                         ("d2", "other-org", 0.3, 0.3)]))
+            await controller.tick(now: F.now + 61)
+            #expect(T.borrowDonors(rig) == ["d2"])
+        }
+
+        /// 고정이 기증자 그룹을 겨냥했는데 체인 탐색이 고정 그룹 후보밖에 고르지 못하면 유지하고, 체인 단계의
+        /// 후보 없음 행에 버린 후보와 그 그룹을 겨냥한 첫 런을 싣는다.
+        @Test func onlyPinnedChainCandidateHoldsWithPinFields() async {
+            let rig = T.steadyRig(home: T.pendingFive, since: F.now - 100)
+            rig.setVisualPins([[Self.pin("d1"), Self.pin("d2", "run-c"), Self.pin("d2", "run-b")]])
+            let controller = rig.controller()
+            await controller.tick(now: F.now)
+            #expect(rig.submitted.isEmpty)
+            let row = rig.holds.first
+            #expect(rig.holds.count == 1)
+            #expect(row?.stage == "chain")
+            #expect(row?.reason == "no_candidate")
+            #expect(row?.pinnedCandidate == "d2")
+            #expect(row?.pinRunID == "run-b")
+            // 같은 고정이 이어지면 같은 서명이라 다시 쓰지 않는다.
+            await controller.tick(now: F.now + 30)
+            #expect(rig.holds.count == 1)
+        }
+
+        /// 기증자 경보로 선 강제에서는 고정 그룹 후보도 체인 후보다 — 고정은 기증자 그룹을 겨냥할 때만 후보를 버린다.
+        @Test func alarmForcedChainMayTakePinnedCandidate() async {
+            let rig = T.steadyRig(home: T.pendingFive, donorFive: 1.0)
+            rig.setVisualPins([[Self.pin("d2")]])
+            rig.setOutcome(T.returnStarted)
+            let controller = rig.controller()
+            await controller.tick(now: F.now)
+            #expect(rig.intents == [.unborrow(lane: .cc)])
+            #expect(await controller.chainMarker != nil)
+            #expect(rig.holds.allSatisfy { $0.pinnedCandidate == nil && $0.pinRunID == nil })
+        }
+
+        /// 사용량을 읽지 못한 틱이나 고정 표를 읽지 못한 틱에는 고정으로 인한 강제가 서지 않는다.
+        @Test(arguments: ["usage", "pins"])
+        func unreadableInputDoesNotForce(cause: String) async {
+            let rig = T.steadyRig(home: T.pendingFive, since: F.now - 100)
+            if cause == "usage" {
+                rig.setVisualPins([[Self.pin("d1")]])
+                rig.setUsage(nil)
+            } else {
+                rig.setVisualPins([nil])
+            }
+            await rig.controller().tick(now: F.now)
+            #expect(rig.submitted.isEmpty)
+        }
+    }
+}
