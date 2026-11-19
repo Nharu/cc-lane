@@ -68,6 +68,13 @@ package struct InventoryEnvironment: Sendable, Equatable {
         leasesDirectory.deletingLastPathComponent().appendingPathComponent("holds", isDirectory: true)
     }
 
+    /// `…/cc-cmds/pace/visual-pins` — 살아 있는 런의 시각 발행 고정 기록. 임대 표의 형제 디렉터리이고 읽기만 한다.
+    ///
+    /// 보호 기록과 같이 쓰는 쪽도 임대 표 디렉터리의 형제로 정한다.
+    package var visualPinsDirectory: URL {
+        leasesDirectory.deletingLastPathComponent().appendingPathComponent("visual-pins", isDirectory: true)
+    }
+
     var homeURL: URL { URL(fileURLWithPath: home, isDirectory: true) }
 
     package static let inventoryFileName = "accounts.json"
