@@ -105,6 +105,11 @@ enum MenuFixture: String, CaseIterable, Equatable, Sendable {
     case crowded
     /// `crowded` 의 계정 여덟에 차용 카드·알림까지 얹은, 드롭다운이 가장 길어지는 장면.
     case crowdedBorrowed
+    /// 지금 발행본과 같은 모양 — 계정 아홉이 모두 5시간 한도 없음, cc 주간 61%, 대여 닫힘(주간 리셋 전). 한 계정은
+    /// 사용률이 창 경과를 앞서 예상 소진이 보인다.
+    case unlimited
+    /// `unlimited` 의 계정 구성에서 5시간 한도가 없는 기증자를 차용 중인 장면.
+    case unlimitedBorrowed
 
     static let argumentFlag = "-ccLaneMenuFixture"
 
@@ -228,6 +233,13 @@ enum MenuFixture: String, CaseIterable, Equatable, Sendable {
                          config: Self.crowdedConfig, borrow: borrow(.borrowed),
                          notices: [Self.notice(.borrowed, at: now.addingTimeInterval(-55 * 60))],
                          interactiveAccountID: interactive, lastTickAt: tickedAt)
+        case .unlimited:
+            return Scene(usage: Self.unlimitedUsage(now: now), config: Self.crowdedConfig, borrow: nil, notices: [],
+                         interactiveAccountID: interactive, lastTickAt: tickedAt)
+        case .unlimitedBorrowed:
+            return Scene(usage: Self.unlimitedUsage(now: now), config: Self.crowdedConfig, borrow: borrow(.borrowed),
+                         notices: [Self.notice(.borrowed, at: now.addingTimeInterval(-55 * 60))],
+                         interactiveAccountID: interactive, lastTickAt: tickedAt)
         }
     }
 
@@ -275,6 +287,37 @@ enum MenuFixture: String, CaseIterable, Equatable, Sendable {
             account("u2", fiveHour: 0.08, sevenDay: 0.22),
             account(donorAccountID, fiveHour: donorUtilization, sevenDay: 0.31, fiveHourResetIn: 3 * 3600),
             account("m1", fiveHour: 0.55, sevenDay: 0.47),
+        ]
+        return UsageSnapshot(fileFailure: nil, accounts: Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) }))
+    }
+
+    /// 계정 아홉(`crowded` 의 여덟 + 모니터 전용 `m2`)이 모두 5시간 한도 없음인 사용량. 주간 리셋은 2일 3시간
+    /// 뒤라 창 경과가 약 70% 이고, `u4` 의 주간 사용률만 그보다 커 예상 소진이 보인다. cc 행의 대여는 주간 리셋
+    /// 36시간 전이 아직 아니라 닫혀 있다.
+    private static func unlimitedUsage(now: Date) -> UsageSnapshot {
+        let epoch = now.timeIntervalSince1970
+        let sevenDayResetsAt = epoch + 2 * 86_400 + 3 * 3600
+        func account(_ id: String, sevenDay: Double, lending: LendingReading? = nil) -> AccountUsage {
+            AccountUsage(id: id,
+                         fiveHour: .known(utilization: 0, resetsAtEpoch: epoch + 72 * 60),
+                         sevenDay: .known(utilization: sevenDay, resetsAtEpoch: sevenDayResetsAt),
+                         exhaustedUntilEpoch: nil, status: "allowed", lending: lending, fiveHourUnlimited: true)
+        }
+        let lending = LendingReading(
+            state: .closed, reason: "horizon", mode: "auto", untilEpoch: nil, pWaived: false,
+            evaluatedAtEpoch: epoch - 30, resetsAtEpoch: sevenDayResetsAt, keepBp: nil, ceilingBp: nil,
+            lendableBp: nil, rateBpPerHour: nil, rateSource: nil, pBp: nil, mBp: nil, netArmed: true,
+            donorReady: true, lentLive: 0, tripUntilEpoch: nil)
+        let accounts = [
+            account(interactiveAccountID, sevenDay: 0.61, lending: lending),
+            account("u1", sevenDay: 0.34),
+            account("u2", sevenDay: 0.22),
+            account(donorAccountID, sevenDay: 0.31),
+            account("u4", sevenDay: 0.74),
+            account("u5", sevenDay: 0.12),
+            account("u6", sevenDay: 0.47),
+            account("m1", sevenDay: 0.18),
+            account("m2", sevenDay: 0.05),
         ]
         return UsageSnapshot(fileFailure: nil, accounts: Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) }))
     }
