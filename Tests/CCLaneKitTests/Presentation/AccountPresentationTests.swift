@@ -358,6 +358,73 @@ import Foundation
         #expect(AccountPresentation.donorRow(rows: Self.roster, borrow: Self.borrow(.borrowed, donor: "ghost")) == nil)
     }
 
+    /// 정렬 기준마다 값이 갈리는 명단. a2·a5 는 5시간 사용률이, a1·a2 는 주간 사용률이, a2·a7 은 주간 리셋
+    /// 시각이 같다. a3 는 두 창 모두 리셋이 지났고, a4 는 5시간 창이 없고 주간 리셋 시각을 모르며, a5 는 주간
+    /// 판독 불명, a6 는 5시간 사용률이 1 을 넘는다. 대화형 cc 와 토글이 꺼진 hid 는 빠진다.
+    private static let sortRoster: [AccountRow] = {
+        func known(_ utilization: Double, resetIn hours: Double? = nil) -> WindowReading {
+            .known(utilization: utilization, resetsAtEpoch: hours.map { at($0).timeIntervalSince1970 })
+        }
+        return [
+            row("a1", fiveHour: known(0.5), sevenDay: known(0.3, resetIn: 30)),
+            row("a2", fiveHour: known(0.2), sevenDay: known(0.3, resetIn: 10)),
+            row("a3", fiveHour: .resetElapsed, sevenDay: .resetElapsed),
+            row("a4", fiveHour: .unknown(.windowAbsent), sevenDay: known(0.9)),
+            row("a5", fiveHour: known(0.2), sevenDay: .unknown(.windowStale)),
+            row("a6", fiveHour: known(1.2), sevenDay: known(0.1, resetIn: 50)),
+            row("a7", fiveHour: .unknown(.windowStale), sevenDay: known(0.5, resetIn: 10)),
+            row("cc", fiveHour: known(0.0), sevenDay: known(0.0, resetIn: 1)),
+            row("hid", fiveHour: known(0.0), sevenDay: known(0.0, resetIn: 1), showsInMenuBar: false),
+        ]
+    }()
+
+    @Test(arguments: [
+        (AccountSortOrder.id, ["a1", "a2", "a3", "a4", "a5", "a6", "a7"]),
+        (.fiveHourRoom, ["a3", "a2", "a5", "a1", "a6", "a4", "a7"]),
+        (.weeklyResetSoon, ["a2", "a7", "a1", "a6", "a3", "a4", "a5"]),
+        (.weeklyRoom, ["a3", "a6", "a1", "a2", "a7", "a4", "a5"]),
+    ])
+    func orderedRowsFollowTheSortOrder(order: AccountSortOrder, expected: [String]) {
+        let ordered = AccountPresentation.orderedAccountRows(rows: Self.sortRoster, interactiveID: "cc", borrow: nil,
+                                                             sort: order)
+        #expect(ordered.map(\.id) == expected)
+        #expect(AccountPresentation.hiddenCount(rows: Self.sortRoster, interactiveID: "cc", borrow: nil) == 1)
+    }
+
+    /// 기증자는 기준상 맨 뒤에 올 값이어도 맨 앞이고, 나머지는 그 기준대로다.
+    @Test(arguments: AccountSortOrder.allCases)
+    func donorStaysFirstUnderEverySortOrder(order: AccountSortOrder) {
+        let borrow = Self.borrow(.borrowed, donor: "a7")
+        let ordered = AccountPresentation.orderedAccountRows(rows: Self.sortRoster, interactiveID: "cc", borrow: borrow,
+                                                             sort: order)
+        let plain = AccountPresentation.orderedAccountRows(rows: Self.sortRoster, interactiveID: "cc", borrow: nil,
+                                                           sort: order)
+        #expect(ordered.map(\.id) == ["a7"] + plain.map(\.id).filter { $0 != "a7" })
+        #expect(!ordered.contains { $0.id == "cc" || $0.id == "hid" })
+
+        let hiddenDonor = Self.borrow(.borrowed, donor: "hid")
+        let withHidden = AccountPresentation.orderedAccountRows(rows: Self.sortRoster, interactiveID: "cc",
+                                                                borrow: hiddenDonor, sort: order)
+        #expect(withHidden.map(\.id) == ["hid"] + plain.map(\.id))
+    }
+
+    /// `.id` 는 기준을 넘기지 않은 순서와 같다.
+    @Test func idSortMatchesTheDefaultOrder() {
+        let plain = AccountPresentation.orderedAccountRows(rows: Self.roster, interactiveID: "cc", borrow: nil, sort: .id)
+        #expect(plain.map(\.id) == ["m1", "u1"])
+        let borrowed = AccountPresentation.orderedAccountRows(rows: Self.roster, interactiveID: "cc",
+                                                              borrow: Self.borrow(.borrowed), sort: .id)
+        #expect(borrowed.map(\.id) == ["u3", "m1", "u1"])
+    }
+
+    @Test func accountSectionTitleNamesTheSortOrder() {
+        #expect(AccountSortOrder.allCases.map(AccountPresentation.accountSectionTitle) == [
+            "계정", "계정 \u{00B7} 5시간 여유순", "계정 \u{00B7} 주간 리셋 임박순", "계정 \u{00B7} 주간 여유순",
+        ])
+        #expect(AccountSortOrder.allCases.map(\.menuTitle) == ["id 순", "5시간 여유 큰 순", "주간 리셋 임박 순", "주간 여유 큰 순"])
+        #expect(AccountSortOrder.allCases.map(\.rawValue) == ["id", "fiveHourRoom", "weeklyResetSoon", "weeklyRoom"])
+    }
+
     @Test func interactiveRowAndDefaultID() {
         #expect(AccountPresentation.defaultInteractiveAccountID == "cc")
         #expect(AccountPresentation.interactiveRow(rows: Self.roster, interactiveID: "cc")?.id == "cc")

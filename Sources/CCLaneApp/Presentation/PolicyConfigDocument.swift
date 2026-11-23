@@ -10,6 +10,7 @@ import CCLaneKit
 // 이 판본이 읽고 쓰는 형태:
 //   lanes.<레인>.pool[]            — 원소는 `{"slug": …, "priority": …}` (우선순위 목록)
 //   accounts.<slug>.showInMenuBar  — 계정별 「상단바 표시」 토글, 없으면 표시
+//   menu.accountSort               — 드롭다운 계정 목록의 정렬 기준 원값, 없거나 모르는 값이면 id 순
 // 이 밖의 키는 해석하지 않고 전부 보존한다. 최상위 `borrow`(`{"enabled": true}` 만 켜짐)는 차용
 // 스위치의 자리이고, 그 판독과 쓰기는 Kit 의 `BorrowSwitch` 가 한다 — 토글은 이 키도 그대로 둔다.
 // 최상위 `autoSwap`(`{"enabled": false}` 만 끔, 없으면 켜짐)은 자동 스왑 스위치의 자리이고, 그 판독은
@@ -24,6 +25,8 @@ struct PolicyConfig: Equatable, Sendable {
     let menuBarToggles: [String: Bool]
     /// Kit 해석기가 읽은 자동 스왑 스위치.
     var autoSwap: AutoSwapSetting = .enabled
+    /// 드롭다운 계정 목록의 정렬 기준.
+    var accountSort: AccountSortOrder = .id
 
     static let empty = PolicyConfig(priorityByLane: [:], menuBarToggles: [:])
 
@@ -66,6 +69,8 @@ struct PolicyConfigDocument: Sendable {
     static let priorityKey = "priority"
     static let accountsKey = "accounts"
     static let menuBarToggleKey = "showInMenuBar"
+    static let menuKey = "menu"
+    static let accountSortKey = "accountSort"
 
     let url: URL
     let writer: any AtomicFileWriting
@@ -90,6 +95,22 @@ struct PolicyConfigDocument: Sendable {
         entry[Self.menuBarToggleKey] = shown
         accounts[slug] = entry
         root[Self.accountsKey] = accounts
+        return try write(root)
+    }
+
+    /// 드롭다운 계정 목록의 정렬 기준을 바꾼다. 새로 읽은 문서의 `menu` 객체에서 그 키 하나만 바꾸고
+    /// `menu` 안팎의 나머지는 보존한다. `menu` 가 객체가 아니면 객체로 바꾼다.
+    @discardableResult
+    func setAccountSort(_ order: AccountSortOrder) throws(PolicyConfigError) -> PolicyConfig {
+        var root = try readObject()?.root ?? [:]
+        var menu = root[Self.menuKey] as? [String: Any] ?? [:]
+        menu[Self.accountSortKey] = order.rawValue
+        root[Self.menuKey] = menu
+        return try write(root)
+    }
+
+    /// 문서를 직렬화해 원자적으로 쓰고, 쓴 문서를 다시 해석한다.
+    private func write(_ root: [String: Any]) throws(PolicyConfigError) -> PolicyConfig {
         let data: Data
         do {
             data = try JSONSerialization.data(
@@ -149,6 +170,9 @@ struct PolicyConfigDocument: Sendable {
                 toggles[slug] = flag.boolValue
             }
         }
-        return PolicyConfig(priorityByLane: priorityByLane, menuBarToggles: toggles, autoSwap: autoSwap)
+        let accountSort = ((root[menuKey] as? [String: Any])?[accountSortKey] as? String)
+            .flatMap(AccountSortOrder.init(rawValue:)) ?? .id
+        return PolicyConfig(priorityByLane: priorityByLane, menuBarToggles: toggles, autoSwap: autoSwap,
+                            accountSort: accountSort)
     }
 }
