@@ -19,6 +19,34 @@ struct AccountRow: Identifiable, Equatable, Sendable {
     var resetPassesHeld: [ResetPass] = []
 }
 
+/// 드롭다운 계정 목록의 정렬 기준. 사례 순서가 메뉴 항목 순서이고, 원값이 설정 파일에 적히는 문자열이다.
+enum AccountSortOrder: String, CaseIterable, Equatable, Sendable {
+    case id
+    case fiveHourRoom
+    case weeklyResetSoon
+    case weeklyRoom
+
+    /// 정렬 메뉴의 항목 문구.
+    var menuTitle: String {
+        switch self {
+        case .id: return "id 순"
+        case .fiveHourRoom: return "5시간 여유 큰 순"
+        case .weeklyResetSoon: return "주간 리셋 임박 순"
+        case .weeklyRoom: return "주간 여유 큰 순"
+        }
+    }
+
+    /// 계정 절 제목에 붙는 기준 이름. id 순은 붙지 않는다.
+    var titleSuffix: String? {
+        switch self {
+        case .id: return nil
+        case .fiveHourRoom: return "5시간 여유순"
+        case .weeklyResetSoon: return "주간 리셋 임박순"
+        case .weeklyRoom: return "주간 여유순"
+        }
+    }
+}
+
 /// 사용률 단계. 제목과 드롭다운의 게이지가 같은 문턱을 쓴다.
 enum UsageTier: Equatable, Sendable {
     case normal
@@ -459,14 +487,62 @@ enum AccountPresentation {
     }
 
     /// 계정 목록의 카드 순서. 차용 중이면 기증자가 맨 앞에 고정되고 토글이 꺼져 있어도 보인다.
-    /// 대화형 계정은 자기 카드가 따로 있어 빠지고, 나머지는 토글이 켜진 것만 id 순이다.
-    static func orderedAccountRows(rows: [AccountRow], interactiveID: String, borrow: BorrowDisplay?) -> [AccountRow] {
+    /// 대화형 계정은 자기 카드가 따로 있어 빠지고, 나머지는 토글이 켜진 것만 `sort` 기준으로 늘어선다.
+    ///
+    /// `.id` 는 입력 순서 그대로다 — 입력 행은 이름순으로 만들어진다. 다른 기준은 정렬 값을 아는 행이
+    /// 모르는 행보다 앞이고, 둘 다 알면 값이 작은 쪽이 앞이며, 값이 같거나 둘 다 모르면 id 의 문자열
+    /// 비교로 정한다. 정렬의 안정성에 기대지 않는다.
+    static func orderedAccountRows(rows: [AccountRow], interactiveID: String, borrow: BorrowDisplay?,
+                                   sort: AccountSortOrder = .id) -> [AccountRow] {
         var ordered: [AccountRow] = []
         if let donor = donorRow(rows: rows, borrow: borrow) { ordered.append(donor) }
-        ordered += rows.filter { row in
+        let listed = rows.filter { row in
             row.id != interactiveID && row.id != borrow?.donorID && row.showsInMenuBar
         }
+        guard sort != .id else { return ordered + listed }
+        let keyed = listed.map { (row: $0, value: sortValue($0, sort)) }
+        ordered += keyed.sorted { lhs, rhs in
+            switch (lhs.value, rhs.value) {
+            case let (left?, right?) where left != right: return left < right
+            case (.some, nil): return true
+            case (nil, .some): return false
+            default: return lhs.row.id < rhs.row.id
+            }
+        }.map(\.row)
         return ordered
+    }
+
+    /// 행의 정렬 값. `nil` 은 값을 모르는 행이고 목록 맨 뒤로 간다.
+    ///
+    /// 여유 기준은 창의 사용률(클램프하지 않은 원값)이고, 리셋이 지난 창은 0 이다. 리셋 임박 기준은
+    /// 주간 창의 리셋 시각이고, 시각이 없는 판독과 리셋이 지난 창은 모르는 값이다. 판독 불명은 어느
+    /// 기준에서도 모르는 값이다.
+    static func sortValue(_ row: AccountRow, _ order: AccountSortOrder) -> Double? {
+        switch order {
+        case .id:
+            return nil
+        case .fiveHourRoom:
+            return roomValue(row.usage.fiveHour)
+        case .weeklyRoom:
+            return roomValue(row.usage.sevenDay)
+        case .weeklyResetSoon:
+            if case .known(_, let resetsAtEpoch?) = row.usage.sevenDay { return resetsAtEpoch }
+            return nil
+        }
+    }
+
+    private static func roomValue(_ reading: WindowReading) -> Double? {
+        switch reading {
+        case .known(let utilization, _): return utilization
+        case .resetElapsed: return 0
+        case .unknown: return nil
+        }
+    }
+
+    /// 계정 절의 제목. id 순이면 「계정」, 다른 기준이면 그 이름이 가운뎃점 뒤에 붙는다.
+    static func accountSectionTitle(_ order: AccountSortOrder) -> String {
+        guard let suffix = order.titleSuffix else { return "계정" }
+        return "계정 \u{00B7} \(suffix)"
     }
 
     /// 꼬리말의 `숨긴 계정 n개`. 대화형 계정과 기증자는 토글이 꺼져 있어도 보이므로 세지 않는다.

@@ -383,7 +383,11 @@ struct MenuContentView: View {
             let ordered = state.orderedAccountRows
             if !ordered.isEmpty {
                 VStack(alignment: .leading, spacing: MenuTokens.cardSpacing) {
-                    SectionTitle("계정")
+                    HStack {
+                        SectionTitle(AccountPresentation.accountSectionTitle(state.accountSort))
+                        Spacer()
+                        AccountSortMenu(current: state.accountSort, actions: actions)
+                    }
                     ScrollView {
                         accountList(ordered, now: now)
                     }
@@ -989,6 +993,32 @@ struct ResetPassMenu: View {
     private func title(_ pass: ResetPass) -> String {
         let expiry = ResetPassPresentation.stamp(pass.expiresAtEpoch, calendar: .autoupdatingCurrent)
         return "\(pass.id) \u{00B7} \(ResetPassPresentation.kindText(pass.kind)) \u{00B7} 만료 \(expiry)"
+    }
+}
+
+/// 계정 절 머리의 `정렬` 메뉴 — 정렬 기준 넷 가운데 하나를 고르고, 지금 기준에 체크가 붙는다.
+struct AccountSortMenu: View {
+    let current: AccountSortOrder
+    let actions: any MenuActions
+
+    var body: some View {
+        Menu("정렬") {
+            Picker("정렬", selection: Binding(
+                get: { current },
+                set: { actions.setAccountSort($0) })) {
+                ForEach(AccountSortOrder.allCases, id: \.self) { order in
+                    Text(order.menuTitle).tag(order)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .font(.system(size: 11))
+        .focusable(false)
+        .accessibilityLabel("계정 정렬 기준")
+        .accessibilityValue(current.menuTitle)
     }
 }
 
