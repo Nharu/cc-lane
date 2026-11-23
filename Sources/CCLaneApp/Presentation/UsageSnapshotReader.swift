@@ -96,6 +96,9 @@ struct AccountUsage: Equatable, Sendable {
     let status: String?
     /// 대여 결정. 행에 없거나 읽을 수 없으면 `nil` 이고, `nil` 은 닫힘이다.
     var lending: LendingReading? = nil
+    /// 5시간 한도가 없는 계정이다. 발행본의 `five_hour_limit.state` 가 정확히 `unlimited` 일 때만 참이고,
+    /// `limited`·`unknown`·칸 없음·형이 다른 값은 모두 거짓이라 5시간 창을 지금처럼 보인다.
+    var fiveHourUnlimited = false
 
     static func unknown(id: String, reason: UsageUnknownReason) -> AccountUsage {
         AccountUsage(id: id, fiveHour: .unknown(reason), sevenDay: .unknown(reason),
@@ -199,9 +202,17 @@ struct UsageSnapshotReader: Sendable {
                 sevenDay: window(windows?["seven_day"], nowEpoch: nowEpoch),
                 exhaustedUntilEpoch: number(raw["exhausted_until_epoch"]),
                 status: raw["status"] as? String,
-                lending: lending(raw["lending"]))
+                lending: lending(raw["lending"]),
+                fiveHourUnlimited: fiveHourUnlimited(raw["five_hour_limit"]))
         }
         return UsageSnapshot(fileFailure: nil, accounts: accounts)
+    }
+
+    /// 행의 `five_hour_limit` 객체. `state` 가 문자열 `unlimited` 일 때만 참이다 — 모르는 값을 한도 없음으로
+    /// 읽으면 한도가 있는 계정의 5시간 창을 숨기게 된다.
+    static func fiveHourUnlimited(_ value: Any?) -> Bool {
+        guard let object = value as? [String: Any], let state = object["state"] as? String else { return false }
+        return state == "unlimited"
     }
 
     /// 행의 `lending` 객체. 객체가 아니거나 `state` 가 `open`·`closed` 밖이면 결정이 없는 것으로 읽는다.

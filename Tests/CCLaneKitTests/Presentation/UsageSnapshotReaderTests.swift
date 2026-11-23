@@ -238,6 +238,27 @@ import Foundation
                 == nil)
     }
 
+    /// 5시간 한도 없음은 `five_hour_limit.state` 가 정확히 `unlimited` 일 때만이고, 창 판독은 흔들지 않는다.
+    @Test func fiveHourUnlimitedOnlyForExactUnlimitedState() {
+        func usage(_ limit: Any?) -> AccountUsage {
+            var account = Self.account("a")
+            if let limit { account["five_hour_limit"] = limit }
+            return Self.decode(Self.fixture(accounts: [account])).usage(for: "a")
+        }
+        let unlimited = usage(["state": "unlimited"])
+        #expect(unlimited.fiveHourUnlimited)
+        #expect(unlimited.fiveHour == .known(utilization: 0.42, resetsAtEpoch: Self.nowEpoch + 3600))
+        #expect(unlimited.sevenDay.knownUtilization == 0.1)
+
+        let notUnlimited: [Any?] = [nil, ["state": "limited"], ["state": "unknown"], ["state": "Unlimited"],
+                                    ["state": 1], ["state": true], ["state": NSNull()], [:] as [String: Any],
+                                    "unlimited", NSNull(), [["state": "unlimited"]]]
+        for limit in notUnlimited {
+            #expect(!usage(limit).fiveHourUnlimited, "\(String(describing: limit))")
+        }
+        #expect(!AccountUsage.unknown(id: "a", reason: .fileMissing).fiveHourUnlimited)
+    }
+
     @Test func accountAbsentFromFileIsUnknown() {
         #expect(Self.decode(Self.fixture()).usage(for: "zz") == .unknown(id: "zz", reason: .accountAbsent))
     }
