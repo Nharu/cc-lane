@@ -193,6 +193,87 @@ private struct SilentAuthorizer: NotificationAuthorizing {
         #expect(try doc.load().menuBarToggles == ["a": false])
     }
 
+    /// 정렬 기준은 `menu.accountSort` 하나만 바꿔 쓰고 `menu` 안팎의 나머지 키를 보존한다. 같은 경로로 새로 만든
+    /// 문서도 고른 기준을 읽는다 — 재시작 뒤에도 유지된다.
+    @Test func accountSortWritesOneKeyAndSurvivesRelaunch() throws {
+        let (doc, dir) = try document()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        #expect(try doc.load().accountSort == .id)
+        var edited = try object(at: doc.url)
+        edited["borrow"] = ["enabled": true]
+        edited["autoSwap"] = ["enabled": false]
+        edited["menu"] = ["other": "keep"]
+        try JSONSerialization.data(withJSONObject: edited).write(to: doc.url)
+
+        let after = try doc.setAccountSort(.weeklyRoom)
+        #expect(after.accountSort == .weeklyRoom)
+        #expect(after.autoSwap == .disabled)
+        let written = try object(at: doc.url)
+        let menu = try #require(written["menu"] as? [String: Any])
+        #expect(menu.count == 2)
+        #expect(menu["accountSort"] as? String == "weeklyRoom")
+        #expect(menu["other"] as? String == "keep")
+        #expect((written["borrow"] as? [String: Any])?["enabled"] as? Bool == true)
+        #expect((written["autoSwap"] as? [String: Any])?["enabled"] as? Bool == false)
+        #expect(((written["accounts"] as? [String: Any])?["a"] as? [String: Any])?["note"] as? String == "메인")
+        #expect(((written["lanes"] as? [String: Any])?["cc"] as? [String: Any])?["crossBorrow"] as? Bool == true)
+        #expect(after.priorityByLane["cc"] == ["a", "b"])
+
+        let relaunched = PolicyConfigDocument(url: doc.url)
+        #expect(try relaunched.load().accountSort == .weeklyRoom)
+        #expect(try relaunched.load() == after)
+    }
+
+    /// 키가 없거나, 문자열이 아니거나, 모르는 값이면 id 순이다.
+    @Test(arguments: [
+        #"{}"#,
+        #"{"menu":{}}"#,
+        #"{"menu":{"accountSort":1}}"#,
+        #"{"menu":{"accountSort":"newest"}}"#,
+        #"{"menu":"weeklyRoom"}"#,
+        #"{"accountSort":"weeklyRoom"}"#,
+    ])
+    func malformedAccountSortReadsAsID(text: String) throws {
+        let (doc, dir) = try document()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data(text.utf8).write(to: doc.url)
+        #expect(try doc.load().accountSort == .id)
+    }
+
+    /// `menu` 가 객체가 아니면 기준을 고를 때 객체로 바꿔 쓴다.
+    @Test func accountSortReplacesANonObjectMenu() throws {
+        let (doc, dir) = try document()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data(#"{"menu":"x","lanes":{}}"#.utf8).write(to: doc.url)
+        try doc.setAccountSort(.fiveHourRoom)
+        let written = try object(at: doc.url)
+        #expect(written["menu"] as? [String: String] == ["accountSort": "fiveHourRoom"])
+        #expect(written["lanes"] as? [String: Any] != nil)
+        #expect(try doc.load().accountSort == .fiveHourRoom)
+    }
+
+    /// 객체가 아닌 문서에는 기준을 쓰지 않는다.
+    @Test func accountSortDoesNotOverwriteABrokenDocument() throws {
+        let (doc, dir) = try document()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let broken = Data("[1]".utf8)
+        try broken.write(to: doc.url)
+        #expect(throws: PolicyConfigError.notAJSONObject) {
+            try doc.setAccountSort(.weeklyRoom)
+        }
+        #expect(try Data(contentsOf: doc.url) == broken)
+    }
+
+    @Test func accountSortCreatesAMissingDocument() throws {
+        let dir = try presentationTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let doc = PolicyConfigDocument(url: dir.appendingPathComponent(AppLayout.configFileName))
+        try doc.setAccountSort(.weeklyResetSoon)
+        let written = try object(at: doc.url)
+        #expect(Set(written.keys) == ["menu"])
+        #expect(try doc.load().accountSort == .weeklyResetSoon)
+    }
+
     /// 계정 집합은 사용량 파일 ∪ 우선순위이고, monitor-only 는 어느 레인 우선순위에도 없는 계정이다.
     /// 우선순위에 오르거나 내려가는 전이가 곧바로 표시에 반영된다.
     @Test func monitorOnlyIsDerivedFromLanePriorities() throws {

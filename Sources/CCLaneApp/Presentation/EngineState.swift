@@ -118,8 +118,13 @@ final class EngineState {
 
     var donorRow: AccountRow? { AccountPresentation.donorRow(rows: rows, borrow: borrow) }
 
+    /// 드롭다운 계정 목록의 정렬 기준.
+    var accountSort: AccountSortOrder { config.accountSort }
+
+    /// 매 읽기마다 계산하므로 틱이 사용량을 바꾸면 다음 읽기에서 순서가 바로 바뀐다.
     var orderedAccountRows: [AccountRow] {
-        AccountPresentation.orderedAccountRows(rows: rows, interactiveID: interactiveAccountID, borrow: borrow)
+        AccountPresentation.orderedAccountRows(rows: rows, interactiveID: interactiveAccountID, borrow: borrow,
+                                               sort: accountSort)
     }
 
     var hiddenAccountCount: Int {
@@ -176,6 +181,11 @@ final class EngineState {
         guard !displayPinned else { return }
         self.config = config
         configProblem = Self.autoSwapProblem(config.autoSwap)
+    }
+
+    /// 드롭다운에서 고른 정렬 기준을 반영한다. 보는 사람의 조작이라 디버그 픽스처가 걸려 있어도 반영한다.
+    func applyAccountSort(_ order: AccountSortOrder) {
+        config.accountSort = order
     }
 
     /// 자동 스왑 설정이 해석되지 않았을 때의 설정 문제 문구.

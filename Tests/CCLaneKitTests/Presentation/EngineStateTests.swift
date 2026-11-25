@@ -458,6 +458,61 @@ private actor CollectingPoster: NotificationPosting {
     }
 #endif
 
+    private func sortTick(a: Double, b: Double) -> TickResult {
+        TickResult(usage: UsageSnapshot(fileFailure: nil, accounts: [
+            "a": AccountUsage(id: "a", fiveHour: .known(utilization: 0.1, resetsAtEpoch: nil),
+                              sevenDay: .known(utilization: a, resetsAtEpoch: nil), exhaustedUntilEpoch: nil,
+                              status: "allowed"),
+            "b": AccountUsage(id: "b", fiveHour: .known(utilization: 0.1, resetsAtEpoch: nil),
+                              sevenDay: .known(utilization: b, resetsAtEpoch: nil), exhaustedUntilEpoch: nil,
+                              status: "allowed"),
+        ]), keychain: .unlocked)
+    }
+
+    /// 기준이 담긴 설정을 받으면 그 순서이고, 사용률을 바꾼 틱 뒤 다음 읽기에서 순서가 바로 바뀐다.
+    @Test func orderedRowsFollowTheConfiguredSortAndTheLatestTick() {
+        let s = state()
+        var config = PolicyConfig(priorityByLane: ["cci": ["a", "b"]], menuBarToggles: [:])
+        config.accountSort = .weeklyRoom
+        s.applyConfig(config)
+        #expect(s.accountSort == .weeklyRoom)
+        s.applyTick(sortTick(a: 0.8, b: 0.2), at: Self.now)
+        #expect(s.orderedAccountRows.map(\.id) == ["b", "a"])
+        s.applyTick(sortTick(a: 0.1, b: 0.6), at: Self.now.addingTimeInterval(30))
+        #expect(s.orderedAccountRows.map(\.id) == ["a", "b"])
+    }
+
+    /// 파일에 쓴 기준을 새 상태가 읽으면 같은 순서다 — 재시작 뒤에도 유지된다.
+    @Test func savedSortOrderSurvivesRelaunch() throws {
+        let dir = try presentationTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent(AppLayout.configFileName)
+        try Data(#"{"lanes":{"cci":{"pool":[{"slug":"a","priority":1},{"slug":"b","priority":2}]}}}"#.utf8).write(to: url)
+        let before = state()
+        before.applyConfig(try PolicyConfigDocument(url: url).setAccountSort(.weeklyRoom))
+        before.applyTick(sortTick(a: 0.8, b: 0.2), at: Self.now)
+
+        let relaunched = state()
+        relaunched.applyConfig(try PolicyConfigDocument(url: url).load())
+        relaunched.applyTick(sortTick(a: 0.8, b: 0.2), at: Self.now)
+        #expect(relaunched.accountSort == .weeklyRoom)
+        #expect(relaunched.orderedAccountRows.map(\.id) == ["b", "a"])
+        #expect(relaunched.orderedAccountRows.map(\.id) == before.orderedAccountRows.map(\.id))
+    }
+
+    @Test func applyAccountSortChangesTheOrder() {
+        let s = state()
+        s.applyConfig(PolicyConfig(priorityByLane: ["cci": ["a", "b"]], menuBarToggles: [:]))
+        s.applyTick(sortTick(a: 0.8, b: 0.2), at: Self.now)
+        #expect(s.accountSort == .id)
+        #expect(s.orderedAccountRows.map(\.id) == ["a", "b"])
+        s.applyAccountSort(.weeklyRoom)
+        #expect(s.accountSort == .weeklyRoom)
+        #expect(s.orderedAccountRows.map(\.id) == ["b", "a"])
+        s.applyAccountSort(.id)
+        #expect(s.orderedAccountRows.map(\.id) == ["a", "b"])
+    }
+
     /// derived 는 세 상태를 섞지 않고 내보내며, unknown 창에는 수치를 싣지 않는다.
     @Test func derivedExportSeparatesKnownResetAndUnknown() async throws {
         let s = state(.denied)

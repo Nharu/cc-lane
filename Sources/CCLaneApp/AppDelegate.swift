@@ -6,6 +6,8 @@ import os
 @MainActor
 protocol MenuActions: AnyObject {
     func setShowInMenuBar(_ shown: Bool, slug: String)
+    /// 드롭다운 계정 목록의 정렬 기준을 고르고 설정 파일에 저장한다.
+    func setAccountSort(_ order: AccountSortOrder)
     func acceptNotificationPriming()
     func openNotificationSettings()
     /// 걸린 래치 하나를 사람이 확인하고 푼다. 확인 대화상자를 거친다.
@@ -523,6 +525,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
                              fields: ["slug": .string(slug), "shown": .bool(shown)])
         } catch {
             engineState.applyConfigProblem("상단바 표시를 저장하지 못했습니다: \(error)", autoSwap: error.autoSwap)
+        }
+    }
+
+    /// 저장에 실패하면 순서를 바꾸지 않고 설정 문제로 보인다.
+    func setAccountSort(_ order: AccountSortOrder) {
+        do {
+            engineState.applyConfig(try configDocument.setAccountSort(order))
+            engineState.applyAccountSort(order)
+            auditLog?.append(event: "menubar_account_sort", actor: .menubar,
+                             fields: ["order": .string(order.rawValue)])
+        } catch {
+            engineState.applyConfigProblem("정렬 기준을 저장하지 못했습니다: \(error)", autoSwap: error.autoSwap)
         }
     }
 
