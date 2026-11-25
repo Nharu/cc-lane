@@ -784,10 +784,10 @@ struct InteractiveSectionView: View {
         }
     }
 
-    /// 대화형 행의 대여 상태. 행이 없으면 그리지 않는다.
+    /// 대화형 행의 대여 요약 한 줄. 행이 없으면 그리지 않는다.
     private var lendingLines: [LendingLine] {
         guard let row else { return [] }
-        return AccountPresentation.lendingLines(usage: row.usage, now: now)
+        return [AccountPresentation.lendingSummary(usage: row.usage, now: now)]
     }
 
     private func borrowedCard(badge: String, badgeColor: Color, lines: [String]) -> some View {
@@ -913,8 +913,9 @@ struct AccountCardView: View {
                     .truncationMode(.tail)
             }
             VStack(alignment: .leading, spacing: 2) {
-                UsageWindowRow(name: "5시간", reading: row.usage.fiveHour, now: now)
-                UsageWindowRow(name: "주간", reading: row.usage.sevenDay, now: now)
+                ForEach(AccountPresentation.visibleWindows(row.usage), id: \.self) { span in
+                    UsageWindowRow(span: span, reading: AccountPresentation.reading(row.usage, span), now: now)
+                }
             }
             if row.resetPassLine != nil || actions != nil {
                 HStack(spacing: 6) {
@@ -1022,20 +1023,39 @@ struct AccountSortMenu: View {
     }
 }
 
-/// 창 줄 — 창 이름(32) · 막대(가변) · 퍼센트(40, 단계 색) · 단계 심볼 자리(12) · 남은 시간(76).
+/// 창 줄 — 창 이름(32) · 막대(가변) · 퍼센트(40, 단계 색) · 단계 심볼 자리(12) · 남은 시간(76). 막대에는 창 경과
+/// 표지가 겹치고, 예상 소진이 리셋보다 이르면 줄 아래 막대 열 왼쪽 끝에 그 시각이 보인다.
 struct UsageWindowRow: View {
-    let name: String
+    let span: UsageWindowSpan
     let reading: WindowReading
     let now: Date
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
 
+    /// 창 이름 열의 폭과 열 사이 간격. 예상 소진 줄이 막대 열의 왼쪽 끝에 맞추는 데 쓴다.
+    private static let nameWidth: CGFloat = 32
+    private static let columnSpacing: CGFloat = 6
+
     var body: some View {
-        HStack(spacing: 6) {
-            Text(name)
+        let pace = AccountPresentation.windowPace(reading, span: span, now: now)
+        VStack(alignment: .leading, spacing: 1) {
+            columns(pace: pace)
+            if let paceText = AccountPresentation.paceText(pace, now: now) {
+                Text(paceText)
+                    .font(.system(size: 11))
+                    .foregroundStyle(MenuTokens.orange)
+                    .padding(.leading, Self.nameWidth + Self.columnSpacing)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func columns(pace: WindowPace) -> some View {
+        HStack(spacing: Self.columnSpacing) {
+            Text(span.name)
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.secondary)
-                .frame(width: 32, alignment: .leading)
-            UsageBarView(reading: reading)
+                .frame(width: Self.nameWidth, alignment: .leading)
+            UsageBarView(reading: reading, marker: pace.elapsedFraction)
                 .frame(maxWidth: .infinity)
             Text(AccountPresentation.percentText(reading))
                 .font(.system(size: 13, weight: .semibold))
@@ -1082,9 +1102,11 @@ struct UsageWindowRow: View {
     }
 }
 
-/// 높이 6 의 막대. 모름은 바탕 위 점선 테두리, 리셋 경과는 바탕만이다.
+/// 높이 6 의 막대. 모름은 바탕 위 점선 테두리, 리셋 경과는 바탕만이다. `marker` 가 있으면 그 비율 위치에 창 경과
+/// 표지(폭 1, 막대보다 위아래로 2 씩 긴 세로 선, 반투명 기본 전경색)를 겹친다.
 struct UsageBarView: View {
     let reading: WindowReading
+    var marker: Double? = nil
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -1104,10 +1126,29 @@ struct UsageBarView: View {
                         .frame(width: Self.fillWidth(utilization, total: geometry.size.width))
                 }
             }
+            // 겹침은 막대의 크기를 바꾸지 않아, 표지가 막대 위아래로 튀어나와도 막대 자리는 그대로다.
+            .overlay(alignment: .leading) {
+                if let marker {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.55))
+                        .frame(width: Self.markerWidth, height: Self.height + 2 * Self.markerOverhang)
+                        .offset(x: Self.markerOffset(marker, total: geometry.size.width))
+                }
+            }
         }
-        .frame(height: 6)
+        .frame(height: Self.height)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: reading)
         .accessibilityHidden(true)
+    }
+
+    static let height: CGFloat = 6
+    static let markerWidth: CGFloat = 1
+    static let markerOverhang: CGFloat = 2
+
+    /// 표지 선의 왼쪽 끝. 선의 가운데가 `폭 × marker` 에 오고, 막대 밖으로 나가지 않는다.
+    static func markerOffset(_ marker: Double, total: CGFloat) -> CGFloat {
+        let center = CGFloat(min(max(marker, 0), 1)) * total
+        return min(max(center - markerWidth / 2, 0), max(total - markerWidth, 0))
     }
 
     /// 채움 폭. 0 보다 크면 최소 3 pt, 1.0 이상이면 가득 찬다.

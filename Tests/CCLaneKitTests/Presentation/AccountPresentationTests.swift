@@ -19,10 +19,11 @@ import Foundation
 
     private static func row(_ id: String, fiveHour: WindowReading, sevenDay: WindowReading = .unknown(.windowAbsent),
                             lanes: [String] = ["cc"], showsInMenuBar: Bool = true, monitorOnly: Bool = false,
-                            exhaustedUntil: Double? = nil) -> AccountRow {
+                            exhaustedUntil: Double? = nil, unlimited: Bool = false) -> AccountRow {
         AccountRow(id: id,
                    usage: AccountUsage(id: id, fiveHour: fiveHour, sevenDay: sevenDay,
-                                       exhaustedUntilEpoch: exhaustedUntil, status: "allowed"),
+                                       exhaustedUntilEpoch: exhaustedUntil, status: "allowed",
+                                       fiveHourUnlimited: unlimited),
                    isMonitorOnly: monitorOnly, showsInMenuBar: showsInMenuBar, lanes: lanes)
     }
 
@@ -148,6 +149,38 @@ import Foundation
         #expect(missing.ring == .unknown)
     }
 
+    /// 대화형 계정이 5시간 한도 없음이면 값·링·단계·접근성 문장이 주간 판독을 따른다.
+    @Test func interactiveTitleFollowsTheWeekWhenFiveHourIsUnlimited() {
+        func unlimited(_ sevenDay: WindowReading) -> MenuBarTitle {
+            Self.title(rows: [Self.row("cc", fiveHour: .known(utilization: 0, resetsAtEpoch: nil), sevenDay: sevenDay,
+                                       unlimited: true)])
+        }
+        let normal = unlimited(.known(utilization: 0.61, resetsAtEpoch: nil))
+        #expect(normal.text == "61%")
+        #expect(normal.ring == .utilization(0.61))
+        #expect(normal.tone == .normal)
+        #expect(normal.accessibilityLabel == "cc-lane, 대화형 cc 주간 사용률 61퍼센트")
+
+        let elevated = unlimited(.known(utilization: 0.78, resetsAtEpoch: nil))
+        #expect(elevated.tone == .elevated)
+        #expect(elevated.accessibilityLabel == "cc-lane, 대화형 cc 주간 사용률 78퍼센트, 경고")
+
+        let reset = unlimited(.resetElapsed)
+        #expect(reset.text == "리셋")
+        #expect(reset.ring == .baseline)
+        #expect(reset.accessibilityLabel == "cc-lane, 대화형 cc 주간 창 리셋됨")
+
+        let unknown = unlimited(.unknown(.windowStale))
+        #expect(unknown.text == "?")
+        #expect(unknown.accessibilityLabel == "cc-lane, 대화형 cc 사용률을 알 수 없음")
+
+        // 한도가 있으면(기본값) 주간이 아무리 높아도 5시간을 그린다.
+        let limited = Self.title(rows: [Self.row("cc", fiveHour: .known(utilization: 0.42, resetsAtEpoch: nil),
+                                                 sevenDay: .known(utilization: 0.95, resetsAtEpoch: nil))])
+        #expect(limited.text == "42%")
+        #expect(limited.accessibilityLabel == "cc-lane, 대화형 cc 5시간 사용률 42퍼센트")
+    }
+
     // MARK: 제목 — 차용
 
     @Test func borrowingTitleShowsEllipsisAndHomeReset() {
@@ -186,6 +219,43 @@ import Foundation
         #expect(elapsed.text == "cc\u{2192}u3 리셋 \u{00B7} 15:30")
         #expect(elapsed.ring == .baseline)
         #expect(elapsed.tone == nil)
+    }
+
+    /// 기증자 행이 5시간 한도 없음이면 그 행의 주간 판독을, 한도가 있거나 행이 없으면 차용 표시의 5시간 판독을 쓴다.
+    @Test func borrowTitleFollowsTheDonorRowLimit() {
+        let interactive = Self.row("cc", fiveHour: .known(utilization: 0.42, resetsAtEpoch: nil))
+        let unlimitedDonor = Self.row("u3", fiveHour: .known(utilization: 0, resetsAtEpoch: nil),
+                                      sevenDay: .known(utilization: 0.93, resetsAtEpoch: nil), unlimited: true)
+        let borrowed = Self.title(rows: [interactive, unlimitedDonor], borrow: Self.borrow(.borrowed))
+        #expect(borrowed.text == "cc\u{2192}u3 93% \u{00B7} 15:30")
+        #expect(borrowed.ring == .utilization(0.93))
+        #expect(borrowed.tone == .critical)
+        #expect(borrowed.accessibilityLabel
+            == "cc-lane, 차용 중, cc 가 u3 를 쓰는 중, 주간 사용률 93퍼센트, 홈 리셋 오늘 15시 30분")
+
+        let borrowing = Self.title(rows: [interactive, unlimitedDonor], borrow: Self.borrow(.borrowing))
+        #expect(borrowing.ring == .utilization(0.93))
+        #expect(borrowing.tone == .critical)
+
+        let resetDonor = Self.row("u3", fiveHour: .known(utilization: 0, resetsAtEpoch: nil), sevenDay: .resetElapsed,
+                                  unlimited: true)
+        let reset = Self.title(rows: [interactive, resetDonor], borrow: Self.borrow(.borrowed))
+        #expect(reset.accessibilityLabel == "cc-lane, 차용 중, cc 가 u3 를 쓰는 중, 주간 창 리셋됨, 홈 리셋 오늘 15시 30분")
+
+        let limitedDonor = Self.row("u3", fiveHour: .known(utilization: 0.5, resetsAtEpoch: nil),
+                                    sevenDay: .known(utilization: 0.93, resetsAtEpoch: nil))
+        let limited = Self.title(rows: [interactive, limitedDonor], borrow: Self.borrow(.borrowed))
+        #expect(limited.value == "15%")
+        #expect(limited.accessibilityLabel.contains("5시간 사용률 15퍼센트"))
+
+        let missing = Self.title(rows: [interactive], borrow: Self.borrow(.borrowed))
+        #expect(missing.value == "15%")
+        #expect(missing.ring == .utilization(0.15))
+
+        // 반환 중은 기증자 사용률을 그리지 않아 한도와 무관하다.
+        let returning = Self.title(rows: [interactive, unlimitedDonor], borrow: Self.borrow(.returning))
+        #expect(returning.text == "cc\u{2190}u3 \u{2026} \u{00B7} 15:30")
+        #expect(returning.ring == .baseline)
     }
 
     @Test func borrowedTitleHomeResetUnknownAndPast() {
@@ -325,6 +395,70 @@ import Foundation
         #expect(line(Self.borrow(.borrowed, homeResetsAt: Self.at(-1))) == "홈 리셋됨 \u{00B7} 반환 조건을 기다립니다")
     }
 
+    // MARK: 창 행·창 경과·예상 소진
+
+    @Test func visibleWindowsHideFiveHourOnlyWhenUnlimited() {
+        let known = WindowReading.known(utilization: 0.3, resetsAtEpoch: nil)
+        #expect(AccountPresentation.visibleWindows(Self.row("a", fiveHour: known, unlimited: true).usage) == [.sevenDay])
+        #expect(AccountPresentation.visibleWindows(Self.row("a", fiveHour: known).usage) == [.fiveHour, .sevenDay])
+        #expect(AccountPresentation.visibleWindows(.unknown(id: "a", reason: .fileMissing)) == [.fiveHour, .sevenDay])
+        #expect(UsageWindowSpan.fiveHour.seconds == 18_000)
+        #expect(UsageWindowSpan.sevenDay.seconds == 604_800)
+        #expect(UsageWindowSpan.fiveHour.name == "5시간")
+        #expect(UsageWindowSpan.sevenDay.name == "주간")
+    }
+
+    private static func pace(_ utilization: Double, resetIn hours: Double?, _ span: UsageWindowSpan) -> WindowPace {
+        let reading = WindowReading.known(utilization: utilization,
+                                          resetsAtEpoch: hours.map { Self.at($0).timeIntervalSince1970 })
+        return AccountPresentation.windowPace(reading, span: span, now: Self.now)
+    }
+
+    @Test func elapsedFractionIsClampedAndNeedsAKnownReset() throws {
+        #expect(Self.pace(0.1, resetIn: 84, .sevenDay).elapsedFraction == 0.5)
+        #expect(Self.pace(0.1, resetIn: 3, .fiveHour).elapsedFraction == 0.4)
+        let partial = try #require(Self.pace(0.1, resetIn: 1.2, .fiveHour).elapsedFraction)
+        #expect(abs(partial - 0.76) < 1e-9)
+        #expect(Self.pace(0.1, resetIn: -0.1, .fiveHour).elapsedFraction == 1)
+        #expect(Self.pace(0.1, resetIn: 10, .fiveHour).elapsedFraction == 0)
+        #expect(Self.pace(0.1, resetIn: nil, .sevenDay).elapsedFraction == nil)
+        for reading in [WindowReading.resetElapsed, .unknown(.windowStale)] {
+            let pace = AccountPresentation.windowPace(reading, span: .sevenDay, now: Self.now)
+            #expect(pace == WindowPace(elapsedFraction: nil, projectedExhaustion: nil))
+        }
+    }
+
+    @Test func projectedExhaustionAtTheWindowAveragePace() throws {
+        // 주간: 창 절반이 지났고 60% 를 썼다 — 남은 40% 를 같은 속도로 쓰면 56시간 뒤다.
+        let week = try #require(Self.pace(0.6, resetIn: 84, .sevenDay).projectedExhaustion)
+        #expect(abs(week.timeIntervalSince(Self.at(56))) < 0.001)
+        // 5시간: 40% 가 지났고 80% 를 썼다 — 30분 뒤다.
+        let fiveHour = try #require(Self.pace(0.8, resetIn: 3, .fiveHour).projectedExhaustion)
+        #expect(abs(fiveHour.timeIntervalSince(Self.at(0.5))) < 0.001)
+        #expect(week < Self.at(84))
+        #expect(fiveHour < Self.at(3))
+    }
+
+    @Test func projectedExhaustionIsHiddenOutsideItsConditions() {
+        #expect(Self.pace(0.5, resetIn: 84, .sevenDay).projectedExhaustion == nil)
+        #expect(Self.pace(0.4, resetIn: 84, .sevenDay).projectedExhaustion == nil)
+        // 창 경과 5% 미만(167시간 남음 → 약 0.6%).
+        #expect(Self.pace(0.5, resetIn: 167, .sevenDay).projectedExhaustion == nil)
+        #expect(Self.pace(1.0, resetIn: 84, .sevenDay).projectedExhaustion == nil)
+        #expect(Self.pace(1.2, resetIn: 84, .sevenDay).projectedExhaustion == nil)
+        #expect(Self.pace(0, resetIn: 84, .sevenDay).projectedExhaustion == nil)
+        #expect(Self.pace(0.9, resetIn: nil, .sevenDay).projectedExhaustion == nil)
+    }
+
+    @Test func paceTextForm() {
+        let text = { (pace: WindowPace) in
+            AccountPresentation.paceText(pace, now: Self.now, calendar: Self.calendar, locale: Self.locale24h)
+        }
+        #expect(text(Self.pace(0.8, resetIn: 3, .fiveHour)) == "지금 속도면 14:30경 소진")
+        #expect(text(Self.pace(0.6, resetIn: 84, .sevenDay)) == "지금 속도면 10/12(월) 22:00경 소진")
+        #expect(text(Self.pace(0.3, resetIn: 84, .sevenDay)) == nil)
+    }
+
     // MARK: 드롭다운 구조
 
     @Test func interactiveCardModeFollowsStage() {
@@ -438,8 +572,10 @@ import Foundation
                            fiveHour: .known(utilization: 0.68, resetsAtEpoch: Self.at(1.2).timeIntervalSince1970),
                            sevenDay: .known(utilization: 0.31, resetsAtEpoch: Self.at(24 * 3 + 4).timeIntervalSince1970),
                            lanes: ["lane-a", "lane-b"])
-        let label = AccountPresentation.accountCardAccessibilityLabel(row: row, now: Self.now, calendar: Self.calendar)
-        #expect(label == "u1, 레인 lane-a, lane-b. 5시간 68퍼센트, 1시간 12분 후 리셋, 15시 12분. 주간 31퍼센트, 3일 4시간 후 리셋, 화요일 18시 00분.")
+        let label = AccountPresentation.accountCardAccessibilityLabel(row: row, now: Self.now, calendar: Self.calendar,
+                                                                      locale: Self.locale24h)
+        #expect(label == "u1, 레인 lane-a, lane-b. 5시간 68퍼센트, 1시간 12분 후 리셋, 15시 12분, 창 경과 76퍼센트."
+            + " 주간 31퍼센트, 3일 4시간 후 리셋, 화요일 18시 00분, 창 경과 55퍼센트.")
 
         let unknown = Self.row("u2", fiveHour: .unknown(.windowStale), sevenDay: .resetElapsed, lanes: [], monitorOnly: true)
         #expect(AccountPresentation.accountCardAccessibilityLabel(row: unknown, now: Self.now, calendar: Self.calendar)
@@ -448,6 +584,30 @@ import Foundation
         let donor = AccountPresentation.accountCardAccessibilityLabel(
             row: unknown, now: Self.now, donorDescription: "cc 가 빌려 쓰는 중", calendar: Self.calendar)
         #expect(donor.hasPrefix("u2, 기증 중, cc 가 빌려 쓰는 중, 모니터 전용."))
+    }
+
+    /// 한도 없음 카드는 5시간 문장이 없고, 막대 행마다 단계·창 경과·예상 소진을 화면과 같이 읽는다.
+    @Test func accountCardAccessibilityFollowsTheVisibleRows() {
+        let label = { (row: AccountRow) in
+            AccountPresentation.accountCardAccessibilityLabel(row: row, now: Self.now, calendar: Self.calendar,
+                                                              locale: Self.locale24h)
+        }
+        let elevated = Self.row("u2", fiveHour: .known(utilization: 0, resetsAtEpoch: Self.at(1).timeIntervalSince1970),
+                                sevenDay: .known(utilization: 0.78, resetsAtEpoch: Self.at(28).timeIntervalSince1970),
+                                lanes: ["batch"], unlimited: true)
+        #expect(label(elevated) == "u2, 레인 batch. 주간 78퍼센트, 경고, 1일 4시간 후 리셋, 일요일 18시 00분, 창 경과 83퍼센트.")
+        #expect(!label(elevated).contains("5시간"))
+
+        let ahead = Self.row("u4", fiveHour: .known(utilization: 0, resetsAtEpoch: nil),
+                             sevenDay: .known(utilization: 0.6, resetsAtEpoch: Self.at(84).timeIntervalSince1970),
+                             lanes: ["ci"], unlimited: true)
+        #expect(label(ahead) == "u4, 레인 ci. 주간 60퍼센트, 3일 12시간 후 리셋, 수요일 2시 00분, 창 경과 50퍼센트,"
+            + " 지금 속도면 10/12(월) 22:00경 소진.")
+
+        let critical = Self.row("w1", fiveHour: .known(utilization: 0.93, resetsAtEpoch: Self.at(3).timeIntervalSince1970),
+                                sevenDay: .known(utilization: 0.2, resetsAtEpoch: nil), lanes: ["batch"])
+        #expect(label(critical) == "w1, 레인 batch. 5시간 93퍼센트, 위험, 3시간 후 리셋, 17시 00분, 창 경과 40퍼센트,"
+            + " 지금 속도면 14:09경 소진. 주간 20퍼센트.")
     }
 
     @Test func interactiveCardAccessibilitySentence() {
@@ -466,161 +626,128 @@ import Foundation
 
     // MARK: 대여 상태
 
-    private static func lendingUsage(_ lending: LendingReading?,
-                                     fiveHour: WindowReading = .known(utilization: 0.1234, resetsAtEpoch: nil))
-        -> AccountUsage
-    {
-        AccountUsage(id: "cc", fiveHour: fiveHour, sevenDay: .unknown(.windowAbsent), exhaustedUntilEpoch: nil,
-                     status: "allowed", lending: lending)
+    private static func lendingUsage(_ lending: LendingReading?) -> AccountUsage {
+        AccountUsage(id: "cc", fiveHour: .known(utilization: 0.1234, resetsAtEpoch: nil), sevenDay: .unknown(.windowAbsent),
+                     exhaustedUntilEpoch: nil, status: "allowed", lending: lending)
     }
 
     private static func lending(state: LendingReading.State = .closed, reason: String? = "history-short",
                                 mode: String? = "auto", untilEpoch: Double? = nil, pWaived: Bool? = false,
-                                keepBp: Double? = 2300, rateSource: String? = "short",
+                                resetsAtEpoch: Double? = at(24 * 3 + 4).timeIntervalSince1970,
+                                lendableBp: Double? = 1200, lentLive: Double? = 1,
                                 tripUntilEpoch: Double? = nil) -> LendingReading {
         let nowEpoch = now.timeIntervalSince1970
         return LendingReading(state: state, reason: reason, mode: mode, untilEpoch: untilEpoch, pWaived: pWaived,
-                              evaluatedAtEpoch: nowEpoch - 30, resetsAtEpoch: nowEpoch + 86_400, keepBp: keepBp,
-                              ceilingBp: 7700, lendableBp: 3200, rateBpPerHour: 40, rateSource: rateSource,
-                              pBp: 800, mBp: 1500, netArmed: true, donorReady: true, lentLive: 1,
+                              evaluatedAtEpoch: nowEpoch - 30, resetsAtEpoch: resetsAtEpoch, keepBp: -2300,
+                              ceilingBp: 7700, lendableBp: lendableBp, rateBpPerHour: 40, rateSource: "short",
+                              pBp: 800, mBp: 1500, netArmed: true, donorReady: true, lentLive: lentLive,
                               tripUntilEpoch: tripUntilEpoch)
     }
 
-    private static func lendingTexts(_ usage: AccountUsage) -> [String] {
-        AccountPresentation.lendingLines(usage: usage, now: now, calendar: calendar, locale: locale24h).map(\.text)
+    private static func summary(_ lending: LendingReading?) -> LendingLine {
+        AccountPresentation.lendingSummary(usage: lendingUsage(lending), now: now, calendar: calendar, locale: locale24h)
     }
 
-    /// 결정이 없으면 닫힘 한 줄이다.
+    /// 결정이 없으면 닫힘 문장 하나다.
     @Test func lendingWithoutDecisionIsClosed() {
-        let lines = AccountPresentation.lendingLines(usage: Self.lendingUsage(nil), now: Self.now,
-                                                     calendar: Self.calendar, locale: Self.locale24h)
-        #expect(lines == [LendingLine(text: "대여 닫힘(결정 없음)")])
+        #expect(Self.summary(nil) == LendingLine(text: "대여 닫힘 \u{2014} 대여 결정이 아직 발행되지 않음"))
     }
 
-    @Test func closedLendingShowsFirstFailingConditionAndParts() {
-        #expect(Self.lendingTexts(Self.lendingUsage(Self.lending())) == [
-            "대여 닫힘 · history-short · auto",
-            "keep 2300 bp = P 800 + M 1500 (r 40 bp/h · short) · 상한 7700 · 빌려 줄 양 3200",
-            "5시간 1234 bp / 상한 5000",
-            "대여 임대 1",
-            "덮어쓰기 없음(auto)",
-            "net_armed true · donor_ready true",
-        ])
-    }
-
-    /// 강제 열기는 기한을 보이고, P 가 면제됐으면 경고 줄이 붙는다.
-    @Test func forcedOpenShowsDeadlineAndWaiverWarning() {
-        let usage = Self.lendingUsage(Self.lending(state: .open, reason: nil, mode: "open",
-                                                   untilEpoch: Self.at(1).timeIntervalSince1970, pWaived: true))
-        let lines = AccountPresentation.lendingLines(usage: usage, now: Self.now, calendar: Self.calendar,
-                                                     locale: Self.locale24h)
-        #expect(lines.first == LendingLine(text: "대여 열림 · open"))
-        #expect(lines.contains(LendingLine(text: "덮어쓰기 open · 15:00 까지")))
-        #expect(lines.last == LendingLine(text: "남은 주간 사람 사용분이 예약되어 있지 않다", isWarning: true))
-        #expect(lines.filter(\.isWarning).count == 1)
-    }
-
-    @Test func closeOverrideAndTripWireLines() {
-        let texts = Self.lendingTexts(Self.lendingUsage(Self.lending(
-            reason: "override-close", mode: "close", tripUntilEpoch: Self.at(26).timeIntervalSince1970)))
-        #expect(texts.first == "대여 닫힘 · override-close · close")
-        #expect(texts.contains("덮어쓰기 close"))
-        #expect(texts.last == "트립와이어 내일 16:00 까지 닫힘")
-    }
-
-    /// 빠진 칸은 `-` 이고, 5시간 판독을 모르면 u5 도 `-` 다.
-    @Test func missingLendingFieldsShowDash() {
-        let usage = Self.lendingUsage(Self.lending(state: .open, reason: nil, mode: nil, pWaived: nil, keepBp: nil,
-                                                   rateSource: nil),
-                                      fiveHour: .unknown(.windowStale))
-        #expect(Self.lendingTexts(usage) == [
-            "대여 열림 · -",
-            "keep - bp = P 800 + M 1500 (r 40 bp/h · -) · 상한 7700 · 빌려 줄 양 3200",
-            "5시간 - bp / 상한 5000",
-            "대여 임대 1",
-            "덮어쓰기 없음(auto)",
-            "net_armed true · donor_ready true",
-        ])
-    }
-
-    @Test func lendingCapMatchesPolicy() {
-        #expect(Int64(AccountPresentation.lendingFiveHourCapBp) == LendingPolicyConfig.fiveHourCapBp)
-        for utilization in [0.0, 0.1234, 0.29, 0.5, 0.57, 1.37] {
-            #expect(AccountPresentation.lendingBasisPoints(utilization) == LendingPolicy.basisPoints(utilization),
-                    "\(utilization)")
+    /// 대여 정책의 사유마다 「이유를 알 수 없음」이 아닌 고유 문구가 있다 — 정책에 사유가 늘면 여기서 먼저 걸린다.
+    @Test func everyPolicyReasonHasItsOwnSentence() {
+        let tokens = LendingReason.allCases.map(\.rawValue)
+        #expect(Set(AccountPresentation.lendingReasonTexts.keys) == Set(tokens))
+        var texts: Set<String> = []
+        for token in tokens {
+            let line = Self.summary(Self.lending(reason: token, tripUntilEpoch: Self.at(2).timeIntervalSince1970))
+            #expect(line.text.hasPrefix("대여 닫힘 \u{2014} "), "\(token)")
+            #expect(!line.text.contains(AccountPresentation.lendingUnknownReasonText), "\(token)")
+            #expect(!line.text.contains(token), "\(token)")
+            texts.insert(line.text)
+        }
+        #expect(texts.count == tokens.count)
+        for reason in ["mystery", nil] {
+            #expect(Self.summary(Self.lending(reason: reason)).text == "대여 닫힘 \u{2014} 이유를 알 수 없음")
         }
     }
 
-    /// 같은 `lending` 바이트를 앱 판독기와 `cc-lane lending status` 의 줄 생성에 함께 넣으면 같은 값을 보인다.
-    @Test func lendingLinesMatchTheCLIStatus() throws {
-        let nowEpoch = Int64(Self.now.timeIntervalSince1970)
-        let objects = [
-            "{\"state\": \"closed\", \"reason\": \"five-hour-cap\", \"mode\": \"open\", \"until_epoch\": \(nowEpoch + 3600), "
-                + "\"p_waived\": true, \"evaluated_at_epoch\": \(nowEpoch - 30), \"resets_at_epoch\": \(nowEpoch + 36_000), "
-                + "\"keep_bp\": 1500, \"ceiling_bp\": 8500, \"lendable_bp\": 4000, \"rate_bp_per_h\": 50, "
-                + "\"rate_source\": \"floor\", \"p_bp\": 0, \"m_bp\": 1500, \"net_armed\": false, \"donor_ready\": true, "
-                + "\"lent_live\": 2, \"trip_until_epoch\": \(nowEpoch + 7200)}",
-            "{\"state\": \"open\", \"reason\": null, \"mode\": \"auto\", \"until_epoch\": null, \"p_waived\": false, "
-                + "\"evaluated_at_epoch\": \(nowEpoch - 30), \"resets_at_epoch\": null, \"keep_bp\": 2300, "
-                + "\"ceiling_bp\": 7700, \"lendable_bp\": 3200, \"rate_bp_per_h\": 40, \"rate_source\": null, "
-                + "\"p_bp\": 800, \"m_bp\": 1500, \"net_armed\": true, \"donor_ready\": true, \"lent_live\": 0, "
-                + "\"trip_until_epoch\": null}",
-        ]
-        for object in objects {
-            let text = "{\"schema\": \"cc-lane-usage v1\", \"written_at_epoch\": \(nowEpoch - 10), "
-                + "\"publish_interval_s\": 60, \"accounts\": [{\"id\": \"cc\", \"windows\": {\"five_hour\": "
-                + "{\"utilization\": 0.4321, \"resets_at_epoch\": \(nowEpoch + 3600), "
-                + "\"observed_at_epoch\": \(nowEpoch - 60), \"source\": \"tracker\"}, \"seven_day\": null}, "
-                + "\"lending\": \(object)}]}"
-            let data = Data(text.utf8)
+    @Test func closedSentencesFollowThePhraseTable() {
+        let text = { (reason: String, resetsAt: Double?, tripUntil: Double?) in
+            Self.summary(Self.lending(reason: reason, resetsAtEpoch: resetsAt, tripUntilEpoch: tripUntil))
+        }
+        let week = Self.at(24 * 3 + 4).timeIntervalSince1970
+        #expect(text("horizon", week, nil).text == "대여 닫힘 \u{2014} 주간 리셋(10/13(화) 18:00) 36시간 전부터 열 수 있음")
+        #expect(text("horizon", nil, nil).text == "대여 닫힘 \u{2014} 주간 리셋 36시간 전부터 열 수 있음")
+        #expect(text("history-short", week, nil).text == "대여 닫힘 \u{2014} 사용 기록이 12시간 쌓이면 열 수 있음")
+        #expect(text("five-hour-cap", week, nil) == LendingLine(text: "대여 닫힘 \u{2014} 5시간 사용률이 50% 이상이라 멈춤"))
+        let trip = text("trip-wire", week, Self.at(26).timeIntervalSince1970)
+        #expect(trip == LendingLine(text: "대여 닫힘 \u{2014} 5시간 사용이 차서 내일 16:00까지 멈춤", isWarning: true))
+        #expect(text("trip-wire", week, nil) == LendingLine(text: "대여 닫힘 \u{2014} 5시간 사용이 차서 멈춤", isWarning: true))
+        #expect(text("no-donor", week, nil).text == "대여 닫힘 \u{2014} 지금 빌려 올 기증 계정이 없음")
+        #expect(text("no-donor", week, nil).isWarning == false)
+    }
 
-            let usage = UsageSnapshotReader.decode(data, now: Self.now).usage(for: "cc")
-            let reading = try #require(usage.lending)
-            let app = AccountPresentation.lendingLines(usage: usage, now: Self.now, calendar: Self.calendar,
-                                                       locale: Self.locale24h)
+    @Test func openSentenceShowsLendableAmountAndLeases() {
+        let open = { (lendable: Double?, lent: Double?) in
+            Self.summary(Self.lending(state: .open, reason: nil, lendableBp: lendable, lentLive: lent)).text
+        }
+        #expect(open(1200, 1) == "대여 열림 \u{2014} 빌려 줄 수 있는 양 주간 12% \u{00B7} 임대 1건")
+        #expect(open(1299.9, 2) == "대여 열림 \u{2014} 빌려 줄 수 있는 양 주간 12% \u{00B7} 임대 2건")
+        #expect(open(1200, 0) == "대여 열림 \u{2014} 빌려 줄 수 있는 양 주간 12%")
+        #expect(open(1200, nil) == "대여 열림 \u{2014} 빌려 줄 수 있는 양 주간 12%")
+        #expect(open(100, 0) == "대여 열림 \u{2014} 빌려 줄 수 있는 양 주간 1%")
+        #expect(open(50, 0) == "대여 열림 \u{2014} 빌려 줄 수 있는 양 주간 1% 미만")
+        #expect(open(0, 0) == "대여 열림 \u{2014} 빌려 줄 수 있는 양 주간 없음")
+        #expect(open(-350, 0) == "대여 열림 \u{2014} 빌려 줄 수 있는 양 주간 없음")
+        #expect(open(nil, 0) == "대여 열림 \u{2014} 빌려 줄 수 있는 양 주간 모름")
+        #expect(Self.summary(Self.lending(state: .open, reason: nil)).isWarning == false)
+    }
 
-            guard case .object(let root) = try CanonJSON.parse(data),
-                  case .present(.array(let accounts)) = root.get("accounts"),
-                  case .object(let row)? = accounts.first,
-                  case .present(.object(let lending)) = row.get("lending")
-            else { Issue.record("CLI 쪽 판독 실패"); continue }
-            let utilization = try #require(usage.fiveHour.knownUtilization)
-            let cli = LendingCommandCore.statusLines(lending, fiveHourUtilization: utilization, account: "cc")
+    /// 강제 열기는 기한을, 사람 몫 예약이 꺼졌으면 경고 토막을 덧붙이고 줄 전체가 경고다.
+    @Test func forcedOpenAndWaiverWarning() {
+        let forced = Self.summary(Self.lending(state: .open, reason: nil, mode: "open",
+                                               untilEpoch: Self.at(1).timeIntervalSince1970, pWaived: true))
+        #expect(forced == LendingLine(text: "대여 열림 \u{2014} 빌려 줄 수 있는 양 주간 12% \u{00B7} 임대 1건"
+                                          + " \u{00B7} 강제 열기 15:00까지 \u{00B7} 사람 몫 예약 없음", isWarning: true))
+        let noDeadline = Self.summary(Self.lending(state: .open, reason: nil, mode: "open", lentLive: 0))
+        #expect(noDeadline.text == "대여 열림 \u{2014} 빌려 줄 수 있는 양 주간 12% \u{00B7} 강제 열기")
+        let closed = Self.summary(Self.lending(reason: "headroom", pWaived: true))
+        #expect(closed == LendingLine(text: "대여 닫힘 \u{2014} 무인 계정들에 여유가 있어 빌려 줄 필요 없음"
+                                          + " \u{00B7} 사람 몫 예약 없음", isWarning: true))
+        #expect(Self.summary(Self.lending(reason: "override-close", mode: "close")).text
+            == "대여 닫힘 \u{2014} 강제로 닫아 둠")
+    }
 
-            let pairs: [(String, String)] = [
-                ("keep_bp", AccountPresentation.lendingToken(reading.keepBp)),
-                ("p_bp", AccountPresentation.lendingToken(reading.pBp)),
-                ("m_bp", AccountPresentation.lendingToken(reading.mBp)),
-                ("rate_bp_per_h", AccountPresentation.lendingToken(reading.rateBpPerHour)),
-                ("rate_source", AccountPresentation.lendingToken(reading.rateSource)),
-                ("ceiling_bp", AccountPresentation.lendingToken(reading.ceilingBp)),
-                ("lendable_bp", AccountPresentation.lendingToken(reading.lendableBp)),
-                ("lent_live", AccountPresentation.lendingToken(reading.lentLive)),
-                ("net_armed", AccountPresentation.lendingToken(reading.netArmed)),
-                ("donor_ready", AccountPresentation.lendingToken(reading.donorReady)),
-                ("reason", AccountPresentation.lendingToken(reading.reason)),
-                ("mode", AccountPresentation.lendingToken(reading.mode)),
-            ]
-            for (key, appValue) in pairs {
-                #expect(LendingCommandCore.token(lending.get(key)) == appValue, "\(key)")
+    /// 어느 사유·상태 조합의 문장에도 정책 내부 이름, `bp`, 음수가 나오지 않는다.
+    @Test func lendingSentencesCarryNoInternalNames() {
+        let reasons: [String?] = LendingReason.allCases.map(\.rawValue) + ["mystery", nil]
+        let forbidden = ["horizon", "keep", "r_12h", "net_armed", "donor_ready", "bp"]
+        var lendings: [LendingReading?] = [nil]
+        for state in [LendingReading.State.open, .closed] {
+            for reason in reasons {
+                for mode in ["auto", "open", "close", nil] {
+                    for pWaived in [true, false, nil] {
+                        for lendable in [-500, 0, 50, 3200, nil] as [Double?] {
+                            lendings.append(Self.lending(
+                                state: state, reason: reason, mode: mode,
+                                untilEpoch: Self.at(3).timeIntervalSince1970, pWaived: pWaived,
+                                lendableBp: lendable, lentLive: -1, tripUntilEpoch: Self.at(2).timeIntervalSince1970))
+                        }
+                    }
+                }
             }
-
-            let keep = "keep \(pairs[0].1) bp = P \(pairs[1].1) + M \(pairs[2].1) (r \(pairs[3].1) bp/h · \(pairs[4].1))"
-                + " · 상한 \(pairs[5].1) · 빌려 줄 양 \(pairs[6].1)"
-            #expect(app.map(\.text).contains(keep))
-            #expect(cli.contains("keep: \(pairs[0].1) bp = P \(pairs[1].1) + M \(pairs[2].1) (r=\(pairs[3].1) bp/h"
-                + " source=\(pairs[4].1)) ceiling=\(pairs[5].1) lendable=\(pairs[6].1)"))
-            let u5 = String(LendingPolicy.basisPoints(utilization))
-            #expect(app.map(\.text).contains("5시간 \(u5) bp / 상한 5000"))
-            #expect(cli.contains("5시간: u5=\(u5) bp / 상한 \(LendingPolicyConfig.fiveHourCapBp)"))
-            #expect(app.map(\.text).contains("대여 임대 \(pairs[7].1)"))
-            #expect(cli.contains("대여 임대: lent_live=\(pairs[7].1)"))
-            #expect(app.map(\.text).contains("net_armed \(pairs[8].1) · donor_ready \(pairs[9].1)"))
-            #expect(cli.contains("net_armed=\(pairs[8].1) donor_ready=\(pairs[9].1)"))
-            #expect(app.contains(where: \.isWarning) == cli.contains(LendingCommandCore.pWaivedWarning))
-            #expect(app.contains { $0.text.hasPrefix("트립와이어 ") }
-                    == !cli.contains("트립와이어: trip_until_epoch=-"))
         }
+        for lending in lendings {
+            let text = Self.summary(lending).text
+            for word in forbidden { #expect(!text.contains(word), "\(text)") }
+            #expect(text.range(of: "-[0-9]", options: .regularExpression) == nil, "\(text)")
+        }
+    }
+
+    @Test func lendingConstantsMatchPolicy() {
+        #expect(Int64(AccountPresentation.lendingFiveHourCapBp) == LendingPolicyConfig.fiveHourCapBp)
+        #expect(Double(AccountPresentation.lendingHorizonHours) == LendingPolicyConfig.horizonHours)
+        #expect(Int64(AccountPresentation.lendingHistoryHours * 3600) == LendingPolicyConfig.historySeconds)
     }
 
     // MARK: 디버그 픽스처
@@ -645,6 +772,41 @@ import Foundation
             #expect(!title.text.isEmpty, "\(fixture)")
             #expect(!title.accessibilityLabel.isEmpty, "\(fixture)")
         }
+    }
+
+    /// 한도 없음 장면은 지금 발행본과 같은 모양이다 — 계정 아홉이 모두 주간 행 하나, 제목은 cc 주간 61%, 대여는
+    /// 닫힘 한 줄, 예상 소진이 보이는 계정이 하나 있다. 차용 장면의 제목은 기증자 주간을 따른다.
+    @Test func unlimitedFixtureScenesFollowTheWeek() {
+        let scene = MenuFixture.unlimited.scene(now: Self.now)
+        let rows = AccountPresentation.rows(usage: scene.usage, config: scene.config)
+        #expect(rows.count == 9)
+        #expect(rows.allSatisfy { AccountPresentation.visibleWindows($0.usage) == [.sevenDay] })
+        let title = AccountPresentation.menuBarTitle(rows: rows, interactiveID: scene.interactiveAccountID,
+                                                     borrow: scene.borrow, now: Self.now,
+                                                     differentiateWithoutColor: false, fits: { _ in true },
+                                                     calendar: Self.calendar)
+        #expect(title.value == "61%")
+        #expect(title.accessibilityLabel == "cc-lane, 대화형 cc 주간 사용률 61퍼센트")
+        let interactive = AccountPresentation.interactiveRow(rows: rows, interactiveID: scene.interactiveAccountID)
+        let lending = interactive.map {
+            AccountPresentation.lendingSummary(usage: $0.usage, now: Self.now, calendar: Self.calendar,
+                                               locale: Self.locale24h)
+        }
+        #expect(lending?.text.hasPrefix("대여 닫힘 \u{2014} 주간 리셋(") == true)
+        let ahead = rows.filter {
+            AccountPresentation.windowPace($0.usage.sevenDay, span: .sevenDay, now: Self.now).projectedExhaustion != nil
+        }
+        #expect(ahead.count == 1)
+
+        let borrowed = MenuFixture.unlimitedBorrowed.scene(now: Self.now)
+        let borrowedRows = AccountPresentation.rows(usage: borrowed.usage, config: borrowed.config)
+        let borrowedTitle = AccountPresentation.menuBarTitle(rows: borrowedRows,
+                                                             interactiveID: borrowed.interactiveAccountID,
+                                                             borrow: borrowed.borrow, now: Self.now,
+                                                             differentiateWithoutColor: false, fits: { _ in true },
+                                                             calendar: Self.calendar)
+        #expect(borrowedTitle.value == "31%")
+        #expect(borrowedTitle.accessibilityLabel.contains("주간 사용률 31퍼센트"))
     }
 #endif
 }
