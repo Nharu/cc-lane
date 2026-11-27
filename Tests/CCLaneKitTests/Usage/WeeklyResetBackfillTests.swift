@@ -120,8 +120,8 @@ import Darwin
         return fixture
     }
 
-    private func core(_ fixture: UsageFixture) -> WeeklyResetBackfill {
-        WeeklyResetBackfill(environment: fixture.environment, timeZone: Self.utc)
+    private func core(_ fixture: UsageFixture, ccCmds: CCCmdsPresence = .present) -> WeeklyResetBackfill {
+        WeeklyResetBackfill(environment: fixture.environment, timeZone: Self.utc, ccCmds: ccCmds)
     }
 
     private func sources(_ fixture: UsageFixture) -> [String] {

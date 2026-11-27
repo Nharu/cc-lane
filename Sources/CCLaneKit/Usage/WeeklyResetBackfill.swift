@@ -27,15 +27,20 @@ import Foundation
 ///    한 번에 덧붙인다. 행 모양과 W7 선택은 기록자와 같고 `detected_at` 만 명령 시각이다.
 ///
 /// 출력에는 계정 id 와 시각만 싣고 조직 해시와 그룹 키는 싣지 않는다. 기억 파일은 읽지도 쓰지도 않는다.
+///
+/// cc-cmds 판정이 ``CCCmdsPresence/absent`` 이면 라우터 관측 로그를 읽지 않아 덧붙이는 행의 W7 칸이 비고, 보충 줄의
+/// W7 토막과 원자료의 「라우터 관측 로그」 줄을 싣지 않는다. 행 모양과 종료 코드는 판정과 무관하다.
 package struct WeeklyResetBackfill: Sendable {
     let environment: UsageEnvironment
     let timeZone: TimeZone
+    let ccCmds: CCCmdsPresence
     /// 발행기 잠금을 기다리는 예산. 발행기의 기본값과 같다.
     var lockBudget: Duration = .seconds(5)
 
-    package init(environment: UsageEnvironment, timeZone: TimeZone) {
+    package init(environment: UsageEnvironment, timeZone: TimeZone, ccCmds: CCCmdsPresence) {
         self.environment = environment
         self.timeZone = timeZone
+        self.ccCmds = ccCmds
     }
 
     /// 이력 줄 하나의 주간 창 관측.
@@ -86,7 +91,7 @@ package struct WeeklyResetBackfill: Sendable {
                 !existing.contains { $0.group == due.group && WeeklyResetRecorder.sameReset($0.resetAt, due.resetAt) }
             }
         }
-        let observe = fresh.isEmpty ? [] : RouteObserveLog(file: environment.routeObserveFile).read()
+        let observe = fresh.isEmpty || ccCmds == .absent ? [] : RouteObserveLog(file: environment.routeObserveFile).read()
         if !fresh.isEmpty, !dryRun {
             var bytes = Data()
             for due in fresh {
@@ -98,17 +103,20 @@ package struct WeeklyResetBackfill: Sendable {
                 return Self.refuse("주간 리셋 대조 행 덧붙이기 실패 errno=\(code)(\(environment.weeklyResetsFile.path))")
             }
         }
-        let format = ObservationReportCore(environment: environment, timeZone: timeZone)
+        let format = ObservationReportCore(environment: environment, timeZone: timeZone, ccCmds: ccCmds)
         var out: [String] = []
         for due in fresh {
             let members = due.members.isEmpty ? "(구성 계정 없음)" : due.members.joined(separator: ", ")
             var parts = ["보충", "구성 계정 \(members)", "리셋 \(format.time(due.resetAt))",
                          "리셋 직전 잔여 \(format.percent(bp: WeeklyResetRecorder.leftoverBp(due.utilization))) "
                              + "(\(format.time(due.observedAt)) 관측)"]
-            if let w7 = RouteObserveLog.lastW7(observe, group: due.group, resetAt: due.resetAt) {
-                parts.append("W7 \(format.percent(bp: w7.w7Bp)) (\(format.time(Double(w7.at))) 산출)")
-            } else {
-                parts.append("W7 기록 없음")
+            // W7 토막은 라우터 관측에서 오므로 cc-cmds 가 없으면 싣지 않는다.
+            if ccCmds == .present {
+                if let w7 = RouteObserveLog.lastW7(observe, group: due.group, resetAt: due.resetAt) {
+                    parts.append("W7 \(format.percent(bp: w7.w7Bp)) (\(format.time(Double(w7.at))) 산출)")
+                } else {
+                    parts.append("W7 기록 없음")
+                }
             }
             out.append(parts.joined(separator: " · "))
         }
@@ -122,8 +130,10 @@ package struct WeeklyResetBackfill: Sendable {
         out += [
             "원자료: 대조 행 \(environment.weeklyResetsFile.path)",
             "원자료: 사용량 이력 \(environment.usageHistoryDirectory.path)",
-            "원자료: 라우터 관측 로그 \(environment.routeObserveFile.path)",
         ]
+        if ccCmds == .present {
+            out.append("원자료: 라우터 관측 로그 \(environment.routeObserveFile.path)")
+        }
         return ObservationReport(exitCode: 0, out: out, err: [])
     }
 

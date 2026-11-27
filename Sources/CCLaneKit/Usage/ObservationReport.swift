@@ -15,13 +15,20 @@ package struct ObservationReport: Equatable, Sendable {
 /// w7-report 는 한 그룹의 이웃 두 행이 1.5주 넘게 벌어진 곳마다 「주차 빈칸」 줄을 행 줄들 뒤에 싣고, 빈칸이 하나라도
 /// 있으면 놓친 리셋 기록의 경로와 보충 명령을 담은 요약 한 줄을 원자료 줄 앞에 싣는다. 빈칸이 없으면 두 줄 모두
 /// 없다. 놓친 리셋 기록 파일은 읽지 않는다.
+///
+/// cc-cmds 판정이 ``CCCmdsPresence/absent`` 이면 라우터 관측 로그를 읽지 않고, 그 로그에서 오는 줄을 싣지 않는다 —
+/// w7-report 행의 W7·W7 이상·6시간 소진 토막과 두 요약 줄(「6시간 소진 판정 불가」 포함), pass-trace 의 「첫 GRANT」
+/// 줄, 원자료의 「라우터 관측 로그」 줄이다. 주차 빈칸 줄과 그 요약, 「기록 없음」, 종료 코드는 판정과 무관하다.
+/// ``CCCmdsPresence/present`` 이면 판정이 없던 때와 바이트로 같다.
 package struct ObservationReportCore: Sendable {
     let environment: UsageEnvironment
     let timeZone: TimeZone
+    let ccCmds: CCCmdsPresence
 
-    package init(environment: UsageEnvironment, timeZone: TimeZone) {
+    package init(environment: UsageEnvironment, timeZone: TimeZone, ccCmds: CCCmdsPresence) {
         self.environment = environment
         self.timeZone = timeZone
+        self.ccCmds = ccCmds
     }
 
     /// 리셋 직전 관측이 이보다 낡으면 판정에서 뺀다(초).
@@ -53,7 +60,7 @@ package struct ObservationReportCore: Sendable {
         // 관측 로그를 읽지 못해도 거부하지 않는다 — 거부하면 6시간 소진 판정과 무관한 「W7 이상」 판정까지 끊긴다.
         let observe: [RouteObserveLine]?
         let observeFile = environment.routeObserveFile
-        if rows.isEmpty {
+        if rows.isEmpty || ccCmds == .absent {
             observe = []
         } else {
             switch BoundedFileRead.read(observeFile, limit: RouteObserveLog.readLimit) {
@@ -71,16 +78,18 @@ package struct ObservationReportCore: Sendable {
         for row in rows {
             let members = row.members.isEmpty ? "(구성 계정 없음)" : row.members.joined(separator: ", ")
             var parts = ["구성 계정 \(members)", "리셋 \(time(row.resetAt))"]
+            guard ccCmds == .present else {
+                // 라우터 관측에서 오는 토막 없이 cc-lane 자신의 관측(리셋과 리셋 직전 잔여)만 싣는다.
+                parts.append(leftoverText(row))
+                out.append(parts.joined(separator: " · "))
+                continue
+            }
             if let w7 = row.w7Bp {
                 parts.append("W7 \(percent(bp: w7))" + (row.w7At.map { " (\(time(Double($0))) 산출)" } ?? ""))
             } else {
                 parts.append("W7 기록 없음")
             }
-            if let leftover = row.leftoverBp, let observed = row.leftoverObservedAt {
-                parts.append("리셋 직전 잔여 \(percent(bp: leftover)) (\(time(observed)) 관측)")
-            } else {
-                parts.append("리셋 직전 잔여 없음")
-            }
+            parts.append(leftoverText(row))
             if row.w7Bp == nil {
                 missingW7 += 1
                 parts.append("W7 이상 판정 제외(W7 기록 없음)")
@@ -136,7 +145,7 @@ package struct ObservationReportCore: Sendable {
         }
         if rows.isEmpty {
             out.append("기록 없음")
-        } else {
+        } else if ccCmds == .present {
             out.append("판정 가능한 \(judged)번 중 \(atLeast)번이 W7 이상 (W7 기록 없음 \(missingW7), W7 0 \(zeroW7), W7 낡음 \(staleW7), 관측 낡음 \(stale))")
             if observe == nil {
                 out.append("6시간 소진 판정 불가 — 관측 로그를 읽지 못했다(\(observeFile.path))")
@@ -200,7 +209,7 @@ package struct ObservationReportCore: Sendable {
         guard !selected.isEmpty else {
             return ObservationReport(exitCode: 0, out: ["기록 없음"] + sources(), err: [])
         }
-        let observe = RouteObserveLog(file: environment.routeObserveFile).read()
+        let observe = ccCmds == .present ? RouteObserveLog(file: environment.routeObserveFile).read() : []
         var out: [String] = []
         for pass in selected {
             out += trace(pass, observe: observe)
@@ -233,6 +242,7 @@ package struct ObservationReportCore: Sendable {
         }
         let org = history.last(where: { $0.at <= used + Self.dropLookAhead })?.orgHash
         let group = BorrowPolicy.groupKey(orgHash: org, id: pass.account)
+        guard ccCmds == .present else { return lines }
         if let grant = RouteObserveLog.firstGrant(observe, group: group, notBefore: firstDrop ?? used) {
             lines.append("  첫 GRANT \(time(Double(grant.at))) · 계정 \(grant.account ?? "없음") · basis \(grant.basis ?? "없음")")
         } else {
@@ -273,12 +283,23 @@ package struct ObservationReportCore: Sendable {
     // MARK: - 표현
 
     private func sources() -> [String] {
-        [
+        var lines = [
             "원자료: 대조 행 \(environment.weeklyResetsFile.path)",
             "원자료: 사용량 이력 \(environment.usageHistoryDirectory.path)",
-            "원자료: 라우터 관측 로그 \(environment.routeObserveFile.path)",
-            "원자료: 리셋권 기록 \(environment.resetPassFile.path)",
         ]
+        if ccCmds == .present {
+            lines.append("원자료: 라우터 관측 로그 \(environment.routeObserveFile.path)")
+        }
+        lines.append("원자료: 리셋권 기록 \(environment.resetPassFile.path)")
+        return lines
+    }
+
+    /// 행의 리셋 직전 잔여 토막.
+    private func leftoverText(_ row: WeeklyResetRow) -> String {
+        if let leftover = row.leftoverBp, let observed = row.leftoverObservedAt {
+            return "리셋 직전 잔여 \(percent(bp: leftover)) (\(time(observed)) 관측)"
+        }
+        return "리셋 직전 잔여 없음"
     }
 
     func time(_ epoch: Double) -> String {

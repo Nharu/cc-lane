@@ -39,7 +39,8 @@ enum UsageCommands {
                 let dryRun = parsed.flags.contains("--dry-run")
                 let now = Int64(Date().timeIntervalSince1970.rounded(.down))
                 return report(environment: environment) {
-                    WeeklyResetBackfill(environment: $0, timeZone: .current).run(now: now, dryRun: dryRun)
+                    WeeklyResetBackfill(environment: $0, timeZone: .current, ccCmds: ccCmds($0))
+                        .run(now: now, dryRun: dryRun)
                 }
             default:
                 throw UsageError(message: "모르는 하위 명령: usage \(verb)")
@@ -120,7 +121,14 @@ enum UsageCommands {
     /// 대조 명령 한 번. 환경을 해석해 코어를 부르고 줄을 낸다. 읽기만 한다.
     static func observe(environment: (_ trackerPlist: String?) throws(UsageEnvironmentError) -> UsageEnvironment,
                         _ body: (ObservationReportCore) -> ObservationReport) -> ExitCode {
-        report(environment: environment) { body(ObservationReportCore(environment: $0, timeZone: .current)) }
+        report(environment: environment) {
+            body(ObservationReportCore(environment: $0, timeZone: .current, ccCmds: ccCmds($0)))
+        }
+    }
+
+    /// 명령 한 번의 cc-cmds 판정. 해석한 환경의 cc-cmds 상태 디렉터리를 한 번 본다.
+    static func ccCmds(_ environment: UsageEnvironment) -> CCCmdsPresence {
+        CCCmdsPresence.probe(stateDirectory: environment.inventory.ccCmdsStateDirectory)
     }
 
     /// 환경을 해석해 코어를 부르고 보고의 줄과 종료 코드를 낸다. 환경 해석이 실패하면 환경 오류 줄과 거부다.

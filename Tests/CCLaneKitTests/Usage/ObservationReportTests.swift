@@ -10,8 +10,8 @@ import Foundation
     /// 2026-10-20 12:00 UTC.
     private static let reset: Int64 = 1_792_497_600
 
-    private func core(_ fixture: UsageFixture) -> ObservationReportCore {
-        ObservationReportCore(environment: fixture.environment, timeZone: Self.utc)
+    private func core(_ fixture: UsageFixture, ccCmds: CCCmdsPresence = .present) -> ObservationReportCore {
+        ObservationReportCore(environment: fixture.environment, timeZone: Self.utc, ccCmds: ccCmds)
     }
 
     private func sources(_ fixture: UsageFixture) -> [String] {
@@ -19,6 +19,15 @@ import Foundation
             "원자료: 대조 행 \(fixture.weeklyResetsFile.path)",
             "원자료: 사용량 이력 \(fixture.historyDirectory.path)",
             "원자료: 라우터 관측 로그 \(fixture.routeObserveFile.path)",
+            "원자료: 리셋권 기록 \(fixture.environment.resetPassFile.path)",
+        ]
+    }
+
+    /// cc-cmds 가 없을 때의 원자료 줄. 라우터 관측 로그 줄만 빠지고 순서는 그대로다.
+    private func absentSources(_ fixture: UsageFixture) -> [String] {
+        [
+            "원자료: 대조 행 \(fixture.weeklyResetsFile.path)",
+            "원자료: 사용량 이력 \(fixture.historyDirectory.path)",
             "원자료: 리셋권 기록 \(fixture.environment.resetPassFile.path)",
         ]
     }
