@@ -109,6 +109,24 @@ import Foundation
         #expect(table(f).admit(directory: work(f)) == .refusedUndecidable(.notADirectory(path: leases.path)))
     }
 
+    /// 상태 루트에 cc-cmds 디렉터리 자체가 없는 기기와 빈 임대 디렉터리를 가진 기기는 같은 판정을 받고, 둘 다
+    /// 허용·비어 있음이다.
+    @Test func absentCcCmdsDirectoryJudgesLikeAnEmptyLeaseDirectory() throws {
+        let absent = try fixture()
+        #expect(!FileManager.default.fileExists(atPath: absent.environment.ccCmdsStateDirectory.path))
+        let empty = try fixture()
+        try FileManager.default.createDirectory(at: empty.environment.leasesDirectory,
+                                                withIntermediateDirectories: true)
+        for f in [absent, empty] {
+            #expect(table(f).admit(directory: work(f)) == .allow)
+            #expect(table(f).admit(group: group(f, "u3", "u4")) == .allow)
+            #expect(table(f).admit(group: group(f, "u3"), toleratingGrantsWrittenBy: Self.bound,
+                                   heldBy: group(f, "u3")) == .allow)
+            #expect(table(f).classify(group: group(f, "u3"), toleratingGrantsWrittenBy: Self.bound) == .free)
+        }
+        #expect(!FileManager.default.fileExists(atPath: absent.environment.ccCmdsStateDirectory.path))
+    }
+
     // MARK: - 그룹 판정
 
     private func group(_ f: InventoryFixture, _ ids: String...) -> [BorrowGroupMember] {

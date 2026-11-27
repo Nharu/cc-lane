@@ -134,6 +134,57 @@ import Foundation
         #expect(!out.contains { $0.contains("u3") && $0.hasPrefix("주차 빈칸") })
     }
 
+    /// cc-cmds 가 없으면 행 줄은 구성 계정·리셋·리셋 직전 잔여만 싣고, W7·6시간 소진 토막과 두 요약 줄이 없다.
+    /// 관측 로그가 있어도 읽지 않는다. 주차 빈칸 줄과 그 요약은 그대로다.
+    @Test func w7ReportWithoutCcCmdsShowsOnlyLaneObservations() throws {
+        let fixture = try UsageFixture(trash: trash)
+        let week: Int64 = 604_800
+        try writeRows(fixture, Self.row(members: ["u1"], leftover: 5400, observedAgo: 60, w7: 1250, group: "org:aaaa")
+            + Self.row(resetAt: Self.reset + 2 * week, members: ["u1", "u2"], group: "org:aaaa"))
+        try fixture.writeRouteObserve(Data((Self.burn(Self.week, u: 1000, rho: Self.rho, group: "org:aaaa")
+            + Self.burn(Self.week + 21_600, u: 1500, group: "org:aaaa")).utf8))
+        let report = core(fixture, ccCmds: .absent).w7Report()
+        #expect(report.exitCode == 0)
+        #expect(report.err.isEmpty)
+        #expect(report.out == [
+            "구성 계정 u1 · 리셋 2026-10-20 12:00 · 리셋 직전 잔여 54.00% (2026-10-20 11:59 관측)",
+            "구성 계정 u1, u2 · 리셋 2026-11-03 12:00 · 리셋 직전 잔여 30.00% (2026-11-03 11:59 관측)",
+            "주차 빈칸 · 구성 계정 u1, u2 · 리셋 2026-10-20 12:00 ~ 2026-11-03 12:00 사이 대조 행 없음",
+            "주차 빈칸 1곳 — 놓친 리셋 기록 \(fixture.weeklyResetMissesFile.path), "
+                + "이력이 남아 있으면 cc-lane usage backfill-resets 로 보충한다",
+        ] + absentSources(fixture))
+        #expect(!report.out.contains { $0.contains("W7") || $0.contains("6시간 소진") })
+    }
+
+    /// 관측 로그를 읽지 못하는 자리여도 cc-cmds 가 없으면 「판정 불가」 줄이 나오지 않는다.
+    @Test func w7ReportWithoutCcCmdsIgnoresAnUnreadableObserveLog() throws {
+        let fixture = try UsageFixture(trash: trash)
+        try writeRows(fixture, Self.row(members: ["u1"], leftover: 5400, observedAgo: 60, w7: 1250))
+        try FileManager.default.createDirectory(at: fixture.routeObserveFile, withIntermediateDirectories: true)
+        let report = core(fixture, ccCmds: .absent).w7Report()
+        #expect(report.exitCode == 0)
+        #expect(report.out == ["구성 계정 u1 · 리셋 2026-10-20 12:00 · 리셋 직전 잔여 54.00% (2026-10-20 11:59 관측)"]
+                + absentSources(fixture))
+    }
+
+    @Test func w7ReportWithoutRowsOrCcCmdsSaysNoRecord() throws {
+        let fixture = try UsageFixture(trash: trash)
+        let report = core(fixture, ccCmds: .absent).w7Report()
+        #expect(report.exitCode == 0)
+        #expect(report.out == ["기록 없음"] + absentSources(fixture))
+    }
+
+    /// 대조 행 판독 거부는 cc-cmds 판정과 무관하다.
+    @Test func unreadableRowsAreRefusedAlikeWithoutCcCmds() throws {
+        let fixture = try UsageFixture(trash: trash)
+        try FileManager.default.createDirectory(at: fixture.weeklyResetsFile, withIntermediateDirectories: true)
+        let present = core(fixture).w7Report()
+        let absent = core(fixture, ccCmds: .absent).w7Report()
+        #expect(present.exitCode == 1)
+        #expect(absent.exitCode == present.exitCode)
+        #expect(absent.err == present.err)
+    }
+
     // MARK: - w7-report 의 6시간 소진 판정
 
     /// 리셋 한 주 전. 관측 줄은 이 시각부터 쓴다.
@@ -564,6 +615,34 @@ import Foundation
                                                 withIntermediateDirectories: true)
         try Data("{\"schema\": \"cc-lane-reset-passes v1\", \"passes\": [".utf8).write(to: fixture.environment.resetPassFile)
         let report = core(fixture).passTrace(id: nil, now: Self.used)
+        #expect(report.exitCode == 1)
+        #expect(report.out.isEmpty)
+        #expect(report.err == ["cc-lane: 거부: 리셋권 기록 판독 실패(\(fixture.environment.resetPassFile.path))"])
+    }
+
+    /// cc-cmds 가 없으면 첫 GRANT 줄이 없고, 창별 줄과 머리 줄은 그대로다.
+    @Test func passTraceWithoutCcCmdsOmitsTheFirstGrant() throws {
+        let fixture = try traceInputs()
+        let report = core(fixture, ccCmds: .absent).passTrace(id: "rp-0000000a", now: Self.used + 1000)
+        #expect(report.exitCode == 0)
+        #expect(report.out == [
+            "리셋권 rp-0000000a · 계정 u1 · 종류 both · 사용 표시 2026-10-16 00:20",
+            "  5시간 창: 처음 낮아진 발행 2026-10-16 00:22 · 사용률 80.0% → 2.0% · "
+                + "resets_at 2026-10-16 03:20 → 2026-10-16 05:22",
+            "  주간 창: 처음 낮아진 발행 2026-10-16 00:22 · 사용률 50.0% → 10.0%",
+        ] + absentSources(fixture))
+        let all = core(fixture, ccCmds: .absent).passTrace(id: nil, now: Self.used + 1000)
+        #expect(!all.out.contains { $0.contains("첫 GRANT") })
+        #expect(core(fixture, ccCmds: .absent).passTrace(id: "rp-ffffffff", now: Self.used).out
+                == ["기록 없음"] + absentSources(fixture))
+    }
+
+    @Test func brokenResetPassRecordIsRefusedWithoutCcCmds() throws {
+        let fixture = try UsageFixture(trash: trash)
+        try FileManager.default.createDirectory(at: fixture.environment.resetPassFile.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try Data("{\"schema\": \"cc-lane-reset-passes v1\", \"passes\": [".utf8).write(to: fixture.environment.resetPassFile)
+        let report = core(fixture, ccCmds: .absent).passTrace(id: nil, now: Self.used)
         #expect(report.exitCode == 1)
         #expect(report.out.isEmpty)
         #expect(report.err == ["cc-lane: 거부: 리셋권 기록 판독 실패(\(fixture.environment.resetPassFile.path))"])

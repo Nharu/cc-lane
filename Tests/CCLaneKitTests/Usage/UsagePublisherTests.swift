@@ -734,6 +734,26 @@ extension UsagePublisherTests {
             }
         }
 
+        /// cc-cmds 가 없는 기기에서 운영 임대 수 판독은 0 이고, 그 판독을 쓴 발행은 빈 임대 디렉터리를 가진
+        /// 기기와 같은 대여 결정을 내며, 발행이 cc-cmds 디렉터리를 만들지 않는다.
+        @Test func absentCcCmdsPublishesLikeAnEmptyLeaseDirectory() throws {
+            let absent = try enrolled()
+            let empty = try enrolled()
+            try FileManager.default.createDirectory(at: empty.environment.inventory.leasesDirectory,
+                                                    withIntermediateDirectories: true)
+            var decisions: [JSONObject] = []
+            for fixture in [absent, empty] {
+                let lentLive = LendingSources.production(fixture.environment).lentLive
+                #expect(lentLive("cc") == 0)
+                #expect(lentLive("u1") == 0)
+                try publish(fixture, lentLive: lentLive)
+                decisions.append(try #require(try fixture.publishedLending("cc")))
+            }
+            #expect(decisions[0] == decisions[1])
+            #expect(try reason(absent) == "history-short")
+            #expect(!FileManager.default.fileExists(atPath: absent.environment.inventory.ccCmdsStateDirectory.path))
+        }
+
         /// 대여에 등록된 cc 와 무인 u1. cc 의 `five_hour_limit` 수동 지정은 JSON 조각(`nil` 이면 키 없음)이고,
         /// 리셋 10시간 뒤의 강제 열기를 둬 표본 이력·지평·여유 조건을 건너뛴다 — 5시간 조건만 남는다.
         private func forcedOpen(ccLimit: String?, ccSession: String) throws -> UsageFixture {

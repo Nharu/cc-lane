@@ -192,6 +192,44 @@ import Darwin
         #expect(FileManager.default.fileExists(atPath: lockFile.path) == lockExisted)
     }
 
+    /// cc-cmds 가 없을 때의 원자료 줄. 라우터 관측 로그 줄만 빠진다.
+    private func absentSources(_ fixture: UsageFixture) -> [String] {
+        Array(sources(fixture).prefix(2))
+    }
+
+    /// cc-cmds 가 없을 때의 보충 줄. W7 토막만 빠진다.
+    private static let absentPreviews = previews.map { $0.components(separatedBy: " · W7 ")[0] }
+
+    /// cc-cmds 가 없으면 관측 로그가 있어도 읽지 않아, 보충 줄에 W7 토막이 없고 원자료에 관측 로그가 없다. 덧붙이는
+    /// 행은 관측 로그가 없는 기기에서 cc-cmds 가 있을 때 덧붙이는 행과 바이트로 같다.
+    @Test func backfillWithoutCcCmdsOmitsRouterObservations() throws {
+        let absent = try seeded()
+        let report = core(absent, ccCmds: .absent).run(now: Self.now, dryRun: false)
+        #expect(report.exitCode == 0)
+        #expect(report.err.isEmpty)
+        #expect(report.out == Self.absentPreviews + ["보충한 행 4개"] + absentSources(absent))
+        #expect(!report.out.contains { $0.contains("W7") })
+
+        let present = try seeded()
+        try FileManager.default.removeItem(at: present.routeObserveFile)
+        let presentReport = core(present).run(now: Self.now, dryRun: false)
+        #expect(presentReport.exitCode == 0)
+        #expect(presentReport.out.filter { $0.hasPrefix("보충 · ") }.allSatisfy { $0.hasSuffix(" · W7 기록 없음") })
+        let absentBytes = try Data(contentsOf: absent.weeklyResetsFile)
+        #expect(absentBytes == (try Data(contentsOf: present.weeklyResetsFile)))
+        #expect(String(decoding: absentBytes, as: UTF8.self).components(separatedBy: "\"w7_bp\":null").count == 5)
+    }
+
+    @Test func dryRunWithoutCcCmdsFollowsTheSameLineRule() throws {
+        let fixture = try seeded()
+        let before = try Data(contentsOf: fixture.weeklyResetsFile)
+        let report = core(fixture, ccCmds: .absent).run(now: Self.now, dryRun: true)
+        #expect(report.exitCode == 0)
+        #expect(report.out == Self.absentPreviews + ["보충할 행 4개 — --dry-run 이라 쓰지 않았다"]
+                + absentSources(fixture))
+        #expect(try Data(contentsOf: fixture.weeklyResetsFile) == before)
+    }
+
     /// 날짜 파일 하나라도 읽지 못하면 거부하고 행을 쓰지 않는다.
     @Test func unreadableDayFileIsRefused() throws {
         let fixture = try seeded()
