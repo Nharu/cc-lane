@@ -154,6 +154,30 @@ import Foundation
         }
     }
 
+    /// 등록 흐름은 로그인 자식 프로세스를 쥐므로 델리게이트만 만든다. 델리게이트 밖의 생성과 상태 선언의
+    /// 보유는 실패하고, 델리게이트 파일 안의 생성은 통과한다.
+    @Test func registrationFlowIsOwnedByTheDelegate() async throws {
+        for call in ["let f = AccountRegistrationFlow(lifecycle: l, queue: q)",
+                     "@State private var flow = AccountRegistrationFlow(lifecycle: l)",
+                     "@State private var flow: AccountRegistrationFlow?"] {
+            var files = goodTree
+            files["MenuContentView.swift"] = Self.menu.replacingOccurrences(
+                of: "@State private var expanded = false", with: call)
+            let outcome = try await run(files: files)
+            #expect(outcome.status == 1, "\(call)")
+            #expect(outcome.stderr.contains("MenuContentView.swift"), "\(call)")
+        }
+        var files = goodTree
+        files["AppDelegate.swift"] = Self.delegate.replacingOccurrences(
+            of: "private var tickTimer: DispatchSourceTimer?",
+            with: "private var tickTimer: DispatchSourceTimer?\n"
+                + "    let registrationFlow = AccountRegistrationFlow(lifecycle: l, queue: q)")
+        files["MenuContentView.swift"] = Self.menu.replacingOccurrences(
+            of: "@State private var expanded = false", with: "let flow: AccountRegistrationFlow")
+        let outcome = try await run(files: files)
+        #expect(outcome.status == 0, "\(outcome.stderr)")
+    }
+
     /// 이름에 `LaneLock` 을 품은 다른 호출은 생성이 아니다.
     @Test func laneLockMatchesOnAWordBoundary() async throws {
         var files = goodTree

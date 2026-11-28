@@ -20,5 +20,19 @@ struct CCLaneApp: App {
         Settings {
             SettingsView(state: delegate.engineState, actions: delegate)
         }
+
+        // 등록 흐름은 델리게이트가 쥔다. 창이 닫히면 진행 중인 로그인 프로세스를 끝낸다.
+        Window(AccountRegistrationWindow.title, id: AccountRegistrationWindow.id) {
+            if let flow = delegate.registrationFlow {
+                AccountRegistrationView(flow: flow) { delegate.registrationWindowClosed() }
+            } else {
+                Text("계정 목록 경로를 정하지 못해 등록할 수 없습니다")
+                    .font(.system(size: 12))
+                    .padding(20)
+                    .frame(width: 420)
+            }
+        }
+        .windowResizability(.contentSize)
+        .defaultPosition(.center)
     }
 }

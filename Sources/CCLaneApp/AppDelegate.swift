@@ -73,6 +73,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
     private static let log = Logger(subsystem: "cc-lane.app", category: "delegate")
 
     let engineState: EngineState
+    /// 등록 창의 흐름. 로그인 자식 프로세스를 쥐므로 창 뷰가 아니라 여기 둔다. 인벤토리 경로를 풀지
+    /// 못했으면 없다.
+    let registrationFlow: AccountRegistrationFlow?
 
     private let paths: AppPaths
     private let configDocument: PolicyConfigDocument
@@ -123,6 +126,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
         self.engineState = EngineState(
             notifications: NotificationGate(authorizer: UserNotificationAuthorizer(),
                                             poster: UserNotificationPoster()))
+        self.registrationFlow = Self.makeRegistrationFlow()
         super.init()
         ApplicationDelegateRegistry.shared.register(self)
     }
@@ -504,6 +508,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.exportState() }
         })
+    }
+
+    // MARK: - 계정 등록
+
+    /// 인벤토리 환경은 레인 조립과 같은 사용량 환경 해석에서 얻는다. 로그인 명령에 물려줄 환경은 위생을
+    /// 마친 뒤의 앱 환경이다. 인벤토리 쓰기와 CLI 찾기는 잠금과 로그인 셸 질의를 기다릴 수 있으므로 메인이
+    /// 아니라 흐름 전용 직렬 큐에서 한다.
+    private static func makeRegistrationFlow() -> AccountRegistrationFlow? {
+        let environment = ProcessInfo.processInfo.environment
+        guard let usage = try? UsageEnvironment.resolve(home: environment["HOME"],
+                                                        xdgConfigHome: environment["XDG_CONFIG_HOME"],
+                                                        xdgStateHome: environment["XDG_STATE_HOME"])
+        else { return nil }
+        let inventory = usage.inventory
+        return AccountRegistrationFlow(
+            lifecycle: AccountLifecycle(environment: inventory),
+            queue: DispatchQueue(label: "cc-lane.app.account-registration"),
+            locator: .system(home: inventory.home, shell: environment["SHELL"]),
+            runner: ClaudeAuthProcess(), baseEnvironment: environment,
+            openTerminal: { command in Self.openTerminal(with: command) })
+    }
+
+    /// 로그인 명령을 클립보드에 넣고 터미널 앱을 연다. 붙여 넣어 실행하는 것은 사람이다.
+    private static func openTerminal(with command: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(command, forType: .string)
+        guard let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal")
+        else { return }
+        NSWorkspace.shared.openApplication(at: terminal, configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    /// 등록 창이 닫혔다. 진행 중인 로그인 프로세스를 끝내고 다음 열림을 입력 단계에서 시작한다.
+    func registrationWindowClosed() {
+        registrationFlow?.cancel()
     }
 
     // MARK: - config

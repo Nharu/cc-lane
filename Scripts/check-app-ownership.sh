@@ -33,7 +33,7 @@ MIN_SCANNED=3
 
 # 델리게이트만 만들 수 있는 타입. 이 목록에 더하는 것은 소유 경계를 넓히는 결정이므로 여기
 # 한 곳에만 적는다.
-OWNED_TYPES='StateStore|AuditLog|MutationCoordinator|BorrowController|LaneLock|DaemonLock|EngineState|NotificationGate|ConfigDirectoryWatcher|TickWork|DispatchSourceTimer|Timer|NSTimer|InteractiveLaneRuntime|InteractiveLaneCore|InteractiveNoticeQueue'
+OWNED_TYPES='StateStore|AuditLog|MutationCoordinator|BorrowController|LaneLock|DaemonLock|EngineState|NotificationGate|ConfigDirectoryWatcher|TickWork|DispatchSourceTimer|Timer|NSTimer|InteractiveLaneRuntime|InteractiveLaneCore|InteractiveNoticeQueue|AccountRegistrationFlow'
 
 B='(^|[^A-Za-z0-9_])'
 E='([^A-Za-z0-9_]|$)'
@@ -145,6 +145,8 @@ expect miss construct 'final class InteractiveNoticeQueue: InteractiveNoticeSink
 expect miss construct 'if x == InteractiveNoticeQueue.capacity {'
 expect miss construct '// let r = try InteractiveLaneRuntime(core: c)'
 expect miss construct 'let s = "InteractiveLaneCore.production(env: e)"'
+expect hit construct 'let f = AccountRegistrationFlow(lifecycle: l, queue: q)'
+expect miss construct 'final class AccountRegistrationFlow {'
 expect hit delegate_construct 'let d = AppDelegate()'
 expect hit delegate_construct 'let d = AppDelegate.init()'
 expect hit delegate_construct 'let d: AppDelegate = .init()'
@@ -159,6 +161,7 @@ expect hit state "$(printf '@State\nprivate var timer: DispatchSourceTimer?')"
 expect hit state '@State private var t = DispatchSource.makeTimerSource(queue: q)'
 expect hit state '@State private var q: InteractiveNoticeQueue'
 expect hit state '@StateObject var lane: InteractiveLaneRuntime'
+expect hit state '@State private var flow = AccountRegistrationFlow(lifecycle: l)'
 expect miss state '@State private var expanded = false'
 expect miss state 'let state: EngineState'
 expect miss state '@NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate'
