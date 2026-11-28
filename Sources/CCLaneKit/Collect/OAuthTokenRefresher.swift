@@ -7,8 +7,9 @@ import Foundation
 // - 갱신 잠금 둘을 대여 기전과 같은 함수로 쥐고, 잠금 안에서 항목을 다시 읽는다. 그사이 Claude Code 가
 //   갱신했으면 그 토큰을 쓰고 요청을 보내지 않는다. 요청 직전에 그 슬롯이 아직 이 계정의 것인지(대여·재결속)
 //   잠금 안에서 다시 묻고, 아니면 요청도 되쓰기도 하지 않는다.
-// - 잠금 보유를 레인 CLI 의 인계 기준(7.5초)보다 짧은 예산 안에 묶는다. 토큰 요청은 5초 상한이고, 예산을
-//   넘긴 뒤에는 요청도 되쓰기도 새로 시작하지 않는다. 되쓰기마다 직전에 슬롯을 다시 읽어, 잠금 아래에서 읽은
+// - 잠금 보유를 레인 CLI 의 인계 기준(7.5초)보다 짧은 예산 안에 묶는다. 토큰 요청은 갱신기가 직접 무장한
+//   5초 마감과 경주시켜, 전송의 시간 제한이 얼마든 5초가 지나면 응답을 기다리지 않고 버린다. 예산을 넘긴
+//   뒤에는 요청도 되쓰기도 새로 시작하지 않는다. 되쓰기마다 직전에 슬롯을 다시 읽어, 잠금 아래에서 읽은
 //   바이트 그대로일 때만 쓴다 — 다르면 다른 쓰기 주체가 그사이 썼으므로 덮지 않는다.
 // - 되쓰기가 가능한지(항목 존재·키체인 잠금 해제·허용 창 사전 점검)를 요청 전에 확인한다. 허용 창이 뜰
 //   되쓰기면 요청을 보내지 않는다.
@@ -58,7 +59,8 @@ struct OAuthTokenRefresher: Sendable {
     static let expiryMarginMilliseconds: Int64 = 60_000
     /// 한 시도 안의 되쓰기 상한.
     static let writeAttempts = 3
-    /// 토큰 요청 한 번의 시간 상한. 프로덕션 전송은 이 값으로 만든다(`OAuthURLSessionTransport(timeout:)`).
+    /// 토큰 요청 한 번의 시간 상한. 요청의 유휴 시간 제한으로도 싣지만, 전체 시간은 갱신기가 이 값으로 무장한
+    /// 마감이 묶는다 — 전송 세션의 리소스 시간 제한(사용량 전송은 10초)에 기대지 않는다.
     static let requestTimeout: Duration = .seconds(5)
     /// 잠금을 쥔 뒤 이만큼이 지나면 토큰 요청도 되쓰기도 새로 시작하지 않는다. 레인 CLI 는 7.5초 넘게 멈춘
     /// cc-lane 잠금을 인계하므로, 마지막 되쓰기 한 번이 걸리는 시간을 남겨 그보다 짧게 둔다.
@@ -72,11 +74,14 @@ struct OAuthTokenRefresher: Sendable {
     let now: @Sendable () -> Date
     /// 잠금 보유 시간을 재는 단조 시계. 벽시계가 움직여도 예산이 늘지 않는다.
     let monotonic: @Sendable () -> ContinuousClock.Instant
+    /// 토큰 요청의 마감을 무장한다. 프로덕션은 협력 스레드풀과 무관한 DispatchSource 타이머다.
+    let deadlineArming: any LoginDeadlineArming
 
     init(reader: any LoginCredentialReading, store: any KeychainStore, access: any LoginCredentialAccessChecking,
          transport: any OAuthHTTPTransport, lock: any OAuthRefreshLocking = OAuthRefreshFileLock(),
          now: @escaping @Sendable () -> Date = { Date() },
-         monotonic: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }) {
+         monotonic: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
+         deadlineArming: any LoginDeadlineArming = LoginDispatchDeadlineArming()) {
         self.reader = reader
         self.store = store
         self.access = access
@@ -84,6 +89,7 @@ struct OAuthTokenRefresher: Sendable {
         self.lock = lock
         self.now = now
         self.monotonic = monotonic
+        self.deadlineArming = deadlineArming
     }
 
     /// 만료됐거나 여유 안에 만료되는가.
@@ -130,7 +136,7 @@ struct OAuthTokenRefresher: Sendable {
             return .failed(.refreshFailed, pending: nil)
         }
 
-        let reply = await transport.send(Self.makeRequest(credential.refresh))
+        let reply = await sendWithinRequestTimeout(Self.makeRequest(credential.refresh))
         let receivedAt = now()
         guard let grant = Self.parseGrant(reply) else { return .failed(.refreshFailed, pending: nil) }
         let expiresAt = Self.milliseconds(receivedAt) + grant.expiresInSeconds * 1000
@@ -244,6 +250,17 @@ struct OAuthTokenRefresher: Sendable {
     }
 
     // MARK: - 요청과 응답
+
+    /// 토큰 요청을 `requestTimeout` 마감과 경주시킨다. 마감이 이기면 전송 작업을 취소하고 응답을 기다리지 않은 채
+    /// 전송 실패로 돌려준다 — 전송이 취소를 따르지 않아도 잠금 보유는 마감에서 끝난다.
+    private func sendWithinRequestTimeout(_ request: URLRequest) async -> OAuthHTTPReply {
+        let deadline = LoginBatchDeadline()
+        let armed = deadlineArming.arm(after: Self.requestTimeout) { deadline.fire() }
+        let transport = self.transport
+        let raced = await deadline.race { _ in await transport.send(request) }
+        armed.disarm()
+        return raced.value ?? .transportFailed
+    }
 
     /// JSON 본문의 갱신 요청. 리프레시 토큰 원값을 읽는 자리는 여기 하나다.
     static func makeRequest(_ refresh: LoginRefreshSecret) -> URLRequest {

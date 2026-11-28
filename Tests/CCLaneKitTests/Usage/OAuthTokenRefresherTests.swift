@@ -30,29 +30,40 @@ import Testing
         let transport: ScriptedHTTPTransport
         let lock: CollectTestLock
         let monotonic: CollectMonotonic
+        let arming: LoginTestDeadlineArming
         let refresher: OAuthTokenRefresher
         private let owns: Bool
 
         /// `duringRequest` 는 토큰 요청이 나가 있는 동안 일어나는 일이다(응답을 돌려주기 직전에 돈다).
+        /// `stallsUntilDeadline` 이면 토큰 요청은 응답하지 않고, 나간 직전에 요청 마감의 방아쇠를 당긴 뒤 취소될
+        /// 때까지 붙든다 — 전송의 시간 제한이 마감보다 긴 경우다.
         init(blob: Data? = OAuthTokenRefresherTests.expiredBlob(), replies: [OAuthHTTPReply] = [grant()],
              verdict: LoginAccessVerdict = .readable, reader: (any LoginCredentialReading)? = nil,
-             lockHeld: Bool = false, owns: Bool = true,
+             lockHeld: Bool = false, owns: Bool = true, stallsUntilDeadline: Bool = false,
              duringRequest: (@Sendable (ScriptedBorrowKeychain, CollectMonotonic) async -> Void)? = nil) {
             let keychain = ScriptedBorrowKeychain(seed: blob.map { [OAuthTokenRefresherTests.slot: $0] } ?? [:])
             let monotonic = CollectMonotonic()
+            let arming = LoginTestDeadlineArming()
             self.keychain = keychain
             self.monotonic = monotonic
+            self.arming = arming
             self.owns = owns
             let transport = ScriptedHTTPTransport(replies: replies)
             self.transport = transport
             lock = CollectTestLock(held: lockHeld)
             let access = CollectFixedAccess(verdict: verdict)
-            let sending: any OAuthHTTPTransport = duringRequest.map { hook in
-                CollectHookTransport(inner: transport, hook: { await hook(keychain, monotonic) })
-            } ?? transport
+            let sending: any OAuthHTTPTransport
+            if stallsUntilDeadline {
+                sending = CollectStallingTransport(inner: transport, onSend: { arming.pullLatest() })
+            } else if let duringRequest {
+                sending = CollectHookTransport(inner: transport, hook: { await duringRequest(keychain, monotonic) })
+            } else {
+                sending = transport
+            }
             refresher = OAuthTokenRefresher(reader: reader ?? LoginKeychainReader(store: keychain, access: access),
                                             store: keychain, access: access, transport: sending, lock: lock,
-                                            now: { OAuthTokenRefresherTests.now }, monotonic: { monotonic.now })
+                                            now: { OAuthTokenRefresherTests.now }, monotonic: { monotonic.now },
+                                            deadlineArming: arming)
         }
 
         func refresh() async -> OAuthRefreshOutcome {
@@ -308,6 +319,33 @@ import Testing
         #expect(await rig.stored == Self.expiredBlob())
     }
 
+    /// 전송이 5초 안에 응답하지 않으면(세션의 시간 제한이 더 길어도) 갱신기가 무장한 5초 마감이 요청을 버린다.
+    /// 응답을 기다리며 잠금을 더 쥐지 않고, 되쓰지도 보류를 남기지도 않는다.
+    @Test func tokenRequestIsAbandonedAtItsOwnDeadline() async {
+        let rig = Rig(stallsUntilDeadline: true)
+        guard case .failed(.refreshFailed, nil) = await rig.refresh() else {
+            Issue.record("마감이 지난 토큰 요청의 응답을 기다렸거나 다른 결과로 끝났다")
+            return
+        }
+        #expect(rig.arming.armedDurations == [OAuthTokenRefresher.requestTimeout])
+        #expect(OAuthTokenRefresher.requestTimeout == .seconds(5))
+        #expect(rig.arming.isDisarmed(0))
+        #expect(await rig.tokenRequests == 1)
+        #expect(await rig.keychain.totalWriteAttempts == 0)
+        #expect(await rig.stored == Self.expiredBlob())
+    }
+
+    /// 마감 전에 온 응답은 그대로 쓰이고, 마감은 해제된다.
+    @Test func tokenRequestAnsweredBeforeItsDeadlineDisarmsIt() async {
+        let rig = Rig()
+        guard case .refreshed = await rig.refresh() else {
+            Issue.record("마감 전에 온 응답으로 갱신되지 않았다")
+            return
+        }
+        #expect(rig.arming.armedDurations == [OAuthTokenRefresher.requestTimeout])
+        #expect(rig.arming.isDisarmed(0))
+    }
+
     /// 잠금 안의 사전 단계가 예산을 먹어 요청이 상한까지 걸리면 예산을 넘길 때는 요청을 보내지 않는다.
     @Test func preflightThatLeavesNoRoomForTheRequestSendsNothing() async {
         let rig = Rig()
@@ -407,6 +445,43 @@ struct CollectHookTransport: OAuthHTTPTransport {
         let reply = await inner.send(request)
         await hook()
         return reply
+    }
+}
+
+/// 각본 전송에 요청을 남긴 뒤 응답하지 않고, `onSend` 를 부르고 나서 취소될 때까지 붙든다 — 시간 제한이 마감보다
+/// 긴 세션의 느린 응답을 흉내 낸다. 취소되면 전송 실패를 돌려준다.
+final class CollectStallingTransport: OAuthHTTPTransport, @unchecked Sendable {
+    private let inner: ScriptedHTTPTransport
+    private let onSend: @Sendable () -> Void
+    private let lock = NSLock()
+    private var cancelled = false
+    private var waiter: CheckedContinuation<Void, Never>?
+
+    init(inner: ScriptedHTTPTransport, onSend: @escaping @Sendable () -> Void) {
+        self.inner = inner
+        self.onSend = onSend
+    }
+
+    func send(_ request: URLRequest) async -> OAuthHTTPReply {
+        _ = await inner.send(request)
+        onSend()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                lock.lock()
+                let resumeNow = cancelled
+                if !resumeNow { waiter = continuation }
+                lock.unlock()
+                if resumeNow { continuation.resume() }
+            }
+        } onCancel: {
+            lock.lock()
+            cancelled = true
+            let pending = waiter
+            waiter = nil
+            lock.unlock()
+            pending?.resume()
+        }
+        return .transportFailed
     }
 }
 
