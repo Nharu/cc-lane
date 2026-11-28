@@ -1,0 +1,149 @@
+import Foundation
+import Testing
+@testable import CCLaneKit
+
+// 갱신 전용 판독과 토큰 칸 치환. 판독은 판정 투영과 같은 기준으로 살아 있는 자격·죽은 표시·알아보지 못한
+// 모양을 가르고, 치환은 토큰 칸의 값 구간만 바꿔 나머지 바이트를 그대로 둔다.
+
+@Suite struct LoginRefreshCredentialTests {
+    private typealias F = LoginFixtures
+
+    private static let otherObject = "\"mcpOAuth\":{\"srv\":{\"accessToken\":\"keep-me\",\"n\":[1,2.5e3,null,true]}}"
+
+    /// 다른 객체·공백·키 순서가 섞인 원 블롭.
+    private static func blob(access: String = F.accessCanary(1), refresh: String = F.refreshCanary(1),
+                             expiresAt: String = "1700000000000", refreshExpiry: String? = "1800000000000",
+                             extra: String = "") -> Data {
+        let refreshExpiryMember = refreshExpiry.map { ", \"refreshTokenExpiresAt\" : \($0)" } ?? ""
+        return Data(("{ \"organizationUuid\": \"org\",\n  \"claudeAiOauth\" : {\"scopes\":[\"user:inference\"],"
+            + " \"accessToken\": \"\(access)\", \"refreshToken\":\"\(refresh)\",\n \"expiresAt\": \(expiresAt)"
+            + "\(refreshExpiryMember)\(extra) },\n  \(otherObject) }\n").utf8)
+    }
+
+    private static func credential(_ data: Data) -> LoginRefreshCredential? {
+        guard case .credential(let credential) = LoginRefreshCredential.read(data) else { return nil }
+        return credential
+    }
+
+    private static func oauth(_ data: Data) -> [String: Any]? {
+        let top = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        return top?["claudeAiOauth"] as? [String: Any]
+    }
+
+    @Test func readsLiveCredential() throws {
+        let data = Self.blob()
+        let credential = try #require(Self.credential(data))
+        #expect(credential.expiresAt == 1_700_000_000_000)
+        #expect(credential.refreshTokenExpiresAt == 1_800_000_000_000)
+        #expect(credential.refresh.revealedRefreshToken == F.refreshCanary(1))
+        #expect(credential.blob.isSameBytes(as: data))
+    }
+
+    @Test func readsDeadTriple() {
+        guard case .dead = LoginRefreshCredential.read(Self.blob(access: "", refresh: "", expiresAt: "0")) else {
+            Issue.record("죽은 표시 3중이 dead 로 읽히지 않았다")
+            return
+        }
+    }
+
+    @Test(arguments: [
+        "{}",
+        "[]",
+        "{\"claudeAiOauth\":\"x\"}",
+        "{\"claudeAiOauth\":{\"accessToken\":\"a\",\"refreshToken\":\"r\"}}",
+        "{\"claudeAiOauth\":{\"accessToken\":\"a\",\"refreshToken\":\"r\",\"expiresAt\":1.5}}",
+        "{\"claudeAiOauth\":{\"accessToken\":\"a\",\"refreshToken\":\"r\",\"expiresAt\":\"1\"}}",
+        "{\"claudeAiOauth\":{\"accessToken\":1,\"refreshToken\":\"r\",\"expiresAt\":1}}",
+        "{\"claudeAiOauth\":{\"accessToken\":\"a\",\"refreshToken\":\"\",\"expiresAt\":1}}",
+        "{\"claudeAiOauth\":{\"accessToken\":\"a\",\"refreshToken\":\"r\",\"expiresAt\":1,\"idpRefreshToken\":\"i\"}}",
+        "{\"claudeAiOauth\":{\"accessToken\":\"a\",\"accessToken\":\"b\",\"refreshToken\":\"r\",\"expiresAt\":1}}",
+        "{\"claudeAiOauth\":{\"accessToken\":\"a\",\"refreshToken\":\"r\",\"expiresAt\":1},\"claudeAiOauth\":{}}",
+        "{\"claudeAiOauth\":{\"accessToken\":\"a\",\"refreshToken\":\"r\",\"expiresAt\":1}",
+        "{\"claudeAiOauth\":{\"accessToken\":\"a\",\"refreshToken\":\"r\",\"expiresAt\":1}} x",
+        "{\"claudeAiOauth\":{\"accessToken\":\"a\\q\",\"refreshToken\":\"r\",\"expiresAt\":1}}",
+        "{\"claudeAiOauth\":{\"accessToken\":\"a\",\"refreshToken\":\"r\",\"expiresAt\":1,}}",
+    ])
+    func rejectsUnrecognizedShapes(_ text: String) {
+        guard case .unrecognized = LoginRefreshCredential.read(Data(text.utf8)) else {
+            Issue.record("알아보지 못할 모양이 unrecognized 로 읽히지 않았다: \(text)")
+            return
+        }
+    }
+
+    @Test func decodesEscapesInTokens() throws {
+        let data = Data("{\"claudeAiOauth\":{\"accessToken\":\"a\",\"refreshToken\":\"r\\u00e9\\ud83d\\ude00\\\"\\/\",\"expiresAt\":-5}}".utf8)
+        let credential = try #require(Self.credential(data))
+        #expect(credential.refresh.revealedRefreshToken == "r\u{e9}\u{1F600}\"/")
+        #expect(credential.expiresAt == -5)
+        #expect(credential.refreshTokenExpiresAt == nil)
+    }
+
+    @Test func replacesAllTokenFieldsAndKeepsOtherBytes() throws {
+        let data = Self.blob()
+        let credential = try #require(Self.credential(data))
+        let replaced = try #require(LoginRefreshCredential.replacingTokens(
+            in: credential.blob, accessToken: F.accessCanary(2), expiresAt: 1_700_000_360_000,
+            refreshToken: F.refreshCanary(2)))
+        let expected = Self.blob(access: F.accessCanary(2), refresh: F.refreshCanary(2), expiresAt: "1700000360000")
+        #expect(replaced.isSameBytes(as: expected))
+        let next = try #require(Self.credential(replaced.revealedBytes))
+        #expect(next.refresh.revealedRefreshToken == F.refreshCanary(2))
+        #expect(next.expiresAt == 1_700_000_360_000)
+    }
+
+    @Test func keepsRefreshBytesWhenResponseHasNone() throws {
+        let data = Self.blob()
+        let credential = try #require(Self.credential(data))
+        let replaced = try #require(LoginRefreshCredential.replacingTokens(
+            in: credential.blob, accessToken: F.accessCanary(3), expiresAt: 42, refreshToken: nil))
+        let expected = Self.blob(access: F.accessCanary(3), expiresAt: "42")
+        #expect(replaced.isSameBytes(as: expected))
+    }
+
+    @Test func escapesNewTokenValues() throws {
+        let credential = try #require(Self.credential(Self.blob()))
+        let tricky = "a\"b\\c\nd\u{01}\u{e9}"
+        let replaced = try #require(LoginRefreshCredential.replacingTokens(
+            in: credential.blob, accessToken: tricky, expiresAt: 7, refreshToken: tricky))
+        let oauth = try #require(Self.oauth(replaced.revealedBytes))
+        #expect(oauth["accessToken"] as? String == tricky)
+        #expect(oauth["refreshToken"] as? String == tricky)
+        #expect((oauth["expiresAt"] as? NSNumber)?.int64Value == 7)
+        let other = try #require(try JSONSerialization.jsonObject(with: replaced.revealedBytes) as? [String: Any])
+        let mcp = try #require(other["mcpOAuth"] as? [String: Any])
+        #expect((mcp["srv"] as? [String: Any])?["accessToken"] as? String == "keep-me")
+    }
+
+    @Test func refusesEmptyReplacementValues() throws {
+        let credential = try #require(Self.credential(Self.blob()))
+        #expect(LoginRefreshCredential.replacingTokens(in: credential.blob, accessToken: "", expiresAt: 1,
+                                                       refreshToken: nil) == nil)
+        #expect(LoginRefreshCredential.replacingTokens(in: credential.blob, accessToken: "a", expiresAt: 1,
+                                                       refreshToken: "") == nil)
+    }
+
+    @Test func refusesBlobThatChangedShape() {
+        let broken = LoginRefreshBlob(Data("{\"claudeAiOauth\":{\"accessToken\":\"a\",\"expiresAt\":1}}".utf8))
+        #expect(LoginRefreshCredential.replacingTokens(in: broken, accessToken: "b", expiresAt: 2,
+                                                       refreshToken: nil) != nil)
+        #expect(LoginRefreshCredential.replacingTokens(in: broken, accessToken: "b", expiresAt: 2,
+                                                       refreshToken: "r") == nil)
+        let duplicated = LoginRefreshBlob(Data(
+            "{\"claudeAiOauth\":{\"accessToken\":\"a\",\"expiresAt\":1,\"expiresAt\":2}}".utf8))
+        #expect(LoginRefreshCredential.replacingTokens(in: duplicated, accessToken: "b", expiresAt: 2,
+                                                       refreshToken: nil) == nil)
+    }
+
+    @Test func renderingsCarryNoSecret() throws {
+        let credential = try #require(Self.credential(Self.blob()))
+        let values: [Any] = [credential, credential.refresh, credential.blob, LoginRefreshRead.credential(credential)]
+        for value in values {
+            var dumped = ""
+            dump(value, to: &dumped)
+            for text in [String(describing: value), String(reflecting: value), dumped] {
+                #expect(!text.contains(F.refreshCanary(1).prefix(12)))
+                #expect(!text.contains(F.accessCanary(1).prefix(12)))
+            }
+        }
+    }
+}

@@ -312,7 +312,7 @@ final class KeychainBorrowMechanism: MutationMechanism {
         let parking = VaultSlotNaming.accountSlot(slug: homeSlug, account: target.liveSlot.account)
         // 반환 변형 안에서 파킹 슬롯은 재주입 전까지 쓰이지 않으므로 한 번 읽어 되쓰기 확인과 재주입이 함께 쓴다.
         let parked = try await read(parking)
-        try await withRefreshLock(configDir: target.configDir, whenHeld: { try holdAtWriteback(start) }) {
+        try await Self.withRefreshLock(configDir: target.configDir, whenHeld: { try holdAtWriteback(start) }) {
             var written = try await writeBack(&record, target: target, donorSlot: donorSlot, parked: parked)
             // 덮기 전 재판독 — 그사이 cc 가 갱신됐으면 그 사본을 한 번 더 되쓴다.
             var current = try await read(target.liveSlot)
@@ -377,7 +377,7 @@ final class KeychainBorrowMechanism: MutationMechanism {
         let held = record
         let current = reading.c
         var written = current
-        try await withRefreshLock(configDir: donorDir, whenHeld: { try holdAtWriteback(held) }) {
+        try await Self.withRefreshLock(configDir: donorDir, whenHeld: { try holdAtWriteback(held) }) {
             let fresh = try await read(donorSlot)
             record = advanced(record, to: .returning(.writeback))
             try writeRecord(record)
@@ -406,7 +406,7 @@ final class KeychainBorrowMechanism: MutationMechanism {
         case .home:
             try rebindDocument(target, to: homeSlug)
         case .donor:
-            try await withRefreshLock(configDir: target.configDir, whenHeld: { try holdAtWriteback(start) }) {
+            try await Self.withRefreshLock(configDir: target.configDir, whenHeld: { try holdAtWriteback(start) }) {
                 record = advanced(record, to: .returning(.reinject))
                 try writeRecord(record)
                 try await reinjectLaneSlot(reading.p, parking: parking, into: reading.c, target: target)
@@ -453,8 +453,11 @@ final class KeychainBorrowMechanism: MutationMechanism {
     /// 보유자의 죽음이고, 표지가 없거나 해석할 수 없는 잠금은 건드리지 않는다. 같은 레인의 차용 변형은 조정자의
     /// 레인 락 안에서만 돌므로 두 cc-lane 프로세스가 같은 잠금을 함께 회수하지 않는다. 남는 경우는 표지를 달기
     /// 전 순간의 죽음과 레인 CLI 가 쥔 채 죽은 잠금이며, 이것은 지금처럼 CLI 의 다음 갱신이 인계한다.
-    private func withRefreshLock(configDir: String, whenHeld: () throws -> Void,
-                                 _ body: () async throws -> Void) async throws {
+    ///
+    /// 인스턴스 상태를 쓰지 않는 모듈 안 공용 함수다. 사용량 수집기의 토큰 갱신기도 같은 잠금을 이
+    /// 함수로 쥐어, CLI 의 갱신·차용 변형과 같은 순서·같은 코드로 서로를 막는다.
+    static func withRefreshLock(configDir: String, whenHeld: () throws -> Void,
+                                _ body: () async throws -> Void) async throws {
         let fresh = URL(fileURLWithPath: configDir, isDirectory: true)
             .appendingPathComponent(".oauth_refresh.lock").path
         let legacy = Self.realPath(configDir) + ".lock"
@@ -690,7 +693,7 @@ final class KeychainBorrowMechanism: MutationMechanism {
         case nil:
             break
         case .laneToDonor?:
-            try await withRefreshLock(configDir: try donorDirectory(record), whenHeld: {}) {
+            try await Self.withRefreshLock(configDir: try donorDirectory(record), whenHeld: {}) {
                 let again = try await judge()
                 lane = again.c
                 guard again.sync == .laneToDonor else { return }
@@ -700,7 +703,7 @@ final class KeychainBorrowMechanism: MutationMechanism {
                 written = .laneToDonor
             }
         case .donorToLane?:
-            try await withRefreshLock(configDir: target.configDir, whenHeld: {}) {
+            try await Self.withRefreshLock(configDir: target.configDir, whenHeld: {}) {
                 let again = try await judge()
                 lane = again.c
                 guard again.sync == .donorToLane else { return }
@@ -740,7 +743,7 @@ final class KeychainBorrowMechanism: MutationMechanism {
         try writeRecord(next)
 
         var sync: BorrowShareSync?
-        try await withRefreshLock(configDir: target.configDir, whenHeld: {}) {
+        try await Self.withRefreshLock(configDir: target.configDir, whenHeld: {}) {
             let reading = try await judge()
             guard reading.convertInject else { return }
             let injected = KeychainRebindMechanism.injectingOAuth(from: try object(reading.s, slot: donorSlot),
@@ -749,7 +752,7 @@ final class KeychainBorrowMechanism: MutationMechanism {
             sync = .donorToLane
         }
         var emptied = false
-        try await withRefreshLock(configDir: donorDir, whenHeld: {}) {
+        try await Self.withRefreshLock(configDir: donorDir, whenHeld: {}) {
             guard case .idle = census.liveness(of: donorDir) else { return }
             let reading = try await judge()
             guard reading.convertProven else { return }
@@ -896,14 +899,14 @@ final class KeychainBorrowMechanism: MutationMechanism {
             return BorrowTransition(lane: target.lane, before: record.phase, after: .none,
                                     donorID: record.donor?.id, notBeforeEpoch: nil)
         case .reinjectHome:
-            try await withRefreshLock(configDir: target.configDir, whenHeld: { try holdAtWriteback(record) }) {
+            try await Self.withRefreshLock(configDir: target.configDir, whenHeld: { try holdAtWriteback(record) }) {
                 try await reinjectLaneSlot(parked, parking: parking, into: current, target: target)
             }
             try rebindDocument(target, to: homeSlug)
         case .writeBackThenReinject:
             let restoredDonor = KeychainRebindMechanism.injectingOAuth(
                 from: try object(current, slot: target.liveSlot), into: try object(donorBlob, slot: donorSlot))
-            try await withRefreshLock(configDir: target.configDir, whenHeld: { try holdAtWriteback(record) }) {
+            try await Self.withRefreshLock(configDir: target.configDir, whenHeld: { try holdAtWriteback(record) }) {
                 try await write(Self.encode(restoredDonor), to: donorSlot)
                 try await reinjectLaneSlot(parked, parking: parking, into: current, target: target)
             }
