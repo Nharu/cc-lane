@@ -378,7 +378,7 @@ struct MenuContentView: View {
             let mode = state.interactiveCardMode
             if interactive != nil || mode != .gauges {
                 InteractiveSectionView(interactiveID: state.interactiveAccountID, row: interactive, mode: mode,
-                                       donorRow: state.donorRow, now: now, actions: actions)
+                                       donorRow: state.donorRow, now: now, ccCmds: state.ccCmds, actions: actions)
             }
             let ordered = state.orderedAccountRows
             if !ordered.isEmpty {
@@ -404,7 +404,7 @@ struct MenuContentView: View {
                 let donorDescription = state.borrow.flatMap {
                     row.id == $0.donorID ? AccountPresentation.donorDescription($0) : nil
                 }
-                AccountCardView(row: row, now: now, donorDescription: donorDescription,
+                AccountCardView(row: row, now: now, ccCmds: state.ccCmds, donorDescription: donorDescription,
                                 accent: donorDescription != nil, actions: actions)
             }
         }
@@ -756,6 +756,8 @@ struct InteractiveSectionView: View {
     let mode: InteractiveCardMode
     let donorRow: AccountRow?
     let now: Date
+    /// cc-cmds 상태 판정. 없는 기기이면 대여 줄과 리셋권 종류 꼬리를 그리지 않는다.
+    let ccCmds: CCCmdsPresence
     var actions: (any MenuActions)?
 
     var body: some View {
@@ -764,7 +766,7 @@ struct InteractiveSectionView: View {
             switch mode {
             case .gauges:
                 if let row {
-                    AccountCardView(row: row, now: now, accent: true, actions: actions)
+                    AccountCardView(row: row, now: now, ccCmds: ccCmds, accent: true, actions: actions)
                     if !lendingLines.isEmpty {
                         LendingLinesView(lines: lendingLines)
                             .padding(.horizontal, MenuTokens.accountCardPadding.leading)
@@ -784,10 +786,9 @@ struct InteractiveSectionView: View {
         }
     }
 
-    /// 대화형 행의 대여 요약 한 줄. 행이 없으면 그리지 않는다.
+    /// 대화형 행의 대여 줄. 행이 없거나 cc-cmds 가 없는 기기이면 그리지 않는다.
     private var lendingLines: [LendingLine] {
-        guard let row else { return [] }
-        return [AccountPresentation.lendingSummary(usage: row.usage, now: now)]
+        AccountPresentation.lendingLines(row: row, ccCmds: ccCmds, now: now)
     }
 
     private func borrowedCard(badge: String, badgeColor: Color, lines: [String]) -> some View {
@@ -882,6 +883,8 @@ struct AccountAvatar: View {
 struct AccountCardView: View {
     let row: AccountRow
     let now: Date
+    /// cc-cmds 상태 판정. 리셋권 메뉴의 종류 이름에 넘긴다.
+    let ccCmds: CCCmdsPresence
     /// 기증자 카드일 때의 설명. 배지 `기증 중` 과 함께 보인다.
     var donorDescription: String?
     /// 아바타를 강조 색으로 — 대화형 계정과 기증자.
@@ -928,7 +931,7 @@ struct AccountCardView: View {
                     }
                     Spacer(minLength: 4)
                     if let actions {
-                        ResetPassMenu(row: row, actions: actions)
+                        ResetPassMenu(row: row, ccCmds: ccCmds, actions: actions)
                     }
                 }
             }
@@ -961,6 +964,8 @@ struct AccountCardView: View {
 /// 꺼진다. 쓴 결과는 다음 틱이 보인다.
 struct ResetPassMenu: View {
     let row: AccountRow
+    /// cc-cmds 상태 판정. 종류 단추와 보유 항목 제목의 종류 이름에 넘긴다.
+    let ccCmds: CCCmdsPresence
     let actions: any MenuActions
 
     private static let kinds: [ResetPassKind] = [.both, .fiveHour]
@@ -974,7 +979,7 @@ struct ResetPassMenu: View {
                     Button("사용 표시") { actions.useResetPass(account: row.id, passID: pass.id) }
                     Menu("종류 지정") {
                         ForEach(Self.kinds, id: \.rawValue) { kind in
-                            Button(ResetPassPresentation.kindText(kind)) {
+                            Button(ResetPassPresentation.kindText(kind, ccCmds: ccCmds)) {
                                 actions.setResetPassKind(passID: pass.id, kind: kind)
                             }
                             .disabled(kind == pass.kind)
@@ -993,7 +998,7 @@ struct ResetPassMenu: View {
 
     private func title(_ pass: ResetPass) -> String {
         let expiry = ResetPassPresentation.stamp(pass.expiresAtEpoch, calendar: .autoupdatingCurrent)
-        return "\(pass.id) \u{00B7} \(ResetPassPresentation.kindText(pass.kind)) \u{00B7} 만료 \(expiry)"
+        return "\(pass.id) \u{00B7} \(ResetPassPresentation.kindText(pass.kind, ccCmds: ccCmds)) \u{00B7} 만료 \(expiry)"
     }
 }
 

@@ -119,7 +119,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
             reader: UsageSnapshotReader(path: paths.usageFile),
             keychain: keychain,
             keychainAccount: paths.keychainAccount,
-            resetPassFile: paths.resetPassFile)
+            resetPassFile: paths.resetPassFile,
+            ccCmdsStateDirectory: paths.ccCmdsStateDirectory)
         self.engineState = EngineState(
             notifications: NotificationGate(authorizer: UserNotificationAuthorizer(),
                                             poster: UserNotificationPoster()))
@@ -580,7 +581,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
         picker.dateValue = Calendar.autoupdatingCurrent.startOfDay(for: Date().addingTimeInterval(7 * 86_400))
         let kinds: [ResetPassKind] = [.both, .fiveHour]
         let popup = NSPopUpButton(frame: .zero, pullsDown: false)
-        popup.addItems(withTitles: ["종류를 고르세요"] + kinds.map(ResetPassPresentation.kindText))
+        let ccCmds = engineState.ccCmds
+        popup.addItems(withTitles: ["종류를 고르세요"] + kinds.map { ResetPassPresentation.kindText($0, ccCmds: ccCmds) })
         popup.selectItem(at: 0)
         let stack = NSStackView(views: [picker, popup])
         stack.orientation = .vertical

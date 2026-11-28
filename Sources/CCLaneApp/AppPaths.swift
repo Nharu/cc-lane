@@ -13,6 +13,9 @@ struct AppPaths {
     let usageFile: URL?
     /// 사람이 쓰는 리셋권 기록. CLI 와 같은 해석으로 인벤토리 옆에 두며, 풀지 못하면 `nil` 이고 리셋권 메뉴가 꺼진다.
     let resetPassFile: URL?
+    /// cc-cmds 상태 디렉터리. 틱이 이 경로를 보아 cc-cmds 가 없는 기기인지 판정한다. `resetPassFile` 과 같은 해석이며,
+    /// 풀지 못하면 `nil` 이고 판정은 있음이다.
+    let ccCmdsStateDirectory: URL?
     let keychainPath: String
     let keychainAccount: String
     /// 앱이 자기 번들의 CLI 로 맞추는 링크. 셸 쪽 적용·프로브의 기본 `--bin-dir` 도 같은 홈에서 낸다.
@@ -32,14 +35,16 @@ struct AppPaths {
             vaultRoot: ccLane.appendingPathComponent("vault", isDirectory: true),
             runStateRoot: stateHome.appendingPathComponent("cc-cmds/run", isDirectory: true),
             laneConfigRoots: [LaneID.cc.rawValue: ccLane, LaneID.cci.rawValue: cciLane])
+        let usageEnvironment = try? UsageEnvironment.resolve(home: environment["HOME"],
+                                                             xdgConfigHome: environment["XDG_CONFIG_HOME"],
+                                                             xdgStateHome: environment["XDG_STATE_HOME"])
         return AppPaths(
             env: env,
             auditLogFile: AppLayout.auditLogFile(env: env),
             configFile: ccLane.appendingPathComponent(AppLayout.configFileName),
             usageFile: UsageSnapshotReader.defaultPath(environment: environment),
-            resetPassFile: (try? UsageEnvironment.resolve(home: environment["HOME"],
-                                                          xdgConfigHome: environment["XDG_CONFIG_HOME"],
-                                                          xdgStateHome: environment["XDG_STATE_HOME"]))?.resetPassFile,
+            resetPassFile: usageEnvironment?.resetPassFile,
+            ccCmdsStateDirectory: usageEnvironment?.inventory.ccCmdsStateDirectory,
             keychainPath: home.appendingPathComponent("Library/Keychains/login.keychain-db").path,
             keychainAccount: NSUserName(),
             cliLinkFile: home.appendingPathComponent(".local/bin/cc-lane"))

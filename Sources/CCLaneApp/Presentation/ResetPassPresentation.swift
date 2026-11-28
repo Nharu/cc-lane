@@ -41,31 +41,35 @@ enum ResetPassPresentation {
     static func menuEnabled(resetPassFile: URL?) -> Bool { resetPassFile != nil }
 
     /// 종류의 표시 이름. 사람이 고르는 두 종류는 Resets 화면의 칸 이름 그대로고, 라우터가 세지 않는 종류는
-    /// 그 사실을 함께 적는다.
-    static func kindText(_ kind: ResetPassKind) -> String {
-        switch kind {
-        case .both: return "전체 초기화"
-        case .fiveHour: return "5시간 초기화"
-        case .sevenDay: return "주간"
-        case .unknown: return "모름(라우터 미반영)"
-        case .other(let raw): return "\(raw)(라우터 미반영)"
+    /// 그 사실을 함께 적는다. cc-cmds 가 없는 기기에서는 셀 라우터가 없으므로 그 꼬리를 떼고 「모름」 또는 원시
+    /// 종류 값만 적는다.
+    static func kindText(_ kind: ResetPassKind, ccCmds: CCCmdsPresence) -> String {
+        switch (kind, ccCmds) {
+        case (.both, _): return "전체 초기화"
+        case (.fiveHour, _): return "5시간 초기화"
+        case (.sevenDay, _): return "주간"
+        case (.unknown, .present): return "모름(라우터 미반영)"
+        case (.unknown, .absent): return "모름"
+        case (.other(let raw), .present): return "\(raw)(라우터 미반영)"
+        case (.other(let raw), .absent): return raw
         }
     }
 
     /// 카드 요약 줄 `리셋권 N장 · 다음 만료 MM/DD HH:mm (D-n) · <다음 만료 리셋권의 종류>`. 보유가 없으면 `nil`.
-    static func summaryLine(held: [ResetPass], now: Int64, calendar: Calendar) -> String? {
+    static func summaryLine(held: [ResetPass], now: Int64, calendar: Calendar, ccCmds: CCCmdsPresence) -> String? {
         guard let next = held.min(by: ResetPass.byExpiry) else { return nil }
         let expiry = Date(timeIntervalSince1970: TimeInterval(next.expiresAtEpoch))
         let days = AccountPresentation.dayDistance(from: Date(timeIntervalSince1970: TimeInterval(now)), to: expiry,
                                                    calendar: calendar)
         return "리셋권 \(held.count)장 \u{00B7} 다음 만료 \(stamp(next.expiresAtEpoch, calendar: calendar)) (D-\(days))"
-            + " \u{00B7} \(kindText(next.kind))"
+            + " \u{00B7} \(kindText(next.kind, ccCmds: ccCmds))"
     }
 
     /// 지금 누를 리셋권과 만료가 가까운 리셋권의 알림 전부. 지금 누르세요가 앞이다.
-    static func alerts(record: ResetPassRecord, usage: UsageSnapshot, now: Int64, calendar: Calendar) -> [ResetPassAlert] {
+    static func alerts(record: ResetPassRecord, usage: UsageSnapshot, now: Int64, calendar: Calendar,
+                       ccCmds: CCCmdsPresence) -> [ResetPassAlert] {
         pressAlerts(record: record, usage: usage, now: now, calendar: calendar)
-            + expiryAlerts(record: record, now: now, calendar: calendar)
+            + expiryAlerts(record: record, now: now, calendar: calendar, ccCmds: ccCmds)
     }
 
     /// 계정·종류 묶음마다 만료가 가장 이른 보유 리셋권 하나를 보고, 그 창을 지금 비울 때인지 판정한다.
@@ -97,8 +101,10 @@ enum ResetPassPresentation {
         return alerts
     }
 
-    /// 보유 리셋권 하나하나, 종류와 무관하게 만료가 72시간 안이면.
-    static func expiryAlerts(record: ResetPassRecord, now: Int64, calendar: Calendar) -> [ResetPassAlert] {
+    /// 보유 리셋권 하나하나, 종류와 무관하게 만료가 72시간 안이면. 식별자는 종류 문구를 싣지 않으므로 판정이
+    /// 바뀌어도 같은 리셋권의 알림이 다시 나가지 않는다.
+    static func expiryAlerts(record: ResetPassRecord, now: Int64, calendar: Calendar,
+                             ccCmds: CCCmdsPresence) -> [ResetPassAlert] {
         record.passes
             .filter { $0.isHeld(now: now) && $0.expiresAtEpoch - now <= expirySoonSeconds }
             .sorted { ($0.account, $0.expiresAtEpoch, $0.id) < ($1.account, $1.expiresAtEpoch, $1.id) }
@@ -106,7 +112,7 @@ enum ResetPassPresentation {
                 ResetPassAlert(account: pass.account, badge: .expiringSoon, content: NotificationContent(
                     identifier: "resetpass.expiry.\(pass.id)",
                     title: "리셋권 만료 임박 \u{2014} \(pass.account)",
-                    body: "\(pass.id)(\(kindText(pass.kind)))가 \(stamp(pass.expiresAtEpoch, calendar: calendar))에"
+                    body: "\(pass.id)(\(kindText(pass.kind, ccCmds: ccCmds)))가 \(stamp(pass.expiresAtEpoch, calendar: calendar))에"
                         + " 만료됩니다. 쓰지 않으면 사라집니다."))
             }
     }
