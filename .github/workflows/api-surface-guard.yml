@@ -59,7 +59,9 @@ jobs:
     # 라벨은 PR 의 성질이다. `push` 이벤트에는 라벨이 없어 탈출구가 원리적으로 존재하지
     # 않고, main 에 이미 들어온 커밋에 대해 「인정하라」고 요구할 상대도 없다.
     # 포크에서 온 PR 은 건너뛴다 — 이 잡은 자기호스트 러너에서 PR 의 코드를 빌드하므로, head
-    # 저장소가 이 저장소일 때만 돌아야 포크 코드가 이 러너 호스트에서 실행되지 않는다.
+    # 저장소가 이 저장소일 때만 돌게 해 보통의 포크 PR 을 이 러너 호스트에서 떼어 놓는다. 이
+    # 조건은 워크플로 파일을 고치는 포크를 막는 경계가 아니고, 그 경로를 막는 것은 저장소의
+    # 포크 PR 실행 승인 설정이다(`ci.yml` 의 러너 절).
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
