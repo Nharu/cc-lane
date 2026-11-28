@@ -75,6 +75,13 @@ package struct InventoryEnvironment: Sendable, Equatable {
         leasesDirectory.deletingLastPathComponent().appendingPathComponent("visual-pins", isDirectory: true)
     }
 
+    /// `…/cc-cmds` — cc-cmds 의 상태 디렉터리. 임대 표 디렉터리의 두 단계 위이고 읽기만 한다.
+    ///
+    /// 보호 기록·시각 고정 디렉터리와 같이 임대 표 디렉터리에서 정하므로, 상태 루트를 덮어쓴 실행에서도 같은 루트에 있다.
+    package var ccCmdsStateDirectory: URL {
+        leasesDirectory.deletingLastPathComponent().deletingLastPathComponent()
+    }
+
     var homeURL: URL { URL(fileURLWithPath: home, isDirectory: true) }
 
     package static let inventoryFileName = "accounts.json"
