@@ -8,7 +8,8 @@ import os
 // 계정 작업은 구조적 자식 태스크라 호출자의 태스크 실행기 선호를 물려받는다. 회차를 여는 쪽은 협력 풀을
 // 거치지 않도록 선호를 주고 부른다.
 
-/// 다른 계정의 자격이 든 슬롯을 가리는 회차 단위 판독. 대여·재결속 기록은 읽기만 한다.
+/// 다른 계정의 자격이 든 슬롯을 가리는 판독. 회차 시작 때 한 번 읽고, 갱신하는 계정은 갱신 잠금 안에서 토큰
+/// 요청·되쓰기 직전에 다시 읽는다. 대여·재결속 기록은 읽기만 한다.
 struct UsageSlotOwnership: Sendable, Equatable {
     /// 기록을 읽을 수 없어 어느 슬롯이 남의 것인지 가를 수 없다. 모든 갱신을 막는다.
     var refusesAll = false
@@ -149,6 +150,9 @@ struct UsageCollectionAttempt: Sendable {
         var readSuspendedUntil: Int64?
         var refreshDisabled: Bool
         var ownsSlot: Bool
+        /// 갱신 잠금 안에서 토큰 요청·되쓰기 직전에 다시 묻는 소유 판독. 회차 시작 뒤에 시작된 대여·재결속을
+        /// 잡는다.
+        var ownsSlotNow: @Sendable () -> Bool
     }
 
     func run(_ account: InventoryAccount, pending: LoginRefreshBlob?, conditions: Conditions) async
@@ -175,7 +179,8 @@ struct UsageCollectionAttempt: Sendable {
         let bearer: LoginBearerToken
         if let pending {
             guard mayRefresh else { return .failure(.tokenExpired, retryAfterSeconds: nil, lockHeld: false) }
-            let outcome = await refresher.writePending(pending, slot: slot, configDir: account.configDir)
+            let outcome = await refresher.writePending(pending, slot: slot, configDir: account.configDir,
+                                                       ownsSlot: conditions.ownsSlotNow)
             switch settle(outcome, account: account, change: &change) {
             case .bearer(let token): bearer = token
             case .failure(let result): return result
@@ -199,7 +204,8 @@ struct UsageCollectionAttempt: Sendable {
                         guard mayRefresh else {
                             return .failure(.tokenExpired, retryAfterSeconds: nil, lockHeld: false)
                         }
-                        let outcome = await refresher.refresh(slot: slot, configDir: account.configDir)
+                        let outcome = await refresher.refresh(slot: slot, configDir: account.configDir,
+                                                              ownsSlot: conditions.ownsSlotNow)
                         switch settle(outcome, account: account, change: &change) {
                         case .bearer(let token): bearer = token
                         case .failure(let result): return result
@@ -233,7 +239,9 @@ struct UsageCollectionAttempt: Sendable {
             change = .clear
             return .bearer(token)
         case .failed(let reason, let pending):
-            if let pending { change = .set(pending) }
+            // 보류 블롭이 없는 실패는 들고 있던 보류도 버린다 — 되쓰기 직전 슬롯을 다른 쓰기 주체가 바꿔 그 블롭을
+            // 더는 쓰면 안 되는 경우다.
+            change = pending.map { .set($0) } ?? .clear
             return .failure(.failure(reason, retryAfterSeconds: nil, lockHeld: false))
         case .lockHeld:
             return .failure(.failure(.tokenExpired, retryAfterSeconds: nil, lockHeld: true))
@@ -294,12 +302,14 @@ actor UsageCollector {
         let due = accounts.filter { (state.accounts[$0.id]?.nextAttemptAtEpoch ?? 0) <= startedEpoch }
         let ledger = LoginFeedLedger.load(from: configuration.loginLedgerFile, loadedAt: started).contents
         let disabled = refreshDisabled()
+        let ownership = self.ownership
         let slots = ownership(accounts)
 
         let tasks = due.map { account in
             (account, pending[account.id], UsageCollectionAttempt.Conditions(
                 readSuspendedUntil: Self.readSuspension(ledger, account),
-                refreshDisabled: disabled, ownsSlot: slots.allowsRefresh(configDir: account.configDir)))
+                refreshDisabled: disabled, ownsSlot: slots.allowsRefresh(configDir: account.configDir),
+                ownsSlotNow: { ownership(accounts).allowsRefresh(configDir: account.configDir) }))
         }
         let attempt = self.attempt
         let now = self.now

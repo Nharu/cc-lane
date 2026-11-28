@@ -37,7 +37,8 @@ import Testing
 
         init(blobs: [String: Data], replies: [OAuthHTTPReply] = [UsageCollectorTests.usageReply()],
              routes: [String: [OAuthHTTPReply]] = [:], hold: Duration? = nil, concurrency: Int = 4,
-             refreshDisabled: Bool = false, ownership: UsageSlotOwnership = .none) throws {
+             refreshDisabled: Bool = false, ownership: UsageSlotOwnership = .none,
+             ownershipReads: (@Sendable ([InventoryAccount]) -> UsageSlotOwnership)? = nil) throws {
             directory = try CollectScratch.make()
             var seed: [KeychainSlot: Data] = [:]
             for (name, blob) in blobs { seed[F.slot(name)] = blob }
@@ -58,7 +59,8 @@ import Testing
             let attempt = UsageCollectionAttempt(keychainAccount: F.userName, reader: reader, refresher: refresher,
                                                  client: client, log: { line in recorder.record(line) }, now: now)
             collector = UsageCollector(configuration: configuration, attempt: attempt,
-                                       refreshDisabled: { refreshDisabled }, ownership: { _ in ownership })
+                                       refreshDisabled: { refreshDisabled },
+                                       ownership: ownershipReads ?? { _ in ownership })
         }
 
         deinit { CollectScratch.remove(directory) }
@@ -249,6 +251,20 @@ import Testing
         #expect(await rig.tokenRequests() == 0)
     }
 
+    /// 회차 시작 때는 제 슬롯이었으나 갱신 잠금 안에서 다시 읽으니 대여가 시작돼 있었다 — 요청도 되쓰기도 없다.
+    @Test func borrowThatStartsDuringTheRoundStopsTheRefreshInsideTheLock() async throws {
+        let reads = CollectReadCount()
+        let foreign = UsageSlotOwnership(refusesAll: false, foreignConfigDirs: [F.directory("a")])
+        let rig = try Rig(blobs: ["a": Self.expiredBlob(1)], replies: [Self.grantReply()],
+                          ownershipReads: { _ in reads.next() == 1 ? .none : foreign })
+        let round = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(round.state.accounts["a"]?.lastReason == .tokenExpired)
+        #expect(await rig.tokenRequests() == 0)
+        #expect(await rig.keychain.totalWriteAttempts == 0)
+        #expect(await rig.lock.entries == [F.directory("a")])
+        #expect(reads.count == 2)
+    }
+
     @Test func unwrittenRefreshIsHeldAndWrittenNextRoundWithoutARequest() async throws {
         let rig = try Rig(blobs: ["a": Self.expiredBlob(1)], replies: [Self.grantReply(), Self.usageReply()])
         for attempt in 1...3 { await rig.keychain.failWrite(attempt: attempt) }
@@ -393,5 +409,25 @@ final class LineRecorder: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return recorded
+    }
+}
+
+/// 소유 판독이 불린 횟수.
+final class CollectReadCount: @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls = 0
+
+    /// 이번 호출이 몇 번째인지(1부터).
+    func next() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        calls += 1
+        return calls
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return calls
     }
 }

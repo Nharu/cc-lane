@@ -5,7 +5,11 @@ import Foundation
 // - 리프레시 토큰 원값은 갱신 전용 판독 형(`LoginRefreshCredential`)에서만 꺼내고 이 파일 밖으로 건네지
 //   않는다. 결과 값은 액세스 토큰(`LoginBearerToken`)과 가린 블롭만 싣는다.
 // - 갱신 잠금 둘을 대여 기전과 같은 함수로 쥐고, 잠금 안에서 항목을 다시 읽는다. 그사이 Claude Code 가
-//   갱신했으면 그 토큰을 쓰고 요청을 보내지 않는다.
+//   갱신했으면 그 토큰을 쓰고 요청을 보내지 않는다. 요청 직전에 그 슬롯이 아직 이 계정의 것인지(대여·재결속)
+//   잠금 안에서 다시 묻고, 아니면 요청도 되쓰기도 하지 않는다.
+// - 잠금 보유를 레인 CLI 의 인계 기준(7.5초)보다 짧은 예산 안에 묶는다. 토큰 요청은 5초 상한이고, 예산을
+//   넘긴 뒤에는 요청도 되쓰기도 새로 시작하지 않는다. 되쓰기마다 직전에 슬롯을 다시 읽어, 잠금 아래에서 읽은
+//   바이트 그대로일 때만 쓴다 — 다르면 다른 쓰기 주체가 그사이 썼으므로 덮지 않는다.
 // - 되쓰기가 가능한지(항목 존재·키체인 잠금 해제·허용 창 사전 점검)를 요청 전에 확인한다. 허용 창이 뜰
 //   되쓰기면 요청을 보내지 않는다.
 // - 치환은 토큰 칸의 값 구간만 바꾼다. 응답에 새 리프레시 토큰이 없으면 저장된 리프레시 토큰과 그 만료
@@ -54,6 +58,11 @@ struct OAuthTokenRefresher: Sendable {
     static let expiryMarginMilliseconds: Int64 = 60_000
     /// 한 시도 안의 되쓰기 상한.
     static let writeAttempts = 3
+    /// 토큰 요청 한 번의 시간 상한. 프로덕션 전송은 이 값으로 만든다(`OAuthURLSessionTransport(timeout:)`).
+    static let requestTimeout: Duration = .seconds(5)
+    /// 잠금을 쥔 뒤 이만큼이 지나면 토큰 요청도 되쓰기도 새로 시작하지 않는다. 레인 CLI 는 7.5초 넘게 멈춘
+    /// cc-lane 잠금을 인계하므로, 마지막 되쓰기 한 번이 걸리는 시간을 남겨 그보다 짧게 둔다.
+    static let holdBudget: Duration = .seconds(6)
 
     let reader: any LoginCredentialReading
     let store: any KeychainStore
@@ -61,16 +70,20 @@ struct OAuthTokenRefresher: Sendable {
     let transport: any OAuthHTTPTransport
     let lock: any OAuthRefreshLocking
     let now: @Sendable () -> Date
+    /// 잠금 보유 시간을 재는 단조 시계. 벽시계가 움직여도 예산이 늘지 않는다.
+    let monotonic: @Sendable () -> ContinuousClock.Instant
 
     init(reader: any LoginCredentialReading, store: any KeychainStore, access: any LoginCredentialAccessChecking,
          transport: any OAuthHTTPTransport, lock: any OAuthRefreshLocking = OAuthRefreshFileLock(),
-         now: @escaping @Sendable () -> Date = { Date() }) {
+         now: @escaping @Sendable () -> Date = { Date() },
+         monotonic: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }) {
         self.reader = reader
         self.store = store
         self.access = access
         self.transport = transport
         self.lock = lock
         self.now = now
+        self.monotonic = monotonic
     }
 
     /// 만료됐거나 여유 안에 만료되는가.
@@ -78,28 +91,31 @@ struct OAuthTokenRefresher: Sendable {
         expiresAt <= milliseconds(now) + expiryMarginMilliseconds
     }
 
-    /// 잠금 안에서 다시 읽고, 여전히 만료면 갱신해 되써 넣는다.
-    func refresh(slot: KeychainSlot, configDir: String) async -> OAuthRefreshOutcome {
+    /// 잠금 안에서 다시 읽고, 여전히 만료면 갱신해 되써 넣는다. `ownsSlot` 은 잠금 안에서 토큰 요청 직전에
+    /// 다시 묻는 소유 판독이다 — 회차 시작 뒤에 대여·재결속이 그 슬롯에 다른 계정의 자격을 넣었으면 거짓이다.
+    func refresh(slot: KeychainSlot, configDir: String, ownsSlot: @Sendable () -> Bool) async
+        -> OAuthRefreshOutcome {
         var outcome = OAuthRefreshOutcome.lockHeld
         let entered = await lock.withLock(configDir: configDir) {
-            outcome = await refreshHoldingLock(slot)
+            outcome = await refreshHoldingLock(slot, enteredAt: monotonic(), ownsSlot: ownsSlot)
         }
         return entered ? outcome : .lockHeld
     }
 
-    /// 지난 회차에 되쓰지 못한 블롭을 갱신 요청 없이 다시 되써 넣는다.
-    func writePending(_ pending: LoginRefreshBlob, slot: KeychainSlot, configDir: String) async
-        -> OAuthRefreshOutcome {
+    /// 지난 회차에 되쓰지 못한 블롭을 갱신 요청 없이 다시 되써 넣는다. `ownsSlot` 은 `refresh` 와 같다.
+    func writePending(_ pending: LoginRefreshBlob, slot: KeychainSlot, configDir: String,
+                      ownsSlot: @Sendable () -> Bool) async -> OAuthRefreshOutcome {
         var outcome = OAuthRefreshOutcome.lockHeld
         let entered = await lock.withLock(configDir: configDir) {
-            outcome = await writePendingHoldingLock(pending, slot: slot)
+            outcome = await writePendingHoldingLock(pending, slot: slot, enteredAt: monotonic(), ownsSlot: ownsSlot)
         }
         return entered ? outcome : .lockHeld
     }
 
     // MARK: - 잠금 안
 
-    private func refreshHoldingLock(_ slot: KeychainSlot) async -> OAuthRefreshOutcome {
+    private func refreshHoldingLock(_ slot: KeychainSlot, enteredAt: ContinuousClock.Instant,
+                                    ownsSlot: @Sendable () -> Bool) async -> OAuthRefreshOutcome {
         let credential: LoginRefreshCredential
         switch await rereadForRefresh(slot) {
         case .done(let outcome):
@@ -107,7 +123,12 @@ struct OAuthTokenRefresher: Sendable {
         case .expired(let read):
             credential = read
         }
+        guard ownsSlot() else { return .failed(.tokenExpired, pending: nil) }
         if let refused = await writeRefusal(slot) { return .failed(refused, pending: nil) }
+        // 요청이 상한까지 걸려도 예산 안에 끝나야 보낸다 — 보낸 요청은 저장된 리프레시 토큰을 소모한다.
+        guard monotonic() - enteredAt + Self.requestTimeout <= Self.holdBudget else {
+            return .failed(.refreshFailed, pending: nil)
+        }
 
         let reply = await transport.send(Self.makeRequest(credential.refresh))
         let receivedAt = now()
@@ -118,20 +139,31 @@ struct OAuthTokenRefresher: Sendable {
                                                                 refreshToken: grant.refreshToken) else {
             return .failed(.refreshWriteFailed, pending: nil)
         }
-        return await commit(next, slot: slot)
+        return await commit(next, expected: credential.blob, slot: slot, enteredAt: enteredAt)
     }
 
-    private func writePendingHoldingLock(_ pending: LoginRefreshBlob, slot: KeychainSlot) async
-        -> OAuthRefreshOutcome {
+    private func writePendingHoldingLock(_ pending: LoginRefreshBlob, slot: KeychainSlot,
+                                         enteredAt: ContinuousClock.Instant,
+                                         ownsSlot: @Sendable () -> Bool) async -> OAuthRefreshOutcome {
+        let current: Data
+        switch await reader.read(slot) {
+        case .entryMissing:
+            return .failed(.credentialMissing, pending: pending)
+        case .failed:
+            return .failed(.refreshWriteFailed, pending: pending)
+        case .blob(let data):
+            current = data
+        }
         // 그사이 항목이 새 토큰을 갖게 됐으면(사람이 다시 로그인한 경우 등) 그것을 쓰고 보류를 버린다.
-        if case .blob(let current) = await reader.read(slot), case .live(let live) = LoginCredentialProjection.project(current),
+        if case .live(let live) = LoginCredentialProjection.project(current),
            !Self.needsRefresh(expiresAt: live.expiresAt, at: now()) {
             return .alreadyFresh(live.bearer)
         }
+        guard ownsSlot() else { return .failed(.tokenExpired, pending: pending) }
         if let refused = await writeRefusal(slot) {
             return .failed(refused == .credentialMissing ? refused : .refreshWriteFailed, pending: pending)
         }
-        return await commit(pending, slot: slot)
+        return await commit(pending, expected: LoginRefreshBlob(current), slot: slot, enteredAt: enteredAt)
     }
 
     private enum Reread {
@@ -183,23 +215,32 @@ struct OAuthTokenRefresher: Sendable {
         }
     }
 
-    /// 되쓰고 다시 읽어 견준다. 어댑터의 쓰기가 성공을 돌려줘도, 실패했어도 되읽은 바이트가 같으면 커밋된
-    /// 것이다. 세 번 안에 확인되지 않으면 블롭을 보류로 돌려준다.
-    private func commit(_ next: LoginRefreshBlob, slot: KeychainSlot) async -> OAuthRefreshOutcome {
+    /// 되쓰기마다 직전에 슬롯을 다시 읽는다. 이미 새 블롭이면 커밋된 것이고(앞 쓰기가 실패를 돌려줬어도 반영된
+    /// 경우), 잠금 아래에서 읽은 바이트(`expected`)와 다르면 다른 쓰기 주체가 그사이 쓴 것이라 덮지 않고 보류도
+    /// 남기지 않는다. 같을 때만 쓴다. 세 번 안에 확인되지 않거나, 보유 예산을 넘겼거나, 슬롯을 읽지 못하면
+    /// 블롭을 보류로 돌려준다.
+    private func commit(_ next: LoginRefreshBlob, expected: LoginRefreshBlob, slot: KeychainSlot,
+                        enteredAt: ContinuousClock.Instant) async -> OAuthRefreshOutcome {
         guard case .live(let live) = LoginCredentialProjection.project(next.revealedBytes) else {
             return .failed(.refreshWriteFailed, pending: nil)
         }
-        for _ in 0..<Self.writeAttempts {
+        var attempts = 0
+        while true {
+            guard monotonic() - enteredAt <= Self.holdBudget else { return .failed(.refreshWriteFailed, pending: next) }
+            guard case .blob(let current) = await reader.read(slot) else {
+                return .failed(.refreshWriteFailed, pending: next)
+            }
+            if next.isSameBytes(as: current) { return .refreshed(live.bearer) }
+            guard expected.isSameBytes(as: current) else { return .failed(.refreshWriteFailed, pending: nil) }
+            guard attempts < Self.writeAttempts else { return .failed(.refreshWriteFailed, pending: next) }
+            attempts += 1
             do {
                 try await store.write(next.revealedBytes, to: slot)
                 return .refreshed(live.bearer)
             } catch {
-                if case .blob(let current) = await reader.read(slot), next.isSameBytes(as: current) {
-                    return .refreshed(live.bearer)
-                }
+                continue
             }
         }
-        return .failed(.refreshWriteFailed, pending: next)
     }
 
     // MARK: - 요청과 응답
@@ -208,6 +249,7 @@ struct OAuthTokenRefresher: Sendable {
     static func makeRequest(_ refresh: LoginRefreshSecret) -> URLRequest {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
+        request.timeoutInterval = TimeInterval(requestTimeout.components.seconds)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body: [String: String] = [
             "grant_type": "refresh_token",

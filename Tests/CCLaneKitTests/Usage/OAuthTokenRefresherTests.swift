@@ -5,6 +5,7 @@ import Testing
 /// 토큰 갱신기. 키체인은 인메모리 대역, 전송 계층은 각본 대역, 잠금은 대역과 임시 디렉터리의 실제 잠금이다.
 @Suite(.offPool) struct OAuthTokenRefresherTests {
     private typealias F = LoginFixtures
+    private let trash = FixtureTrash()
 
     static let now = Date(timeIntervalSince1970: 1_800_000_000)
     static let nowMs: Int64 = 1_800_000_000_000
@@ -28,22 +29,42 @@ import Testing
         let keychain: ScriptedBorrowKeychain
         let transport: ScriptedHTTPTransport
         let lock: CollectTestLock
+        let monotonic: CollectMonotonic
         let refresher: OAuthTokenRefresher
+        private let owns: Bool
 
+        /// `duringRequest` 는 토큰 요청이 나가 있는 동안 일어나는 일이다(응답을 돌려주기 직전에 돈다).
         init(blob: Data? = OAuthTokenRefresherTests.expiredBlob(), replies: [OAuthHTTPReply] = [grant()],
              verdict: LoginAccessVerdict = .readable, reader: (any LoginCredentialReading)? = nil,
-             lockHeld: Bool = false) {
-            keychain = ScriptedBorrowKeychain(seed: blob.map { [OAuthTokenRefresherTests.slot: $0] } ?? [:])
-            transport = ScriptedHTTPTransport(replies: replies)
+             lockHeld: Bool = false, owns: Bool = true,
+             duringRequest: (@Sendable (ScriptedBorrowKeychain, CollectMonotonic) async -> Void)? = nil) {
+            let keychain = ScriptedBorrowKeychain(seed: blob.map { [OAuthTokenRefresherTests.slot: $0] } ?? [:])
+            let monotonic = CollectMonotonic()
+            self.keychain = keychain
+            self.monotonic = monotonic
+            self.owns = owns
+            let transport = ScriptedHTTPTransport(replies: replies)
+            self.transport = transport
             lock = CollectTestLock(held: lockHeld)
             let access = CollectFixedAccess(verdict: verdict)
+            let sending: any OAuthHTTPTransport = duringRequest.map { hook in
+                CollectHookTransport(inner: transport, hook: { await hook(keychain, monotonic) })
+            } ?? transport
             refresher = OAuthTokenRefresher(reader: reader ?? LoginKeychainReader(store: keychain, access: access),
-                                            store: keychain, access: access, transport: transport, lock: lock,
-                                            now: { OAuthTokenRefresherTests.now })
+                                            store: keychain, access: access, transport: sending, lock: lock,
+                                            now: { OAuthTokenRefresherTests.now }, monotonic: { monotonic.now })
         }
 
         func refresh() async -> OAuthRefreshOutcome {
-            await refresher.refresh(slot: OAuthTokenRefresherTests.slot, configDir: OAuthTokenRefresherTests.configDir)
+            let owns = owns
+            return await refresher.refresh(slot: OAuthTokenRefresherTests.slot,
+                                           configDir: OAuthTokenRefresherTests.configDir, ownsSlot: { owns })
+        }
+
+        func writePending(_ pending: LoginRefreshBlob) async -> OAuthRefreshOutcome {
+            let owns = owns
+            return await refresher.writePending(pending, slot: OAuthTokenRefresherTests.slot,
+                                                configDir: OAuthTokenRefresherTests.configDir, ownsSlot: { owns })
         }
 
         var tokenRequests: Int {
@@ -86,6 +107,7 @@ import Testing
         let request = try #require(await rig.transport.requests.first)
         #expect(request.url?.absoluteString == "https://platform.claude.com/v1/oauth/token")
         #expect(request.httpMethod == "POST")
+        #expect(request.timeoutInterval == 5)
         #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
         let body = try #require(request.httpBody)
         let object = try #require(try JSONSerialization.jsonObject(with: body) as? [String: String])
@@ -202,7 +224,7 @@ import Testing
         #expect(pending.isSameBytes(as: expected))
 
         // 다음 회차는 갱신 요청 없이 보류 블롭부터 되쓴다.
-        let next = await rig.refresher.writePending(pending, slot: Self.slot, configDir: Self.configDir)
+        let next = await rig.writePending(pending)
         guard case .refreshed(let bearer) = next else {
             Issue.record("보류 블롭의 되쓰기가 성공하지 않았다: \(next)")
             return
@@ -226,13 +248,104 @@ import Testing
         let fresh = F.liveBlob(access: F.accessCanary(4), refresh: F.refreshCanary(4), expiresAt: Self.nowMs + 600_000)
         let rig = Rig(blob: fresh)
         let pending = LoginRefreshBlob(Self.expiredBlob())
-        guard case .alreadyFresh(let bearer) = await rig.refresher.writePending(pending, slot: Self.slot,
-                                                                                 configDir: Self.configDir) else {
+        guard case .alreadyFresh(let bearer) = await rig.writePending(pending) else {
             Issue.record("항목이 이미 새 토큰인데 보류 블롭을 덮어썼다")
             return
         }
         #expect(bearer.isSameCredential(as: F.bearer(4)))
         #expect(await rig.keychain.totalWriteAttempts == 0)
+    }
+
+    // MARK: - 대여·재결속과 레인 CLI 인계
+
+    /// 회차 시작 뒤에 대여가 그 슬롯을 남의 것으로 만들었으면, 잠금 안의 소유 재확인이 요청도 되쓰기도 막는다.
+    @Test func slotTakenAfterTheRoundStartedIsNeitherRefreshedNorWritten() async {
+        let rig = Rig(owns: false)
+        guard case .failed(.tokenExpired, nil) = await rig.refresh() else {
+            Issue.record("남의 것이 된 슬롯을 갱신했다")
+            return
+        }
+        #expect(await rig.tokenRequests == 0)
+        #expect(await rig.keychain.totalWriteAttempts == 0)
+        #expect(await rig.stored == Self.expiredBlob())
+
+        let pending = LoginRefreshBlob(F.liveBlob(access: F.accessCanary(2), refresh: F.refreshCanary(2),
+                                                  expiresAt: Self.nowMs + 3_600_000))
+        guard case .failed(.tokenExpired, let kept?) = await rig.writePending(pending) else {
+            Issue.record("남의 것이 된 슬롯에 보류 블롭을 되썼거나 보류를 버렸다")
+            return
+        }
+        #expect(kept.isSameBytes(as: pending.revealedBytes))
+        #expect(await rig.keychain.totalWriteAttempts == 0)
+        #expect(await rig.stored == Self.expiredBlob())
+    }
+
+    /// 요청이 나가 있는 동안 다른 쓰기 주체(인계한 레인 CLI)가 슬롯을 바꿨으면, 그 바이트를 덮지 않고 보류도
+    /// 남기지 않는다.
+    @Test func slotRewrittenDuringTheRequestIsNotOverwritten() async {
+        let cli = F.liveBlob(access: F.accessCanary(5), refresh: F.refreshCanary(5), expiresAt: Self.nowMs + 600_000)
+        let rig = Rig(duringRequest: { keychain, _ in await keychain.plant(cli, in: OAuthTokenRefresherTests.slot) })
+        guard case .failed(.refreshWriteFailed, nil) = await rig.refresh() else {
+            Issue.record("요청 중 바뀐 슬롯을 덮었거나 보류 블롭을 남겼다")
+            return
+        }
+        #expect(await rig.tokenRequests == 1)
+        #expect(await rig.keychain.totalWriteAttempts == 0)
+        #expect(await rig.stored == cli)
+    }
+
+    /// 요청이 보유 예산을 넘겨 끝나면(레인 CLI 가 잠금을 인계했을 수 있다) 되쓰지 않고 새 블롭을 보류로 든다.
+    @Test func holdBudgetSpentDuringTheRequestWritesNothingAndKeepsTheBlob() async {
+        let rig = Rig(duringRequest: { _, clock in clock.advance(.seconds(7)) })
+        guard case .failed(.refreshWriteFailed, let pending?) = await rig.refresh() else {
+            Issue.record("보유 예산을 넘긴 뒤에 되썼다")
+            return
+        }
+        let expected = F.liveBlob(access: F.accessCanary(2), refresh: F.refreshCanary(2),
+                                  expiresAt: Self.nowMs + 3_600_000, refreshTokenExpiresAt: 1_900_000_000_000)
+        #expect(pending.isSameBytes(as: expected))
+        #expect(await rig.keychain.totalWriteAttempts == 0)
+        #expect(await rig.stored == Self.expiredBlob())
+    }
+
+    /// 잠금 안의 사전 단계가 예산을 먹어 요청이 상한까지 걸리면 예산을 넘길 때는 요청을 보내지 않는다.
+    @Test func preflightThatLeavesNoRoomForTheRequestSendsNothing() async {
+        let rig = Rig()
+        let clock = rig.monotonic
+        await rig.keychain.onRead(Self.slot, occurrence: 1, .init(run: { clock.advance(.seconds(2)) }))
+        guard case .failed(.refreshFailed, nil) = await rig.refresh() else {
+            Issue.record("요청이 예산 안에 끝날 수 없는데 보냈다")
+            return
+        }
+        #expect(await rig.tokenRequests == 0)
+        #expect(await rig.stored == Self.expiredBlob())
+    }
+
+    /// 대여는 기증자 슬롯 판독부터 비우기까지 레인과 기증자의 갱신 잠금을 쥔다.
+    @Test func borrowHoldsBothRefreshLocksWhileItMovesTheDonorGrant() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        let lane = URL(fileURLWithPath: fx.laneDirectory).appendingPathComponent(".oauth_refresh.lock").path
+        let donor = URL(fileURLWithPath: fx.donorDirectory).appendingPathComponent(".oauth_refresh.lock").path
+        let seen = CollectFlags()
+        await fx.keychain.onRead(fx.donorSlot, occurrence: 1, .init(run: {
+            seen.append(FileManager.default.fileExists(atPath: lane) && FileManager.default.fileExists(atPath: donor))
+        }))
+        try await fx.borrow()
+        #expect(seen.all == [true])
+        #expect(!FileManager.default.fileExists(atPath: lane))
+        #expect(!FileManager.default.fileExists(atPath: donor))
+    }
+
+    /// 기증자의 갱신 잠금이 쥐어져 있으면(수집기의 갱신 중) 대여는 레인 슬롯도 기증자 슬롯도 쓰지 않는다.
+    @Test func borrowYieldsToAHeldDonorRefreshLock() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        let donorLock = URL(fileURLWithPath: fx.donorDirectory).appendingPathComponent(".oauth_refresh.lock")
+        try FileManager.default.createDirectory(at: donorLock, withIntermediateDirectories: false)
+        await #expect(throws: MutationFault.self) { try await fx.borrow() }
+        #expect(try await fx.access(fx.liveSlot) == "home-acc")
+        #expect(try await fx.access(fx.donorSlot) == "donor-acc")
+        #expect(fx.phase == .intent(.park))
+        #expect(FileManager.default.fileExists(atPath: donorLock.path))
     }
 
     // MARK: - 실제 잠금
@@ -263,6 +376,59 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: fresh))
         #expect(!FileManager.default.fileExists(atPath: legacy))
     }
+
+    /// 보유 중에 레인 CLI 가 두 잠금을 인계해 같은 자리에 자기 디렉터리를 만들었으면, 해제는 그것을 지우지 않는다.
+    @Test func releaseLeavesLocksTheCLITookOver() async throws {
+        let directory = try CollectScratch.make()
+        let fresh = directory.appendingPathComponent(".oauth_refresh.lock").path
+        let legacy = directory.resolvingSymlinksInPath().path + ".lock"
+        defer {
+            CollectScratch.remove(directory)
+            _ = rmdir(legacy)
+        }
+        let entered = await OAuthRefreshFileLock().withLock(configDir: directory.path) {
+            for path in [fresh, legacy] {
+                _ = rmdir(path)
+                _ = mkdir(path, 0o700)
+            }
+        }
+        #expect(entered)
+        #expect(FileManager.default.fileExists(atPath: fresh))
+        #expect(FileManager.default.fileExists(atPath: legacy))
+    }
+}
+
+/// 각본 전송을 감싸, 응답을 돌려주기 직전에 `hook` 을 돌린다 — 요청이 나가 있는 동안 일어나는 일을 흉내 낸다.
+struct CollectHookTransport: OAuthHTTPTransport {
+    let inner: ScriptedHTTPTransport
+    let hook: @Sendable () async -> Void
+
+    func send(_ request: URLRequest) async -> OAuthHTTPReply {
+        let reply = await inner.send(request)
+        await hook()
+        return reply
+    }
+}
+
+/// 손으로 움직이는 단조 시계.
+final class CollectMonotonic: @unchecked Sendable {
+    private let lock = NSLock()
+    private let base = ContinuousClock.now
+    private var offset: Duration = .zero
+
+    var now: ContinuousClock.Instant { lock.lock(); defer { lock.unlock() }; return base.advanced(by: offset) }
+
+    func advance(_ by: Duration) { lock.lock(); offset += by; lock.unlock() }
+}
+
+/// 판독 훅이 남긴 관찰.
+final class CollectFlags: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flags: [Bool] = []
+
+    func append(_ flag: Bool) { lock.lock(); flags.append(flag); lock.unlock() }
+
+    var all: [Bool] { lock.lock(); defer { lock.unlock() }; return flags }
 }
 
 /// 정해진 답만 내는 허용 창 사전 점검 대역.
