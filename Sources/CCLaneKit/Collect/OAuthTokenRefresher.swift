@@ -1,0 +1,253 @@
+import Foundation
+
+// 쉬는 계정의 만료된 액세스 토큰을 갱신해 그 계정의 키체인 항목에 되써 넣는다. 이 수집 경로에서 되돌릴 수
+// 없는 행위는 이것 하나라, 다음을 모두 지킨다.
+// - 리프레시 토큰 원값은 갱신 전용 판독 형(`LoginRefreshCredential`)에서만 꺼내고 이 파일 밖으로 건네지
+//   않는다. 결과 값은 액세스 토큰(`LoginBearerToken`)과 가린 블롭만 싣는다.
+// - 갱신 잠금 둘을 대여 기전과 같은 함수로 쥐고, 잠금 안에서 항목을 다시 읽는다. 그사이 Claude Code 가
+//   갱신했으면 그 토큰을 쓰고 요청을 보내지 않는다.
+// - 되쓰기가 가능한지(항목 존재·키체인 잠금 해제·허용 창 사전 점검)를 요청 전에 확인한다. 허용 창이 뜰
+//   되쓰기면 요청을 보내지 않는다.
+// - 치환은 토큰 칸의 값 구간만 바꾼다. 응답에 새 리프레시 토큰이 없으면 저장된 리프레시 토큰과 그 만료
+//   참고값은 바이트 그대로다.
+// - 되쓰기가 실패하거나 결과가 모호하면 같은 블롭으로 재커밋하고 다시 읽어 견주기를 세 번까지 한다. 그래도
+//   안 되면 새 블롭을 호출자 메모리에만 돌려주고, 다음 회차는 요청 없이 그 블롭의 되쓰기부터 한다.
+
+/// 갱신 잠금을 쥐는 이음매. 잠금을 얻지 못하면 `body` 를 하지 않고 `false` 를 돌려준다.
+protocol OAuthRefreshLocking: Sendable {
+    func withLock(configDir: String, _ body: () async -> Void) async -> Bool
+}
+
+/// 프로덕션 잠금. 대여 기전의 잠금 함수를 그대로 쓴다 — 사본을 만들지 않는다.
+struct OAuthRefreshFileLock: OAuthRefreshLocking {
+    func withLock(configDir: String, _ body: () async -> Void) async -> Bool {
+        var entered = false
+        do {
+            try await KeychainBorrowMechanism.withRefreshLock(configDir: configDir, whenHeld: {}) {
+                entered = true
+                await body()
+            }
+        } catch {
+            return entered
+        }
+        return true
+    }
+}
+
+/// 갱신 한 번의 결과.
+enum OAuthRefreshOutcome: Sendable {
+    /// 갱신하고 되써 넣었다.
+    case refreshed(LoginBearerToken)
+    /// 잠금 안에서 다시 읽으니 이미 새 토큰이었다. 요청을 보내지 않았다.
+    case alreadyFresh(LoginBearerToken)
+    /// 갱신하지 못했다. `pending` 은 갱신 응답을 받았으나 되쓰지 못한 새 블롭이다.
+    case failed(UsageCollectionReason, pending: LoginRefreshBlob?)
+    /// 잠금이 쥐어져 있었다. 갱신하지 않았다.
+    case lockHeld
+}
+
+struct OAuthTokenRefresher: Sendable {
+    static let endpoint = URL(string: "https://platform.claude.com/v1/oauth/token")!
+    /// Claude Code 의 공개 client id.
+    static let clientID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+    /// 이만큼 안에 만료되는 토큰도 갱신한다(ms).
+    static let expiryMarginMilliseconds: Int64 = 60_000
+    /// 한 시도 안의 되쓰기 상한.
+    static let writeAttempts = 3
+
+    let reader: any LoginCredentialReading
+    let store: any KeychainStore
+    let access: any LoginCredentialAccessChecking
+    let transport: any OAuthHTTPTransport
+    let lock: any OAuthRefreshLocking
+    let now: @Sendable () -> Date
+
+    init(reader: any LoginCredentialReading, store: any KeychainStore, access: any LoginCredentialAccessChecking,
+         transport: any OAuthHTTPTransport, lock: any OAuthRefreshLocking = OAuthRefreshFileLock(),
+         now: @escaping @Sendable () -> Date = { Date() }) {
+        self.reader = reader
+        self.store = store
+        self.access = access
+        self.transport = transport
+        self.lock = lock
+        self.now = now
+    }
+
+    /// 만료됐거나 여유 안에 만료되는가.
+    static func needsRefresh(expiresAt: Int64, at now: Date) -> Bool {
+        expiresAt <= milliseconds(now) + expiryMarginMilliseconds
+    }
+
+    /// 잠금 안에서 다시 읽고, 여전히 만료면 갱신해 되써 넣는다.
+    func refresh(slot: KeychainSlot, configDir: String) async -> OAuthRefreshOutcome {
+        var outcome = OAuthRefreshOutcome.lockHeld
+        let entered = await lock.withLock(configDir: configDir) {
+            outcome = await refreshHoldingLock(slot)
+        }
+        return entered ? outcome : .lockHeld
+    }
+
+    /// 지난 회차에 되쓰지 못한 블롭을 갱신 요청 없이 다시 되써 넣는다.
+    func writePending(_ pending: LoginRefreshBlob, slot: KeychainSlot, configDir: String) async
+        -> OAuthRefreshOutcome {
+        var outcome = OAuthRefreshOutcome.lockHeld
+        let entered = await lock.withLock(configDir: configDir) {
+            outcome = await writePendingHoldingLock(pending, slot: slot)
+        }
+        return entered ? outcome : .lockHeld
+    }
+
+    // MARK: - 잠금 안
+
+    private func refreshHoldingLock(_ slot: KeychainSlot) async -> OAuthRefreshOutcome {
+        let credential: LoginRefreshCredential
+        switch await rereadForRefresh(slot) {
+        case .done(let outcome):
+            return outcome
+        case .expired(let read):
+            credential = read
+        }
+        if let refused = await writeRefusal(slot) { return .failed(refused, pending: nil) }
+
+        let reply = await transport.send(Self.makeRequest(credential.refresh))
+        let receivedAt = now()
+        guard let grant = Self.parseGrant(reply) else { return .failed(.refreshFailed, pending: nil) }
+        let expiresAt = Self.milliseconds(receivedAt) + grant.expiresInSeconds * 1000
+        guard let next = LoginRefreshCredential.replacingTokens(in: credential.blob, accessToken: grant.accessToken,
+                                                                expiresAt: expiresAt,
+                                                                refreshToken: grant.refreshToken) else {
+            return .failed(.refreshWriteFailed, pending: nil)
+        }
+        return await commit(next, slot: slot)
+    }
+
+    private func writePendingHoldingLock(_ pending: LoginRefreshBlob, slot: KeychainSlot) async
+        -> OAuthRefreshOutcome {
+        // 그사이 항목이 새 토큰을 갖게 됐으면(사람이 다시 로그인한 경우 등) 그것을 쓰고 보류를 버린다.
+        if case .blob(let current) = await reader.read(slot), case .live(let live) = LoginCredentialProjection.project(current),
+           !Self.needsRefresh(expiresAt: live.expiresAt, at: now()) {
+            return .alreadyFresh(live.bearer)
+        }
+        if let refused = await writeRefusal(slot) {
+            return .failed(refused == .credentialMissing ? refused : .refreshWriteFailed, pending: pending)
+        }
+        return await commit(pending, slot: slot)
+    }
+
+    private enum Reread {
+        case done(OAuthRefreshOutcome)
+        case expired(LoginRefreshCredential)
+    }
+
+    private func rereadForRefresh(_ slot: KeychainSlot) async -> Reread {
+        let blob: Data
+        switch await reader.read(slot) {
+        case .entryMissing:
+            return .done(.failed(.credentialMissing, pending: nil))
+        case .failed:
+            return .done(.failed(.credentialUnreadable, pending: nil))
+        case .blob(let data):
+            blob = data
+        }
+        switch LoginRefreshCredential.read(blob) {
+        case .dead:
+            return .done(.failed(.tokenExpired, pending: nil))
+        case .unrecognized:
+            return .done(.failed(.credentialUnreadable, pending: nil))
+        case .credential(let credential):
+            guard Self.needsRefresh(expiresAt: credential.expiresAt, at: now()) else {
+                guard case .live(let live) = LoginCredentialProjection.project(blob) else {
+                    return .done(.failed(.credentialUnreadable, pending: nil))
+                }
+                return .done(.alreadyFresh(live.bearer))
+            }
+            return .expired(credential)
+        }
+    }
+
+    /// 되쓰기를 막는 사유. 쓸 수 있으면 `nil`.
+    private func writeRefusal(_ slot: KeychainSlot) async -> UsageCollectionReason? {
+        do {
+            guard try await store.entryExists(slot) else { return .credentialMissing }
+            guard try await store.probeLockStatus(slot) == .unlocked else { return .credentialUnreadable }
+        } catch {
+            return .credentialUnreadable
+        }
+        switch access.check(slot) {
+        case .readable:
+            return nil
+        case .entryMissing:
+            return .credentialMissing
+        case .wouldPrompt, .unknown:
+            return .credentialUnreadable
+        }
+    }
+
+    /// 되쓰고 다시 읽어 견준다. 어댑터의 쓰기가 성공을 돌려줘도, 실패했어도 되읽은 바이트가 같으면 커밋된
+    /// 것이다. 세 번 안에 확인되지 않으면 블롭을 보류로 돌려준다.
+    private func commit(_ next: LoginRefreshBlob, slot: KeychainSlot) async -> OAuthRefreshOutcome {
+        guard case .live(let live) = LoginCredentialProjection.project(next.revealedBytes) else {
+            return .failed(.refreshWriteFailed, pending: nil)
+        }
+        for _ in 0..<Self.writeAttempts {
+            do {
+                try await store.write(next.revealedBytes, to: slot)
+                return .refreshed(live.bearer)
+            } catch {
+                if case .blob(let current) = await reader.read(slot), next.isSameBytes(as: current) {
+                    return .refreshed(live.bearer)
+                }
+            }
+        }
+        return .failed(.refreshWriteFailed, pending: next)
+    }
+
+    // MARK: - 요청과 응답
+
+    /// JSON 본문의 갱신 요청. 리프레시 토큰 원값을 읽는 자리는 여기 하나다.
+    static func makeRequest(_ refresh: LoginRefreshSecret) -> URLRequest {
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: String] = [
+            "grant_type": "refresh_token",
+            "client_id": clientID,
+            "refresh_token": refresh.revealedRefreshToken,
+        ]
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        return request
+    }
+
+    /// 응답이 준 새 토큰. 문자열 변환·반사·dump 로 값을 내지 않는다.
+    struct Grant: Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+        let accessToken: String
+        let refreshToken: String?
+        let expiresInSeconds: Int64
+
+        var description: String { "OAuthTokenRefresher.Grant(<redacted>)" }
+        var debugDescription: String { "OAuthTokenRefresher.Grant(<redacted>)" }
+        var customMirror: Mirror { Mirror(self, children: [:]) }
+    }
+
+    /// 200 이고, 빈 문자열이 아닌 `access_token` 과 양의 정수 `expires_in` 이 있을 때만 읽는다.
+    /// `refresh_token` 은 선택이며, 있으면 빈 문자열이 아닌 문자열이어야 한다.
+    static func parseGrant(_ reply: OAuthHTTPReply) -> Grant? {
+        guard case .response(let status, _, let body) = reply, status == 200,
+              let object = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
+              let access = object["access_token"] as? String, !access.isEmpty,
+              let expiresNumber = object["expires_in"] as? NSNumber,
+              CFGetTypeID(expiresNumber) != CFBooleanGetTypeID() else { return nil }
+        let expires = expiresNumber.doubleValue
+        guard expires.isFinite, expires > 0, expires < 1e9 else { return nil }
+        var refresh: String?
+        if let raw = object["refresh_token"], !(raw is NSNull) {
+            guard let text = raw as? String, !text.isEmpty else { return nil }
+            refresh = text
+        }
+        return Grant(accessToken: access, refreshToken: refresh, expiresInSeconds: Int64(expires.rounded(.down)))
+    }
+
+    static func milliseconds(_ date: Date) -> Int64 {
+        Int64((date.timeIntervalSince1970 * 1000).rounded(.down))
+    }
+}
