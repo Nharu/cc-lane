@@ -87,6 +87,41 @@ struct InventoryFixture {
             + "\"basis\":\"sticky\",\"observed\":\"none\",\"granted_at_epoch\":1790416800,\"holders\":[\(holderJSON)]}"
     }
 
+    /// 실행 임대 표의 기록 파일 하나. 파일 이름은 `<id>.json` 이다. `modified` 를 주면 그 수정 시각으로 둔다.
+    @discardableResult
+    func writeRunnerLease(id: String, account: String = "work", configDir: String,
+                          holders: [(pid: Int, start: Int64)], via: String = "run", label: String? = nil,
+                          modified: Date? = nil) throws -> URL {
+        try writeRunnerFile(id + ".json",
+                            Self.runnerLeaseRecord(id: id, account: account, configDir: configDir, holders: holders,
+                                                   via: via, label: label) + "\n",
+                            modified: modified)
+    }
+
+    /// 실행 임대 표 디렉터리에 그대로의 바이트를 쓴다. 깨진 기록과 이름이 다른 파일을 놓기 위한 것이다.
+    @discardableResult
+    func writeRunnerFile(_ name: String, _ text: String, modified: Date? = nil) throws -> URL {
+        let leases = environment.runnerLeasesDirectory
+        try FileManager.default.createDirectory(at: leases, withIntermediateDirectories: true)
+        let file = leases.appendingPathComponent(name)
+        try Data(text.utf8).write(to: file)
+        if let modified {
+            try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: file.path)
+        }
+        return file
+    }
+
+    /// 실행 임대 기록 생성기가 내는 필드 집합과 순서(한 줄 JSON). `label` 은 줄 때만 싣는다.
+    static func runnerLeaseRecord(id: String, account: String = "work", configDir: String,
+                                  holders: [(pid: Int, start: Int64)], via: String = "run",
+                                  label: String? = nil) -> String {
+        let holderJSON = holders.map { "{\"pid\":\($0.pid),\"start_epoch\":\($0.start)}" }.joined(separator: ",")
+        let tail = label.map { ",\"label\":\"\($0)\"" } ?? ""
+        return "{\"schema\":\"cc-lane-run-lease v1\",\"id\":\"\(id)\",\"account\":\"\(account)\","
+            + "\"config_dir\":\"\(configDir)\",\"holders\":[\(holderJSON)],\"acquired_at_epoch\":1790416800,"
+            + "\"via\":\"\(via)\"\(tail)}"
+    }
+
     /// 계정 하나를 JSON 조각으로. 불변식 픽스처를 손으로 쓰기 위한 것이다. `lending` 은
     /// `interactive_lending` 값의 JSON 조각 그대로다(`"\"auto\""`, `"true"`, `"null"`). 주지 않으면 키가 없다.
     /// `publishOnly` 도 `publish_only` 값의 JSON 조각 그대로이고(`"true"`, `"\"yes\""`), 주면 그 뒤 키로 붙는다.
