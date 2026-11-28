@@ -29,9 +29,52 @@ private actor RecordingLockProbe: KeychainLockProbe {
         KeychainStores.accountSlot(slug: slug, account: "fixture")!.service
     }
 
-    private func work(_ keychain: RecordingLockProbe, usagePath: URL? = nil, resetPassFile: URL? = nil) -> TickWork {
+    private func work(_ keychain: RecordingLockProbe, usagePath: URL? = nil, resetPassFile: URL? = nil,
+                      ccCmdsStateDirectory: URL? = nil) -> TickWork {
         TickWork(reader: UsageSnapshotReader(path: usagePath), keychain: keychain, keychainAccount: "fixture",
-                 resetPassFile: resetPassFile)
+                 resetPassFile: resetPassFile, ccCmdsStateDirectory: ccCmdsStateDirectory)
+    }
+
+    /// 틱은 cc-cmds 상태 디렉터리를 보아 판정을 싣는다. 없는 경로는 없음, 있는 디렉터리와 풀지 못한 경로는 있음이고,
+    /// 사용량과 리셋권 판독은 판정과 무관하게 같다.
+    @Test func ccCmdsPresenceRidesTheTick() async throws {
+        let dir = try presentationTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let usagePath = dir.appendingPathComponent("usage.json")
+        let root: [String: Any] = [
+            "schema": UsageSnapshotReader.schema,
+            "written_at_epoch": Self.now.timeIntervalSince1970,
+            "publish_interval_s": 60,
+            "accounts": [["id": "u"]],
+        ]
+        try JSONSerialization.data(withJSONObject: root).write(to: usagePath)
+        let file = dir.appendingPathComponent(ResetPassRecord.fileName)
+        try ResetPassStore(file: file).add(account: "u", kind: .sevenDay, expiresAtEpoch: 1_800_100_000, note: nil,
+                                           now: 1_800_000_000)
+        let missing = dir.appendingPathComponent("state/cc-cmds", isDirectory: true)
+        let existing = dir.appendingPathComponent("present/cc-cmds", isDirectory: true)
+        try FileManager.default.createDirectory(at: existing, withIntermediateDirectories: true)
+        let keychain = RecordingLockProbe(answers: [:])
+
+        func tick(_ directory: URL?) async -> TickResult {
+            await work(keychain, usagePath: usagePath, resetPassFile: file, ccCmdsStateDirectory: directory)
+                .run(knownSlugs: [], now: Self.now)
+        }
+        let absent = await tick(missing)
+        let present = await tick(existing)
+        let unresolved = await tick(nil)
+        #expect(absent.ccCmds == .absent)
+        #expect(present.ccCmds == .present)
+        #expect(unresolved.ccCmds == .present)
+        for result in [present, unresolved] {
+            #expect(result.usage == absent.usage)
+            #expect(result.resetPasses == absent.resetPasses)
+        }
+        guard case .present(let record)? = absent.resetPasses else {
+            Issue.record("기록이 실리지 않았다"); return
+        }
+        #expect(record.passes.map(\.account) == ["u"])
+        #expect(!FileManager.default.fileExists(atPath: missing.path))
     }
 
     /// 리셋권 기록은 틱마다 읽혀 결과에 실린다. 없음과 판독 실패를 가르고, 경로가 없으면 읽지 않는다.

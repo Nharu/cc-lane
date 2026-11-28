@@ -223,8 +223,8 @@ private actor CollectingPoster: NotificationPosting {
     // MARK: - 리셋권 알림
 
     /// 주간 사용률이 `weekly` 인 계정 `f` 와 그 계정의 주간 리셋권 하나, 만료가 이틀 뒤.
-    private static func resetPassTick(weekly: Double = 0.98) -> TickResult {
-        let pass = ResetPass(id: "rp-00000001", account: "f", kind: .sevenDay, expiresAtEpoch: 1_800_172_800,
+    private static func resetPassTick(weekly: Double = 0.98, kind: ResetPassKind = .sevenDay) -> TickResult {
+        let pass = ResetPass(id: "rp-00000001", account: "f", kind: kind, expiresAtEpoch: 1_800_172_800,
                              addedAtEpoch: 1_799_900_000, usedAtEpoch: nil, note: nil)
         return TickResult(usage: UsageSnapshot(fileFailure: nil, accounts: [
             "f": AccountUsage(id: "f", fiveHour: .known(utilization: 0.2, resetsAtEpoch: 1_800_003_600),
@@ -282,6 +282,41 @@ private actor CollectingPoster: NotificationPosting {
         #expect(s.resetPassLedger.isEmpty)
         #expect(s.bannerChain == nil)
         #expect(s.rows.first { $0.id == "f" }?.resetPassLine == ResetPassPresentation.unreadableLine)
+    }
+
+    /// 첫 틱 전의 판정은 있음이라 지금 표시다. cc-cmds 가 없는 틱을 반영하면 판정이 없음이 되고, 종류를 모르는
+    /// 리셋권의 요약 줄에 라우터 꼬리가 없다.
+    @Test func ccCmdsAbsentTickDropsTheRouterTail() {
+        let s = state()
+        #expect(s.ccCmds == .present)
+        var tick = Self.resetPassTick(weekly: 0.5, kind: .unknown)
+        tick.ccCmds = .absent
+        s.applyTick(tick, at: Self.now)
+        #expect(s.ccCmds == .absent)
+        let line = s.rows.first { $0.id == "f" }?.resetPassLine
+        #expect(line?.hasSuffix(" \u{00B7} 모름") == true)
+        #expect(line?.contains("라우터 미반영") == false)
+    }
+
+    /// 같은 리셋권 기록으로 있음 → 없음 틱을 차례로 반영해도 알림 식별자가 같아 다시 나가지 않는다.
+    @Test func resetPassAlertsAreNotRedeliveredWhenThePresenceFlips() async {
+        let poster = CollectingPoster()
+        let s = EngineState(notifications: NotificationGate(authorizer: FixedAuthorizer(status: .authorized),
+                                                            poster: poster))
+        await s.notifications.checkAtLaunch()
+        var present = Self.resetPassTick(kind: .unknown)
+        present.ccCmds = .present
+        s.applyTick(present, at: Self.now)
+        await s.bannerChain?.value
+        let first = await poster.posted.map(\.identifier)
+        #expect(!first.isEmpty)
+        var absent = Self.resetPassTick(kind: .unknown)
+        absent.ccCmds = .absent
+        s.applyTick(absent, at: Self.now.addingTimeInterval(30))
+        await s.bannerChain?.value
+        #expect(s.ccCmds == .absent)
+        #expect(await poster.posted.map(\.identifier) == first)
+        #expect(s.resetPassLedger == Set(first))
     }
 
     private func notice(_ id: String, kind: MenuNotice.Kind = .borrowed, ago: TimeInterval) -> MenuNotice {

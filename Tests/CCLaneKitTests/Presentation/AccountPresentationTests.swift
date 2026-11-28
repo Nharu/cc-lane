@@ -93,6 +93,28 @@ import Foundation
         }
     }
 
+    /// cc-cmds 가 없는 기기에서 다음 만료 리셋권의 종류를 모르면 요약 줄은 라우터 꼬리 없이 `· 모름` 으로 끝난다.
+    /// 배지와 보유 목록은 판정과 무관하다.
+    @Test func rowsWithoutCCCmdsDropTheRouterTail() {
+        let epoch = Int64(Self.now.timeIntervalSince1970)
+        let pass = ResetPass(id: "rp-00000003", account: "a", kind: .unknown, expiresAtEpoch: epoch + 72_000,
+                             addedAtEpoch: epoch - 100, usedAtEpoch: nil, note: nil)
+        let usage = UsageSnapshot(fileFailure: nil, accounts: [
+            "a": AccountUsage(id: "a", fiveHour: .known(utilization: 0.1, resetsAtEpoch: nil),
+                              sevenDay: .known(utilization: 0.1, resetsAtEpoch: nil),
+                              exhaustedUntilEpoch: nil, status: nil),
+        ])
+        let read = ResetPassRead.present(ResetPassRecord(passes: [pass]))
+        let absent = AccountPresentation.rows(usage: usage, config: .empty, resetPasses: read, now: epoch,
+                                              calendar: Self.calendar, ccCmds: .absent).first { $0.id == "a" }
+        let present = AccountPresentation.rows(usage: usage, config: .empty, resetPasses: read, now: epoch,
+                                               calendar: Self.calendar, ccCmds: .present).first { $0.id == "a" }
+        #expect(absent?.resetPassLine == "리셋권 1장 \u{00B7} 다음 만료 10/11 10:00 (D-1) \u{00B7} 모름")
+        #expect(present?.resetPassLine == "리셋권 1장 \u{00B7} 다음 만료 10/11 10:00 (D-1) \u{00B7} 모름(라우터 미반영)")
+        #expect(absent?.resetPassBadges == present?.resetPassBadges)
+        #expect(absent?.resetPassesHeld.map(\.id) == present?.resetPassesHeld.map(\.id))
+    }
+
     // MARK: 제목 — 차용 없음
 
     @Test func interactiveTitleShowsOnlyTheInteractiveFiveHourWindow() {
@@ -651,6 +673,22 @@ import Foundation
     /// 결정이 없으면 닫힘 문장 하나다.
     @Test func lendingWithoutDecisionIsClosed() {
         #expect(Self.summary(nil) == LendingLine(text: "대여 닫힘 \u{2014} 대여 결정이 아직 발행되지 않음"))
+    }
+
+    /// 대화형 카드의 대여 줄은 cc-cmds 가 없는 기기에서 결정이 없든 열렸든 닫혔든 비어 있고, 있는 기기에서는 대여 요약
+    /// 한 줄이다. 행이 없으면 판정과 무관하게 비어 있다.
+    @Test func lendingLinesFollowTheCCCmdsPresence() {
+        let lendings: [LendingReading?] = [nil, Self.lending(state: .open, reason: nil), Self.lending()]
+        for lending in lendings {
+            let row = AccountRow(id: "cc", usage: Self.lendingUsage(lending), isMonitorOnly: false,
+                                 showsInMenuBar: true, lanes: ["cc"])
+            #expect(AccountPresentation.lendingLines(row: row, ccCmds: .absent, now: Self.now) == [])
+            #expect(AccountPresentation.lendingLines(row: row, ccCmds: .present, now: Self.now)
+                    == [AccountPresentation.lendingSummary(usage: row.usage, now: Self.now)])
+        }
+        for presence in [CCCmdsPresence.present, .absent] {
+            #expect(AccountPresentation.lendingLines(row: nil, ccCmds: presence, now: Self.now) == [])
+        }
     }
 
     /// 대여 정책의 사유마다 「이유를 알 수 없음」이 아닌 고유 문구가 있다 — 정책에 사유가 늘면 여기서 먼저 걸린다.
