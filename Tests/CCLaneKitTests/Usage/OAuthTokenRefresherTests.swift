@@ -32,14 +32,18 @@ import Testing
         let monotonic: CollectMonotonic
         let arming: LoginTestDeadlineArming
         let refresher: OAuthTokenRefresher
+        /// 무장마다 그때 갱신 잠금이 쥐어져 있었는지.
+        let armedWhileLocked: CollectFlags
         private let owns: Bool
 
         /// `duringRequest` 는 토큰 요청이 나가 있는 동안 일어나는 일이다(응답을 돌려주기 직전에 돈다).
-        /// `stallsUntilDeadline` 이면 토큰 요청은 응답하지 않고, 나간 직전에 요청 마감의 방아쇠를 당긴 뒤 취소될
-        /// 때까지 붙든다 — 전송의 시간 제한이 마감보다 긴 경우다.
+        /// `late` 면 토큰 요청은 나간 직후 요청 마감의 방아쇠를 당기고, 갱신기가 늦은 응답의 마감을 무장할 때까지
+        /// 응답하지 않는다 — 응답이 요청 마감보다 늦게 오는 경우다. `.answers` 면 그때 각본 응답을 돌려주고,
+        /// `.never` 면 늦은 응답의 마감도 당겨 끝내 응답하지 않는다. `onArm` 은 무장 번호마다 불린다.
         init(blob: Data? = OAuthTokenRefresherTests.expiredBlob(), replies: [OAuthHTTPReply] = [grant()],
              verdict: LoginAccessVerdict = .readable, reader: (any LoginCredentialReading)? = nil,
-             lockHeld: Bool = false, owns: Bool = true, stallsUntilDeadline: Bool = false,
+             lockHeld: Bool = false, owns: Bool = true, late: CollectLateTransport.Mode? = nil,
+             onArm: (@Sendable (Int, LoginTestDeadlineArming) -> Void)? = nil,
              duringRequest: (@Sendable (ScriptedBorrowKeychain, CollectMonotonic) async -> Void)? = nil) {
             let keychain = ScriptedBorrowKeychain(seed: blob.map { [OAuthTokenRefresherTests.slot: $0] } ?? [:])
             let monotonic = CollectMonotonic()
@@ -50,20 +54,40 @@ import Testing
             self.owns = owns
             let transport = ScriptedHTTPTransport(replies: replies)
             self.transport = transport
-            lock = CollectTestLock(held: lockHeld)
+            let lock = CollectTestLock(held: lockHeld)
+            self.lock = lock
             let access = CollectFixedAccess(verdict: verdict)
+            let observed = CollectObservedArming(inner: arming)
+            let armedWhileLocked = CollectFlags()
+            self.armedWhileLocked = armedWhileLocked
             let sending: any OAuthHTTPTransport
-            if stallsUntilDeadline {
-                sending = CollectStallingTransport(inner: transport, onSend: { arming.pullLatest() })
-            } else if let duringRequest {
-                sending = CollectHookTransport(inner: transport, hook: { await duringRequest(keychain, monotonic) })
+            if let late {
+                let lateTransport = CollectLateTransport(inner: transport, onSend: { arming.pull(0) })
+                sending = lateTransport
+                observed.observe { index in
+                    armedWhileLocked.append(lock.holding.value)
+                    onArm?(index, arming)
+                    guard index == 1 else { return }
+                    switch late {
+                    case .answers: lateTransport.release()
+                    case .never: arming.pull(1)
+                    }
+                }
             } else {
-                sending = transport
+                observed.observe { index in
+                    armedWhileLocked.append(lock.holding.value)
+                    onArm?(index, arming)
+                }
+                if let duringRequest {
+                    sending = CollectHookTransport(inner: transport, hook: { await duringRequest(keychain, monotonic) })
+                } else {
+                    sending = transport
+                }
             }
             refresher = OAuthTokenRefresher(reader: reader ?? LoginKeychainReader(store: keychain, access: access),
                                             store: keychain, access: access, transport: sending, lock: lock,
                                             now: { OAuthTokenRefresherTests.now }, monotonic: { monotonic.now },
-                                            deadlineArming: arming)
+                                            deadlineArming: observed)
         }
 
         func refresh() async -> OAuthRefreshOutcome {
@@ -319,31 +343,92 @@ import Testing
         #expect(await rig.stored == Self.expiredBlob())
     }
 
-    /// 전송이 5초 안에 응답하지 않으면(세션의 시간 제한이 더 길어도) 갱신기가 무장한 5초 마감이 요청을 버린다.
-    /// 응답을 기다리며 잠금을 더 쥐지 않고, 되쓰지도 보류를 남기지도 않는다.
-    @Test func tokenRequestIsAbandonedAtItsOwnDeadline() async {
-        let rig = Rig(stallsUntilDeadline: true)
-        guard case .failed(.refreshFailed, nil) = await rig.refresh() else {
-            Issue.record("마감이 지난 토큰 요청의 응답을 기다렸거나 다른 결과로 끝났다")
+    /// 전송이 5초 안에 응답하지 않으면(세션의 시간 제한이 더 길어도) 5초 마감에서 잠금 아래 기다림을 끝낸다.
+    /// 보낸 요청은 취소하지 않고, 잠금을 놓은 뒤 받은 grant 를 되쓰지 않은 채 보류로 돌려준다 — 서버가 리프레시
+    /// 토큰을 회전했으면 그 grant 만이 유효한 자격이다. 다음 회차의 보류 되쓰기가 그것을 쓴다.
+    @Test func grantArrivingAfterTheRequestDeadlineIsKeptAsPending() async {
+        let rig = Rig(late: .answers)
+        guard case .failed(.refreshWriteFailed, let pending?) = await rig.refresh() else {
+            Issue.record("마감 뒤에 온 grant 를 보류로 돌려주지 않았다")
             return
         }
-        #expect(rig.arming.armedDurations == [OAuthTokenRefresher.requestTimeout])
+        let expected = F.liveBlob(access: F.accessCanary(2), refresh: F.refreshCanary(2),
+                                  expiresAt: Self.nowMs + 3_600_000, refreshTokenExpiresAt: 1_900_000_000_000)
+        #expect(pending.isSameBytes(as: expected))
+        #expect(rig.arming.armedDurations == [OAuthTokenRefresher.requestTimeout, OAuthTokenRefresher.lateReplyTimeout])
         #expect(OAuthTokenRefresher.requestTimeout == .seconds(5))
+        #expect(OAuthTokenRefresher.lateReplyTimeout == .seconds(10))
+        // 요청 마감은 잠금 안에서, 늦은 응답의 마감은 잠금을 놓은 뒤에 무장됐다.
+        #expect(rig.armedWhileLocked.all == [true, false])
         #expect(rig.arming.isDisarmed(0))
+        #expect(rig.arming.isDisarmed(1))
+        #expect(await rig.tokenRequests == 1)
+        #expect(await rig.keychain.totalWriteAttempts == 0)
+        #expect(await rig.stored == Self.expiredBlob())
+
+        guard case .refreshed(let bearer) = await rig.writePending(pending) else {
+            Issue.record("마감 뒤에 받은 grant 의 보류 되쓰기가 성공하지 않았다")
+            return
+        }
+        #expect(bearer.isSameCredential(as: F.bearer(2)))
+        #expect(await rig.tokenRequests == 1)
+        #expect(await rig.stored == expected)
+    }
+
+    /// 늦은 응답의 마감까지도 응답이 없으면 요청을 버리고, 되쓰지도 보류를 남기지도 않는다.
+    @Test func tokenRequestUnansweredPastTheLateReplyTimeoutIsDropped() async {
+        let rig = Rig(late: .never)
+        guard case .failed(.refreshFailed, nil) = await rig.refresh() else {
+            Issue.record("늦은 응답의 마감이 지났는데 다른 결과로 끝났다")
+            return
+        }
+        #expect(rig.arming.armedDurations == [OAuthTokenRefresher.requestTimeout, OAuthTokenRefresher.lateReplyTimeout])
+        #expect(rig.armedWhileLocked.all == [true, false])
         #expect(await rig.tokenRequests == 1)
         #expect(await rig.keychain.totalWriteAttempts == 0)
         #expect(await rig.stored == Self.expiredBlob())
     }
 
-    /// 마감 전에 온 응답은 그대로 쓰이고, 마감은 해제된다.
+    /// 마감 전에 온 응답은 그대로 쓰이고, 요청 마감과 되쓰기 단계의 마감은 해제된다.
     @Test func tokenRequestAnsweredBeforeItsDeadlineDisarmsIt() async {
         let rig = Rig()
         guard case .refreshed = await rig.refresh() else {
             Issue.record("마감 전에 온 응답으로 갱신되지 않았다")
             return
         }
-        #expect(rig.arming.armedDurations == [OAuthTokenRefresher.requestTimeout])
+        #expect(rig.arming.armedDurations == [OAuthTokenRefresher.requestTimeout, OAuthTokenRefresher.holdLimit])
         #expect(rig.arming.isDisarmed(0))
+        #expect(rig.arming.isDisarmed(1))
+    }
+
+    /// 되쓰기 단계의 마감은 잠금을 쥔 때부터 잰 보유 상한에 울린다. 상한은 레인 CLI 의 인계 기준(7.5초)보다 짧다.
+    @Test func writeBackDeadlineIsMeasuredFromTakingTheLock() async {
+        let rig = Rig(duringRequest: { _, clock in clock.advance(.seconds(2)) })
+        guard case .refreshed = await rig.refresh() else {
+            Issue.record("예산 안에 끝난 요청의 되쓰기가 성공하지 않았다")
+            return
+        }
+        #expect(OAuthTokenRefresher.holdLimit == .seconds(7))
+        #expect(OAuthTokenRefresher.holdLimit < .milliseconds(7_500))
+        #expect(rig.arming.armedDurations == [OAuthTokenRefresher.requestTimeout, .seconds(5)])
+    }
+
+    /// 되쓰기 반복이 키체인 호출에 붙들린 채 보유 상한을 맞으면, 그 호출을 기다리지 않고 블롭을 보류로 돌려준다.
+    @Test func writeBackStalledAtTheHoldLimitReturnsTheBlobAsPending() async {
+        let rig = Rig()
+        await rig.keychain.failWrite(attempt: 1)
+        // 판독 1 은 잠금 안 재읽기, 2 는 첫 되쓰기 반복, 3 은 첫 쓰기가 실패한 뒤의 두 번째 반복이다.
+        let arming = rig.arming
+        await rig.keychain.onRead(Self.slot, occurrence: 3, .init(run: { arming.pull(1) }))
+        guard case .failed(.refreshWriteFailed, let pending?) = await rig.refresh() else {
+            Issue.record("보유 상한을 맞은 되쓰기가 블롭을 보류로 돌려주지 않았다")
+            return
+        }
+        let expected = F.liveBlob(access: F.accessCanary(2), refresh: F.refreshCanary(2),
+                                  expiresAt: Self.nowMs + 3_600_000, refreshTokenExpiresAt: 1_900_000_000_000)
+        #expect(pending.isSameBytes(as: expected))
+        #expect(rig.arming.armedDurations == [OAuthTokenRefresher.requestTimeout, OAuthTokenRefresher.holdLimit])
+        #expect(rig.arming.isDisarmed(1))
     }
 
     /// 잠금 안의 사전 단계가 예산을 먹어 요청이 상한까지 걸리면 예산을 넘길 때는 요청을 보내지 않는다.
@@ -448,12 +533,20 @@ struct CollectHookTransport: OAuthHTTPTransport {
     }
 }
 
-/// 각본 전송에 요청을 남긴 뒤 응답하지 않고, `onSend` 를 부르고 나서 취소될 때까지 붙든다 — 시간 제한이 마감보다
-/// 긴 세션의 느린 응답을 흉내 낸다. 취소되면 전송 실패를 돌려준다.
-final class CollectStallingTransport: OAuthHTTPTransport, @unchecked Sendable {
+/// 각본 전송에 요청을 남긴 뒤 바로 응답하지 않고, `onSend` 를 부르고 나서 `release()` 나 취소가 올 때까지 붙든다 —
+/// 요청 마감보다 늦게 오는 응답을 흉내 낸다. 풀리면 각본 응답을, 취소되면 전송 실패를 돌려준다.
+final class CollectLateTransport: OAuthHTTPTransport, @unchecked Sendable {
+    enum Mode: Sendable {
+        /// 늦은 응답의 마감이 무장되면 응답한다.
+        case answers
+        /// 끝내 응답하지 않는다.
+        case never
+    }
+
     private let inner: ScriptedHTTPTransport
     private let onSend: @Sendable () -> Void
     private let lock = NSLock()
+    private var released = false
     private var cancelled = false
     private var waiter: CheckedContinuation<Void, Never>?
 
@@ -462,27 +555,75 @@ final class CollectStallingTransport: OAuthHTTPTransport, @unchecked Sendable {
         self.onSend = onSend
     }
 
+    func release() {
+        settle { $0.released = true }
+    }
+
     func send(_ request: URLRequest) async -> OAuthHTTPReply {
-        _ = await inner.send(request)
+        let reply = await inner.send(request)
         onSend()
         await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 lock.lock()
-                let resumeNow = cancelled
+                let resumeNow = released || cancelled
                 if !resumeNow { waiter = continuation }
                 lock.unlock()
                 if resumeNow { continuation.resume() }
             }
         } onCancel: {
-            lock.lock()
-            cancelled = true
-            let pending = waiter
-            waiter = nil
-            lock.unlock()
-            pending?.resume()
+            settle { $0.cancelled = true }
         }
-        return .transportFailed
+        return answered ? reply : .transportFailed
     }
+
+    private var answered: Bool {
+        lock.lock(); defer { lock.unlock() }; return released && !cancelled
+    }
+
+    private func settle(_ change: (CollectLateTransport) -> Void) {
+        lock.lock()
+        change(self)
+        let pending = waiter
+        waiter = nil
+        lock.unlock()
+        pending?.resume()
+    }
+}
+
+/// 무장을 안쪽 시험 방아쇠에 맡기고, 무장할 때마다 그 번호로 관찰자를 부른다. 관찰자는 무장이 끝난 뒤에 불리므로
+/// 그 안에서 방아쇠를 당길 수 있다.
+final class CollectObservedArming: LoginDeadlineArming, @unchecked Sendable {
+    private let inner: LoginTestDeadlineArming
+    private let lock = NSLock()
+    private var observer: (@Sendable (Int) -> Void)?
+
+    init(inner: LoginTestDeadlineArming) {
+        self.inner = inner
+    }
+
+    func observe(_ observer: @escaping @Sendable (Int) -> Void) {
+        lock.lock(); self.observer = observer; lock.unlock()
+    }
+
+    func arm(after: Duration, _ fire: @escaping @Sendable () -> Void) -> any LoginDeadlineDisarming {
+        let disarming = inner.arm(after: after, fire)
+        let index = inner.armCount - 1
+        lock.lock()
+        let observer = self.observer
+        lock.unlock()
+        observer?(index)
+        return disarming
+    }
+}
+
+/// 잠금 대역이 지금 본문을 돌리고 있는지.
+final class CollectHolding: @unchecked Sendable {
+    private let lock = NSLock()
+    private var held = false
+
+    var value: Bool { lock.lock(); defer { lock.unlock() }; return held }
+
+    func set(_ value: Bool) { lock.lock(); held = value; lock.unlock() }
 }
 
 /// 손으로 움직이는 단조 시계.
@@ -517,6 +658,7 @@ struct CollectFixedAccess: LoginCredentialAccessChecking {
 actor CollectTestLock: OAuthRefreshLocking {
     private let held: Bool
     private(set) var entries: [String] = []
+    nonisolated let holding = CollectHolding()
 
     init(held: Bool) {
         self.held = held
@@ -524,7 +666,9 @@ actor CollectTestLock: OAuthRefreshLocking {
 
     nonisolated func withLock(configDir: String, _ body: () async -> Void) async -> Bool {
         guard await enter(configDir) else { return false }
+        holding.set(true)
         await body()
+        holding.set(false)
         return true
     }
 
