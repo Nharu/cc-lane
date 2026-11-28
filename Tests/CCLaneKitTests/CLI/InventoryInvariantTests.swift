@@ -432,4 +432,47 @@ import Foundation
             try InventoryEnvironment.resolve(home: "/h", xdgConfigHome: nil, xdgStateHome: "s")
         }
     }
+
+    /// 실행 임대 표는 cc-lane 의 상태 디렉터리에 있고 cc-cmds 의 상태 디렉터리 아래가 아니다.
+    @Test func environmentResolvesRunnerLeasesOutsideCCCmds() throws {
+        let plain = try InventoryEnvironment.resolve(home: "/h", xdgConfigHome: nil, xdgStateHome: nil)
+        #expect(plain.runnerLeasesDirectory.path == "/h/.local/state/cc-lane/leases")
+        let custom = try InventoryEnvironment.resolve(home: "/h", xdgConfigHome: "/c", xdgStateHome: "/s")
+        #expect(custom.runnerLeasesDirectory.path == "/s/cc-lane/leases")
+        for environment in [plain, custom] {
+            let ccCmds = environment.ccCmdsStateDirectory.path + "/"
+            #expect(!environment.runnerLeasesDirectory.path.hasPrefix(ccCmds))
+            #expect(environment.runnerLeasesDirectory != environment.leasesDirectory)
+        }
+    }
+
+    /// 넷째 인자를 주지 않으면 라우터 임대 표의 형제 `runner-leases` 다 — 시험이 넘긴 루트 밖으로 나가지 않는다.
+    @Test func environmentDefaultsRunnerLeasesToRouterSibling() {
+        let leases = URL(fileURLWithPath: "/t/state/pace/leases", isDirectory: true)
+        let environment = InventoryEnvironment(home: "/h", inventoryFile: URL(fileURLWithPath: "/t/accounts.json"),
+                                               leasesDirectory: leases)
+        #expect(environment.runnerLeasesDirectory.path == "/t/state/pace/runner-leases")
+        let explicit = URL(fileURLWithPath: "/t/elsewhere", isDirectory: true)
+        let given = InventoryEnvironment(home: "/h", inventoryFile: URL(fileURLWithPath: "/t/accounts.json"),
+                                         leasesDirectory: leases, runnerLeasesDirectory: explicit)
+        #expect(given.runnerLeasesDirectory == explicit)
+    }
+
+    /// 운영 코드에서 환경을 직접 짓는 곳은 ``InventoryEnvironment/resolve(home:xdgConfigHome:xdgStateHome:)`` 하나다.
+    /// 다른 곳이 넷째 인자 없이 지으면 실행 임대 표가 cc-lane 의 상태 디렉터리 대신 기본값의 형제 경로로 간다.
+    @Test func onlyEnvironmentFileConstructsEnvironment() throws {
+        let needle = "Inventory" + "Environment("
+        let sources = packageRootDirectory().appendingPathComponent("Sources", isDirectory: true)
+        let enumerator = try #require(FileManager.default.enumerator(atPath: sources.path))
+        var scanned = 0
+        var hits: [String] = []
+        while let relative = enumerator.nextObject() as? String {
+            guard relative.hasSuffix(".swift") else { continue }
+            scanned += 1
+            let text = try String(contentsOf: sources.appendingPathComponent(relative), encoding: .utf8)
+            if text.contains(needle) { hits.append(URL(fileURLWithPath: relative).lastPathComponent) }
+        }
+        #expect(scanned > 100, "소스를 다 찾지 못했다: \(scanned)")
+        #expect(hits == ["InventoryEnvironment.swift"])
+    }
 }
