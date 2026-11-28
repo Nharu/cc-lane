@@ -17,10 +17,12 @@ struct TickResult: Equatable, Sendable {
     let keychain: KeychainLockDisplay
     /// 리셋권 기록 판독. 기록 경로를 풀지 못해 읽지 않았으면 `nil`.
     var resetPasses: ResetPassRead? = nil
+    /// 이 기기에 cc-cmds 상태가 있는지의 판정. 표시에만 쓴다. 운영에서 이 값을 만드는 곳은 ``TickWork/run`` 하나다.
+    var ccCmds: CCCmdsPresence = .present
 }
 
-/// 틱 한 번의 일. **API 호출 0, 자식 프로세스 0** — 사용량 파일과 리셋권 기록을 읽고, keychain 잠금 상태를
-/// 프롬프트 없이 in-process 로 묻는 것이 전부다.
+/// 틱 한 번의 일. **API 호출 0, 자식 프로세스 0** — 사용량 파일과 리셋권 기록을 읽고, cc-cmds 상태 디렉터리를
+/// `lstat` 한 번으로 보고, keychain 잠금 상태를 프롬프트 없이 in-process 로 묻는 것이 전부다.
 ///
 /// 자격증명 바이트는 만지지 않는다. 받는 keychain 은 잠금 탐침 타입이라 부를 수 있는 것이 탐침
 /// 하나뿐이고, 그 탐침은 속성만 조회하며 시크릿을 복호화하지 않는다.
@@ -31,6 +33,8 @@ struct TickWork: Sendable {
     let keychainAccount: String
     /// 리셋권 기록 파일. `nil` 이면 읽지 않는다.
     let resetPassFile: URL?
+    /// cc-cmds 상태 디렉터리. `nil` 이면 경로를 풀지 못한 것이고 판정은 있음이다.
+    let ccCmdsStateDirectory: URL?
 
     /// `knownSlugs` 는 직전까지 알려진 계정(config 우선순위 등)이다. 이번 판독의 계정과 합쳐 탐침한다.
     func run(knownSlugs: Set<String>, now: Date) async -> TickResult {
@@ -38,7 +42,9 @@ struct TickWork: Sendable {
         let slugs = usage.accountIDs.union(knownSlugs).sorted()
         // 잠금 없이 읽는다 — 쓰기는 원자 교체라 반쯤 쓴 파일을 보지 않는다.
         let resetPasses = resetPassFile.map { ResetPassStore(file: $0).read() }
-        return TickResult(usage: usage, keychain: await probe(slugs: slugs), resetPasses: resetPasses)
+        // 틱마다 다시 본다 — cc-cmds 가 상태 디렉터리를 만들거나 지우면 다음 틱에 따라간다.
+        let ccCmds = ccCmdsStateDirectory.map { CCCmdsPresence.probe(stateDirectory: $0) } ?? .present
+        return TickResult(usage: usage, keychain: await probe(slugs: slugs), resetPasses: resetPasses, ccCmds: ccCmds)
     }
 
     /// 계정 슬롯은 모두 같은 keychain 파일에 있으므로 확정 답 하나로 충분하다. 슬롯이 없는 계정은

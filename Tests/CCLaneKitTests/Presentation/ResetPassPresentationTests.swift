@@ -56,9 +56,29 @@ import Foundation
 
     /// 만료 임박은 72시간 안의 보유 리셋권만 — 쓴 것과 이미 만료된 것은 빠진다.
     @Test func expiringSoonOnTheFixture() throws {
-        let alerts = ResetPassPresentation.expiryAlerts(record: try Self.record(), now: Self.now, calendar: Self.utc)
+        let alerts = ResetPassPresentation.expiryAlerts(record: try Self.record(), now: Self.now, calendar: Self.utc,
+                                                        ccCmds: .present)
         #expect(Set(alerts.map(\.content.identifier)) == ["resetpass.expiry.rp-0000000a", "resetpass.expiry.rp-0000000d"])
         #expect(alerts.allSatisfy { $0.badge == .expiringSoon })
+    }
+
+    /// cc-cmds 가 없는 기기의 만료 임박 본문은 라우터를 말하지 않고, 식별자는 판정과 무관하게 같다 — 판정이 바뀌어도
+    /// 이미 낸 알림이 다시 나가지 않는다.
+    @Test func expiringSoonWithoutCCCmdsDropsTheRouterTail() throws {
+        let record = try Self.record()
+        let present = ResetPassPresentation.expiryAlerts(record: record, now: Self.now, calendar: Self.utc,
+                                                         ccCmds: .present)
+        let absent = ResetPassPresentation.expiryAlerts(record: record, now: Self.now, calendar: Self.utc,
+                                                        ccCmds: .absent)
+        #expect(absent.map(\.content.identifier) == present.map(\.content.identifier))
+        #expect(present.contains { $0.content.body.contains("라우터 미반영") })
+        #expect(!absent.contains { $0.content.body.contains("라우터 미반영") })
+        #expect(absent.contains { $0.content.body.hasPrefix("rp-0000000a(모름)가 ") })
+        let usage = try Self.usage()
+        #expect(ResetPassPresentation.alerts(record: record, usage: usage, now: Self.now, calendar: Self.utc,
+                                             ccCmds: .absent).map(\.content.identifier)
+                == ResetPassPresentation.alerts(record: record, usage: usage, now: Self.now, calendar: Self.utc,
+                                                ccCmds: .present).map(\.content.identifier))
     }
 
     /// 고정 입력 그대로는 `full` 의 주간 리셋권 하나만 지금 누를 때다.
@@ -170,21 +190,43 @@ import Foundation
     @Test func summaryLine() throws {
         let record = try Self.record()
         #expect(ResetPassPresentation.summaryLine(held: record.held(account: "work", now: Self.now), now: Self.now,
-                                                  calendar: Self.utc)
+                                                  calendar: Self.utc, ccCmds: .present)
                 == "리셋권 2장 \u{00B7} 다음 만료 01/15 20:00 (D-0) \u{00B7} 모름(라우터 미반영)")
         #expect(ResetPassPresentation.summaryLine(held: record.held(account: "full", now: Self.now), now: Self.now,
-                                                  calendar: Self.utc)
+                                                  calendar: Self.utc, ccCmds: .present)
                 == "리셋권 1장 \u{00B7} 다음 만료 01/25 08:00 (D-10) \u{00B7} 주간")
-        #expect(ResetPassPresentation.summaryLine(held: [], now: Self.now, calendar: Self.utc) == nil)
+        #expect(ResetPassPresentation.summaryLine(held: [], now: Self.now, calendar: Self.utc, ccCmds: .present) == nil)
+    }
+
+    /// cc-cmds 가 없는 기기에서는 라우터가 세지 않는다는 꼬리 없이 종류만 적는다.
+    @Test func summaryLineWithoutCCCmds() throws {
+        let record = try Self.record()
+        #expect(ResetPassPresentation.summaryLine(held: record.held(account: "work", now: Self.now), now: Self.now,
+                                                  calendar: Self.utc, ccCmds: .absent)
+                == "리셋권 2장 \u{00B7} 다음 만료 01/15 20:00 (D-0) \u{00B7} 모름")
+        #expect(ResetPassPresentation.summaryLine(held: record.held(account: "full", now: Self.now), now: Self.now,
+                                                  calendar: Self.utc, ccCmds: .absent)
+                == "리셋권 1장 \u{00B7} 다음 만료 01/25 08:00 (D-10) \u{00B7} 주간")
+        #expect(ResetPassPresentation.summaryLine(held: [], now: Self.now, calendar: Self.utc, ccCmds: .absent) == nil)
     }
 
     /// 사람이 고르는 두 종류는 Resets 화면의 칸 이름이고, 옛 기록의 종류는 지금 표시를 유지한다.
     @Test func kindText() {
-        #expect(ResetPassPresentation.kindText(.both) == "전체 초기화")
-        #expect(ResetPassPresentation.kindText(.fiveHour) == "5시간 초기화")
-        #expect(ResetPassPresentation.kindText(.sevenDay) == "주간")
-        #expect(ResetPassPresentation.kindText(.unknown) == "모름(라우터 미반영)")
-        #expect(ResetPassPresentation.kindText(.other("bogus")) == "bogus(라우터 미반영)")
+        #expect(ResetPassPresentation.kindText(.both, ccCmds: .present) == "전체 초기화")
+        #expect(ResetPassPresentation.kindText(.fiveHour, ccCmds: .present) == "5시간 초기화")
+        #expect(ResetPassPresentation.kindText(.sevenDay, ccCmds: .present) == "주간")
+        #expect(ResetPassPresentation.kindText(.unknown, ccCmds: .present) == "모름(라우터 미반영)")
+        #expect(ResetPassPresentation.kindText(.other("bogus"), ccCmds: .present) == "bogus(라우터 미반영)")
+    }
+
+    /// cc-cmds 가 없는 기기에서는 모르는 종류가 「모름」, 옛 기록의 종류가 원시 값이고, 알려진 세 종류는 그대로다.
+    @Test func kindTextWithoutCCCmds() {
+        #expect(ResetPassPresentation.kindText(.unknown, ccCmds: .absent) == "모름")
+        #expect(ResetPassPresentation.kindText(.other("bogus"), ccCmds: .absent) == "bogus")
+        for kind in [ResetPassKind.both, .fiveHour, .sevenDay] {
+            #expect(ResetPassPresentation.kindText(kind, ccCmds: .absent)
+                    == ResetPassPresentation.kindText(kind, ccCmds: .present))
+        }
     }
 
     /// 기록 경로를 풀지 못했으면 리셋권 메뉴는 꺼진다.

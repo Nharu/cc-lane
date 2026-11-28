@@ -66,6 +66,8 @@ final class EngineState {
     private(set) var resetPasses: ResetPassRead?
     /// 이미 낸 리셋권 알림 식별자. 앱 메모리에만 있고, 권한을 받기 전에 조건이 선 알림도 여기 적혀 다시 나가지 않는다.
     private(set) var resetPassLedger: Set<String> = []
+    /// 마지막 틱의 cc-cmds 상태 판정. 첫 틱 전에는 있음이라 지금 표시다.
+    private(set) var ccCmds: CCCmdsPresence = .present
     let notifications: NotificationGate
 
     init(notifications: NotificationGate) {
@@ -75,7 +77,7 @@ final class EngineState {
     /// 리셋권 칸은 마지막 틱 시각으로 판정한다 — 틱 사이에 배지가 바뀌면 알림 장부와 어긋난다.
     var rows: [AccountRow] {
         AccountPresentation.rows(usage: usage, config: config, resetPasses: resetPasses,
-                                 now: Self.epochSeconds(lastTickAt ?? Date()))
+                                 now: Self.epochSeconds(lastTickAt ?? Date()), ccCmds: ccCmds)
     }
 
     /// 폭 판정과 접근성 설정 없이 만든 제목. 상태 내보내기와 시험이 쓴다 — 그리는 쪽은 아래 메서드로
@@ -154,6 +156,7 @@ final class EngineState {
         }
         if reachedWarning { notifications.meaningfulMomentReached() }
         resetPasses = result.resetPasses
+        ccCmds = result.ccCmds
         presentResetPassAlerts(at: now)
     }
 
@@ -161,7 +164,7 @@ final class EngineState {
     private func presentResetPassAlerts(at now: Date, calendar: Calendar = .autoupdatingCurrent) {
         guard case .present(let record)? = resetPasses else { return }
         let fresh = ResetPassPresentation.alerts(record: record, usage: usage, now: Self.epochSeconds(now),
-                                                 calendar: calendar)
+                                                 calendar: calendar, ccCmds: ccCmds)
             .map(\.content)
             .filter { !resetPassLedger.contains($0.identifier) }
         guard !fresh.isEmpty else { return }

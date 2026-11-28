@@ -177,14 +177,16 @@ enum AccountPresentation {
         usage.accountIDs.union(config.pooledSlugs).sorted()
     }
 
-    /// `resetPasses` 가 `nil` 이면 기록을 읽지 않은 것이고 리셋권 칸은 비어 있다. `now` 는 epoch 초다.
+    /// `resetPasses` 가 `nil` 이면 기록을 읽지 않은 것이고 리셋권 칸은 비어 있다. `now` 는 epoch 초다. `ccCmds` 는
+    /// 리셋권 요약 줄의 종류 이름에 넘기는 판정이다.
     static func rows(usage: UsageSnapshot, config: PolicyConfig, resetPasses: ResetPassRead? = nil, now: Int64 = 0,
-                     calendar: Calendar = .autoupdatingCurrent) -> [AccountRow] {
+                     calendar: Calendar = .autoupdatingCurrent, ccCmds: CCCmdsPresence = .present) -> [AccountRow] {
         var record: ResetPassRecord?
         var alerts: [ResetPassAlert] = []
         if case .present(let present)? = resetPasses {
             record = present
-            alerts = ResetPassPresentation.alerts(record: present, usage: usage, now: now, calendar: calendar)
+            alerts = ResetPassPresentation.alerts(record: present, usage: usage, now: now, calendar: calendar,
+                                                  ccCmds: ccCmds)
         }
         return accountIDs(usage: usage, config: config).map { id in
             var row = AccountRow(id: id,
@@ -197,7 +199,8 @@ enum AccountPresentation {
             } else if let record {
                 let held = record.held(account: id, now: now)
                 row.resetPassesHeld = held
-                row.resetPassLine = ResetPassPresentation.summaryLine(held: held, now: now, calendar: calendar)
+                row.resetPassLine = ResetPassPresentation.summaryLine(held: held, now: now, calendar: calendar,
+                                                                      ccCmds: ccCmds)
                 row.resetPassBadges = ResetPassPresentation.badges(account: id, alerts: alerts)
             }
             return row
@@ -740,6 +743,13 @@ enum AccountPresentation {
         "window-stale": "cc 사용량 관측이 오래돼 판단 보류",
         "org-mismatch": "cc 와 홈 계정의 조직이 달라 닫아 둠",
     ]
+
+    /// 대화형 카드가 그리는 대여 줄. 행이 없거나 cc-cmds 가 없는 기기이면 그리지 않는다 — 대여는 남는 한도를
+    /// cc-cmds 런에 빌려 주는 기능이라 빌려 갈 쪽이 없다. 그 밖에는 대여 요약 한 줄이다.
+    static func lendingLines(row: AccountRow?, ccCmds: CCCmdsPresence, now: Date) -> [LendingLine] {
+        guard let row, ccCmds == .present else { return [] }
+        return [lendingSummary(usage: row.usage, now: now)]
+    }
 
     /// 대화형 행의 대여 요약 한 줄 — `대여 열림 — <본문>` 또는 `대여 닫힘 — <본문>`, 덧붙는 토막은 ` · ` 로 잇는다.
     ///
