@@ -13,8 +13,11 @@ import Foundation
 //   되쓰기마다 직전에 슬롯을 다시 읽어, 잠금 아래에서 읽은 바이트 그대로일 때만 쓴다 — 다르면 다른 쓰기
 //   주체가 그사이 썼으므로 덮지 않는다.
 // - 요청 마감이 울려도 이미 보낸 요청은 취소하지 않는다. 서버가 처리했으면 리프레시 토큰이 회전돼 응답의
-//   grant 만이 유효한 자격이므로, 잠금을 놓은 뒤 응답을 끝까지(최대 10초 더) 받아 그 블롭을 보류로 돌려준다.
-//   다음 회차가 잠금·소유 재확인·되쓰기 직전 비교를 거쳐 되쓴다.
+//   grant 만이 유효한 자격이므로, 잠금을 놓은 뒤 응답을 끝까지(최대 10초 더) 받고, grant 가 오면 같은 시도
+//   안에서 잠금을 다시 쥐어 소유 재확인과 되쓰기 직전 비교를 거쳐 되쓴다. 비교 기준은 그 grant 가 나온 원래
+//   바이트다. 다시 쥘 잠금이 쥐어져 있거나 되쓰기가 실패할 때만 블롭을 보류로 돌려준다. 늦은 응답을 기다리는
+//   동안(최대 10초)은 레인 CLI 의 인계 기준을 지키려고 잠금을 놓아 두므로, 그 창 동안 슬롯에는 서버가 폐기했을
+//   수 있는 리프레시 토큰이 남고 잠금은 Claude Code 의 갱신과 대여 변경을 막지 않는다.
 // - 되쓰기가 가능한지(항목 존재·키체인 잠금 해제·허용 창 사전 점검)를 요청 전에 확인한다. 허용 창이 뜰
 //   되쓰기면 요청을 보내지 않는다.
 // - 치환은 토큰 칸의 값 구간만 바꾼다. 응답에 새 리프레시 토큰이 없으면 저장된 리프레시 토큰과 그 만료
@@ -120,7 +123,13 @@ struct OAuthTokenRefresher: Sendable {
         case .settled(let outcome):
             return outcome
         case .late(let sending, let credential):
-            return await settleLateReply(sending, credential: credential)
+            switch await settleLateReply(sending, credential: credential) {
+            case .failed(let failed):
+                return failed
+            case .blob(let next):
+                return await writeLateGrant(next, expected: credential.blob, slot: slot, configDir: configDir,
+                                            ownsSlot: ownsSlot)
+            }
         }
     }
 
@@ -172,21 +181,38 @@ struct OAuthTokenRefresher: Sendable {
         }
     }
 
-    /// 요청 마감 뒤에 잠금 밖에서 응답을 마저 받는다. grant 가 오면 되쓰지 않고 그 블롭을 보류로 돌려준다 —
-    /// 잠금을 이미 놓았으므로, 다음 회차가 잠금 안에서 소유와 슬롯 바이트를 다시 확인한 뒤 되쓴다. 이 상한 안에도
-    /// 응답이 없으면 요청을 취소하고 버린다.
+    /// 요청 마감 뒤에 잠금 밖에서 응답을 마저 받아, grant 로 토큰 칸만 바꾼 블롭을 만든다. 이 상한 안에도 응답이
+    /// 없으면 요청을 취소하고 버린다.
     private func settleLateReply(_ sending: Task<OAuthHTTPReply, Never>,
-                                 credential: LoginRefreshCredential) async -> OAuthRefreshOutcome {
+                                 credential: LoginRefreshCredential) async -> NextBlob {
         guard let reply = await reply(of: sending, within: Self.lateReplyTimeout) else {
             sending.cancel()
-            return .failed(.refreshFailed, pending: nil)
+            return .failed(.failed(.refreshFailed, pending: nil))
         }
-        switch Self.nextBlob(from: reply, receivedAt: now(), replacingTokensIn: credential) {
-        case .failed(let failed):
-            return failed
-        case .blob(let next):
-            return .failed(.refreshWriteFailed, pending: next)
+        return Self.nextBlob(from: reply, receivedAt: now(), replacingTokensIn: credential)
+    }
+
+    /// 마감 뒤에 받은 grant 의 블롭을 같은 시도 안에서 잠금을 다시 쥐고 되쓴다. `expected` 는 그 grant 가 나온
+    /// 원래 바이트(첫 잠금 아래에서 읽은 블롭)라, 늦은 창 동안 다른 쓰기 주체가 슬롯을 바꿨으면 덮지 않는다.
+    /// 잠금이 쥐어져 있으면 되쓰지 않고 블롭을 보류로 돌려준다.
+    private func writeLateGrant(_ next: LoginRefreshBlob, expected: LoginRefreshBlob, slot: KeychainSlot,
+                                configDir: String, ownsSlot: @Sendable () -> Bool) async -> OAuthRefreshOutcome {
+        var outcome = OAuthRefreshOutcome.failed(.refreshWriteFailed, pending: next)
+        let entered = await lock.withLock(configDir: configDir) {
+            outcome = await writeLateGrantHoldingLock(next, expected: expected, slot: slot, enteredAt: monotonic(),
+                                                      ownsSlot: ownsSlot)
         }
+        return entered ? outcome : .failed(.refreshWriteFailed, pending: next)
+    }
+
+    private func writeLateGrantHoldingLock(_ next: LoginRefreshBlob, expected: LoginRefreshBlob, slot: KeychainSlot,
+                                           enteredAt: ContinuousClock.Instant,
+                                           ownsSlot: @Sendable () -> Bool) async -> OAuthRefreshOutcome {
+        guard ownsSlot() else { return .failed(.tokenExpired, pending: next) }
+        if let refused = await writeRefusal(slot) {
+            return .failed(refused == .credentialMissing ? refused : .refreshWriteFailed, pending: next)
+        }
+        return await commit(next, expected: expected, slot: slot, enteredAt: enteredAt)
     }
 
     private enum NextBlob {
