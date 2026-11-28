@@ -264,6 +264,42 @@ import Testing
         #expect(!handle.isSameHandle(as: LoginRefreshHandle(F.refreshCanary(8))))
     }
 
+    /// 토큰 갱신이 드는 자격·리프레시 토큰·블롭·치환 결과, 갱신 응답과 갱신 결과도 어떤 렌더로도 토큰
+    /// 카나리를 내보내지 않는다.
+    @Test func refreshCredentialsRenderNoCanary() throws {
+        let tokens = [60, 61].flatMap { [F.accessCanary($0), F.refreshCanary($0)] }
+        let data = F.liveBlob(access: F.accessCanary(60), refresh: F.refreshCanary(60), expiresAt: 1_800_000_000_000)
+        guard case .credential(let credential) = LoginRefreshCredential.read(data) else {
+            Issue.record("카나리 블롭을 갱신용 자격으로 읽지 못했다")
+            return
+        }
+        let replaced = try #require(LoginRefreshCredential.replacingTokens(
+            in: credential.blob, accessToken: F.accessCanary(61), expiresAt: 1_800_003_600_000,
+            refreshToken: F.refreshCanary(61)))
+        let reply = OAuthHTTPReply.response(status: 200, retryAfter: nil, body: Data(
+            "{\"access_token\":\"\(F.accessCanary(61))\",\"refresh_token\":\"\(F.refreshCanary(61))\",\"expires_in\":3600}".utf8))
+        let grant = try #require(OAuthTokenRefresher.parseGrant(reply))
+
+        // 대조: 가린 값 안에 카나리가 실제로 들었다.
+        #expect(credential.refresh.revealedRefreshToken == F.refreshCanary(60))
+        #expect(loginContainsCanary(String(decoding: replaced.revealedBytes, as: UTF8.self), [F.refreshCanary(61)]))
+
+        let seen: [Any] = [
+            credential, credential.refresh, credential.blob, replaced, LoginRefreshRead.credential(credential),
+            grant, [credential], Optional(replaced) as Any,
+            "\(credential) \(credential.refresh) \(credential.blob) \(replaced) \(grant)",
+            OAuthRefreshOutcome.refreshed(F.bearer(61)), OAuthRefreshOutcome.alreadyFresh(F.bearer(60)),
+            OAuthRefreshOutcome.failed(.refreshWriteFailed, pending: replaced),
+        ]
+        for value in seen {
+            var texts = Self.renderings(value)
+            loginCollectStrings(value, into: &texts)
+            for text in texts {
+                #expect(!loginContainsCanary(text, tokens), "갱신 경로에 카나리가 남았다: \(text.prefix(80))")
+            }
+        }
+    }
+
     /// 심은 토큰으로 차용 경로를 돈다 — 정방향 차용, 반환, 회전된 grant 의 분쟁, 쓰기 실패와 자동 롤백.
     /// 전이·결과·오류·기록과 픽스처 루트 아래 모든 파일(볼트·홈 채택 파일·레인 문서) 어디에도 토큰
     /// 카나리나 그 조각이 없다.

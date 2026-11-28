@@ -304,6 +304,22 @@ import Testing
         return found
     }
 
+    /// 리프레시 토큰과 자격 블롭 원문을 꺼내는 두 접근자. 판독 파일과 토큰 갱신기에만 있다.
+    static let revealedAccessors = ["revealed" + "RefreshToken", "revealed" + "Bytes"]
+    static let revealedOwners: Set<String> = ["LoginRefreshCredential.swift", "OAuthTokenRefresher.swift"]
+
+    static func revealedOffenses(_ files: [SourceFile]) -> [String] {
+        var found: [String] = []
+        for file in files where !revealedOwners.contains(file.name) {
+            for (number, line) in numberedLines(file.text) {
+                for name in revealedAccessors where containsToken(line, name) {
+                    found.append("\(file.name):\(number) [\(name)]")
+                }
+            }
+        }
+        return found
+    }
+
     /// 본문 여는 중괄호부터 짝이 맞는 닫는 중괄호까지의 범위. `after` 뒤의 첫 `{` 에서 센다.
     static func braceBody(in text: String, after start: String.Index) -> Range<String.Index>? {
         guard let open = text[start...].firstIndex(of: "{") else { return nil }
@@ -419,7 +435,8 @@ import Testing
 
     @Test func productionSourcesCarryNoForbiddenName() throws {
         let sources = try Self.files(under: Self.productionDirectory)
-        #expect(sources.count >= 12, "판정기 소스를 다 찾지 못했다 — 스캔 배선이 끊겼다: \(sources.count)")
+        #expect(sources.count >= 13, "판정기 소스를 다 찾지 못했다 — 스캔 배선이 끊겼다: \(sources.count)")
+        #expect(sources.contains { $0.name == "LoginRefreshCredential.swift" })
         let found = sources.flatMap { Self.offenses($0, Self.productionRules) }
         #expect(found.isEmpty, "판정기 소스가 금지된 이름을 담고 있다: \(found.joined(separator: ", "))")
     }
@@ -439,6 +456,31 @@ import Testing
         let probe = try #require(byName["LoginHTTPSProbe.swift"])
         let bodyChecks = Self.requestBodyOffenses(probe)
         #expect(bodyChecks.isEmpty, "요청 본문 검사 형태가 어긋났다: \(bodyChecks.joined(separator: ", "))")
+    }
+
+    /// 두 노출 접근자는 라이브러리 소스 전체에서 판독 파일과 토큰 갱신기 밖에 없다.
+    @Test func revealedAccessorsStayWithTheRefresher() throws {
+        let sources = try Self.files(under: "Sources/CCLaneKit")
+        #expect(sources.count >= 100, "라이브러리 소스를 다 찾지 못했다 — 스캔 배선이 끊겼다: \(sources.count)")
+        let found = Self.revealedOffenses(sources)
+        #expect(found.isEmpty, "노출 접근자가 정해진 파일 밖에 있다: \(found.joined(separator: ", "))")
+        for owner in Self.revealedOwners {
+            let file = try #require(sources.first { $0.name == owner }, "소유 파일 \(owner) 이 없다")
+            for name in Self.revealedAccessors {
+                #expect(Self.containsToken(file.text, name), "\(owner) 에서 \(name) 를 찾지 못했다 — 검사가 공허하다")
+            }
+        }
+    }
+
+    @Test func revealedAccessorCheckFires() {
+        for name in Self.revealedAccessors {
+            let stray = SourceFile(name: "UsageCollector.swift", text: "let t = credential." + name)
+            #expect(!Self.revealedOffenses([stray]).isEmpty, "\(name) 가 발화하지 않았다")
+            let owned = SourceFile(name: "OAuthTokenRefresher.swift", text: "let t = credential." + name)
+            #expect(Self.revealedOffenses([owned]).isEmpty, "\(name) 가 소유 파일에서 오탐했다")
+        }
+        let longer = SourceFile(name: "UsageCollector.swift", text: "let t = revealed" + "BytesCount")
+        #expect(Self.revealedOffenses([longer]).isEmpty)
     }
 
     @Test func wireTokensAreTheFourValues() {
