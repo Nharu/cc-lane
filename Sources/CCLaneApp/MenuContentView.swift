@@ -425,6 +425,7 @@ struct MenuContentView: View {
             HStack {
                 SettingsLink { Text("설정\u{2026}") }
                     .focusable(false)
+                AccountRegistrationButton(title: "계정 추가\u{2026}")
                 Spacer()
                 Button("종료") { actions.quit() }
                     .focusable(false)
@@ -1178,6 +1179,9 @@ struct EmptyAccountsView: View {
             Text("계정을 등록하면 여기에 사용량이 보입니다")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
+            AccountRegistrationButton(title: "계정 등록\u{2026}")
+                .controlSize(.small)
+                .padding(.top, 2)
         }
         .frame(maxWidth: .infinity, minHeight: 96)
         .card()
