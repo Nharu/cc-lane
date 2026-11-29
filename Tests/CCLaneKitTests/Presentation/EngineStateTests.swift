@@ -152,6 +152,9 @@ private actor CollectingPoster: NotificationPosting {
     /// 래치는 게이트 상태를 다시 읽어 정한다. 걸림 동안 해제 항목이 보이고 건강이 강등된다.
     @Test func latchFollowsTheGateState() {
         let s = state()
+        var config = PolicyConfig.empty
+        config.autoSwap = .enabled
+        s.applyConfig(config)
         s.applyTick(knownTick(), at: Self.now)
         #expect(s.autoSwapStatusText == "자동 스왑 켜짐")
         let incident = Self.incident()
@@ -177,6 +180,27 @@ private actor CollectingPoster: NotificationPosting {
         config.autoSwap = .invalid(.enabledNotABool)
         s.applyConfig(config)
         #expect(s.autoSwapStatusText == "자동 스왑 꺼짐(설정 오류)")
+    }
+
+    /// 키 없는 문서를 읽은 상태 줄은 꺼짐(설정)이고, 스위치와 동의가 든 문서는 켜짐이다. 첫 설정을 읽기 전에도 꺼짐이다.
+    @Test func statusLineFollowsTheSwitchAndConsent() throws {
+        let dir = try presentationTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent(AppLayout.configFileName)
+        try Data(#"{"lanes":{"cc":{"pool":[{"slug":"a","priority":1}]}}}"#.utf8).write(to: url)
+        let s = state()
+        #expect(s.autoSwapStatusText == "자동 스왑 꺼짐(설정)")
+        s.applyConfig(try PolicyConfigDocument(url: url).load())
+        #expect(s.autoSwapStatusText == "자동 스왑 꺼짐(설정)")
+        #expect(s.configProblem == nil)
+
+        try FeatureSwitch(feature: .autoSwap, file: url).setEnabled(true)
+        s.applyConfig(try PolicyConfigDocument(url: url).load())
+        #expect(s.autoSwapStatusText == "자동 스왑 꺼짐(설정)")
+
+        try FeatureConsent(file: url).record(.autoSwap, at: Self.now)
+        s.applyConfig(try PolicyConfigDocument(url: url).load())
+        #expect(s.autoSwapStatusText == "자동 스왑 켜짐")
     }
 
     /// 해제 결과: 해제됨은 메뉴 항목만, 거부·실패는 메뉴와 배너, 래치 아님·낡은 사건은 아무것도 없다.
