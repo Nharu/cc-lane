@@ -836,11 +836,69 @@ extension BorrowCommandTests {
             let report = await rig.core.start("u3", allowShare: allowShare)
             #expect(report == BorrowCommandReport(exit: 1, out: [], err: [
                 "cc-lane: 거부: visual_pin",
-                "cc-lane: 시각 발행 고정: 런 20261022-5ac0f2a9 — 그 런이 끝날 때까지 이 그룹은 수동 차용의 기증자가 될 수 없다",
+                "cc-lane: 시각 발행 고정: 런 20261022-5ac0f2a9 — 이 그룹을 빌리면 그 런의 발행 단계와 몫을 나눠 쓴다. 그래도 빌리려면 --allow-pinned 를 붙인다",
             ]))
             #expect(rig.submitter.intents.isEmpty)
             #expect(rig.leases.calls.isEmpty)
             #expect(rig.audit.recorded() == [Self.refusedRow(allowShare: allowShare, run: "20261022-5ac0f2a9")])
+        }
+
+        /// 고정 허용이 있으면 고정 계정을 제출하고, 제출 행에 `allow_pinned` 와 첫 런 id 를 싣고, 표준 오류에 빌림
+        /// 안내 줄 하나를 더한다.
+        @Test func allowPinnedBorrowsThePinnedAccount() async throws {
+            let rig = T.rig(record: T.record(.none), usage: Self.sharedOrgUsage, pins: [
+                BorrowVisualPin(account: "u4", runID: "20261119-00000002"),
+                BorrowVisualPin(account: "u3", runID: "20261118-00000001"),
+            ])
+            let report = await rig.core.start("u3", allowPinned: true)
+            #expect(report == BorrowCommandReport(exit: 0, out: ["none → borrowed/settle (기증자 u3)"],
+                                                  err: [BorrowCommandCore.visualPinBorrowedLine("20261118-00000001")]))
+            let intent = try #require(rig.submitter.intents.last)
+            #expect(rig.submitter.intents.count == 1)
+            var fields = BorrowController.submittedFields(intent: intent, key: .borrow(.cc),
+                                                          outcome: T.defaultOutcome(intent))
+            fields["allow_pinned"] = .bool(true)
+            fields["pin_run_id"] = .string("20261118-00000001")
+            #expect(rig.audit.recorded() == [AuditEvent(event: BorrowController.Event.submitted, actor: .cli,
+                                                        fields: fields)])
+        }
+
+        /// 고정을 넘은 뒤 공유 허용의 임대 분류가 지금처럼 판정한다. 거절 행에는 `allow_pinned` 와 `pin_run_id` 가
+        /// 실리고, 거부 사유가 임대라 고정 안내 줄은 없다.
+        @Test func allowPinnedWithAllowShareStillClassifiesTheLease() async {
+            let rig = T.rig(record: T.record(.none), leases: .youngGrant,
+                            pins: [BorrowVisualPin(account: "u3", runID: "20261022-5ac0f2a9")])
+            let report = await rig.core.start("u3", allowShare: true, allowPinned: true)
+            #expect(report == BorrowCommandReport(exit: 1, out: [], err: ["cc-lane: 거부: lease_grant_young"]))
+            #expect(rig.submitter.intents.isEmpty)
+            #expect(rig.leases.calls.count == 1)
+            #expect(rig.audit.recorded() == [AuditEvent(
+                event: BorrowCommandCore.startRefusedEvent, actor: .cli,
+                fields: ["donor": .string("u3"), "allow_share": .bool(true), "reason": .string("lease_grant_young"),
+                         "allow_pinned": .bool(true), "pin_run_id": .string("20261022-5ac0f2a9")])])
+        }
+
+        /// 고정이 아닌 계정에 고정 허용을 붙이면 `pin_run_id` 없이 `allow_pinned` 만 싣고 안내 줄도 없다.
+        @Test func allowPinnedOnAnUnpinnedAccountCarriesOnlyTheFlag() async throws {
+            let rig = T.rig(record: T.record(.none), pins: [BorrowVisualPin(account: "u4", runID: "20261118-ba495848")])
+            let report = await rig.core.start("u3", allowPinned: true)
+            #expect(report == BorrowCommandReport(exit: 0, out: ["none → borrowed/settle (기증자 u3)"], err: []))
+            let intent = try #require(rig.submitter.intents.last)
+            var fields = BorrowController.submittedFields(intent: intent, key: .borrow(.cc),
+                                                          outcome: T.defaultOutcome(intent))
+            fields["allow_pinned"] = .bool(true)
+            #expect(rig.audit.recorded() == [AuditEvent(event: BorrowController.Event.submitted, actor: .cli,
+                                                        fields: fields)])
+        }
+
+        /// 고정 허용의 거절 행도 `allow_pinned` 를 싣는다 — 고정 판정 전의 플래그 거부라 `pin_run_id` 는 없다.
+        @Test func allowPinnedFlagRefusalCarriesTheFlag() async {
+            let rig = T.rig(enabled: false, pins: [BorrowVisualPin(account: "u3", runID: "20261022-5ac0f2a9")])
+            _ = await rig.core.start("u3", allowPinned: true)
+            #expect(rig.audit.recorded() == [AuditEvent(
+                event: BorrowCommandCore.startRefusedEvent, actor: .cli,
+                fields: ["donor": .string("u3"), "allow_share": .bool(false), "reason": .string("borrow_disabled"),
+                         "allow_pinned": .bool(true)])])
         }
 
         /// 같은 조직의 다른 계정을 겨냥한 고정도 그룹으로 덮는다.
@@ -1046,14 +1104,16 @@ extension BorrowCommandTests {
             #expect(rig.audit.recorded().isEmpty)
         }
 
-        /// CLI 는 `--allow-share` 를 플래그로 받아 계정 id 하나와 함께 코어에 넘긴다.
+        /// CLI 는 `--allow-share` 와 `--allow-pinned` 를 플래그로 받아 계정 id 하나와 함께 코어에 넘긴다.
         @Test func cliParsesTheAllowShareFlag() throws {
             let url = packageRootDirectory().appendingPathComponent("Sources/cc-lane/BorrowCommands.swift")
             let text = try String(contentsOf: url, encoding: .utf8)
-            #expect(text.contains("CommandLineParsing.parse(rest, valued: [], flags: [\"--allow-share\"])"))
+            #expect(text.contains(
+                "CommandLineParsing.parse(rest, valued: [], flags: [\"--allow-share\", \"--allow-pinned\"])"))
             #expect(text.contains("startID = try parsed.single(\"계정 id\")"))
-            #expect(text.contains("core.start(startID, allowShare: allowShare)"))
-            #expect(text.contains("cc-lane borrow start <계정 id> [--allow-share]"))
+            #expect(text.contains("allowPinned = parsed.flags.contains(\"--allow-pinned\")"))
+            #expect(text.contains("core.start(startID, allowShare: allowShare, allowPinned: allowPinned)"))
+            #expect(text.contains("cc-lane borrow start <계정 id> [--allow-share] [--allow-pinned]"))
         }
     }
 }

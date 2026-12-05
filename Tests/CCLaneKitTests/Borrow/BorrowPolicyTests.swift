@@ -790,6 +790,39 @@ import Testing
                                       dwellMet: true))
     }
 
+    /// 경보만으로 체인이 강제되는가 — 포화는 체류와 무관하게, 확인 경보는 체류를 채웠을 때만 참이다.
+    @Test(arguments: [
+        (false, false, false, false), (false, false, true, false),
+        (false, true, false, false), (false, true, true, true),
+        (true, false, false, true), (true, false, true, true),
+        (true, true, false, true), (true, true, true, true),
+    ])
+    func alarmForcingTruthTable(_ saturated: Bool, _ confirmed: Bool, _ dwellMet: Bool, _ expected: Bool) {
+        let alarm = BorrowTriggerOutcome(saturated: saturated ? [.sevenDay: F.reset] : [:],
+                                         confirmed: confirmed ? [.fiveHour: F.reset] : [:])
+        #expect(BorrowPolicy.alarmForcing(alarm: alarm, dwellMet: dwellMet) == expected)
+    }
+
+    /// 강제 판정은 경보 술어를 쓰되 진리표가 그대로다 — 고정과 대기 지명은 경보 술어 밖에서 더해진다.
+    @Test(arguments: [true, false])
+    func forcingMatchesAlarmForcingWithoutPinOrWait(_ dwellMet: Bool) {
+        let alarms = [
+            BorrowTriggerOutcome.none,
+            BorrowTriggerOutcome(saturated: [:], confirmed: [.sevenDay: F.reset]),
+            BorrowTriggerOutcome(saturated: [.fiveHour: F.reset], confirmed: [:]),
+        ]
+        for alarm in alarms {
+            #expect(BorrowPolicy.forcing(alarm: alarm, waitNamesDonorGroup: false, pinNamesDonorGroup: false,
+                                         dwellMet: dwellMet)
+                    == BorrowPolicy.alarmForcing(alarm: alarm, dwellMet: dwellMet))
+            #expect(BorrowPolicy.forcing(alarm: alarm, waitNamesDonorGroup: false, pinNamesDonorGroup: true,
+                                         dwellMet: dwellMet))
+            #expect(BorrowPolicy.forcing(alarm: alarm, waitNamesDonorGroup: true, pinNamesDonorGroup: false,
+                                         dwellMet: dwellMet)
+                    == (dwellMet || BorrowPolicy.alarmForcing(alarm: alarm, dwellMet: dwellMet)))
+        }
+    }
+
     /// 기증자 그룹을 겨냥한 시각 고정은 체류 없이 강제를 세운다.
     @Test func pinNamingDonorGroupForcesBeforeDwell() {
         #expect(BorrowPolicy.forcing(alarm: .none, waitNamesDonorGroup: false, pinNamesDonorGroup: true,
