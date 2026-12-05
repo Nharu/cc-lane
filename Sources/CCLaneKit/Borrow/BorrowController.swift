@@ -733,9 +733,11 @@ package actor BorrowController {
                                            pins: pins, wiring: wiring)
             searched = true
             var found = selection.chosen != nil
-            // 고정이 기증자 그룹을 겨냥해 선 강제에서는 고정 그룹 후보를 「후보 없음」으로 본다 — 고정에서 고정으로
-            // 옮기는 헛교체가 없다. 고정 후보는 순위 맨 뒤라, 이 후보가 골렸다면 고정 아닌 후보는 통과하지 않았다.
-            if pinNamesDonorGroup, let chosen = selection.chosen {
+            // 고정이 기증자 그룹을 겨냥해 선 강제에서 경보만으로는 강제되지 않을 때만 고정 그룹 후보를 「후보 없음」으로
+            // 본다 — 경보 전에는 고정에서 고정으로 옮기는 헛교체가 없고, 포화나 체류를 채운 확인 경보에서는 고정
+            // 후보로도 옮긴다. 고정 후보는 순위 맨 뒤라, 이 후보가 골렸다면 고정 아닌 후보는 통과하지 않았다.
+            if pinNamesDonorGroup, !BorrowPolicy.alarmForcing(alarm: alarm, dwellMet: conditions.dwellMet),
+               let chosen = selection.chosen {
                 let group = BorrowPolicy.groupKey(orgHash: usage.row(id: chosen.id)?.orgHash, id: chosen.id)
                 if pinnedGroups.contains(group) {
                     pinnedDrop = (chosen.id, BorrowPolicy.pinRuns(pins: pins, inventory: reading.inventory,
