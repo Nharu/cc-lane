@@ -81,12 +81,17 @@ package actor MutationCoordinator {
     private let queue = DispatchSerialQueue(label: "cc-lane.coordinator")
     package nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
 
-    /// 데드라인 타이머 전용 큐. **타입 단위 1개이고 직렬이다.**
+    /// 데드라인 타이머의 기본 큐. **타입 단위 1개이고 직렬이다.**
     ///
     /// 이 큐의 이벤트 핸들러는 절대 blocking하지 않는다 — 타입 단위 공유 직렬 큐이므로 핸들러가
     /// 블록하면 다른 코디네이터 인스턴스의 데드라인까지 함께 지연된다. 핸들러가 하는 일은
     /// 락 갱신 두 번뿐이며 어떤 blocking도 발행하지 않는다.
-    private static let deadlineQueue = DispatchQueue(label: "cc-lane.coordinator.deadline")
+    private static let defaultDeadlineQueue = DispatchQueue(label: "cc-lane.coordinator.deadline")
+
+    /// 이 인스턴스의 데드라인 타이머가 도는 큐. 앱 경로는 `defaultDeadlineQueue`를 쓴다.
+    /// 시험은 자기 직렬 큐를 넘겨 그 큐를 막으면 타이머 핸들러가 예정 시각보다 늦게 도는 조건을
+    /// 호스트 부하 없이 만들 수 있다.
+    private let deadlineQueue: DispatchQueue
 
     /// 데드라인 발화 **시점의** 사실을 담는 증인. 라이브 tracker를 유기 이후에 읽으면 그 사이
     /// 늦게 끝난 스텝이 미러를 비워 "자식 없음"으로 보고된다.
@@ -194,6 +199,30 @@ package actor MutationCoordinator {
                  config: CoordinatorConfig = .init(),
                  now: @escaping @Sendable () -> Date = Date.init,
                  borrow: BorrowWiring? = nil) {
+        self.init(vaultDirectory: vaultDirectory,
+                  laneLock: laneLock,
+                  mechanism: mechanism,
+                  childSpawner: childSpawner,
+                  audit: audit,
+                  sidecarWriter: sidecarWriter,
+                  config: config,
+                  now: now,
+                  borrow: borrow,
+                  deadlineQueue: Self.defaultDeadlineQueue)
+    }
+
+    /// 데드라인 타이머 큐를 고르는 초기화 경로. `@testable import`로만 닿는다.
+    init(vaultDirectory: URL,
+         laneLock: LaneLock,
+         mechanism: any MutationMechanism,
+         childSpawner: any ChildProcessSpawning,
+         audit: any AuditLogWriting,
+         sidecarWriter: any AtomicFileWriting,
+         config: CoordinatorConfig,
+         now: @escaping @Sendable () -> Date,
+         borrow: BorrowWiring?,
+         deadlineQueue: DispatchQueue) {
+        self.deadlineQueue = deadlineQueue
         self.vaultDirectory = vaultDirectory
         self.borrow = borrow
         self.laneLock = laneLock
@@ -932,7 +961,7 @@ package actor MutationCoordinator {
         let tracker = childTracker
         witness.withLock { $0 = DeadlineWitness() }
 
-        let timer = DispatchSource.makeTimerSource(queue: Self.deadlineQueue)
+        let timer = DispatchSource.makeTimerSource(queue: deadlineQueue)
         // 승자가 확정되면 타이머를 회수한다. 없으면 유기된 타이머가 계속 살아 큐를 점유한다.
         defer { timer.cancel() }
         // 남은 시간은 절대 데드라인을 만든 **같은 주입 시계**로 잰다. 벽시계로 재면 원점이 다른
