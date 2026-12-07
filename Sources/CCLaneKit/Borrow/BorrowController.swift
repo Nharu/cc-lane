@@ -760,6 +760,7 @@ package actor BorrowController {
         } else if !searched {
             lastHold[.chain] = nil
         }
+        let returnReason = BorrowPolicy.returnReason(decision: decision, conditions: conditions)
         switch decision {
         case .hold:
             notes.steadyHold = unavailable ?? .notForcing
@@ -768,10 +769,12 @@ package actor BorrowController {
         case .unborrow:
             clearChainMarker(of: record)
             guard lockFree(wiring) else { return false }
-            await submit(.unborrow(lane: .cc), key: .unborrow(.cc), wiring: wiring)
+            await submit(.unborrow(lane: .cc), key: .unborrow(.cc), wiring: wiring,
+                         returnReason: returnReason, forcingCauses: forcing.orderedCauses)
         case .chainUnborrow:
             guard lockFree(wiring) else { return false }
-            let outcome = await submit(.unborrow(lane: .cc), key: .unborrow(.cc), wiring: wiring)
+            let outcome = await submit(.unborrow(lane: .cc), key: .unborrow(.cc), wiring: wiring,
+                                       returnReason: returnReason, forcingCauses: forcing.orderedCauses)
             // 표지는 반환이 실제로 시작됐을 때만 남긴다. 체인 조건이 여전히 서면 다음 틱이 다시 판단한다.
             if case .borrowTransitioned(let transition) = outcome, case .returning = transition.after {
                 chainMarker = ChainMarker(nonce: record.nonce, triggerWindow: record.triggerWindow ?? .manual)
@@ -884,17 +887,21 @@ package actor BorrowController {
         "\(record.nonce)|\(record.phase.stageName)|\(record.writtenAtEpoch)"
     }
 
-    /// 호출자가 먼저 `lockFree` 로 탐침한다. 감사 행을 쓴 뒤 결과를 돌려준다.
+    /// 호출자가 먼저 `lockFree` 로 탐침한다. 감사 행을 쓴 뒤 결과를 돌려준다. `returnReason`·`forcingCauses` 는
+    /// steady 의 반환 제출만 넘긴다.
     @discardableResult
     private func submit(_ intent: MutationIntent, key: CoalescingKey,
-                        wiring: BorrowControllerWiring, chained: Bool = false) async -> MutationOutcome {
+                        wiring: BorrowControllerWiring, chained: Bool = false,
+                        returnReason: BorrowReturnReason? = nil,
+                        forcingCauses: [BorrowForcing.Cause] = []) async -> MutationOutcome {
         let request = MutationRequest(intent: intent, precondition: .none, actor: .scheduler, coalescingKey: key)
         let outcome = await wiring.submitter.submit(request)
         notes.submitted = BorrowTickReport.Submitted(intent: intent, outcome: outcome, chained: chained)
         // 제출은 두 단계의 보류 에피소드를 모두 끝낸다.
         lastHold = [:]
         audit.append(event: Event.submitted, actor: .scheduler,
-                     fields: Self.submittedFields(intent: intent, key: key, outcome: outcome))
+                     fields: Self.submittedFields(intent: intent, key: key, outcome: outcome,
+                                                  returnReason: returnReason, forcingCauses: forcingCauses))
         // 공유 동기화는 방향만 남긴다. 토큰에서 유도한 값은 싣지 않는다.
         if case .borrowTransitioned(let transition) = outcome, let sync = transition.shareSync {
             audit.append(event: Event.shareSync, actor: .scheduler, fields: ["direction": .string(sync.rawValue)])
@@ -936,8 +943,13 @@ package actor BorrowController {
     ///
     /// 차용 제출이면 `donor`·`tier` 를 싣고, 결과가 거부·실패 토큰으로 사상되면 그 토큰을 `reason` 으로 싣는다.
     /// 성공 결과에는 `reason` 이 없다.
-    static func submittedFields(intent: MutationIntent, key: CoalescingKey,
-                                outcome: MutationOutcome) -> [String: AuditValue] {
+    ///
+    /// steady 의 반환 제출이면 `return_reason`(`conditions`·`forced`·`chain`)을 싣고, 그 값이 `forced`·`chain`
+    /// 이면 그 틱에 선 강제 원인을 원인 선언 순서의 문자열 배열 `forcing_causes` 로 싣는다. CLI 수동 제출과 차용
+    /// 제출은 기본값을 써서 두 필드가 없다.
+    static func submittedFields(intent: MutationIntent, key: CoalescingKey, outcome: MutationOutcome,
+                                returnReason: BorrowReturnReason? = nil,
+                                forcingCauses: [BorrowForcing.Cause] = []) -> [String: AuditValue] {
         var fields: [String: AuditValue] = [
             "intent": .string(intentName(key)),
             "outcome": .string(outcomeName(outcome)),
@@ -948,6 +960,12 @@ package actor BorrowController {
         }
         if let failure = BorrowCommandCore.failure(of: outcome) {
             fields["reason"] = .string(failure.token)
+        }
+        if let returnReason {
+            fields["return_reason"] = .string(returnReason.rawValue)
+            if returnReason != .conditions {
+                fields["forcing_causes"] = .array(forcingCauses.map { .string($0.rawValue) })
+            }
         }
         return fields
     }
