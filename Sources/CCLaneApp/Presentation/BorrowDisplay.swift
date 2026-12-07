@@ -70,6 +70,8 @@ struct MenuNotice: Identifiable, Equatable, Sendable {
         case runtimeUnavailable
         case tickSilent
         case noticesDropped
+        /// 계정 이동 승인의 깨짐·사라짐·쓰기 실패.
+        case accountMoveApproval
     }
 
     let id: String
@@ -347,6 +349,8 @@ enum MenuFixture: String, CaseIterable, Equatable, Sendable {
         case .runtimeUnavailable: text = ("자동 스왑을 시작하지 못함", "대화형 레인을 조립하지 못했습니다")
         case .tickSilent: text = ("스케줄러 틱 멈춤", "자동 스왑 스케줄러의 틱이 시작되지 않았습니다")
         case .noticesDropped: text = ("알림 일부 생략", "알림이 몰려 3건을 버렸습니다")
+        case .accountMoveApproval:
+            text = ("계정 이동 승인 깨짐", "설치된 Claude Code 가 계정 이동 승인을 읽지 않습니다")
         }
         return MenuNotice(id: "fixture.\(kind).\(Int(postedAt.timeIntervalSince1970))", kind: kind,
                           title: text.title, body: text.body, postedAt: postedAt)
