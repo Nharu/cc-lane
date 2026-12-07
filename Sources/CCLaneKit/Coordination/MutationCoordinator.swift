@@ -81,12 +81,17 @@ package actor MutationCoordinator {
     private let queue = DispatchSerialQueue(label: "cc-lane.coordinator")
     package nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
 
-    /// 데드라인 타이머 전용 큐. **타입 단위 1개이고 직렬이다.**
+    /// 데드라인 타이머의 기본 큐. **타입 단위 1개이고 직렬이다.**
     ///
     /// 이 큐의 이벤트 핸들러는 절대 blocking하지 않는다 — 타입 단위 공유 직렬 큐이므로 핸들러가
     /// 블록하면 다른 코디네이터 인스턴스의 데드라인까지 함께 지연된다. 핸들러가 하는 일은
     /// 락 갱신 두 번뿐이며 어떤 blocking도 발행하지 않는다.
-    private static let deadlineQueue = DispatchQueue(label: "cc-lane.coordinator.deadline")
+    private static let defaultDeadlineQueue = DispatchQueue(label: "cc-lane.coordinator.deadline")
+
+    /// 이 인스턴스의 데드라인 타이머가 도는 큐. 앱 경로는 `defaultDeadlineQueue`를 쓴다.
+    /// 시험은 자기 직렬 큐를 넘겨 그 큐를 막으면 타이머 핸들러가 예정 시각보다 늦게 도는 조건을
+    /// 호스트 부하 없이 만들 수 있다.
+    private let deadlineQueue: DispatchQueue
 
     /// 데드라인 발화 **시점의** 사실을 담는 증인. 라이브 tracker를 유기 이후에 읽으면 그 사이
     /// 늦게 끝난 스텝이 미러를 비워 "자식 없음"으로 보고된다.
@@ -194,6 +199,30 @@ package actor MutationCoordinator {
                  config: CoordinatorConfig = .init(),
                  now: @escaping @Sendable () -> Date = Date.init,
                  borrow: BorrowWiring? = nil) {
+        self.init(vaultDirectory: vaultDirectory,
+                  laneLock: laneLock,
+                  mechanism: mechanism,
+                  childSpawner: childSpawner,
+                  audit: audit,
+                  sidecarWriter: sidecarWriter,
+                  config: config,
+                  now: now,
+                  borrow: borrow,
+                  deadlineQueue: Self.defaultDeadlineQueue)
+    }
+
+    /// 데드라인 타이머 큐를 고르는 초기화 경로. `@testable import`로만 닿는다.
+    init(vaultDirectory: URL,
+         laneLock: LaneLock,
+         mechanism: any MutationMechanism,
+         childSpawner: any ChildProcessSpawning,
+         audit: any AuditLogWriting,
+         sidecarWriter: any AtomicFileWriting,
+         config: CoordinatorConfig,
+         now: @escaping @Sendable () -> Date,
+         borrow: BorrowWiring?,
+         deadlineQueue: DispatchQueue) {
+        self.deadlineQueue = deadlineQueue
         self.vaultDirectory = vaultDirectory
         self.borrow = borrow
         self.laneLock = laneLock
@@ -810,7 +839,9 @@ package actor MutationCoordinator {
     private typealias StepOperation<T: Sendable> = @Sendable () async -> StepResult<T>
 
     /// 1-producer/1-consumer 단일 승자 relay. 프로듀서는 둘(오퍼레이션 완료·데드라인 만료)이지만
-    /// 먼저 도착한 쪽만 승자가 되고 세마포어를 정확히 한 번 올린다.
+    /// 먼저 도착한 쪽만 승자가 되고 세마포어를 정확히 한 번 올린다. 어느 쪽이 무엇을 들고 도착하는지는
+    /// relay가 아니라 `withDeadline`의 시각 비교가 정한다 — 예정 시각 뒤에 끝난 스텝은 결과가 아니라
+    /// 만료를 들고 온다.
     ///
     /// 대기는 continuation이 아니라 **세마포어 위의 동기 블록**이다. continuation의 재개는 대기자의
     /// 격리와 무관하게 먼저 전역 협력 실행자로 enqueue되므로, 풀이 포화되면 데드라인이 발화해도 그
@@ -831,18 +862,23 @@ package actor MutationCoordinator {
         private let settled = DispatchSemaphore(value: 0)
 
         /// 오퍼레이션 완료. 이미 승자가 있으면(유기된 태스크의 뒤늦은 도착) 조용히 버린다.
-        func fulfill(_ value: StepResult<T>) { settle(value) }
-        /// 데드라인 만료.
-        func timedOut() { settle(nil) }
+        func fulfill(_ value: StepResult<T>) { settle(value) {} }
 
-        private func settle(_ value: StepResult<T>?) {
+        /// 데드라인 만료. 승자가 됐을 때만 `record`를 부르고, 대기자를 깨우기 **전에** 부른다 —
+        /// 대기자는 깨어난 뒤 증인을 읽으므로 기록이 그보다 앞서야 하고, 진 쪽이 기록하면 승자가
+        /// 남긴 발화 시점의 사실을 덮는다.
+        func timedOut(_ record: () -> Void) { settle(nil, record) }
+
+        private func settle(_ value: StepResult<T>?, _ record: () -> Void) {
             let won: Bool = state.withLock { s in
                 if s.isSettled { return false }
                 s.isSettled = true
                 s.value = value
                 return true
             }
-            if won { settled.signal() }
+            guard won else { return }
+            record()
+            settled.signal()
         }
 
         /// 승자가 정해질 때까지 **호출 스레드를** 막는다. 동기 함수라 async 문맥에서도 부를 수 있다.
@@ -864,11 +900,20 @@ package actor MutationCoordinator {
         nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
 
         func race<T: Sendable>(_ relay: StepRelay<T>,
+                               due: DispatchTime,
                                witness: OSAllocatedUnfairLock<DeadlineWitness>,
+                               expire: @escaping @Sendable () -> Void,
                                _ operation: @escaping StepOperation<T>) -> StepResult<T>? {
             let step: @Sendable () async -> Void = {
                 witness.withLock { $0.operationStarted = true }
-                relay.fulfill(await operation())
+                let result = await operation()
+                // 완료 시각을 예정 시각과 비교한다. 주입 시계가 아니라 타이머와 같은 단조 시계라
+                // 원점이 어긋나지 않고, 주입 시계는 여전히 코디네이터 큐에서만 읽힌다.
+                if DispatchTime.now() >= due {
+                    expire()
+                } else {
+                    relay.fulfill(result)
+                }
             }
             // 취소하지 않고 버릴 수 있도록 구조화되지 않은 태스크로 띄운다. 이 액터를 캡처하지 않으므로
             // 태스크는 비격리다.
@@ -904,8 +949,14 @@ package actor MutationCoordinator {
     /// 남는다. 유기된 태스크는 뒤늦게 자기 I/O를 마치며, 그때 락은 여전히 보유·게이트는 봉인
     /// 상태라 그것이 프로세스·시스템 통틀어 유일한 writer다.
     ///
-    /// `absolute`는 주입 시계 `now`의 눈금이다. 타이머는 그 시계로 잰 남은 시간을 실시간으로
-    /// 기다린다 — 원점은 주입 시계, 경과는 실시간이다.
+    /// `absolute`는 주입 시계 `now`의 눈금이다. 예정 시각 `due`는 그 시계로 잰 남은 시간을 단조
+    /// `DispatchTime`에 더한 값이다 — 원점은 주입 시계, 경과는 실시간이다.
+    ///
+    /// **만료는 도착 순서가 아니라 시각으로 정한다.** 스텝이 끝나면 그 자리에서 `DispatchTime.now()`를
+    /// `due`와 비교해, `due` 이상이면 결과를 버리고 만료 루틴을, 이르면 결과를 relay에 넘긴다.
+    /// 타이머는 **끝나지 않는 스텝을 끊는 근거**다. 그래서 타이머 핸들러가 예정 시각보다 늦게
+    /// 돌아도 결과는 타이머가 제때 발화했을 때와 같다. 두 만료 경로는 같은 만료 루틴(발화 시점의
+    /// in-flight 자식 pid를 증인에 적고 relay를 만료로 정산)을 부르며, relay는 먼저 온 하나만 받는다.
     ///
     /// **타이머는 협력 스레드풀 밖에 있다.** 풀이 포화되면 협력 태스크로 만든 타이머는 자기 시각에
     /// 스케줄되지 못해 발화하지 않고, 감시 대상(취소 불응 blocking 스텝)이 바로 그 포화의 원인이라
@@ -918,7 +969,9 @@ package actor MutationCoordinator {
     ///
     /// **알려진 한계**: 스텝 태스크가 데드라인 발화 **이후에** 시작하면 증인이 비어
     /// `childPid`가 `nil`이 된다. 그 `nil`은 "자식 없음"이 아니라 **미상**이며, 감사 이벤트의
-    /// `step_started`가 둘을 가른다.
+    /// `step_started`가 둘을 가른다. 예정 시각 뒤에 끝난 스텝이 만료를 정하면 그 순간 자식은 이미
+    /// 끝났으므로 증인의 pid 목록이 비어 `childPid`는 `nil`, `step_started`는 `true`가 된다 — 수확할
+    /// 살아 있는 자식이 없다는 사실 그대로다.
     ///
     /// 변형 본문에는 **취소를 전파하는 suspension point가 없어야 한다** — mechanism 스텝을 감싸는
     /// 유일한 대기 지점이 이 relay여야 하며, 취소 전파형 await를 본문에 추가하면 위 보장이 컴파일
@@ -932,21 +985,28 @@ package actor MutationCoordinator {
         let tracker = childTracker
         witness.withLock { $0 = DeadlineWitness() }
 
-        let timer = DispatchSource.makeTimerSource(queue: Self.deadlineQueue)
-        // 승자가 확정되면 타이머를 회수한다. 없으면 유기된 타이머가 계속 살아 큐를 점유한다.
-        defer { timer.cancel() }
         // 남은 시간은 절대 데드라인을 만든 **같은 주입 시계**로 잰다. 벽시계로 재면 원점이 다른
         // 시계를 주입했을 때 즉시 발화하거나 발화하지 않는다. 기다리는 것은 그 남은 시간뿐이며
-        // 단조 `DispatchTime`으로 기다린다.
-        timer.schedule(deadline: .now() + max(0, absolute.timeIntervalSince(now())))
-        timer.setEventHandler {
-            // 이 핸들러는 blocking하지 않는다 — 락 갱신 두 번이 전부다.
-            let pids = tracker.inFlightPids()
-            witness.withLock { $0.inFlightPids = pids }
-            relay.timedOut()
+        // 단조 `DispatchTime`으로 기다린다. 예정 시각은 여기서 한 번만 정하고 타이머 예약과
+        // 스텝 쪽 판정이 함께 쓴다.
+        let due = DispatchTime.now() + max(0, absolute.timeIntervalSince(now()))
+
+        // 두 만료 경로(타이머 발화·예정 시각 뒤에 끝난 스텝)가 함께 부르는 만료 루틴. blocking하지
+        // 않는다 — 락 갱신 두 번이 전부다.
+        let expire: @Sendable () -> Void = {
+            relay.timedOut {
+                let pids = tracker.inFlightPids()
+                witness.withLock { $0.inFlightPids = pids }
+            }
         }
+
+        let timer = DispatchSource.makeTimerSource(queue: deadlineQueue)
+        // 승자가 확정되면 타이머를 회수한다. 없으면 유기된 타이머가 계속 살아 큐를 점유한다.
+        defer { timer.cancel() }
+        timer.schedule(deadline: due)
+        timer.setEventHandler(handler: expire)
         timer.resume()
 
-        return await StepWaiter().race(relay, witness: witness, operation)
+        return await StepWaiter().race(relay, due: due, witness: witness, expire: expire, operation)
     }
 }

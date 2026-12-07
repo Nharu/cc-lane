@@ -433,7 +433,7 @@ jobs:
           fi
 
           # 번들을 이름으로 지목하는 이유는 `pool-width-canary` 의 같은 스텝에 적었다. 게이트
-          # 목록 11건은 모두 CCLaneKitTests 타깃에 있으므로 그 번들 하나로 `GATE_COUNT` 가 그대로
+          # 목록 13건은 모두 CCLaneKitTests 타깃에 있으므로 그 번들 하나로 `GATE_COUNT` 가 그대로
           # 성립한다.
           BUNDLE="$BINDIR/CCLaneKitTests.xctest"
           if [ ! -d "$BUNDLE" ]; then
@@ -511,8 +511,8 @@ jobs:
       - name: Gate legs (strict width, --no-parallel, 3x)
         run: |
           # 목록·상수의 단일 소유 지점. 위 머리말의 갱신 규율이 이 두 줄을 가리킨다.
-          GATE='stuckHolderRetainsLockThenRejectsSubsequent|stuckReportCarriesLiveChildPid|stuckReportCarriesNilWhenNoChildInFlight|sealedGateResolvesParkedWaiters|abandonedStepCompletesLate|stuckReportSnapshotsChildAtDeadline|lockWaitIsVisibleToWatchdog|abortedBeforeLockClearsClockMirror|lockContentionSurfacesHolderFault|lockContentionAbortsBeforeLockAndHandsOffGate|mutationDeadlineIsWholeMutationNotPerStep'
-          GATE_COUNT=11
+          GATE='stuckHolderRetainsLockThenRejectsSubsequent|stuckReportCarriesLiveChildPid|stuckReportCarriesNilWhenNoChildInFlight|sealedGateResolvesParkedWaiters|abandonedStepCompletesLate|stuckReportSnapshotsChildAtDeadline|lockWaitIsVisibleToWatchdog|abortedBeforeLockClearsClockMirror|lockContentionSurfacesHolderFault|lockContentionAbortsBeforeLockAndHandsOffGate|mutationDeadlineIsWholeMutationNotPerStep|stepFinishedPastDueIsAbandonedEvenWhenTimerIsLate|stepFinishedBeforeDueAppliesEvenWhenTimerIsLate'
+          GATE_COUNT=13
 
           fail=0
           for i in 1 2 3; do
