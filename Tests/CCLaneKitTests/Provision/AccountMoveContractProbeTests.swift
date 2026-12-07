@@ -5,6 +5,7 @@ import Testing
 
 /// 설치된 Claude Code 의 승인 계약 정적 검사 — 네 판정, 근접 조건, 기억 열쇠, 버전 성분.
 @Suite(.offPool) struct AccountMoveContractProbeTests {
+    private let trash = FixtureTrash()
     private static let machHeader: [UInt8] = [0xcf, 0xfa, 0xed, 0xfe]
     private static let assembly = #"approvedAccountMoves?.[`login:${a.accountUuid}:${a.organizationUuid??""}>`]"#
 
@@ -164,9 +165,8 @@ import Testing
 
     /// 운영 파일 시스템은 실제 파일을 매핑해 읽고 링크를 푼다.
     @Test func systemFileSystemReadsRealFiles() throws {
-        let trash = FixtureTrash()
-        let root = trash.track(FileManager.default.temporaryDirectory
-            .appendingPathComponent("cc-lane-contract-\(UUID().uuidString)"))
+        let root = trash.track(
+            testTemporaryRoot.appendingPathComponent("cc-lane-contract-\(UUID().uuidString)", isDirectory: true))
         let target = root.appendingPathComponent("versions").appendingPathComponent("3.0.0")
         try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Self.binary("sessionOwnerHold", Self.assembly).write(to: target)
