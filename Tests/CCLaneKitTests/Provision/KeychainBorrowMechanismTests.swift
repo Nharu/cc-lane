@@ -155,7 +155,10 @@ struct BorrowFixture {
         BorrowDonor(id: "u2", configDir: secondDonorDirectory, triggerWindow: .fiveHour, homeWindows: .unknown)
     }
 
-    func mechanism(credentialsSignal: LaneCredentialsSignal = .disabled) -> KeychainBorrowMechanism {
+    /// `keychain` 을 주면 픽스처 키체인 대신 그것을 쓴다 — 쓰기 순간을 가로채는 시험이 픽스처 키체인을 감싸 넘긴다.
+    func mechanism(credentialsSignal: LaneCredentialsSignal = .disabled,
+                   approvalSignal: AccountMoveApprovalSignal = .disabled,
+                   keychain: (any KeychainStore)? = nil) -> KeychainBorrowMechanism {
         let donorSlot = donorSlot
         let secondDonorSlot = secondDonorSlot
         let donorDirectory = donorDirectory
@@ -164,7 +167,7 @@ struct BorrowFixture {
         let inventory = inventory
         let clock = clock
         return KeychainBorrowMechanism(
-            env: env, keychain: keychain, liveSlots: [.cc: liveSlot],
+            env: env, keychain: keychain ?? self.keychain, liveSlots: [.cc: liveSlot],
             donorSlot: { dir in dir == secondDonorDirectory ? secondDonorSlot : donorSlot }, records: records,
             leases: RouterLeaseTable(leasesDirectory: root.appendingPathComponent("leases", isDirectory: true),
                                      probe: FakeProcessProbe(alive: [], starts: [:]), bootEpoch: { nil }),
@@ -175,7 +178,7 @@ struct BorrowFixture {
                     : dir == laneDirectory ? QuotaGroupMapTests.orgHome : nil
             },
             publisher: publisher, now: { clock.now }, nonce: { "0123456789abcdef0123456789abcdef" },
-            census: census, credentialsSignal: credentialsSignal)
+            census: census, credentialsSignal: credentialsSignal, approvalSignal: approvalSignal)
     }
 
     var spawn: BoundChildSpawner { BoundChildSpawner(spawner: NoopChildSpawner(), timeout: .seconds(2)) }
@@ -204,13 +207,19 @@ struct BorrowFixture {
 
     /// 정방향 차용을 끝까지 돌린다.
     @discardableResult
-    func borrow(credentialsSignal: LaneCredentialsSignal = .disabled) async throws -> BorrowTransition {
-        try await run(.borrow(lane: .cc, donor: donor), credentialsSignal: credentialsSignal)
+    func borrow(credentialsSignal: LaneCredentialsSignal = .disabled,
+                approvalSignal: AccountMoveApprovalSignal = .disabled,
+                keychain: (any KeychainStore)? = nil) async throws -> BorrowTransition {
+        try await run(.borrow(lane: .cc, donor: donor), credentialsSignal: credentialsSignal,
+                      approvalSignal: approvalSignal, keychain: keychain)
     }
 
     func run(_ intent: MutationIntent,
-             credentialsSignal: LaneCredentialsSignal = .disabled) async throws -> BorrowTransition {
-        guard case .borrowTransitioned(let transition) = try await mechanism(credentialsSignal: credentialsSignal)
+             credentialsSignal: LaneCredentialsSignal = .disabled,
+             approvalSignal: AccountMoveApprovalSignal = .disabled,
+             keychain: (any KeychainStore)? = nil) async throws -> BorrowTransition {
+        guard case .borrowTransitioned(let transition) = try await mechanism(
+            credentialsSignal: credentialsSignal, approvalSignal: approvalSignal, keychain: keychain)
             .apply(intent, spawn: spawn)
         else { throw RebindFixture.FixtureError.notAnObject }
         return transition

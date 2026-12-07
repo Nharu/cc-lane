@@ -463,8 +463,30 @@ import Testing
             .appendingPathComponent("Sources/CCLaneKit/Scheduler/InteractiveLaneRuntime.swift"), encoding: .utf8)
         #expect(core.firstMatch(of: try Regex(
             #"let credentialsSignal = LaneCredentialsSignal\(touching: LaneCredentialsUtimesTouch\(\), audit: audit,\s+actor: \.scheduler\)"#)) != nil)
-        #expect(core.contains("clock: clock, census: borrowCensus, credentialsSignal: credentialsSignal)"))
+        #expect(core.firstMatch(of: try Regex(
+            #"clock: clock, census: borrowCensus, credentialsSignal: credentialsSignal,\s+approvalSignal: approvalSignal\)"#)) != nil)
         #expect(core.contains("liveSlots: liveSlots,\n                                               credentialsSignal: credentialsSignal)"))
+    }
+
+    /// 계정 이동 승인 신호도 행위자를 고정한다. CLI 는 알림 자리 없이 `.cli`, 앱 핵심은 알림 자리를 쥔 `.scheduler`
+    /// 이며, 두 쪽 모두 볼트 사본 목록에서 승인 열쇠를 만든다.
+    @Test func factoriesFixTheApprovalSignalActor() throws {
+        let root = packageRootDirectory()
+        let assembly = try String(contentsOf: root
+            .appendingPathComponent("Sources/CCLaneKit/Borrow/BorrowAssembly.swift"), encoding: .utf8)
+        let cli = try #require(assembly.range(of: "extension BorrowCommandCore {"))
+        let signal = #"AccountMoveApprovalSignal\(\s+snapshots: \{ \(\) throws\(VaultError\) in try AccountSnapshotStore\(layout: (?:env\.)?vault\)\.listSnapshots\(\) \},\s+audit: audit, actor: \.(\w+), home: (\w+(?:\(\))?), notices: (\w+)\)"#
+        let cliMatch = try #require(String(assembly[cli.upperBound...]).firstMatch(of: try Regex(signal)))
+        #expect(cliMatch.output[1].substring == "cli")
+        #expect(cliMatch.output[3].substring == "nil")
+        #expect(String(assembly[..<cli.lowerBound]).firstMatch(of: try Regex(signal)) == nil)
+
+        let core = try String(contentsOf: root
+            .appendingPathComponent("Sources/CCLaneKit/Scheduler/InteractiveLaneRuntime.swift"), encoding: .utf8)
+        let coreMatch = try #require(core.firstMatch(of: try Regex(signal)))
+        #expect(coreMatch.output[1].substring == "scheduler")
+        #expect(coreMatch.output[2].substring == "accountMoveHome")
+        #expect(coreMatch.output[3].substring == "accountMoveNotices")
     }
 
     // MARK: CLI 팩토리
