@@ -16,7 +16,7 @@ enum BorrowCommands {
     static let usage = """
         사용법:
           cc-lane borrow status
-          cc-lane borrow start <계정 id> [--allow-share]
+          cc-lane borrow start <계정 id> [--allow-share] [--allow-pinned]
           cc-lane borrow return
           cc-lane borrow enable
           cc-lane borrow disable
@@ -25,7 +25,9 @@ enum BorrowCommands {
         플래그, 인터록 열림 여부를 보인다. 나머지 넷은 진행 중인 단계가 있으면 먼저 그 단계를 복구한다.
         start 는 그 계정에서 수동으로 빌려 오고 플래그가 꺼져 있으면 거부한다. --allow-share 를 주면 그 계정의
         조직 그룹이 300초 넘게 묵은 grant 만 쥐고 있을 때 기증자 슬롯을 비우지 않는 공유로 빌리며, 공유를 점검하고
-        끝낼 메뉴바 앱이 돌고 있지 않으면 거부한다. return 은 플래그와 무관하게 돌려준다.
+        끝낼 메뉴바 앱이 돌고 있지 않으면 거부한다. --allow-pinned 를 주면 살아 있는 런이 시각 발행용으로 고정한
+        계정도 빌린다. 그 런의 발행 단계와 몫을 나눠 쓰며, 고정 아닌 후보가 통과하면 앱이 옮긴다. return 은 플래그와
+        무관하게 돌려준다.
         enable 은 레인 cc 를 홈 계정에 결합하고 성공했을 때만 플래그를 켜며, disable 은 플래그만 끈다.
 
         종료 코드: 0 성공 · 1 거부와 롤백 · 2 사용법·환경 오류 · 3 슬롯 분쟁·레인 드리프트 · 4 상태 불명
@@ -48,11 +50,13 @@ enum BorrowCommands {
         let rest = Array(arguments.dropFirst())
         var startID = ""
         var allowShare = false
+        var allowPinned = false
         if verb == .start {
             do throws(UsageError) {
-                let parsed = try CommandLineParsing.parse(rest, valued: [], flags: ["--allow-share"])
+                let parsed = try CommandLineParsing.parse(rest, valued: [], flags: ["--allow-share", "--allow-pinned"])
                 startID = try parsed.single("계정 id")
                 allowShare = parsed.flags.contains("--allow-share")
+                allowPinned = parsed.flags.contains("--allow-pinned")
             } catch {
                 Console.err("cc-lane: borrow start: \(error.message)")
                 Console.err(usage)
@@ -67,7 +71,10 @@ enum BorrowCommands {
         let report: BorrowCommandReport
         switch verb {
         case .status: report = core.status()
-        case .start: report = wait { [startID, allowShare] in await core.start(startID, allowShare: allowShare) }
+        case .start:
+            report = wait { [startID, allowShare, allowPinned] in
+                await core.start(startID, allowShare: allowShare, allowPinned: allowPinned)
+            }
         case .return: report = wait { await core.returnBorrow() }
         case .enable: report = wait { await core.enable() }
         case .disable: report = wait { await core.disable() }

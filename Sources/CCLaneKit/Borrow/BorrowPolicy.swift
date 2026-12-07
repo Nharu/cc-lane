@@ -703,9 +703,15 @@ enum BorrowPolicy {
     /// 시각 고정(체류를 건너뛴다), 기증자 그룹을 지명한 살아 있는 대기와 체류.
     static func forcing(alarm: BorrowTriggerOutcome, waitNamesDonorGroup: Bool, pinNamesDonorGroup: Bool,
                         dwellMet: Bool) -> Bool {
-        if !alarm.saturated.isEmpty { return true }
+        if alarmForcing(alarm: alarm, dwellMet: dwellMet) { return true }
         if pinNamesDonorGroup { return true }
-        return dwellMet && (!alarm.confirmed.isEmpty || waitNamesDonorGroup)
+        return dwellMet && waitNamesDonorGroup
+    }
+
+    /// 경보만으로 체인이 강제되는가 — 기증자 포화는 즉시, 두 발행 확인 경보는 체류를 채운 뒤. 강제 판정과
+    /// 고정 기증자의 체인 탐색이 같은 경보 정의를 여기서 읽는다.
+    static func alarmForcing(alarm: BorrowTriggerOutcome, dwellMet: Bool) -> Bool {
+        !alarm.saturated.isEmpty || (dwellMet && !alarm.confirmed.isEmpty)
     }
 
     /// `borrowed/steady` 의 판단 순서. `chainAvailable` 은 플래그·인터록이 열리고 후보가 있는지이며,

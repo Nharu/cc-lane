@@ -716,9 +716,11 @@ import Testing
         sevenDay: BorrowWindowReading(utilizationBP: 5000, resetsAtEpoch: F.now + 86_400))
 
     private static func steadyRig(home: BorrowHomeWindows, since: Int64 = F.now - 4000, donorFive: Double = 0.2,
+                                  trigger: BorrowTriggerWindow = .fiveHour,
                                   accounts: [InventoryAccount] = [F.ccAccount, F.account("d1"), F.account("d2")])
         -> BorrowControllerRig {
-        let rig = Self.rig(.valid(Self.record(.borrowed(.steady), since: since, home: home)), accounts: accounts)
+        let rig = Self.rig(.valid(Self.record(.borrowed(.steady), since: since, trigger: trigger, home: home)),
+                           accounts: accounts)
         rig.setUsage(Self.usage([("cc", Self.donorOrg, 0.3, 0.3), ("d1", Self.donorOrg, donorFive, 0.3),
                                  ("d2", "other-org", 0.1, 0.1)]))
         rig.setTracker([F.trackerRow(org: Self.homeUUID, session: 20, weekly: 40, updated: F.now - 60)])
@@ -2049,6 +2051,89 @@ extension BorrowControllerTests {
             #expect(rig.intents == [.unborrow(lane: .cc)])
             #expect(await controller.chainMarker != nil)
             #expect(rig.holds.allSatisfy { $0.pinnedCandidate == nil && $0.pinRunID == nil })
+        }
+
+        // MARK: 고정 기증자의 경보 이동 — 고정 계정 둘(기증자 d1·후보 d2, 서로 다른 런)만 후보다.
+
+        private static let twoPinnedRuns = [pin("d1", "run-a"), pin("d2", "run-b")]
+
+        /// 기증자 주간 사용률이 `seven` 인 발행. d2 는 다른 조직이고 그 그룹은 `run-b` 의 고정이다.
+        private static func donorSevenUsage(_ seven: Double, writtenAt: Int64) -> BorrowUsageSnapshot {
+            T.usage(writtenAt: writtenAt, [("cc", T.donorOrg, 0.3, 0.3), ("d1", T.donorOrg, 0.2, seven),
+                                           ("d2", "other-org", 0.1, 0.1)])
+        }
+
+        /// 반환이 `none` 에 닿은 기록과 그 뒤의 판독. 기증자는 하한에 걸려 d2 만 통과한다.
+        private static func reachNone(_ rig: BorrowControllerRig, donorSeven: Double) {
+            rig.setRecord(.valid(T.record(.borrowed(.steady)).revertedToNone(at: F.now + 60)))
+            rig.setUsage(T.usage(writtenAt: F.now + 55, [("cc", T.homeOrg, 0.3, 0.3), ("d1", T.donorOrg, 0.2, donorSeven),
+                                                         ("d2", "other-org", 0.1, 0.1)]))
+        }
+
+        /// 기증자가 포화면 체류 안이라도 고정 후보로 체인 반환을 내고, `none` 뒤 d2 를 빌린다. 고정 필드가 실린
+        /// 보류 행은 없다.
+        @Test func saturatedPinnedDonorMovesToPinnedCandidateInsideDwell() async {
+            let rig = T.steadyRig(home: T.pendingFive, since: F.now - 100, donorFive: 1.0)
+            rig.setVisualPins([Self.twoPinnedRuns])
+            rig.setOutcome(T.returnStarted)
+            let controller = rig.controller()
+            await controller.tick(now: F.now)
+            #expect(rig.intents == [.unborrow(lane: .cc)])
+            #expect(await controller.chainMarker != nil)
+
+            Self.reachNone(rig, donorSeven: 1.0)
+            await controller.tick(now: F.now + 61)
+            #expect(T.borrowDonors(rig) == ["d2"])
+            #expect(rig.holds.allSatisfy { $0.pinnedCandidate == nil && $0.pinRunID == nil })
+        }
+
+        /// 체류를 채운 기증자가 두 발행 확인 경보(주간 0.95 이상)에 들면 고정 후보로 옮긴다. 확인 전의 첫 발행에서는
+        /// 지금처럼 유지한다.
+        @Test func confirmedAlarmAfterDwellMovesToPinnedCandidate() async {
+            let rig = T.steadyRig(home: T.pendingFive)
+            rig.setVisualPins([Self.twoPinnedRuns])
+            rig.setOutcome(T.returnStarted)
+            let controller = rig.controller()
+            rig.setUsage(Self.donorSevenUsage(0.96, writtenAt: F.now - 65))
+            await controller.tick(now: F.now - 60)
+            #expect(rig.submitted.isEmpty)
+            rig.setUsage(Self.donorSevenUsage(0.96, writtenAt: F.now - 5))
+            await controller.tick(now: F.now)
+            #expect(rig.intents == [.unborrow(lane: .cc)])
+            #expect(await controller.chainMarker != nil)
+
+            Self.reachNone(rig, donorSeven: 0.96)
+            await controller.tick(now: F.now + 61)
+            #expect(T.borrowDonors(rig) == ["d2"])
+        }
+
+        /// 체류 안의 확인 경보(포화 아님)에서는 고정 후보로 옮기지 않고, 고정 필드가 실린 보류 행을 남긴다.
+        @Test func confirmedAlarmInsideDwellHoldsWithPinFields() async {
+            let rig = T.steadyRig(home: T.pendingFive, since: F.now - 100)
+            rig.setVisualPins([Self.twoPinnedRuns])
+            let controller = rig.controller()
+            rig.setUsage(Self.donorSevenUsage(0.96, writtenAt: F.now - 65))
+            await controller.tick(now: F.now - 60)
+            rig.setUsage(Self.donorSevenUsage(0.96, writtenAt: F.now - 5))
+            await controller.tick(now: F.now)
+            #expect(rig.submitted.isEmpty)
+            #expect(rig.holds.last?.stage == "chain")
+            #expect(rig.holds.last?.reason == "no_candidate")
+            #expect(rig.holds.last?.pinnedCandidate == "d2")
+            #expect(rig.holds.last?.pinRunID == "run-b")
+        }
+
+        /// 수동으로 세운 고정 기증자 차용도 고정 아닌 후보가 통과하면 체류 안이라도 첫 틱에 체인 반환을 낸다.
+        @Test func manualPinnedDonorChainsToUnpinnedCandidateBeforeDwell() async {
+            let rig = T.steadyRig(home: T.pendingFive, since: F.now - 100, trigger: .manual)
+            // 수동 차용의 반환 조건은 홈의 두 실시간 창을 보므로, 홈을 하한 위에 두어 반환이 아니라 체인으로 나가게 한다.
+            rig.setTracker([F.trackerRow(org: T.homeUUID, session: 95, weekly: 95, updated: F.now - 60)])
+            rig.setVisualPins([[Self.pin("d1")]])
+            rig.setOutcome(T.returnStarted)
+            let controller = rig.controller()
+            await controller.tick(now: F.now)
+            #expect(rig.intents == [.unborrow(lane: .cc)])
+            #expect(await controller.chainMarker == BorrowController.ChainMarker(nonce: "n1", triggerWindow: .manual))
         }
 
         /// 사용량을 읽지 못한 틱이나 고정 표를 읽지 못한 틱에는 고정으로 인한 강제가 서지 않는다.

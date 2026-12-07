@@ -175,13 +175,15 @@ package struct BorrowCommandCore: Sendable {
     /// `grant` 뿐이면 앱 차용 컨트롤러가 살아 있을 때만 그 보유자를 견디는 공유, 그 밖은 제출 없이 거부다. 공유의
     /// 점검과 전환은 앱 컨트롤러가 하므로, 컨트롤러가 없으면 공유를 시작하지 않는다.
     ///
-    /// 지정 계정의 그룹이 살아 있는 런의 시각 고정 그룹이면 공유 허용 여부와 무관하게 `visual_pin` 으로 거부하고,
-    /// 그 그룹을 겨냥한 고정의 첫 런 id 를 거부 줄 다음 줄과 감사 행에 싣는다. 고정 표를 읽을 수 없으면 거부하지
-    /// 않는다.
+    /// 지정 계정의 그룹이 살아 있는 런의 시각 고정 그룹이면, 고정 허용이 없을 때 공유 허용 여부와 무관하게
+    /// `visual_pin` 으로 거부하고 그 그룹을 겨냥한 고정의 첫 런 id 를 거부 줄 다음 줄과 감사 행에 싣는다. 고정
+    /// 허용이 있으면 거부하지 않고 그 런 id 를 쥔 채 공유 허용에 따른 판정과 제출로 이어 간다 — 그 뒤의 거절 행과
+    /// 제출 행에 `pin_run_id` 로 싣고, 제출에 성공하면 표준 오류에 그 런을 알리는 줄을 하나 더한다. 고정 표를 읽을
+    /// 수 없으면 거부하지 않는다.
     ///
-    /// 제출하면 `borrow_submitted` 를, 제출 전에 거절하면 `borrow_start_refused` 를 행위자 `cli` 로 남긴다.
-    /// 사용법 오류는 행을 남기지 않는다.
-    package func start(_ id: String, allowShare: Bool = false) async -> BorrowCommandReport {
+    /// 제출하면 `borrow_submitted` 를, 제출 전에 거절하면 `borrow_start_refused` 를 행위자 `cli` 로 남긴다. 고정
+    /// 허용이 있으면 두 행 모두 `allow_pinned` 를 싣는다. 사용법 오류는 행을 남기지 않는다.
+    package func start(_ id: String, allowShare: Bool = false, allowPinned: Bool = false) async -> BorrowCommandReport {
         guard id != LaneID.cc.rawValue else { return Self.usageError("cc 는 기증자가 될 수 없다") }
         guard let accounts = inventory.accounts() else {
             return Self.usageError("인벤토리를 읽지 못해 기증자를 확인할 수 없다")
@@ -193,18 +195,21 @@ package struct BorrowCommandCore: Sendable {
             return Self.usageError("대화형 예약 계정은 기증자가 될 수 없다: \(account.id)")
         }
         let step = await recover()
-        func refuse(_ token: String, signal: String? = nil, pinRun: String? = nil) -> BorrowCommandReport {
-            auditStartRefused(donor: account.id, allowShare: allowShare, token: token, signal: signal, pinRun: pinRun)
+        /// 고정 허용으로 넘은 고정의 첫 런. 이 뒤의 거절 행과 제출 행에 싣는다.
+        var passedPinRun: String?
+        func refuse(_ token: String, signal: String? = nil, pinLine: String? = nil) -> BorrowCommandReport {
+            auditStartRefused(donor: account.id, allowShare: allowShare, allowPinned: allowPinned, token: token,
+                              signal: signal, pinRun: pinLine ?? passedPinRun)
             let report = step.refused(token)
             var err = report.err
             if let signal { err.append(Self.controllerSignalLine(signal)) }
-            if let pinRun { err.append(Self.visualPinLine(pinRun)) }
+            if let pinLine { err.append(Self.visualPinLine(pinLine)) }
             return BorrowCommandReport(exit: report.exit, out: report.out, err: err)
         }
         // 복구 실패의 거부 줄은 복구가 이미 실었다.
         if let failure = step.failure {
-            auditStartRefused(donor: account.id, allowShare: allowShare, token: failure.token, signal: nil,
-                              pinRun: nil)
+            auditStartRefused(donor: account.id, allowShare: allowShare, allowPinned: allowPinned,
+                              token: failure.token, signal: nil, pinRun: nil)
             return step.report(failure.exit)
         }
         guard flag.isEnabled() else { return refuse(Self.token(.borrowDisabled)) }
@@ -214,7 +219,8 @@ package struct BorrowCommandCore: Sendable {
             let group = BorrowPolicy.groupKey(orgHash: snapshot.row(id: account.id)?.orgHash, id: account.id)
             if BorrowPolicy.pinnedGroups(pins: pins, inventory: accounts, snapshot: snapshot).contains(group) {
                 let run = BorrowPolicy.pinRuns(pins: pins, inventory: accounts, snapshot: snapshot, group: group).first
-                return refuse(Self.token(.visualPin), pinRun: run)
+                guard allowPinned else { return refuse(Self.token(.visualPin), pinLine: run) }
+                passedPinRun = run
             }
         }
         var laneConfigDir: String?
@@ -246,20 +252,27 @@ package struct BorrowCommandCore: Sendable {
         let intent = MutationIntent.borrow(lane: .cc, donor: donor)
         let key = CoalescingKey.borrow(.cc)
         let outcome = await submit(intent, key: key)
-        audit.append(event: BorrowController.Event.submitted, actor: .cli,
-                     fields: BorrowController.submittedFields(intent: intent, key: key, outcome: outcome))
-        return step.finish(outcome)
+        var fields = BorrowController.submittedFields(intent: intent, key: key, outcome: outcome)
+        if allowPinned { fields["allow_pinned"] = .bool(true) }
+        if let passedPinRun { fields["pin_run_id"] = .string(passedPinRun) }
+        audit.append(event: BorrowController.Event.submitted, actor: .cli, fields: fields)
+        let report = step.finish(outcome)
+        guard let passedPinRun, report.exit == Code.success else { return report }
+        return BorrowCommandReport(exit: report.exit, out: report.out,
+                                   err: report.err + [Self.visualPinBorrowedLine(passedPinRun)])
     }
 
     /// `start` 의 제출 전 거절 행. 생존 신호가 사용 불가였을 때만 그 상태를 `controller_signal` 로, 시각 고정으로
-    /// 거부했을 때만 그 고정의 런 id 를 `pin_run_id` 로 싣는다.
-    private func auditStartRefused(donor id: String, allowShare: Bool, token: String, signal: String?,
-                                   pinRun: String?) {
+    /// 거부했거나 고정 허용으로 고정을 넘었을 때만 그 고정의 런 id 를 `pin_run_id` 로, 고정 허용이 있을 때만
+    /// `allow_pinned` 를 싣는다.
+    private func auditStartRefused(donor id: String, allowShare: Bool, allowPinned: Bool, token: String,
+                                   signal: String?, pinRun: String?) {
         var fields: [String: AuditValue] = [
             "donor": .string(id),
             "allow_share": .bool(allowShare),
             "reason": .string(token),
         ]
+        if allowPinned { fields["allow_pinned"] = .bool(true) }
         if let signal { fields["controller_signal"] = .string(signal) }
         if let pinRun { fields["pin_run_id"] = .string(pinRun) }
         audit.append(event: Self.startRefusedEvent, actor: .cli, fields: fields)
@@ -272,7 +285,12 @@ package struct BorrowCommandCore: Sendable {
 
     /// `visual_pin` 거부 줄 다음에 붙는 고정 런 줄.
     static func visualPinLine(_ runID: String) -> String {
-        "cc-lane: 시각 발행 고정: 런 \(runID) — 그 런이 끝날 때까지 이 그룹은 수동 차용의 기증자가 될 수 없다"
+        "cc-lane: 시각 발행 고정: 런 \(runID) — 이 그룹을 빌리면 그 런의 발행 단계와 몫을 나눠 쓴다. 그래도 빌리려면 --allow-pinned 를 붙인다"
+    }
+
+    /// 고정 허용으로 고정 그룹을 빌려 제출에 성공했을 때 표준 오류에 더하는 줄.
+    static func visualPinBorrowedLine(_ runID: String) -> String {
+        "cc-lane: 시각 발행 고정 런 \(runID) 의 그룹을 빌렸다 — 고정 아닌 후보가 통과하면 앱 차용 컨트롤러가 옮긴다"
     }
 
     /// 플래그와 무관하게 `.unborrow` 를 낸다.
