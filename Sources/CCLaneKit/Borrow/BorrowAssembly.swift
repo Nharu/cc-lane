@@ -80,12 +80,14 @@ enum BorrowAssembly {
     /// 전환은 앱 컨트롤러가 한다.
     ///
     /// 자격 파일 신호는 기본값 없이 받는다 — 운영 호출자가 빠뜨리면 컴파일이 멈춘다. 행위자는 호출자가 고정한다.
+    /// 계정 이동 승인 신호도 행위자를 호출자가 고정한다.
     static func wiring(env: EngineEnv, store: any KeychainStore, liveSlot: KeychainSlot, account: String,
                        usageEnvironment: UsageEnvironment, records: BorrowRecordFile, usage: BorrowUsageFile,
                        inventory: BorrowInventoryFile, homeOrg: BorrowVaultHomeOrg, leaseTable: RouterLeaseTable,
                        clock: @escaping @Sendable () -> Int64,
                        census: any BorrowCensusSource = UndeterminableBorrowCensus(),
-                       credentialsSignal: LaneCredentialsSignal) -> BorrowWiring {
+                       credentialsSignal: LaneCredentialsSignal,
+                       approvalSignal: AccountMoveApprovalSignal = .disabled) -> BorrowWiring {
         let witness = PublishedHomeWitness(usage: usage, records: records, homeOrg: homeOrg)
         let mechanism = KeychainBorrowMechanism(
             env: env, keychain: store, liveSlots: [.cc: liveSlot],
@@ -96,7 +98,7 @@ enum BorrowAssembly {
             records: records, leases: leaseTable, usageFile: usageEnvironment.usageFile,
             inventory: { inventory.accounts() ?? [] }, publisher: witness, now: clock,
             nonce: { UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() }, census: census,
-            credentialsSignal: credentialsSignal)
+            credentialsSignal: credentialsSignal, approvalSignal: approvalSignal)
         return BorrowWiring(mechanism: mechanism, recordStore: records,
                             exclusion: BorrowExclusion(poolFile: env.vault.poolFile), recordFile: records.url,
                             usageFile: usageEnvironment.usageFile,
@@ -371,7 +373,12 @@ extension BorrowCommandCore {
                 // 명령 경로에서 전환이 서지 않는다.
                 census: UndeterminableBorrowCensus(),
                 credentialsSignal: LaneCredentialsSignal(touching: LaneCredentialsUtimesTouch(), audit: audit,
-                                                         actor: .cli))
+                                                         actor: .cli),
+                // CLI 는 알림을 내지 않고 계정 홈 자리를 채우지 않는다 — 계약 검사는 실행 파일을 찾지 않고
+                // `unreadable` 행만 남긴다.
+                approvalSignal: AccountMoveApprovalSignal(
+                    snapshots: { () throws(VaultError) in try AccountSnapshotStore(layout: env.vault).listSnapshots() },
+                    audit: audit, actor: .cli, home: AccountMoveHomeSlot(), notices: nil))
             let mechanism = HomeBindingMechanism(env: env, keychain: store, liveSlot: liveSlot,
                                                  inventory: { inventory.accounts() })
             return .coordinator(MutationCoordinator.production(env: env, laneLock: laneLock, mechanism: mechanism,

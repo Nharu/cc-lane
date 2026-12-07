@@ -22,6 +22,9 @@ import Foundation
         (.interactive(.laneBoundToUnreserved(slug: "x")), .menuOnly),
         (.interactive(.identityMismatch(slug: "x")), .menuOnly),
         (.interactive(.storeUnwritable), .menuOnly),
+        (.interactive(.accountMoveContractBroken(version: "2.1.7")), .bannerAndMenu),
+        (.interactive(.accountMoveApprovalsDropped(lane: "cc")), .bannerAndMenu),
+        (.interactive(.accountMoveApprovalFailed(lane: "cc")), .bannerAndMenu),
         (.runtimeUnavailable(reason: "scheduler_directory_unavailable"), .bannerAndMenu),
         (.tickSilent(elapsedSeconds: 125), .bannerAndMenu),
     ]
@@ -49,6 +52,21 @@ import Foundation
                                                                              kind: .rollbackStateUnknown)))
         #expect(latched.key == "scheduler.latched.\(Self.incident.uuidString)")
         #expect(latched.kind == .latched)
+    }
+
+    /// 계정 이동 승인 알림은 한 종류로 묶이고, 키는 사유와 버전·레인을 싣는다.
+    @Test func accountMoveNoticesCarryTheirKeys() {
+        let cases: [(InteractiveNotice, String)] = [
+            (.accountMoveContractBroken(version: "2.1.7"), "scheduler.account_move_contract_broken.2.1.7"),
+            (.accountMoveApprovalsDropped(lane: "cc"), "scheduler.account_move_approvals_dropped.cc"),
+            (.accountMoveApprovalFailed(lane: "cc"), "scheduler.account_move_approval_failed.cc"),
+        ]
+        for (notice, key) in cases {
+            let text = SchedulerNoticePresentation.text(.interactive(notice))
+            #expect(text.kind == .accountMoveApproval, "\(notice)")
+            #expect(text.key == key)
+            #expect(text.banner?.identifier == key)
+        }
     }
 
     /// 해제 결과: 해제됨은 메뉴만, 거부·실패는 양쪽, 래치 아님·낡은 사건은 조용하다.

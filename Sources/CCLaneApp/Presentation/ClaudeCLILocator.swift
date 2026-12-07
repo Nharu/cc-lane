@@ -1,3 +1,4 @@
+import CCLaneKit
 import Darwin
 import Foundation
 
@@ -36,8 +37,7 @@ struct ClaudeCLILocator: Sendable {
 
     /// 고정 후보. 공식 설치기의 자리가 맨 앞이다.
     static func candidates(home: String) -> [String] {
-        [home + "/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude",
-         home + "/.claude/local/claude"]
+        ClaudeBinaryCandidates.candidates(home: home)
     }
 
     /// 찾은 실행 파일의 절대 경로. 없으면 `nil`.

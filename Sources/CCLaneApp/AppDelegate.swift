@@ -284,6 +284,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
             laneUnavailable(.unavailable(reason: unavailable.reason), stage: "core")
             return .failure(unavailable)
         }
+        // 계정 이동 승인은 핵심만으로 돈다. 런타임 조립이 실패해도 차용 교체가 확인 창 없이 지나가게 먼저 둔다.
+        core.installAccountMoveNotices(noticeQueue)
+        core.startAccountMoveApprovals(home: Self.accountHome())
         do {
             // 레거시 필드 이름은 조각으로 조립한다 — 가드 스크립트가 정본 파일 밖의 문면 그대로의 이름을 잡는다.
             let runtime = try InteractiveLaneRuntime(

@@ -42,7 +42,8 @@ enum SchedulerNoticePresentation {
     static func surface(_ notice: InteractiveNotice) -> NoticeSurface {
         switch notice {
         case .swapRolledBack, .swapRefusedDrift, .postSwapViolation, .laneLockHeldLong,
-             .latched, .stillLatched, .latchNotPersisted, .pendingStalled:
+             .latched, .stillLatched, .latchNotPersisted, .pendingStalled,
+             .accountMoveContractBroken, .accountMoveApprovalsDropped, .accountMoveApprovalFailed:
             return .bannerAndMenu
         case .swapApplied, .noCandidate, .sessionOpen, .laneBoundToUnreserved, .identityMismatch, .storeUnwritable:
             return .menuOnly
@@ -102,6 +103,17 @@ enum SchedulerNoticePresentation {
             case .storeUnwritable:
                 return make(.storeUnwritable, "store_unwritable", "스케줄러 상태 저장 실패",
                             "스케줄러 타이밍 봉투를 쓰지 못했습니다")
+            case .accountMoveContractBroken(let version):
+                return make(.accountMoveApproval, "account_move_contract_broken.\(version)", "계정 이동 승인 깨짐",
+                            "설치된 Claude Code 가 계정 이동 승인을 읽지 않습니다. "
+                                + "차용 교체 때 떠 있는 세션에 계정 확인 창이 뜰 수 있습니다")
+            case .accountMoveApprovalsDropped(let lane):
+                return make(.accountMoveApproval, "account_move_approvals_dropped.\(lane)", "계정 이동 승인 복구",
+                            "Claude Code 가 cc-lane 의 계정 이동 승인을 지웠습니다. 다시 써 넣었습니다")
+            case .accountMoveApprovalFailed(let lane):
+                return make(.accountMoveApproval, "account_move_approval_failed.\(lane)", "계정 이동 승인 쓰기 실패",
+                            "계정 이동 승인을 쓰지 못했습니다. "
+                                + "이번 교체 뒤 떠 있는 세션에 계정 확인 창이 뜰 수 있습니다")
             }
         }
     }

@@ -27,6 +27,14 @@ package enum InteractiveNotice: Sendable, Equatable {
     case laneBoundToUnreserved(slug: String)
     case identityMismatch(slug: String)
     case storeUnwritable
+
+    // 계정 이동 승인. 프로세스마다 (사유, 열쇠) 한 번.
+    /// 설치된 Claude Code 가 승인을 읽지 않는다. 실행 파일 열쇠마다 한 번.
+    case accountMoveContractBroken(version: String)
+    /// 지난번에 쓴 승인이 레인 문서에서 사라져 다시 썼다.
+    case accountMoveApprovalsDropped(lane: String)
+    /// 승인을 쓰지 못했다. 교체는 그대로 진행했다.
+    case accountMoveApprovalFailed(lane: String)
 }
 
 /// 알림을 받는 쪽. 합성 루트가 구현한다.

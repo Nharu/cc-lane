@@ -31,6 +31,22 @@ struct AccountSnapshotStore: Sendable {
         }
     }
 
+    /// 계정 사본 디렉터리의 `*.keys.json` 전부. 디렉터리 목록을 못 읽으면 던지고, 사본 하나를 읽거나 풀지 못하면
+    /// 그 하나만 건너뛴다. 순서는 파일 이름 순이다.
+    func listSnapshots() throws(VaultError) -> [AccountSnapshot] {
+        let directory = layout.accountsDir
+        let names: [String]
+        do {
+            names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        } catch {
+            throw .fileReadFailed(path: directory.path, message: String(describing: error))
+        }
+        return names.filter { $0.hasSuffix(".keys.json") }.sorted().compactMap { name in
+            guard let data = try? VaultFileIO.read(directory.appendingPathComponent(name)) else { return nil }
+            return try? AccountSnapshot.decode(data)
+        }
+    }
+
     func save(_ snapshot: AccountSnapshot, slug: AccountSlug) throws(VaultError) {
         try VaultFileIO.writeAtomically(snapshot.encoded(), to: layout.snapshotFile(slug: slug))
     }

@@ -46,6 +46,7 @@ final class KeychainBorrowMechanism: MutationMechanism {
     private let nonce: @Sendable () -> String
     private let census: any BorrowCensusSource
     private let credentialsSignal: LaneCredentialsSignal
+    private let approvalSignal: AccountMoveApprovalSignal
 
     /// - Parameters:
     ///   - liveSlots: 레인별 라이브 자격 증명 슬롯. 조립 지점이 계산해 넘긴다.
@@ -53,6 +54,8 @@ final class KeychainBorrowMechanism: MutationMechanism {
     ///   - now: 벽시계 epoch 초.
     ///   - census: 공유 점검이 기증자 디렉터리를 다시 재는 센서스. 늘 판정불가면 공유는 옮김으로 전환하지 않는다.
     ///   - credentialsSignal: 라이브 슬롯 쓰기가 성공할 때마다 레인 자격 파일의 수정 시각을 올리고 기록한다.
+    ///   - approvalSignal: 라이브 슬롯 쓰기마다 그 직전에 레인 문서에 계정 이동 승인을 쓰고, 쓰기 뒤 계약 검사를
+    ///     요청한다.
     init(env: EngineEnv, keychain: any KeychainStore, liveSlots: [LaneID: KeychainSlot],
          donorSlot: @escaping @Sendable (String) -> KeychainSlot, records: any BorrowRecordStoring,
          leases: RouterLeaseTable, usageFile: URL, inventory: @escaping @Sendable () -> [InventoryAccount],
@@ -60,7 +63,8 @@ final class KeychainBorrowMechanism: MutationMechanism {
          publisher: any BorrowPublishing, now: @escaping @Sendable () -> Int64,
          nonce: @escaping @Sendable () -> String,
          census: any BorrowCensusSource = UndeterminableBorrowCensus(),
-         credentialsSignal: LaneCredentialsSignal = .disabled) {
+         credentialsSignal: LaneCredentialsSignal = .disabled,
+         approvalSignal: AccountMoveApprovalSignal = .disabled) {
         self.env = env
         self.keychain = keychain
         self.liveSlots = liveSlots
@@ -76,6 +80,7 @@ final class KeychainBorrowMechanism: MutationMechanism {
         self.nonce = nonce
         self.census = census
         self.credentialsSignal = credentialsSignal
+        self.approvalSignal = approvalSignal
     }
 
     private var store: AccountSnapshotStore { AccountSnapshotStore(layout: env.vault) }
@@ -1051,11 +1056,15 @@ final class KeychainBorrowMechanism: MutationMechanism {
         do { try await keychain.write(blob, to: slot) } catch { throw .keychain(error) }
     }
 
-    /// 레인 라이브 슬롯 쓰기. 쓰기가 성공한 직후 레인 자격 파일의 수정 시각을 올려 떠 있는 세션이 키체인을
-    /// 다시 읽게 한다. 쓰기가 던지면 갱신하지 않는다. 신호는 던지지 않으므로 교체의 성패를 바꾸지 않는다.
+    /// 레인 라이브 슬롯 쓰기. 쓰기 전에 볼트 계정 사이의 이동 승인을 레인 문서에 써 두어 떠 있는 세션이 계정
+    /// 확인 창 없이 새 계정을 받게 한다. 쓰기가 성공한 직후 레인 자격 파일의 수정 시각을 올려 떠 있는 세션이
+    /// 키체인을 다시 읽게 하고, 설치된 Claude Code 가 승인을 읽는지 검사를 요청한다. 쓰기가 던지면 갱신과 검사
+    /// 요청을 하지 않는다. 두 신호는 던지지 않으므로 교체의 성패를 바꾸지 않는다.
     private func writeLive(_ blob: Data, target: LaneTarget) async throws(BorrowMechanismError) {
+        approvalSignal.ensure(lane: target.lane, documentURL: target.documentURL)
         try await write(blob, to: target.liveSlot)
         credentialsSignal.send(lane: target.lane, configDir: target.configDir)
+        approvalSignal.requestContractCheck()
     }
 
     private func vault<T>(_ body: () throws(VaultError) -> T) throws(BorrowMechanismError) -> T {

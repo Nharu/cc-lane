@@ -65,6 +65,12 @@ package final class InteractiveLaneCore: Sendable {
     let clock: @Sendable () -> Int64
     /// 차용 메커니즘이 공유 점검에서 기증자 디렉터리를 다시 잴 센서스 자리.
     let borrowCensus: BorrowCensusSlot
+    /// 계정 이동 승인 알림 자리. 앱이 알림 큐로 채운다.
+    let accountMoveNotices: AccountMoveNoticeSlot
+    /// 계약 검사가 실행 파일 후보를 찾을 계정 홈 자리.
+    let accountMoveHome: AccountMoveHomeSlot
+    /// 차용 기전과 시작 진입점이 함께 쓰는 계정 이동 승인 신호.
+    let approvalSignal: AccountMoveApprovalSignal
 
     /// 제품 조립. 로그인 키체인 파일을 `security` 로 다루는 저장소를 만든다.
     ///
@@ -108,10 +114,18 @@ package final class InteractiveLaneCore: Sendable {
         // 레인 라이브 슬롯을 쓰는 두 기전이 같은 자격 파일 신호를 쓴다. 앱 핵심의 변형은 스케줄러 행위자로 남긴다.
         let credentialsSignal = LaneCredentialsSignal(touching: LaneCredentialsUtimesTouch(), audit: audit,
                                                       actor: .scheduler)
+        // 차용 기전의 라이브 슬롯 쓰기와 앱 시작이 같은 승인 신호를 쓴다. 알림과 계정 홈은 앱이 나중에 채운다.
+        let accountMoveNotices = AccountMoveNoticeSlot()
+        let accountMoveHome = AccountMoveHomeSlot()
+        let vault = env.vault
+        let approvalSignal = AccountMoveApprovalSignal(
+            snapshots: { () throws(VaultError) in try AccountSnapshotStore(layout: vault).listSnapshots() },
+            audit: audit, actor: .scheduler, home: accountMoveHome, notices: accountMoveNotices)
         let wiring = BorrowAssembly.wiring(env: env, store: keychain, liveSlot: ccSlot, account: account,
                                            usageEnvironment: usage, records: records, usage: borrowUsage,
                                            inventory: inventory, homeOrg: homeOrg, leaseTable: leaseTable,
-                                           clock: clock, census: borrowCensus, credentialsSignal: credentialsSignal)
+                                           clock: clock, census: borrowCensus, credentialsSignal: credentialsSignal,
+                                           approvalSignal: approvalSignal)
         // 탐침 포장은 조정자에 넘기기 전에 만든다. 포장이 부르는 것은 새 기술자를 여는 탐침뿐이라, 같은
         // 인스턴스를 조정자가 쥐어도 두 쪽이 가변 상태를 나누지 않는다.
         let probe = BorrowLaneLockProbe(laneLock)
@@ -131,6 +145,32 @@ package final class InteractiveLaneCore: Sendable {
         self.leaseTable = leaseTable
         self.clock = clock
         self.borrowCensus = borrowCensus
+        self.accountMoveNotices = accountMoveNotices
+        self.accountMoveHome = accountMoveHome
+        self.approvalSignal = approvalSignal
+    }
+
+    /// 계정 이동 승인을 받는 레인. 차용 기전에 라이브 슬롯이 배선된 레인이다.
+    static let accountMoveLanes: [LaneID] = [.cc]
+
+    /// 계정 이동 승인 알림을 받을 곳을 채운다. 시작 진입점보다 먼저 부른다.
+    package func installAccountMoveNotices(_ sink: any InteractiveNoticeSink) {
+        accountMoveNotices.install(sink)
+    }
+
+    /// 앱 시작에서 한 번. 계정 홈 자리를 채우고, 승인 레인마다 레인 잠금이 비어 있으면 승인을 쓰고, 계약 검사를
+    /// 요청한다.
+    ///
+    /// 다른 쪽이 잠금을 쥐고 있으면 그 레인은 건너뛰고 기록도 남기지 않는다 — 진행 중인 변형이 라이브 슬롯을 쓸
+    /// 때 승인을 쓴다. 잠금을 잡지 않고 쓰므로 런타임 조립과 무관하게 돈다. 홈이 절대 경로가 아니면 자리를 비워
+    /// 두고, 계약 검사는 `unreadable` 행만 남긴다.
+    package func startAccountMoveApprovals(home: String) {
+        if home.hasPrefix("/") { accountMoveHome.install(home) }
+        for lane in Self.accountMoveLanes where lockProbe.probe() == .free {
+            guard let root = try? env.laneConfigRoot(lane.rawValue) else { continue }
+            approvalSignal.ensure(lane: lane, documentURL: LaneConfigLayout(root: root).documentFile)
+        }
+        approvalSignal.requestContractCheck()
     }
 
     /// 레인마다 라이브 슬롯 하나. 하나뿐인 조정자가 두 레인의 변형을 모두 받으므로 둘 다 싣는다.

@@ -746,6 +746,7 @@ struct NoticeRow: View {
         case .storeUnwritable: return ("externaldrive.badge.exclamationmark", MenuTokens.orange)
         case .runtimeUnavailable: return ("bolt.slash.fill", MenuTokens.orange)
         case .tickSilent: return ("clock.badge.exclamationmark", MenuTokens.orange)
+        case .accountMoveApproval: return ("person.badge.key.fill", MenuTokens.orange)
         }
     }
 }
