@@ -1,9 +1,10 @@
 import Foundation
 import os
 
-// 수집 회차. 다음 시도 시각이 된 계정만 골라 자격을 읽고(필요하면 갱신하고) 사용량을 받아 수집 상태 파일에
-// 쓴다. 한 회차의 시간 상한은 120초이고, 상한에 닿으면 아직 시작하지 않은 계정은 다음 회차로 넘긴다. 이미
-// 받은 갱신 응답의 블롭은 버리지 않는다. 동시에 도는 계정은 넷까지다.
+// 수집 회차. 다음 시도 시각이 된 계정과 되쓰지 못한 갱신 블롭을 메모리에 둔 계정을 골라 자격을 읽고(필요하면
+// 갱신하거나 보류 블롭을 되쓰고) 사용량을 받아 수집 상태 파일에 쓴다. 한 회차의 시간 상한은 120초이고, 상한에
+// 닿으면 아직 시작하지 않은 계정은 다음 회차로 넘긴다. 이미 받은 갱신 응답의 블롭은 버리지 않는다. 동시에 도는
+// 계정은 넷까지다.
 //
 // 계정 작업은 구조적 자식 태스크라 호출자의 태스크 실행기 선호를 물려받는다. 회차를 여는 쪽은 협력 풀을
 // 거치지 않도록 선호를 주고 부른다.
@@ -129,9 +130,11 @@ enum UsageCollectionLog {
     static func refreshed(_ id: String) -> String { "refresh ok \(id)" }
     static func failed(_ reason: UsageCollectionReason, _ id: String) -> String { "failed \(reason.rawValue) \(id)" }
 
-    /// 프로덕션 기록. `log show` 에서 가려지지 않게 공개로 남긴다 — 줄에는 토큰이 없다.
+    /// 프로덕션 기록. `log show` 에서 가려지지 않게 공개로 남긴다 — 줄에는 토큰이 없다. 수준은 `notice` 다 —
+    /// `log show` 는 기본으로 info·debug 줄을 보이지 않고 unified logging 은 info 줄을 기본으로 디스크에 남기지
+    /// 않아, 그보다 낮은 수준이면 갱신 위험을 재는 로그 집계가 늘 0 을 센다.
     static let system: @Sendable (String) -> Void = { line in
-        logger.info("\(line, privacy: .public)")
+        logger.notice("\(line, privacy: .public)")
     }
 }
 
@@ -299,7 +302,12 @@ actor UsageCollector {
         for account in accounts where state.accounts[account.id] == nil {
             state.accounts[account.id] = UsageCollectionEntry(configDir: account.configDir)
         }
-        let due = accounts.filter { (state.accounts[$0.id]?.nextAttemptAtEpoch ?? 0) <= startedEpoch }
+        // 메모리에 되쓰지 못한 블롭을 둔 계정은 다음 시도 시각과 상관없이 고르고, 회차 상한이 뒤로 미루지 않게
+        // 큐 앞에 둔다 — 그동안 키체인에는 서버가 이미 회전시킨 리프레시 토큰이 남아 있다.
+        let held = accounts.filter { pending[$0.id] != nil }
+        let due = held + accounts.filter {
+            pending[$0.id] == nil && (state.accounts[$0.id]?.nextAttemptAtEpoch ?? 0) <= startedEpoch
+        }
         let ledger = LoginFeedLedger.load(from: configuration.loginLedgerFile, loadedAt: started).contents
         let disabled = refreshDisabled()
         let ownership = self.ownership

@@ -697,9 +697,10 @@ struct CollectFixedAccess: LoginCredentialAccessChecking {
 }
 
 /// 잠금 대역. 쥐어져 있거나 `admits` 번 들여보낸 뒤면 본문을 돌리지 않는다. 들어간 설정 디렉터리를 남긴다.
+/// `admitMore` 로 들여보낼 횟수를 늘린다 — 다른 쓰기 주체가 잠금을 놓은 뒤다.
 actor CollectTestLock: OAuthRefreshLocking {
     private let held: Bool
-    private let admits: Int
+    private var admits: Int
     private(set) var entries: [String] = []
     nonisolated let holding = CollectHolding()
 
@@ -716,6 +717,10 @@ actor CollectTestLock: OAuthRefreshLocking {
         return true
     }
 
+    func admitMore(_ count: Int) {
+        admits += count
+    }
+
     private func enter(_ configDir: String) -> Bool {
         guard !held, entries.count < admits else { return false }
         entries.append(configDir)
@@ -723,10 +728,10 @@ actor CollectTestLock: OAuthRefreshLocking {
     }
 }
 
-/// 시험마다 새 임시 디렉터리.
+/// 시험마다 새 임시 디렉터리. 시험 임시 루트 아래에 만든다.
 enum CollectScratch {
     static func make() throws -> URL {
-        let url = FileManager.default.temporaryDirectory
+        let url = testTemporaryRoot
             .appendingPathComponent("cc-lane-collect-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url

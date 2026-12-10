@@ -26,30 +26,63 @@ import Testing
         F.liveBlob(access: F.accessCanary(index), refresh: F.refreshCanary(index), expiresAt: start * 1000 - 1)
     }
 
+    /// 갱신기의 단조 시계와 마감은 시험이 쥔다 — 시계는 시험이 움직이지 않으면 흐르지 않고, 마감은 시험이 당기지
+    /// 않으면 울리지 않으므로 어떤 단언도 벽시계에 기대지 않는다.
     final class Rig: @unchecked Sendable {
         let directory: URL
         let clock = TestEpochClock(UsageCollectorTests.start)
         let keychain: ScriptedBorrowKeychain
         let transport: ScriptedHTTPTransport
-        let lock = CollectTestLock(held: false)
+        let lock: CollectTestLock
+        let monotonic: CollectMonotonic
+        let arming: LoginTestDeadlineArming
         let collector: UsageCollector
         private let recorder = LineRecorder()
 
+        /// `lockAdmits` 는 잠금 대역이 들여보내는 횟수다. `lateGrant` 면 토큰 요청의 응답이 요청 마감보다 늦게
+        /// 온다 — 요청이 나가면 요청 마감을 당기고, 늦은 응답의 마감이 무장되면 그때 응답한다. 사용량 요청은 늦추지
+        /// 않는다.
         init(blobs: [String: Data], replies: [OAuthHTTPReply] = [UsageCollectorTests.usageReply()],
              routes: [String: [OAuthHTTPReply]] = [:], hold: Duration? = nil, concurrency: Int = 4,
              refreshDisabled: Bool = false, ownership: UsageSlotOwnership = .none,
-             ownershipReads: (@Sendable ([InventoryAccount]) -> UsageSlotOwnership)? = nil) throws {
+             ownershipReads: (@Sendable ([InventoryAccount]) -> UsageSlotOwnership)? = nil,
+             lockAdmits: Int = .max, lateGrant: Bool = false) throws {
             directory = try CollectScratch.make()
             var seed: [KeychainSlot: Data] = [:]
             for (name, blob) in blobs { seed[F.slot(name)] = blob }
             keychain = ScriptedBorrowKeychain(seed: seed)
-            transport = ScriptedHTTPTransport(replies: replies, routes: routes, hold: hold)
+            let transport = ScriptedHTTPTransport(replies: replies, routes: routes, hold: hold)
+            self.transport = transport
+            let lock = CollectTestLock(held: false, admits: lockAdmits)
+            self.lock = lock
+            let monotonic = CollectMonotonic()
+            self.monotonic = monotonic
+            let arming = LoginTestDeadlineArming()
+            self.arming = arming
+            let observed = CollectObservedArming(inner: arming)
+            let tokenTransport: any OAuthHTTPTransport
+            if lateGrant {
+                // 요청은 떨어져 나간 작업에서 나가므로 요청 마감의 무장보다 먼저 나갈 수 있다. 무장과 송신이 모두
+                // 일어난 뒤에 한 번만 당긴다.
+                let requestDeadline = CollectRendezvous()
+                let late = CollectLateTransport(inner: transport, onSend: {
+                    if requestDeadline.arrive() { arming.pull(0) }
+                })
+                observed.observe { index in
+                    if index == 0, requestDeadline.arrive() { arming.pull(0) }
+                    if index == 1 { late.release() }
+                }
+                tokenTransport = late
+            } else {
+                tokenTransport = transport
+            }
             let access = CollectFixedAccess(verdict: .readable)
             let reader = LoginKeychainReader(store: keychain, access: access)
             let clock = self.clock
             let now: @Sendable () -> Date = { Date(timeIntervalSince1970: TimeInterval(clock.now)) }
-            let refresher = OAuthTokenRefresher(reader: reader, store: keychain, access: access, transport: transport,
-                                                lock: lock, now: now)
+            let refresher = OAuthTokenRefresher(reader: reader, store: keychain, access: access,
+                                                transport: tokenTransport, lock: lock, now: now,
+                                                monotonic: { monotonic.now }, deadlineArming: observed)
             let client = OAuthUsageClient(transport: transport, now: now)
             var configuration = UsageCollector.Configuration(
                 stateFile: directory.appendingPathComponent(UsageCollectionStore.fileName),
@@ -273,9 +306,12 @@ import Testing
         #expect(await rig.collector.pendingAccounts == ["a"])
         let bytes = String(decoding: try Data(contentsOf: rig.stateFile), as: UTF8.self)
         #expect(!loginContainsCanary(bytes, [F.accessCanary(9), F.refreshCanary(9)]))
+        #expect(first.state.accounts["a"].map { $0.nextAttemptAtEpoch > Self.start + 60 } == true)
 
-        rig.clock.advance(300)
+        // 다음 시도 시각(첫 백오프 300초)보다 이른 바로 다음 회차다.
+        rig.clock.advance(60)
         let second = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(second.attempted == ["a"])
         #expect(second.state.accounts["a"]?.lastReason == nil)
         #expect(await rig.collector.pendingAccounts.isEmpty)
         #expect(await rig.tokenRequests() == 1)
@@ -290,6 +326,85 @@ import Testing
             #expect(!loginContainsCanary(line, [F.accessCanary(1), F.refreshCanary(1), F.accessCanary(9),
                                                 F.refreshCanary(9)]))
         }
+    }
+
+    /// 판독 유예 중인 계정은 보류 블롭이 있어도 회차마다 골라지되 키체인을 읽지 않고 보류를 지킨다. 유예가 끝난
+    /// 첫 회차에 요청 없이 되쓴다.
+    @Test func heldBlobWaitsOutAReadSuspensionAndIsWrittenRightAfter() async throws {
+        let rig = try Rig(blobs: ["a": Self.expiredBlob(1)], replies: [Self.grantReply(), Self.usageReply()])
+        for attempt in 1...3 { await rig.keychain.failWrite(attempt: attempt) }
+        _ = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(await rig.collector.pendingAccounts == ["a"])
+        let record = LoginCarryRecord(token: "unknown", revokedGeneration: nil, revokedByRemote: false,
+                                      readSuspensionUntil: (Self.start + 600) * 1000, readFailingSince: nil,
+                                      remoteHeldUntil: nil, lastRemoteAttemptAt: nil, configDir: F.directory("a"))
+        try rig.writeLedger(["a": LoginFeedEntry(record: record, configDir: F.directory("a"), observedAt: 0)])
+        let reads = await rig.keychain.reads(of: F.slot("a"))
+
+        rig.clock.advance(60)
+        let suspended = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(suspended.attempted == ["a"])
+        #expect(suspended.state.accounts["a"]?.lastReason == .credentialUnreadable)
+        #expect(await rig.keychain.reads(of: F.slot("a")) == reads)
+        #expect(await rig.collector.pendingAccounts == ["a"])
+
+        rig.clock.advance(600)
+        let resumed = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(resumed.attempted == ["a"])
+        #expect(resumed.state.accounts["a"]?.lastReason == nil)
+        #expect(await rig.collector.pendingAccounts.isEmpty)
+        #expect(await rig.tokenRequests() == 1)
+        let stored = try #require(await rig.keychain.peek(F.slot("a")))
+        guard case .credential(let credential) = LoginRefreshCredential.read(stored) else {
+            Issue.record("되써 넣은 자격을 읽지 못했다")
+            return
+        }
+        #expect(credential.refresh.revealedRefreshToken == F.refreshCanary(9))
+    }
+
+    /// 요청 마감 뒤에 온 grant 를 되쓰려 다시 쥘 잠금이 쥐어져 있어 보류로 둔 블롭도 바로 다음 회차에 요청 없이
+    /// 되쓴다.
+    @Test func lateGrantRefusedTheLockIsWrittenNextRoundWithoutARequest() async throws {
+        let rig = try Rig(blobs: ["a": Self.expiredBlob(1)], replies: [Self.grantReply(), Self.usageReply()],
+                          lockAdmits: 1, lateGrant: true)
+        let first = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(first.state.accounts["a"]?.lastReason == .refreshWriteFailed)
+        #expect(await rig.collector.pendingAccounts == ["a"])
+        #expect(await rig.keychain.peek(F.slot("a")) == Self.expiredBlob(1))
+
+        await rig.lock.admitMore(1)
+        rig.clock.advance(60)
+        let second = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(second.attempted == ["a"])
+        #expect(second.state.accounts["a"]?.lastReason == nil)
+        #expect(await rig.collector.pendingAccounts.isEmpty)
+        #expect(await rig.tokenRequests() == 1)
+        #expect(await rig.lock.entries.count == 2)
+        let stored = try #require(await rig.keychain.peek(F.slot("a")))
+        guard case .credential(let credential) = LoginRefreshCredential.read(stored) else {
+            Issue.record("되써 넣은 자격을 읽지 못했다")
+            return
+        }
+        #expect(credential.refresh.revealedRefreshToken == F.refreshCanary(9))
+    }
+
+    /// 보류 블롭을 둔 계정은 회차 상한이 뒤로 미루지 않도록 큐 앞에 선다.
+    @Test func heldAccountGoesAheadOfTheQueue() async throws {
+        let rig = try Rig(blobs: ["a": Self.freshBlob(1), "b": Self.expiredBlob(2), "c": Self.freshBlob(3)],
+                          replies: [Self.grantReply(), Self.usageReply()], concurrency: 1)
+        for attempt in 1...3 { await rig.keychain.failWrite(attempt: attempt) }
+        _ = await rig.collector.runRound(accounts: [Self.account("b")])
+        #expect(await rig.collector.pendingAccounts == ["b"])
+
+        let clock = rig.clock
+        rig.onLine { line in if line == "attempt b" { clock.advance(121) } }
+        rig.clock.advance(60)
+        let round = await rig.collector.runRound(accounts: [Self.account("a"), Self.account("b"), Self.account("c")])
+        #expect(round.attempted == ["b"])
+        #expect(round.deferred == ["a", "c"])
+        #expect(round.state.accounts["b"]?.lastReason == nil)
+        #expect(await rig.collector.pendingAccounts.isEmpty)
+        #expect(await rig.tokenRequests() == 1)
     }
 
     // MARK: - 상한
@@ -316,6 +431,26 @@ import Testing
         let round = await rig.collector.runRound(accounts: names.map(Self.account))
         #expect(round.attempted == names)
         #expect(await rig.transport.maxInFlight == 4)
+    }
+
+    // MARK: - 로그 수준
+
+    /// 수집기 로그 줄은 `notice` 수준으로 남는다 — `log show` 는 기본으로 info·debug 줄을 보이지 않아 그보다 낮은
+    /// 수준이면 로그 집계가 0 을 센다. 시험은 주입한 로그 클로저로 문구만 보므로 수준은 소스를 읽어 확인한다.
+    @Test func collectorLogsAtNoticeLevel() throws {
+        let directory = packageRootDirectory().appendingPathComponent("Sources/CCLaneKit/Collect", isDirectory: true)
+        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            .filter { $0.hasSuffix(".swift") }.sorted()
+        #expect(!names.isEmpty)
+        var sink = ""
+        for name in names {
+            let text = try String(contentsOf: directory.appendingPathComponent(name), encoding: .utf8)
+            for below in [".info(", ".debug(", ".trace("] {
+                #expect(!text.contains(below), "\(name) 에 notice 보다 낮은 수준의 로거 호출 \(below) 가 있다")
+            }
+            if name == "UsageCollector.swift" { sink = text }
+        }
+        #expect(sink.contains("logger.notice(\"\\(line, privacy: .public)\")"))
     }
 
     // MARK: - 슬롯 소유
