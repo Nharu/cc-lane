@@ -9,10 +9,11 @@ import os
 // 계정 작업은 구조적 자식 태스크라 호출자의 태스크 실행기 선호를 물려받는다. 회차를 여는 쪽은 협력 풀을
 // 거치지 않도록 선호를 주고 부른다.
 
-/// 다른 계정의 자격이 든 슬롯을 가리는 판독. 회차 시작 때 한 번 읽고, 갱신하는 계정은 갱신 잠금 안에서 토큰
-/// 요청·되쓰기 직전에 다시 읽는다. 대여·재결속 기록은 읽기만 한다.
+/// 다른 계정의 자격이 든 슬롯을 가리는 판독. 회차 시작 때 한 번 읽어 확인하지 못한 슬롯은 사용량 요청·갱신·
+/// 되쓰기를 모두 하지 않고, 갱신하는 계정은 갱신 잠금 안에서 토큰 요청·되쓰기 직전에 다시 읽는다. 대여·재결속
+/// 기록은 읽기만 한다.
 struct UsageSlotOwnership: Sendable, Equatable {
-    /// 기록을 읽을 수 없어 어느 슬롯이 남의 것인지 가를 수 없다. 모든 갱신을 막는다.
+    /// 기록을 읽을 수 없어 어느 슬롯이 남의 것인지 가를 수 없다. 모든 슬롯의 사용량 요청·갱신·되쓰기를 막는다.
     var refusesAll = false
     /// 다른 계정의 자격이 들었을 수 있는 설정 디렉터리(축자).
     var foreignConfigDirs: Set<String> = []
@@ -152,6 +153,7 @@ struct UsageCollectionAttempt: Sendable {
         /// 판독 유예가 끝나는 시각(ms). 지금보다 미래면 판독하지 않는다.
         var readSuspendedUntil: Int64?
         var refreshDisabled: Bool
+        /// 회차 시작의 소유 판독. 거짓이면 키체인 판독·되쓰기·사용량 요청 모두 하지 않는다.
         var ownsSlot: Bool
         /// 갱신 잠금 안에서 토큰 요청·되쓰기 직전에 다시 묻는 소유 판독. 회차 시작 뒤에 시작된 대여·재결속을
         /// 잡는다.
@@ -174,10 +176,16 @@ struct UsageCollectionAttempt: Sendable {
         if let until = conditions.readSuspendedUntil, until > OAuthTokenRefresher.milliseconds(now()) {
             return .failure(.credentialUnreadable, retryAfterSeconds: nil, lockHeld: false)
         }
+        // 슬롯의 자격이 이 계정 것임을 확인하지 못하면 키체인을 읽지 않고 보류 블롭도 되쓰지 않으며 사용량도 묻지
+        // 않는다 — 대여 중인 슬롯의 살아 있는 토큰은 기증자의 것이라, 그 사용량을 이 계정의 성공 관측으로 기록하게
+        // 된다. 보류 블롭은 그대로 둔다.
+        guard conditions.ownsSlot else {
+            return .failure(.credentialUnreadable, retryAfterSeconds: nil, lockHeld: false)
+        }
         guard let slot = BorrowAssembly.slot(configDir: account.configDir, account: keychainAccount) else {
             return .failure(.credentialUnreadable, retryAfterSeconds: nil, lockHeld: false)
         }
-        let mayRefresh = !conditions.refreshDisabled && conditions.ownsSlot
+        let mayRefresh = !conditions.refreshDisabled
 
         let bearer: LoginBearerToken
         if let pending {

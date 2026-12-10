@@ -270,18 +270,71 @@ import Testing
         let rig = try Rig(blobs: ["a": Self.expiredBlob(1), "b": Self.expiredBlob(2)],
                           replies: [Self.grantReply(), Self.usageReply()], ownership: ownership)
         let round = await rig.collector.runRound(accounts: [Self.account("a"), Self.account("b")])
-        #expect(round.state.accounts["a"]?.lastReason == .tokenExpired)
+        #expect(round.state.accounts["a"]?.lastReason == .credentialUnreadable)
         #expect(round.state.accounts["b"]?.lastReason == nil)
         #expect(await rig.keychain.peek(F.slot("a")) == Self.expiredBlob(1))
+        #expect(await rig.keychain.reads(of: F.slot("a")) == 0)
         #expect(await rig.lock.entries == [F.directory("b")])
+        #expect(await rig.usageRequests() == 1)
     }
 
     @Test func corruptBorrowRecordStopsEveryRefresh() async throws {
         let rig = try Rig(blobs: ["a": Self.expiredBlob(1)], replies: [Self.grantReply()],
                           ownership: UsageSlotOwnership(refusesAll: true))
         let round = await rig.collector.runRound(accounts: [Self.account("a")])
-        #expect(round.state.accounts["a"]?.lastReason == .tokenExpired)
+        #expect(round.state.accounts["a"]?.lastReason == .credentialUnreadable)
         #expect(await rig.tokenRequests() == 0)
+        #expect(await rig.usageRequests() == 0)
+    }
+
+    /// 슬롯에 살아 있는 자격이 들었어도 남의 슬롯이거나 기록을 읽지 못하면 사용량을 묻지 않는다 — 대여 중이면 그
+    /// 자격은 기증자의 것이다. 마지막 성공 관측은 그대로 남는다.
+    @Test func unconfirmedOwnerSendsNoUsageRequestForALiveToken() async throws {
+        let unconfirmed = [UsageSlotOwnership(refusesAll: false, foreignConfigDirs: [F.directory("a")]),
+                           UsageSlotOwnership(refusesAll: true)]
+        for ownership in unconfirmed {
+            let reads = CollectReadCount()
+            let rig = try Rig(blobs: ["a": Self.freshBlob(1)],
+                              ownershipReads: { _ in reads.next() == 1 ? .none : ownership })
+            let first = await rig.collector.runRound(accounts: [Self.account("a")])
+            #expect(first.state.accounts["a"]?.lastSuccess?.observedAtEpoch == Self.start)
+            let keychainReads = await rig.keychain.reads(of: F.slot("a"))
+
+            rig.clock.advance(300)
+            let second = await rig.collector.runRound(accounts: [Self.account("a")])
+            let entry = try #require(second.state.accounts["a"])
+            #expect(entry.lastReason == .credentialUnreadable)
+            #expect(entry.lastSuccess?.observedAtEpoch == Self.start)
+            #expect(entry.nextAttemptAtEpoch == Self.start + 300 + 1800)
+            #expect(await rig.usageRequests() == 1)
+            #expect(await rig.tokenRequests() == 0)
+            #expect(await rig.keychain.reads(of: F.slot("a")) == keychainReads)
+            #expect(await rig.keychain.totalWriteAttempts == 0)
+        }
+    }
+
+    /// 보류 블롭을 둔 계정의 슬롯이 남의 것이 되면 되쓰지 않고 보류를 지킨다.
+    @Test func heldBlobIsKeptWhileTheSlotIsForeign() async throws {
+        let reads = CollectReadCount()
+        let foreign = UsageSlotOwnership(refusesAll: false, foreignConfigDirs: [F.directory("a")])
+        // 첫 회차는 회차 시작 판독과 갱신 잠금 안의 재판독 두 번이 제 슬롯이다.
+        let rig = try Rig(blobs: ["a": Self.expiredBlob(1)], replies: [Self.grantReply(), Self.usageReply()],
+                          ownershipReads: { _ in reads.next() <= 2 ? .none : foreign })
+        for attempt in 1...3 { await rig.keychain.failWrite(attempt: attempt) }
+        _ = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(await rig.collector.pendingAccounts == ["a"])
+        #expect(reads.count == 2)
+        let writes = await rig.keychain.totalWriteAttempts
+
+        rig.clock.advance(60)
+        let second = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(second.attempted == ["a"])
+        #expect(second.state.accounts["a"]?.lastReason == .credentialUnreadable)
+        #expect(await rig.collector.pendingAccounts == ["a"])
+        #expect(await rig.keychain.totalWriteAttempts == writes)
+        #expect(await rig.keychain.peek(F.slot("a")) == Self.expiredBlob(1))
+        #expect(await rig.tokenRequests() == 1)
+        #expect(await rig.usageRequests() == 0)
     }
 
     /// 회차 시작 때는 제 슬롯이었으나 갱신 잠금 안에서 다시 읽으니 대여가 시작돼 있었다 — 요청도 되쓰기도 없다.
