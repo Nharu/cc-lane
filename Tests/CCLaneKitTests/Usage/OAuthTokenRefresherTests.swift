@@ -322,6 +322,27 @@ import Testing
         #expect(await rig.stored == Self.expiredBlob())
     }
 
+    /// 남의 것이 된 슬롯에 새 토큰이 들었으면(대여가 넣은 기증자 자격) 그 토큰을 이 계정의 새 토큰으로 돌려주지
+    /// 않고, 보류 블롭도 버리지 않는다.
+    @Test func freshTokenInATakenSlotIsNotReturnedAndThePendingBlobIsKept() async {
+        let donor = F.liveBlob(access: F.accessCanary(6), refresh: F.refreshCanary(6), expiresAt: Self.nowMs + 600_000)
+        let rig = Rig(blob: donor, owns: false)
+        guard case .failed(.tokenExpired, nil) = await rig.refresh() else {
+            Issue.record("남의 것이 된 슬롯의 새 토큰을 이 계정의 것으로 돌려줬다")
+            return
+        }
+        let pending = LoginRefreshBlob(F.liveBlob(access: F.accessCanary(2), refresh: F.refreshCanary(2),
+                                                  expiresAt: Self.nowMs + 3_600_000))
+        guard case .failed(.tokenExpired, let kept?) = await rig.writePending(pending) else {
+            Issue.record("남의 것이 된 슬롯의 새 토큰을 보고 보류 블롭을 버렸다")
+            return
+        }
+        #expect(kept.isSameBytes(as: pending.revealedBytes))
+        #expect(await rig.tokenRequests == 0)
+        #expect(await rig.keychain.totalWriteAttempts == 0)
+        #expect(await rig.stored == donor)
+    }
+
     /// 요청이 나가 있는 동안 다른 쓰기 주체(인계한 레인 CLI)가 슬롯을 바꿨으면, 그 바이트를 덮지 않고 보류도
     /// 남기지 않는다.
     @Test func slotRewrittenDuringTheRequestIsNotOverwritten() async {

@@ -294,8 +294,9 @@ import Testing
                            UsageSlotOwnership(refusesAll: true)]
         for ownership in unconfirmed {
             let reads = CollectReadCount()
+            // 첫 회차는 회차 시작 판독과 사용량 요청 직전의 재판독 두 번이 제 슬롯이다.
             let rig = try Rig(blobs: ["a": Self.freshBlob(1)],
-                              ownershipReads: { _ in reads.next() == 1 ? .none : ownership })
+                              ownershipReads: { _ in reads.next() <= 2 ? .none : ownership })
             let first = await rig.collector.runRound(accounts: [Self.account("a")])
             #expect(first.state.accounts["a"]?.lastSuccess?.observedAtEpoch == Self.start)
             let keychainReads = await rig.keychain.reads(of: F.slot("a"))
@@ -349,6 +350,48 @@ import Testing
         #expect(await rig.keychain.totalWriteAttempts == 0)
         #expect(await rig.lock.entries == [F.directory("a")])
         #expect(reads.count == 2)
+    }
+
+    /// 회차 시작 때는 제 슬롯이었으나 살아 있는 토큰을 읽은 뒤 대여가 시작돼 있었다 — 읽은 토큰은 기증자의 것일 수
+    /// 있으므로 사용량을 묻지 않고, 마지막 성공 관측을 지킨다.
+    @Test func borrowThatStartsAfterTheKeychainReadSendsNoUsageRequest() async throws {
+        let reads = CollectReadCount()
+        let foreign = UsageSlotOwnership(refusesAll: false, foreignConfigDirs: [F.directory("a")])
+        // 첫 회차의 두 판독과 둘째 회차의 회차 시작 판독이 제 슬롯이고, 둘째 회차의 사용량 요청 직전 재판독부터 남의
+        // 슬롯이다.
+        let rig = try Rig(blobs: ["a": Self.freshBlob(1)],
+                          ownershipReads: { _ in reads.next() <= 3 ? .none : foreign })
+        let first = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(first.state.accounts["a"]?.lastSuccess?.observedAtEpoch == Self.start)
+        #expect(reads.count == 2)
+
+        rig.clock.advance(300)
+        let second = await rig.collector.runRound(accounts: [Self.account("a")])
+        let entry = try #require(second.state.accounts["a"])
+        #expect(entry.lastReason == .credentialUnreadable)
+        #expect(entry.lastSuccess?.observedAtEpoch == Self.start)
+        #expect(entry.nextAttemptAtEpoch == Self.start + 300 + 1800)
+        #expect(reads.count == 4)
+        #expect(await rig.usageRequests() == 1)
+        #expect(await rig.tokenRequests() == 0)
+        #expect(await rig.keychain.totalWriteAttempts == 0)
+    }
+
+    /// 갱신을 마치고 잠금을 놓은 뒤 대여가 시작됐다 — 되써 넣은 토큰은 이 계정 것이지만 슬롯은 이미 기증자 자격일 수
+    /// 있으므로 사용량을 묻지 않는다.
+    @Test func borrowThatStartsAfterTheRefreshSendsNoUsageRequest() async throws {
+        let reads = CollectReadCount()
+        let foreign = UsageSlotOwnership(refusesAll: false, foreignConfigDirs: [F.directory("a")])
+        let rig = try Rig(blobs: ["a": Self.expiredBlob(1)], replies: [Self.grantReply(), Self.usageReply()],
+                          ownershipReads: { _ in reads.next() <= 2 ? .none : foreign })
+        let round = await rig.collector.runRound(accounts: [Self.account("a")])
+        let entry = try #require(round.state.accounts["a"])
+        #expect(entry.lastReason == .credentialUnreadable)
+        #expect(entry.lastSuccess == nil)
+        #expect(reads.count == 3)
+        #expect(await rig.tokenRequests() == 1)
+        #expect(await rig.usageRequests() == 0)
+        #expect(await rig.collector.pendingAccounts.isEmpty)
     }
 
     @Test func unwrittenRefreshIsHeldAndWrittenNextRoundWithoutARequest() async throws {

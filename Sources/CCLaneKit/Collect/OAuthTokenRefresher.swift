@@ -5,8 +5,9 @@ import Foundation
 // - 리프레시 토큰 원값은 갱신 전용 판독 형(`LoginRefreshCredential`)에서만 꺼내고 이 파일 밖으로 건네지
 //   않는다. 결과 값은 액세스 토큰(`LoginBearerToken`)과 가린 블롭만 싣는다.
 // - 갱신 잠금 둘을 대여 기전과 같은 함수로 쥐고, 잠금 안에서 항목을 다시 읽는다. 그사이 Claude Code 가
-//   갱신했으면 그 토큰을 쓰고 요청을 보내지 않는다. 요청 직전에 그 슬롯이 아직 이 계정의 것인지(대여·재결속)
-//   잠금 안에서 다시 묻고, 아니면 요청도 되쓰기도 하지 않는다.
+//   갱신했으면 그 토큰을 쓰고 요청을 보내지 않는다. 다시 읽은 자격을 쓰기 전에(이미 새 토큰이어도) 그 슬롯이
+//   아직 이 계정의 것인지(대여·재결속) 잠금 안에서 다시 묻고, 아니면 그 토큰을 돌려주지도, 요청도 되쓰기도
+//   하지 않는다. 보류 블롭은 그대로 돌려준다.
 // - 잠금 보유를 레인 CLI 의 인계 기준(7.5초)보다 짧게 묶는다. 토큰 요청은 갱신기가 직접 무장한 5초 마감과
 //   경주시키고, 되쓰기 단계 전체는 잠금을 쥔 때부터 7초에 울리는 마감과 경주시킨다. 어느 마감이든 울리면
 //   잠금 아래 기다림을 거기서 끝낸다. 6초 예산을 넘긴 뒤에는 요청도 되쓰기 반복도 새로 시작하지 않는다.
@@ -110,8 +111,9 @@ struct OAuthTokenRefresher: Sendable {
         expiresAt <= milliseconds(now) + expiryMarginMilliseconds
     }
 
-    /// 잠금 안에서 다시 읽고, 여전히 만료면 갱신해 되써 넣는다. `ownsSlot` 은 잠금 안에서 토큰 요청 직전에
-    /// 다시 묻는 소유 판독이다 — 회차 시작 뒤에 대여·재결속이 그 슬롯에 다른 계정의 자격을 넣었으면 거짓이다.
+    /// 잠금 안에서 다시 읽고, 여전히 만료면 갱신해 되써 넣는다. `ownsSlot` 은 잠금 안에서 다시 읽은 자격을
+    /// 쓰기 전(이미 새 토큰을 돌려주기 전 포함)에 다시 묻는 소유 판독이다 — 회차 시작 뒤에 대여·재결속이 그
+    /// 슬롯에 다른 계정의 자격을 넣었으면 거짓이다.
     func refresh(slot: KeychainSlot, configDir: String, ownsSlot: @Sendable () -> Bool) async
         -> OAuthRefreshOutcome {
         var held = HeldRefresh.settled(.lockHeld)
@@ -155,6 +157,10 @@ struct OAuthTokenRefresher: Sendable {
                                     ownsSlot: @Sendable () -> Bool) async -> HeldRefresh {
         let credential: LoginRefreshCredential
         switch await rereadForRefresh(slot) {
+        case .done(.alreadyFresh(let token)):
+            // 슬롯의 새 토큰이 대여가 넣은 기증자 자격일 수 있다 — 소유가 서야 돌려준다.
+            guard ownsSlot() else { return .settled(.failed(.tokenExpired, pending: nil)) }
+            return .settled(.alreadyFresh(token))
         case .done(let outcome):
             return .settled(outcome)
         case .expired(let read):
@@ -246,12 +252,14 @@ struct OAuthTokenRefresher: Sendable {
         case .blob(let data):
             current = data
         }
+        // 소유를 새 토큰 판정보다 먼저 묻는다 — 슬롯의 새 토큰이 대여가 넣은 기증자 자격이면, 그것을 이 계정이
+        // 새로워진 것으로 읽어 유일한 유효 리프레시 토큰을 든 보류 블롭을 버리게 된다.
+        guard ownsSlot() else { return .failed(.tokenExpired, pending: pending) }
         // 그사이 항목이 새 토큰을 갖게 됐으면(사람이 다시 로그인한 경우 등) 그것을 쓰고 보류를 버린다.
         if case .live(let live) = LoginCredentialProjection.project(current),
            !Self.needsRefresh(expiresAt: live.expiresAt, at: now()) {
             return .alreadyFresh(live.bearer)
         }
-        guard ownsSlot() else { return .failed(.tokenExpired, pending: pending) }
         if let refused = await writeRefusal(slot) {
             return .failed(refused == .credentialMissing ? refused : .refreshWriteFailed, pending: pending)
         }

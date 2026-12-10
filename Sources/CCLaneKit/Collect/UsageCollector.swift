@@ -10,8 +10,9 @@ import os
 // 거치지 않도록 선호를 주고 부른다.
 
 /// 다른 계정의 자격이 든 슬롯을 가리는 판독. 회차 시작 때 한 번 읽어 확인하지 못한 슬롯은 사용량 요청·갱신·
-/// 되쓰기를 모두 하지 않고, 갱신하는 계정은 갱신 잠금 안에서 토큰 요청·되쓰기 직전에 다시 읽는다. 대여·재결속
-/// 기록은 읽기만 한다.
+/// 되쓰기를 모두 하지 않는다. 갱신하는 계정은 갱신 잠금 안에서 다시 읽은 자격을 쓰기 전에(이미 새 토큰이어도)
+/// 다시 읽고, 모든 계정은 키체인에서 읽은 자격으로 사용량을 묻기 직전에 한 번 더 읽는다. 대여·재결속 기록은
+/// 읽기만 한다.
 struct UsageSlotOwnership: Sendable, Equatable {
     /// 기록을 읽을 수 없어 어느 슬롯이 남의 것인지 가를 수 없다. 모든 슬롯의 사용량 요청·갱신·되쓰기를 막는다.
     var refusesAll = false
@@ -155,8 +156,8 @@ struct UsageCollectionAttempt: Sendable {
         var refreshDisabled: Bool
         /// 회차 시작의 소유 판독. 거짓이면 키체인 판독·되쓰기·사용량 요청 모두 하지 않는다.
         var ownsSlot: Bool
-        /// 갱신 잠금 안에서 토큰 요청·되쓰기 직전에 다시 묻는 소유 판독. 회차 시작 뒤에 시작된 대여·재결속을
-        /// 잡는다.
+        /// 갱신 잠금 안에서 다시 읽은 자격을 쓰기 전과, 키체인에서 읽은 자격으로 사용량을 묻기 직전에 다시 묻는
+        /// 소유 판독. 회차 시작 뒤에 시작된 대여·재결속을 잡는다.
         var ownsSlotNow: @Sendable () -> Bool
     }
 
@@ -226,6 +227,13 @@ struct UsageCollectionAttempt: Sendable {
             }
         }
 
+        // 회차 시작의 확인은 그 뒤에 시작된 대여를 잡지 못한다. 대여는 레인 슬롯에 기증자 자격을 넣기 전에 진행
+        // 중 단계의 기록을 먼저 쓰므로, 자격을 읽은 뒤 이 판독이 서면 읽은 자격은 이 계정 것이다. 서지 않으면
+        // 사용량을 묻지 않는다. 보류 블롭은 지금까지 정한 대로 둔다 — 갱신기가 돌려준 토큰은 잠금 안에서 소유를
+        // 확인한 뒤의 것이다.
+        guard conditions.ownsSlotNow() else {
+            return .failure(.credentialUnreadable, retryAfterSeconds: nil, lockHeld: false)
+        }
         switch await client.fetch(bearer) {
         case .success(let observation):
             return .success(observation)
