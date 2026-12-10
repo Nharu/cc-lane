@@ -17,11 +17,19 @@ package struct InventoryEnvironment: Sendable, Equatable {
     package let inventoryFile: URL
     /// `${XDG_STATE_HOME:-$HOME/.local/state}/cc-cmds/pace/leases` — 기기 전역 임대 표. 읽기만 한다.
     package let leasesDirectory: URL
+    /// `${XDG_STATE_HOME:-$HOME/.local/state}/cc-lane/leases` — cc-lane 이 소유하는 실행 임대 표.
+    ///
+    /// cc-cmds 의 상태 디렉터리 밖에 있다. 라우터 임대 표와 달리 cc-lane 이 쓰고 지운다.
+    package let runnerLeasesDirectory: URL
 
-    package init(home: String, inventoryFile: URL, leasesDirectory: URL) {
+    /// `runnerLeasesDirectory` 를 주지 않으면 `leasesDirectory` 의 형제 `runner-leases` 로 정한다 —
+    /// 임시 디렉터리를 넘긴 시험이 실행 임대 표까지 그 안에 두게 하려는 기본값이다.
+    package init(home: String, inventoryFile: URL, leasesDirectory: URL, runnerLeasesDirectory: URL? = nil) {
         self.home = home
         self.inventoryFile = inventoryFile
         self.leasesDirectory = leasesDirectory
+        self.runnerLeasesDirectory = runnerLeasesDirectory
+            ?? leasesDirectory.deletingLastPathComponent().appendingPathComponent("runner-leases", isDirectory: true)
     }
 
     /// 조립 지점이 읽은 세 환경 값으로 경로를 계산한다.
@@ -37,14 +45,18 @@ package struct InventoryEnvironment: Sendable, Equatable {
         guard !home.hasSuffix("/") else { throw .homeTrailingSlash(home) }
         let configRoot = try root(xdgConfigHome, name: "XDG_CONFIG_HOME", fallback: home + "/.config")
         let stateRoot = try root(xdgStateHome, name: "XDG_STATE_HOME", fallback: home + "/.local/state")
+        let state = URL(fileURLWithPath: stateRoot, isDirectory: true)
         return InventoryEnvironment(
             home: home,
             inventoryFile: URL(fileURLWithPath: configRoot, isDirectory: true)
                 .appendingPathComponent("cc-lane", isDirectory: true)
                 .appendingPathComponent(inventoryFileName),
-            leasesDirectory: URL(fileURLWithPath: stateRoot, isDirectory: true)
+            leasesDirectory: state
                 .appendingPathComponent("cc-cmds", isDirectory: true)
                 .appendingPathComponent("pace", isDirectory: true)
+                .appendingPathComponent("leases", isDirectory: true),
+            runnerLeasesDirectory: state
+                .appendingPathComponent("cc-lane", isDirectory: true)
                 .appendingPathComponent("leases", isDirectory: true))
     }
 
