@@ -298,6 +298,18 @@ private actor CollectingPoster: NotificationPosting {
         #expect(line?.contains("라우터 미반영") == false)
     }
 
+    /// 틱의 점유가 행의 실행 수로 닿고, 점유가 없는 틱을 반영하면 수를 모른다.
+    @Test func occupancyRidesTheTickIntoTheRows() {
+        let s = state()
+        var tick = knownTick()
+        tick.occupancy = ["a": 2, "elsewhere": 1]
+        s.applyTick(tick, at: Self.now)
+        #expect(s.rows.map(\.runnerCount) == [2])
+        s.applyTick(knownTick(), at: Self.now)
+        #expect(s.occupancy == nil)
+        #expect(s.rows.map(\.runnerCount) == [nil])
+    }
+
     /// 같은 리셋권 기록으로 있음 → 없음 틱을 차례로 반영해도 알림 식별자가 같아 다시 나가지 않는다.
     @Test func resetPassAlertsAreNotRedeliveredWhenThePresenceFlips() async {
         let poster = CollectingPoster()

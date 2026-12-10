@@ -77,6 +77,33 @@ private actor RecordingLockProbe: KeychainLockProbe {
         #expect(!FileManager.default.fileExists(atPath: missing.path))
     }
 
+    /// 인벤토리 환경을 받은 틱은 두 임대 표를 세어 점유를 싣는다. cc-cmds 가 없는 상태 루트에서도 실행 임대만으로 세고,
+    /// cc-cmds 상태 디렉터리를 만들지 않는다. 인벤토리 환경을 받지 않은 틱은 점유가 `nil` 이다.
+    @Test func occupancyRidesTheTick() async throws {
+        let dir = try presentationTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let stateRoot = dir.appendingPathComponent("state", isDirectory: true)
+        let inventory = try InventoryEnvironment.resolve(home: dir.path, xdgConfigHome: nil,
+                                                         xdgStateHome: stateRoot.path)
+        let pid = getpid()
+        let start = try #require(SystemProcessProbe().startEpochSecond(of: pid))
+        let lease = RunnerLease(id: RunnerLease.newID(), account: "work", configDir: inventory.configDirPrefix + "work",
+                                holders: [RunnerLease.Holder(pid: pid, startEpoch: start)],
+                                acquiredAtEpoch: Int64(Self.now.timeIntervalSince1970), via: .acquire, label: nil)
+        let table = RunnerLeaseTable(directory: inventory.runnerLeasesDirectory, probe: SystemProcessProbe(),
+                                     bootEpoch: { BootClock.epochSecond() })
+        try table.withLock { writer throws(RunnerLeaseTableError) in try writer.write(lease) }
+        let keychain = RecordingLockProbe(answers: [:])
+
+        var counted = work(keychain, ccCmdsStateDirectory: inventory.ccCmdsStateDirectory)
+        counted.inventory = inventory
+        let result = await counted.run(knownSlugs: [], now: Self.now)
+        #expect(result.occupancy == ["work": 1])
+        #expect(result.ccCmds == .absent)
+        #expect(!FileManager.default.fileExists(atPath: inventory.ccCmdsStateDirectory.path))
+        #expect(await work(keychain).run(knownSlugs: [], now: Self.now).occupancy == nil)
+    }
+
     /// 리셋권 기록은 틱마다 읽혀 결과에 실린다. 없음과 판독 실패를 가르고, 경로가 없으면 읽지 않는다.
     @Test func resetPassRecordRidesTheTick() async throws {
         let dir = try presentationTemporaryDirectory()

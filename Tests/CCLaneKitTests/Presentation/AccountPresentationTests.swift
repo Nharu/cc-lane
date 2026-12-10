@@ -646,6 +646,77 @@ import Foundation
         #expect(AccountPresentation.donorDescription(Self.borrow(.returning)) == "cc 가 돌려주는 중")
     }
 
+    // MARK: 실행 수 줄
+
+    private static func runnerRow(_ count: Int?, usage: AccountUsage? = nil) -> AccountRow {
+        var row = AccountRow(id: "u1",
+                             usage: usage ?? AccountUsage(id: "u1", fiveHour: .unknown(.windowStale),
+                                                          sevenDay: .resetElapsed, exhaustedUntilEpoch: nil,
+                                                          status: "allowed"),
+                             isMonitorOnly: false, showsInMenuBar: true, lanes: [])
+        row.runnerCount = count
+        return row
+    }
+
+    /// 수가 0 이거나 모르면 줄이 없고, 1 이상이면 `실행 n건 사용 중` 한 줄이다.
+    @Test func runnerLineNeedsAPositiveCount() {
+        #expect(AccountPresentation.runnerLine(row: Self.runnerRow(nil), suppressed: false) == nil)
+        #expect(AccountPresentation.runnerLine(row: Self.runnerRow(0), suppressed: false) == nil)
+        #expect(AccountPresentation.runnerLine(row: Self.runnerRow(2), suppressed: false) == "실행 2건 사용 중")
+    }
+
+    /// 점유 표의 수가 행 id 로 실리고, 표에 없는 행 id 는 0 이라 줄이 없으며, 표가 없으면 수를 모른다. cc-cmds 가 있는
+    /// 기기와 없는 기기에서 같은 줄이다.
+    @Test func rowsCarryTheRunnerCountRegardlessOfCCCmds() {
+        func usage(_ id: String) -> AccountUsage {
+            AccountUsage(id: id, fiveHour: .unknown(.windowStale), sevenDay: .resetElapsed, exhaustedUntilEpoch: nil,
+                         status: "allowed")
+        }
+        let snapshot = UsageSnapshot(fileFailure: nil, accounts: ["u1": usage("u1"), "u2": usage("u2")])
+        for presence in [CCCmdsPresence.present, .absent] {
+            let counted = AccountPresentation.rows(usage: snapshot, config: .empty, ccCmds: presence,
+                                                   occupancy: ["u1": 2, "elsewhere": 3])
+            #expect(counted.map(\.runnerCount) == [2, 0])
+            #expect(counted.map { AccountPresentation.runnerLine(row: $0, suppressed: false) }
+                    == ["실행 2건 사용 중", nil])
+            let unknown = AccountPresentation.rows(usage: snapshot, config: .empty, ccCmds: presence, occupancy: nil)
+            #expect(unknown.map(\.runnerCount) == [nil, nil])
+            #expect(unknown.map { AccountPresentation.runnerLine(row: $0, suppressed: false) } == [nil, nil])
+        }
+        #expect(AccountPresentation.rows(usage: snapshot, config: .empty).map(\.runnerCount) == [nil, nil])
+    }
+
+    /// 대화형 구역은 대여 요약 줄이 그려질 때만 카드의 줄을 끈다 — cc-cmds 가 있는 기기의 대화형 카드는 줄도 접근성
+    /// 문장의 그 줄도 없고, 같은 기기의 목록 카드는 끄지 않아 줄이 보인다. 없는 기기는 대여 줄이 없어 끄지 않는다.
+    @Test func runnerLineIsSuppressedOnlyUnderTheLendingSummary() {
+        let row = Self.runnerRow(2, usage: Self.lendingUsage(nil))
+        let label = { (suppressed: Bool) in
+            AccountPresentation.accountCardAccessibilityLabel(row: row, now: Self.now, suppressesRunnerLine: suppressed,
+                                                              calendar: Self.calendar, locale: Self.locale24h)
+        }
+        let presentSuppressed = !AccountPresentation.lendingLines(row: row, ccCmds: .present, now: Self.now).isEmpty
+        #expect(presentSuppressed)
+        #expect(AccountPresentation.runnerLine(row: row, suppressed: presentSuppressed) == nil)
+        #expect(!label(presentSuppressed).contains("실행"))
+        #expect(AccountPresentation.runnerLine(row: row, suppressed: false) == "실행 2건 사용 중")
+
+        let absentSuppressed = !AccountPresentation.lendingLines(row: row, ccCmds: .absent, now: Self.now).isEmpty
+        #expect(!absentSuppressed)
+        #expect(AccountPresentation.runnerLine(row: row, suppressed: absentSuppressed) == "실행 2건 사용 중")
+    }
+
+    /// 접근성 문장은 창 문장 뒤에 실행 수 줄을 넣고, 수가 0 이거나 줄을 끈 카드에서는 넣지 않는다.
+    @Test func runnerLineJoinsTheCardSentence() {
+        let label = { (row: AccountRow, suppressed: Bool) in
+            AccountPresentation.accountCardAccessibilityLabel(row: row, now: Self.now, suppressesRunnerLine: suppressed,
+                                                              calendar: Self.calendar)
+        }
+        #expect(label(Self.runnerRow(2), false) == "u1. 5시간 사용률 알 수 없음. 주간 창 리셋됨. 실행 2건 사용 중.")
+        #expect(label(Self.runnerRow(2), true) == "u1. 5시간 사용률 알 수 없음. 주간 창 리셋됨.")
+        #expect(label(Self.runnerRow(0), false) == "u1. 5시간 사용률 알 수 없음. 주간 창 리셋됨.")
+        #expect(label(Self.runnerRow(nil), false) == "u1. 5시간 사용률 알 수 없음. 주간 창 리셋됨.")
+    }
+
     // MARK: 대여 상태
 
     private static func lendingUsage(_ lending: LendingReading?) -> AccountUsage {
