@@ -17,6 +17,9 @@ struct AccountRow: Identifiable, Equatable, Sendable {
     var resetPassBadges: [ResetPassBadge] = []
     /// 보유 리셋권, 만료가 이른 순. 카드의 리셋권 메뉴가 쓴다.
     var resetPassesHeld: [ResetPass] = []
+    /// 이 계정을 쓰고 있는 산 임대(라우터 `grant` 와 실행 임대)의 수. 점유를 판정할 수 없었으면 `nil`, 점유 표에 이 id 가
+    /// 없으면 0 이다.
+    var runnerCount: Int? = nil
 }
 
 /// 드롭다운 계정 목록의 정렬 기준. 사례 순서가 메뉴 항목 순서이고, 원값이 설정 파일에 적히는 문자열이다.
@@ -178,9 +181,11 @@ enum AccountPresentation {
     }
 
     /// `resetPasses` 가 `nil` 이면 기록을 읽지 않은 것이고 리셋권 칸은 비어 있다. `now` 는 epoch 초다. `ccCmds` 는
-    /// 리셋권 요약 줄의 종류 이름에 넘기는 판정이다.
+    /// 리셋권 요약 줄의 종류 이름에 넘기는 판정이다. `occupancy` 는 인벤토리 id 로 키를 잡은 산 임대 수이고, `nil` 이면
+    /// 모든 행의 실행 수가 `nil` 이다.
     static func rows(usage: UsageSnapshot, config: PolicyConfig, resetPasses: ResetPassRead? = nil, now: Int64 = 0,
-                     calendar: Calendar = .autoupdatingCurrent, ccCmds: CCCmdsPresence = .present) -> [AccountRow] {
+                     calendar: Calendar = .autoupdatingCurrent, ccCmds: CCCmdsPresence = .present,
+                     occupancy: [String: Int]? = nil) -> [AccountRow] {
         var record: ResetPassRecord?
         var alerts: [ResetPassAlert] = []
         if case .present(let present)? = resetPasses {
@@ -203,6 +208,7 @@ enum AccountPresentation {
                                                                       ccCmds: ccCmds)
                 row.resetPassBadges = ResetPassPresentation.badges(account: id, alerts: alerts)
             }
+            row.runnerCount = occupancy.map { $0[id] ?? 0 }
             return row
         }
     }
@@ -651,9 +657,18 @@ enum AccountPresentation {
 
     // MARK: - 드롭다운 접근성
 
+    /// 계정 카드의 실행 수 줄 `실행 n건 사용 중`. 줄을 끈 카드이거나 수를 모르거나 0 이하이면 `nil` 이다. cc-cmds 유무와
+    /// 무관하게 같은 문장이다.
+    static func runnerLine(row: AccountRow, suppressed: Bool) -> String? {
+        guard !suppressed, let count = row.runnerCount, count > 0 else { return nil }
+        return "실행 \(count)건 사용 중"
+    }
+
     /// 계정 카드 한 요소의 문장. 기증자는 id 뒤에 역할이 들어간다. 창 문장은 카드가 그리는 막대 행
-    /// (`visibleWindows`)만 읽고, 행마다 단계·창 경과·예상 소진을 화면과 같이 더한다.
+    /// (`visibleWindows`)만 읽고, 행마다 단계·창 경과·예상 소진을 화면과 같이 더한다. 실행 수 줄은 창 문장 뒤에 오고,
+    /// `suppressesRunnerLine` 이 참이면 카드와 같이 넣지 않는다.
     static func accountCardAccessibilityLabel(row: AccountRow, now: Date, donorDescription: String? = nil,
+                                              suppressesRunnerLine: Bool = false,
                                               calendar: Calendar = .autoupdatingCurrent,
                                               locale: Locale = .autoupdatingCurrent) -> String {
         var head = row.id
@@ -666,7 +681,9 @@ enum AccountPresentation {
         let windows = visibleWindows(row.usage).map { span in
             windowAccessibilityText(span, reading(row.usage, span), now: now, calendar: calendar, locale: locale)
         }
-        return "\(head). " + windows.map { "\($0)." }.joined(separator: " ")
+        var text = "\(head). " + windows.map { "\($0)." }.joined(separator: " ")
+        if let line = runnerLine(row: row, suppressed: suppressesRunnerLine) { text += " \(line)." }
+        return text
     }
 
     private static func windowAccessibilityText(_ span: UsageWindowSpan, _ reading: WindowReading, now: Date,

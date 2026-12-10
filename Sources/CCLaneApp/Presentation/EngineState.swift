@@ -68,6 +68,8 @@ final class EngineState {
     private(set) var resetPassLedger: Set<String> = []
     /// 마지막 틱의 cc-cmds 상태 판정. 첫 틱 전에는 있음이라 지금 표시다.
     private(set) var ccCmds: CCCmdsPresence = .present
+    /// 마지막 틱의 계정별 산 임대 수. 판정할 수 없었거나 틱 전이면 `nil` 이고 실행 수 줄이 없다.
+    private(set) var occupancy: [String: Int]?
     let notifications: NotificationGate
 
     init(notifications: NotificationGate) {
@@ -77,7 +79,7 @@ final class EngineState {
     /// 리셋권 칸은 마지막 틱 시각으로 판정한다 — 틱 사이에 배지가 바뀌면 알림 장부와 어긋난다.
     var rows: [AccountRow] {
         AccountPresentation.rows(usage: usage, config: config, resetPasses: resetPasses,
-                                 now: Self.epochSeconds(lastTickAt ?? Date()), ccCmds: ccCmds)
+                                 now: Self.epochSeconds(lastTickAt ?? Date()), ccCmds: ccCmds, occupancy: occupancy)
     }
 
     /// 폭 판정과 접근성 설정 없이 만든 제목. 상태 내보내기와 시험이 쓴다 — 그리는 쪽은 아래 메서드로
@@ -157,6 +159,7 @@ final class EngineState {
         if reachedWarning { notifications.meaningfulMomentReached() }
         resetPasses = result.resetPasses
         ccCmds = result.ccCmds
+        occupancy = result.occupancy
         presentResetPassAlerts(at: now)
     }
 
@@ -312,6 +315,7 @@ final class EngineState {
         usage = scene.usage
         config = scene.config
         resetPasses = nil
+        occupancy = nil
         borrow = scene.borrow
         menuNotices = scene.notices
         schedulerNotices = []

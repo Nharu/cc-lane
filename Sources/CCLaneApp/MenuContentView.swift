@@ -768,7 +768,8 @@ struct InteractiveSectionView: View {
             switch mode {
             case .gauges:
                 if let row {
-                    AccountCardView(row: row, now: now, ccCmds: ccCmds, accent: true, actions: actions)
+                    AccountCardView(row: row, now: now, ccCmds: ccCmds, accent: true, actions: actions,
+                                    suppressesRunnerLine: !lendingLines.isEmpty)
                     if !lendingLines.isEmpty {
                         LendingLinesView(lines: lendingLines)
                             .padding(.horizontal, MenuTokens.accountCardPadding.leading)
@@ -893,6 +894,8 @@ struct AccountCardView: View {
     var accent = false
     /// 리셋권 메뉴의 동작. `nil` 이면 메뉴를 그리지 않는다.
     var actions: (any MenuActions)?
+    /// 실행 수 줄을 끈다. 대여 요약 줄이 그 밑에 그려지는 대화형 구역 카드만 켠다 — 같은 라우터 부여를 두 줄이 두 번 센다.
+    var suppressesRunnerLine = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -922,6 +925,13 @@ struct AccountCardView: View {
                     UsageWindowRow(span: span, reading: AccountPresentation.reading(row.usage, span), now: now)
                 }
             }
+            if let line = AccountPresentation.runnerLine(row: row, suppressed: suppressesRunnerLine) {
+                Text(line)
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
             if row.resetPassLine != nil || actions != nil {
                 HStack(spacing: 6) {
                     if let line = row.resetPassLine {
@@ -949,7 +959,8 @@ struct AccountCardView: View {
 
     private var accessibilityText: String {
         var text = AccountPresentation.accountCardAccessibilityLabel(row: row, now: now,
-                                                                     donorDescription: donorDescription)
+                                                                     donorDescription: donorDescription,
+                                                                     suppressesRunnerLine: suppressesRunnerLine)
         if let line = row.resetPassLine { text += " \(line)." }
         if !row.resetPassBadges.isEmpty { text += " \(row.resetPassBadges.map(\.rawValue).joined(separator: ", "))." }
         return text
