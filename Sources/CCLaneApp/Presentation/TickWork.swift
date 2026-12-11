@@ -19,10 +19,14 @@ struct TickResult: Equatable, Sendable {
     var resetPasses: ResetPassRead? = nil
     /// 이 기기에 cc-cmds 상태가 있는지의 판정. 표시에만 쓴다. 운영에서 이 값을 만드는 곳은 ``TickWork/run`` 하나다.
     var ccCmds: CCCmdsPresence = .present
+    /// 인벤토리 계정 id 에서 산 라우터 `grant` 와 산 실행 임대의 합으로. 두 임대 표 중 하나라도 판정할 수 없거나 인벤토리
+    /// 환경을 받지 않았으면 `nil` 이다.
+    var occupancy: [String: Int]? = nil
 }
 
 /// 틱 한 번의 일. **API 호출 0, 자식 프로세스 0** — 사용량 파일과 리셋권 기록을 읽고, cc-cmds 상태 디렉터리를
-/// `lstat` 한 번으로 보고, keychain 잠금 상태를 프롬프트 없이 in-process 로 묻는 것이 전부다.
+/// `lstat` 한 번으로 보고, 두 임대 표를 커널 생존 판정(`kill`/`sysctl`)으로 세고, keychain 잠금 상태를 프롬프트 없이
+/// in-process 로 묻는 것이 전부다.
 ///
 /// 자격증명 바이트는 만지지 않는다. 받는 keychain 은 잠금 탐침 타입이라 부를 수 있는 것이 탐침
 /// 하나뿐이고, 그 탐침은 속성만 조회하며 시크릿을 복호화하지 않는다.
@@ -35,6 +39,8 @@ struct TickWork: Sendable {
     let resetPassFile: URL?
     /// cc-cmds 상태 디렉터리. `nil` 이면 경로를 풀지 못한 것이고 판정은 있음이다.
     let ccCmdsStateDirectory: URL?
+    /// 인벤토리 환경. `nil` 이면 임대 표를 읽지 않고 점유가 `nil` 이다.
+    var inventory: InventoryEnvironment? = nil
 
     /// `knownSlugs` 는 직전까지 알려진 계정(config 우선순위 등)이다. 이번 판독의 계정과 합쳐 탐침한다.
     func run(knownSlugs: Set<String>, now: Date) async -> TickResult {
@@ -44,7 +50,10 @@ struct TickWork: Sendable {
         let resetPasses = resetPassFile.map { ResetPassStore(file: $0).read() }
         // 틱마다 다시 본다 — cc-cmds 가 상태 디렉터리를 만들거나 지우면 다음 틱에 따라간다.
         let ccCmds = ccCmdsStateDirectory.map { CCCmdsPresence.probe(stateDirectory: $0) } ?? .present
-        return TickResult(usage: usage, keychain: await probe(slugs: slugs), resetPasses: resetPasses, ccCmds: ccCmds)
+        // 틱마다 다시 센다 — 임대가 생기거나 보유 프로세스가 죽으면 다음 틱에 따라간다.
+        let occupancy = inventory.flatMap { LeaseOccupancy(inventory: $0).counts() }
+        return TickResult(usage: usage, keychain: await probe(slugs: slugs), resetPasses: resetPasses, ccCmds: ccCmds,
+                          occupancy: occupancy)
     }
 
     /// 계정 슬롯은 모두 같은 keychain 파일에 있으므로 확정 답 하나로 충분하다. 슬롯이 없는 계정은

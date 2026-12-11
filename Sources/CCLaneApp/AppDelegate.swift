@@ -123,7 +123,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
             keychain: keychain,
             keychainAccount: paths.keychainAccount,
             resetPassFile: paths.resetPassFile,
-            ccCmdsStateDirectory: paths.ccCmdsStateDirectory)
+            ccCmdsStateDirectory: paths.ccCmdsStateDirectory,
+            inventory: paths.inventory)
         self.engineState = EngineState(
             notifications: NotificationGate(authorizer: UserNotificationAuthorizer(),
                                             poster: UserNotificationPoster()))
