@@ -194,6 +194,65 @@ import Foundation
         try expectRevertedToNone(store)
     }
 
+    // MARK: - rename 뒤의 실행 임대
+
+    static let runnerID = "0123456789abcdef0123456789abcdef"
+    static let runnerPid = 601
+    static let runnerStart = InventoryFixture.bootEpoch + 100
+
+    /// 운영 팩토리 표로 짠 입장. 라우터 임대 보유자와 실행 임대 보유자가 함께 살아 있다.
+    private func productionAdmission(_ r: Rig, _ store: any BorrowRecordStoring,
+                                     afterRename: @escaping @Sendable () -> Void) -> BorrowAdmission {
+        let pid = pid_t(Self.runnerPid)
+        let probe = FakeProcessProbe(alive: [501, pid], starts: [501: r.start, pid: Self.runnerStart])
+        return BorrowAdmission(store: store,
+                               leases: RouterLeaseTable.production(r.fixture.environment, probe: probe,
+                                                                   bootEpoch: { InventoryFixture.bootEpoch }),
+                               usageFile: r.usageFile, now: { BorrowAdmissionTests.epoch },
+                               nonce: { "0123456789abcdef0123456789abcdef" },
+                               identity: { QuotaGroupMapTests.identity($0) }, afterRename: afterRename)
+    }
+
+    /// rename 과 임대 판독 사이에 그룹 구성원을 쥔 cc-lane 실행 임대가 들어오면 라우터 임대와 같이 거부하고
+    /// 기록을 `none` 으로 되돌린다. 계정 id 만 맞는 임대와 디렉터리만 맞는 임대 둘 다다.
+    @Test(arguments: [("u2", "/elsewhere/.claude-x"), ("renamed", QuotaGroupMapTests.dir("u6"))])
+    func runnerLeaseAfterTheRenameRevertsToNone(account: String, configDir: String) throws {
+        let r = try rig()
+        let store = InMemoryBorrowRecordStore()
+        let admission = productionAdmission(r, store) {
+            _ = try? r.fixture.writeRunnerLease(id: Self.runnerID, account: account, configDir: configDir,
+                                                holders: [(Self.runnerPid, Self.runnerStart)])
+        }
+        #expect(admit(admission) == .failure(.admitRefused))
+        try expectRevertedToNone(store)
+    }
+
+    /// 그룹 밖 실행 임대와 보유자가 죽은 실행 임대는 막지 않는다.
+    @Test func runnerLeaseOutsideTheGroupOrDeadIsAllowed() throws {
+        let r = try rig()
+        let store = InMemoryBorrowRecordStore()
+        let admission = productionAdmission(r, store) {
+            _ = try? r.fixture.writeRunnerLease(id: Self.runnerID, account: "u4", configDir: QuotaGroupMapTests.dir("u4"),
+                                                holders: [(Self.runnerPid, Self.runnerStart)])
+            _ = try? r.fixture.writeRunnerLease(id: "fedcba9876543210fedcba9876543210", account: "u2",
+                                                configDir: QuotaGroupMapTests.dir("u2"), holders: [(777, Self.runnerStart)])
+        }
+        guard case .success = admit(admission) else { Issue.record("허용되어야 한다"); return }
+        #expect(store.writes.count == 1)
+    }
+
+    /// 실행 임대 표가 판정 불가이면 라우터 표가 비어 있어도 판정 불가로 거부한다.
+    @Test func undecidableRunnerTableRevertsToNone() throws {
+        let r = try rig()
+        let store = InMemoryBorrowRecordStore()
+        let admission = productionAdmission(r, store) {
+            _ = try? r.fixture.writeRunnerFile(Self.runnerID + ".json", "{not json", modified: Date(
+                timeIntervalSince1970: TimeInterval(InventoryFixture.bootEpoch + 60)))
+        }
+        #expect(admit(admission) == .failure(.leaseTableUndecidable))
+        try expectRevertedToNone(store)
+    }
+
     // MARK: - 거절 뒤 체류 기준
 
     /// 직전 `none` 기록의 기록 시각. 지금보다 앞서 체류가 아직 돌고 있는 값이다.

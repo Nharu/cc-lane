@@ -445,6 +445,21 @@ import Testing
         #expect(selection.tokens == ["a": .leaseGrantYoung, "b": .leaseWait, "c": .leaseTableUndecidable])
     }
 
+    /// 실행 임대가 쥔 계정은 1·2단 어디서도 받지 않고 `lease_runner` 로 빠지며, 다음 후보를 고른다.
+    @Test func runnerHeldIsLeaseRunnerAndYieldsToTheNextCandidate() {
+        let screen = BorrowCandidateScreen(ranked: ["a", "b"].map { F.account($0) }, tokens: [:])
+        let pick = BorrowPolicy.firstPassing(screen, inventory: screen.ranked,
+                                             lease: { $0.id == "a" ? .runnerHeld : .free },
+                                             census: { .idle(resolvedPath: $0) })
+        #expect(pick.chosen?.id == "b")
+        #expect(pick.tokens == ["a": .leaseRunner])
+        let none = BorrowPolicy.firstPassing(screen, inventory: screen.ranked, lease: { _ in .runnerHeld },
+                                             census: { .idle(resolvedPath: $0) })
+        #expect(none.chosen == nil)
+        #expect(none.tokens == ["a": .leaseRunner, "b": .leaseRunner])
+        #expect(BorrowCandidateToken.leaseRunner.rawValue == "lease_runner")
+    }
+
     /// 같은 순위에서 1단이 2단보다 먼저 고르고, 2단은 1단이 하나도 고르지 못했을 때만 본다.
     @Test func leaseFreeTierIsTriedBeforeAgedGrants() {
         let inventory = ["a", "b"].map { F.account($0) }
@@ -1166,6 +1181,21 @@ import Testing
         #expect(none.tokens == ["a": .leaseGrantYoung, "b": .leaseWait, "c": .leaseTableUndecidable,
                                 "d": .censusUndeterminable])
         #expect(none.censusCauses == ["query_nonexistent"])
+    }
+
+    /// 실행 임대가 쥔 계정은 센서스가 `live` 여도 공유 단에서 건너뛰고 `lease_runner` 를 남긴다.
+    @Test func runnerHeldIsSkippedByTheShareTier() {
+        let inventory = ["a", "b"].map { F.account($0) }
+        let screen = BorrowCandidateScreen(ranked: inventory, tokens: [:])
+        let shared = BorrowPolicy.firstPassing(screen, inventory: inventory,
+                                               lease: { $0.id == "a" ? .runnerHeld : .free },
+                                               census: Self.census(live: ["a", "b"]))
+        #expect(shared.chosen?.id == "b" && shared.share)
+        #expect(shared.tokens == ["a": .leaseRunner, "b": .censusLive])
+        let none = BorrowPolicy.firstPassing(screen, inventory: inventory, lease: { _ in .runnerHeld },
+                                             census: Self.census(live: ["a", "b"]))
+        #expect(none.chosen == nil && !none.share)
+        #expect(none.tokens == ["a": .leaseRunner, "b": .leaseRunner])
     }
 
     /// 보호받는 쪽도 두 단을 공유 단보다 먼저 본다. 공유 단에서는 보호받지 않는 쪽이 먼저다.

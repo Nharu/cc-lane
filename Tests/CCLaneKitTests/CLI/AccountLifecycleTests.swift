@@ -607,6 +607,31 @@ import Darwin
         #expect(reason.contains(broken.path + ".quarantine"))
     }
 
+    /// 산 cc-lane 실행 임대가 디렉터리를 쥐고 있으면 라우터 임대가 없어도 은퇴하지 않는다.
+    @Test func retireRefusesDirectoryHeldByLiveRunnerLease() throws {
+        let f = try fixture()
+        let start = InventoryFixture.bootEpoch + 100
+        let engine = try drainingAccount(f, probe: FakeProcessProbe(alive: [601], starts: [601: start]))
+        try f.writeRunnerLease(id: "0123456789abcdef0123456789abcdef", account: "renamed",
+                               configDir: f.accountDirectory("work"), holders: [(601, start)], label: "nightly")
+        let error = try refusal(f) { () throws(InventoryError) in _ = try engine.retire(id: "work") }
+        #expect(error == .retireLiveRunnerLease(id: "work", configDir: f.accountDirectory("work"),
+                                                lease: "0123456789abcdef0123456789abcdef", label: "nightly"))
+        #expect(try engine.list().accounts.map(\.id) == ["work", "other"])
+    }
+
+    /// 깨진 실행 임대 표는 그 파일의 격리 명령을 담은 판정 불가 거부다.
+    @Test func retireRefusesWhenRunnerTableIsUndecidable() throws {
+        let f = try fixture()
+        let engine = try drainingAccount(f)
+        let broken = try f.writeRunnerFile("0123456789abcdef0123456789abcdef.json", "{not json", modified: Date(
+            timeIntervalSince1970: TimeInterval(InventoryFixture.bootEpoch + 60)))
+        let error = try refusal(f) { () throws(InventoryError) in _ = try engine.retire(id: "work") }
+        #expect(error == .retireUndecidable(id: "work", configDir: f.accountDirectory("work"),
+                                            reason: RunnerLeaseFault.entryUnreadable(path: broken.path).describe))
+        #expect(try engine.list().accounts.map(\.id) == ["work", "other"])
+    }
+
     @Test func retireRefusesReservedNonDrainingAndUnknown() throws {
         let f = try fixture()
         let engine = try drainingAccount(f)
