@@ -36,6 +36,9 @@ enum RouterLeaseFault: Equatable, Sendable {
     case entryUnreadable(path: String)
     /// JSON 이지만 라우터가 거부하는 기록이다. `why` 는 라우터의 사유 토큰 그대로다.
     case invalidRecord(path: String, why: String)
+    /// cc-lane 의 실행 임대 표를 판정할 수 없다. `path` 는 막은 디렉터리나 파일이고, `why` 는 사람용 문구
+    /// (파일 결함이면 그 파일의 격리 명령을 함께 싣는다)다.
+    case runnerTable(path: String, why: String)
 }
 
 enum RouterLeaseTableRead: Equatable, Sendable {
@@ -48,6 +51,8 @@ enum RouterLeaseVerdict: Equatable, Sendable {
     case allow
     /// 살아 있는 임대나 대기 예약이 그 디렉터리를 겨냥한다.
     case refusedLiveLease(run: String, lineage: String, kind: String)
+    /// cc-lane 의 살아 있는 실행 임대가 그 대상을 겨냥한다. `label` 은 임대에 붙은 사람용 이름이다.
+    case refusedRunnerLease(id: String, label: String?)
     case refusedUndecidable(RouterLeaseFault)
 }
 
@@ -62,7 +67,10 @@ enum RouterLeaseClassification: Equatable, Sendable {
     case youngGrant
     /// 살아 있는 대기 예약이 있다.
     case liveWait
-    /// 표를 판정할 수 없거나, 종류가 `grant` 도 `wait` 도 아닌 살아 있는 기록이 있다.
+    /// cc-lane 의 살아 있는 실행 임대가 그룹을 겨냥한다. 실행 임대에는 경계가 걸리지 않는다 — 나이와
+    /// 디렉터리의 한가함과 상관없이 쥔 계정이다.
+    case runnerHeld
+    /// 표(라우터 표나 실행 임대 표)를 판정할 수 없거나, 종류가 `grant` 도 `wait` 도 아닌 살아 있는 기록이 있다.
     case undecidable
 }
 
@@ -75,6 +83,12 @@ enum RouterLeaseClassification: Equatable, Sendable {
 /// 두 판독이 갈리면 한쪽이 살아 있는 임대를 못 보거나 죽은 임대에 영구히 막힌다.
 ///
 /// 쓰지도 지우지도 않고, 라우터의 락 디렉터리(`.lock`)도 잡지 않는다.
+///
+/// 선택 멤버 ``runner`` 가 있으면 ``admit(directory:)``·``admit(group:toleratingGrantsWrittenBy:heldBy:)``·
+/// ``classify(group:toleratingGrantsWrittenBy:)`` 세 판정이 cc-lane 의 실행 임대 표를 라우터 표보다 먼저 본다 —
+/// 판정할 수 없으면 판정 불가이고, 대상을 겨냥한 산 실행 임대가 있으면 걸림이다. 그 밖에는 라우터 판정이
+/// 그대로 나온다. ``read()`` 는 라우터 표만 돌려주므로 라우터 표만 세는 대여 판정은 실행 임대 표와 떨어져 있다.
+/// 운영 코드는 ``production(_:probe:bootEpoch:)`` 로만 만든다.
 struct RouterLeaseTable: Sendable {
     static let schema = "cc-cmds-lease v1"
     static let fileSuffix = ".lease"
@@ -83,15 +97,60 @@ struct RouterLeaseTable: Sendable {
     let probe: any ProcessProbing
     /// 부팅 시각(epoch 초). 모르면 `nil` 이고, 그러면 부팅 이전 파일 건너뛰기가 없다.
     let bootEpoch: @Sendable () -> Int64?
+    /// 라우터 판정보다 먼저 보는 실행 임대 표. `nil` 이면 실행 임대를 보지 않는다.
+    let runner: RunnerLeaseTable?
 
-    init(leasesDirectory: URL, probe: any ProcessProbing, bootEpoch: @escaping @Sendable () -> Int64?) {
+    init(leasesDirectory: URL, probe: any ProcessProbing, bootEpoch: @escaping @Sendable () -> Int64?,
+         runner: RunnerLeaseTable? = nil) {
         self.leasesDirectory = leasesDirectory
         self.probe = probe
         self.bootEpoch = bootEpoch
+        self.runner = runner
+    }
+
+    /// 운영의 임대 판독. 인벤토리 환경의 라우터 임대 디렉터리와 실행 임대 디렉터리를 함께 본다.
+    static func production(_ inventory: InventoryEnvironment, probe: any ProcessProbing,
+                           bootEpoch: @escaping @Sendable () -> Int64?) -> RouterLeaseTable {
+        RouterLeaseTable(leasesDirectory: inventory.leasesDirectory, probe: probe, bootEpoch: bootEpoch,
+                         runner: RunnerLeaseTable(directory: inventory.runnerLeasesDirectory, probe: probe,
+                                                  bootEpoch: bootEpoch))
+    }
+
+    /// 실행 임대 표의 판정.
+    private enum RunnerCheck {
+        /// 대상을 겨냥한 산 실행 임대가 없다(표가 없거나 비었거나 ``runner`` 가 `nil` 인 경우 포함).
+        case clear
+        case held(RunnerLease)
+        case undecidable(RouterLeaseFault)
+    }
+
+    /// 계정 id 나 디렉터리가 `ids`·`directories` 중 하나와 같은 첫 산 실행 임대. 표의 순서를 지킨다.
+    private func runnerCheck(ids: Set<String>, directories: [URL]) -> RunnerCheck {
+        guard let runner else { return .clear }
+        switch runner.read() {
+        case .undecidable(let fault):
+            return .undecidable(.runnerTable(path: fault.path, why: fault.describe))
+        case .table(let leases):
+            for lease in leases where RunnerLiveness.isLive(lease, probe: probe) {
+                let accountHit = ids.contains(lease.account)
+                let directoryHit = directories.contains { LeaseDirectoryMatch.isSameDirectory(lease.configDir, $0) }
+                if accountHit || directoryHit { return .held(lease) }
+            }
+            return .clear
+        }
+    }
+
+    private func runnerCheck(group: [BorrowGroupMember]) -> RunnerCheck {
+        runnerCheck(ids: Set(group.map(\.id)), directories: group.map { URL(fileURLWithPath: $0.configDir) })
     }
 
     /// 그 디렉터리를 겨냥한 살아 있는 기록이 있으면 거부한다. 판정할 때마다 표를 새로 읽는다.
     func admit(directory: URL) -> RouterLeaseVerdict {
+        switch runnerCheck(ids: [], directories: [directory]) {
+        case .undecidable(let fault): return .refusedUndecidable(fault)
+        case .held(let lease): return .refusedRunnerLease(id: lease.id, label: lease.label)
+        case .clear: break
+        }
         switch read() {
         case .undecidable(let fault):
             return .refusedUndecidable(fault)
@@ -117,6 +176,12 @@ struct RouterLeaseTable: Sendable {
     /// 밖의 구성원이 쥔 `grant` 는 나이와 상관없이 거부한다. 경계가 없으면 살아 있는 기록 하나로 거부한다.
     func admit(group: [BorrowGroupMember], toleratingGrantsWrittenBy bound: Int64? = nil,
                heldBy holders: [BorrowGroupMember] = []) -> RouterLeaseVerdict {
+        // 실행 임대는 경계와 보유자 견딤에 걸리지 않는다.
+        switch runnerCheck(group: group) {
+        case .undecidable(let fault): return .refusedUndecidable(fault)
+        case .held(let lease): return .refusedRunnerLease(id: lease.id, label: lease.label)
+        case .clear: break
+        }
         switch read() {
         case .undecidable(let fault):
             return .refusedUndecidable(fault)
@@ -133,6 +198,11 @@ struct RouterLeaseTable: Sendable {
     /// 와 같고, 판정할 때마다 표를 새로 읽는다. 경계 비교는 엄격하다 — 수정 시각은 초 단위로 내림되므로
     /// 경계와 같은 시각은 경계 이후의 쓰기일 수 있다.
     func classify(group: [BorrowGroupMember], toleratingGrantsWrittenBy bound: Int64?) -> RouterLeaseClassification {
+        switch runnerCheck(group: group) {
+        case .undecidable: return .undecidable
+        case .held: return .runnerHeld
+        case .clear: break
+        }
         switch read() {
         case .undecidable:
             return .undecidable

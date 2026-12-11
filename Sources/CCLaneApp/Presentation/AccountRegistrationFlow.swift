@@ -387,6 +387,7 @@ final class AccountRegistrationFlow {
         case .retireReserved: return "retire-reserved"
         case .retireNotDraining: return "retire-not-draining"
         case .retireLiveLease: return "retire-live-lease"
+        case .retireLiveRunnerLease: return "retire-live-runner-lease"
         case .retireUndecidable: return "retire-undecidable"
         }
     }

@@ -70,8 +70,8 @@ enum BorrowAssembly {
     }
 
     static func leaseTable(_ usageEnvironment: UsageEnvironment) -> RouterLeaseTable {
-        RouterLeaseTable(leasesDirectory: usageEnvironment.inventory.leasesDirectory, probe: SystemProcessProbe(),
-                         bootEpoch: { BootClock.epochSecond() })
+        RouterLeaseTable.production(usageEnvironment.inventory, probe: SystemProcessProbe(),
+                                    bootEpoch: { BootClock.epochSecond() })
     }
 
     /// 조정자에 넣는 차용 배선. 앱과 CLI 의 조정자가 같은 기구·기록·반환 증인을 쓴다 — 그래서 CLI 의 복구

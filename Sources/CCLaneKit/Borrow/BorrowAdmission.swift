@@ -86,7 +86,7 @@ struct BorrowAdmission {
         switch verdict {
         case .allow:
             return .success(Admitted(record: record, dwellBasis: dwellBasis))
-        case .refusedLiveLease:
+        case .refusedLiveLease, .refusedRunnerLease:
             refusal = .admitRefused
         case .refusedUndecidable:
             refusal = .leaseTableUndecidable

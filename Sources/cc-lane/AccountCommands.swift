@@ -391,6 +391,10 @@ enum AccountCommands {
         case .retireLiveLease(let id, let configDir, let run, let lineage):
             return [prefix + "retire-live-lease \(id) — 런 \(run) 의 계보 \(lineage) 가 쥔 살아 있는 임대(또는 대기 예약)가 "
                     + "\(configDir) 를 쥐고 있다 — 그 보유 프로세스가 끝난 뒤 다시 한다"]
+        case .retireLiveRunnerLease(let id, let configDir, let lease, let label):
+            let named = label.map { "(라벨 \($0))" } ?? ""
+            return [prefix + "retire-live-runner-lease \(id) — 실행 임대 \(lease)\(named)가 \(configDir) 를 쥐고 있다 — "
+                    + "`cc-lane lease list` 로 보유 프로세스를 보고 그것이 끝난 뒤 다시 한다"]
         case .retireUndecidable(let id, let configDir, let reason):
             return [prefix + "retire-undecidable \(id) \(configDir) — 임대 표를 판정할 수 없다: \(reason)"]
         }

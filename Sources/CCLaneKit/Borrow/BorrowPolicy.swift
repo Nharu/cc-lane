@@ -204,6 +204,7 @@ enum BorrowCandidateToken: String, Sendable, Equatable, CaseIterable {
     case leaseWait = "lease_wait"
     case leaseGrantYoung = "lease_grant_young"
     case leaseMemberBusy = "lease_member_busy"
+    case leaseRunner = "lease_runner"
     case leaseTableUndecidable = "lease_table_undecidable"
     case censusLive = "census_live"
     case censusUndeterminable = "census_undeterminable"
@@ -515,6 +516,8 @@ enum BorrowPolicy {
                     tokens[account.id] = .leaseGrantYoung
                 case .liveWait:
                     tokens[account.id] = .leaseWait
+                case .runnerHeld:
+                    tokens[account.id] = .leaseRunner
                 case .undecidable:
                     tokens[account.id] = .leaseTableUndecidable
                 }
@@ -539,7 +542,7 @@ enum BorrowPolicy {
                 switch lease(account) {
                 case .free: holders = []
                 case .agedGrants(let members): holders = members
-                case .youngGrant, .liveWait, .undecidable: continue
+                case .youngGrant, .liveWait, .runnerHeld, .undecidable: continue
                 }
                 switch census(account.configDir) {
                 case .live:

@@ -91,7 +91,7 @@ struct SchedulerFactsGatherer: SchedulerFactSource {
 
     static func combine(lease: RouterLeaseVerdict, census: DirLiveness?) -> DirSafety {
         switch lease {
-        case .refusedLiveLease: return .leased
+        case .refusedLiveLease, .refusedRunnerLease: return .leased
         case .refusedUndecidable: return .undecidable
         case .allow: break
         }
