@@ -30,6 +30,9 @@ package enum InventoryError: Error, Equatable, Sendable {
     case retireNotDraining(id: String, state: String)
     /// 살아 있는 임대나 대기 예약이 그 디렉터리를 겨냥한다. 런과 계보는 임대 기록의 필드다.
     case retireLiveLease(id: String, configDir: String, run: String, lineage: String)
+    /// cc-lane 의 살아 있는 실행 임대가 그 계정을 쥐고 있다. `lease` 는 실행 임대 id, `label` 은 그 임대에
+    /// 사람이 붙인 이름이다.
+    case retireLiveRunnerLease(id: String, configDir: String, lease: String, label: String?)
     /// 임대 표를 판정할 수 없어 은퇴를 거부한다.
     case retireUndecidable(id: String, configDir: String, reason: String)
 }

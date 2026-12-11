@@ -2151,3 +2151,58 @@ extension BorrowControllerTests {
         }
     }
 }
+
+// MARK: - cc-lane 실행 임대
+
+extension BorrowControllerTests {
+    /// 운영 팩토리 표로 배선한 임대 자리. cc-lane 실행 임대가 쥔 기증자 후보는 라우터 임대처럼 빠진다.
+    @Suite(.offPool) struct RunnerLease {
+        private typealias F = BorrowPolicyFixture
+        private typealias T = BorrowControllerTests
+
+        private let trash = FixtureTrash()
+
+        private static let runnerPid = 601
+        private static let runnerStart = InventoryFixture.bootEpoch + 100
+
+        /// 가짜 한 벌의 배선에서 임대 자리만 실제 표로 바꾼다.
+        private static func controller(_ rig: BorrowControllerRig, fixture: InventoryFixture) -> BorrowController {
+            let w = rig.wiring()
+            let pid = pid_t(runnerPid)
+            let probe = FakeProcessProbe(alive: [pid], starts: [pid: runnerStart])
+            let table = RouterLeaseTable.production(fixture.environment, probe: probe,
+                                                    bootEpoch: { InventoryFixture.bootEpoch })
+            return BorrowController(wiring: BorrowControllerWiring(
+                usage: w.usage, inventory: w.inventory, flag: w.flag, records: w.records, pool: w.pool,
+                tracker: w.tracker, census: w.census, leases: BorrowRouterLeases(table: table), homeOrg: w.homeOrg,
+                lock: w.lock, submitter: w.submitter, audit: w.audit, clock: w.clock, haltHolds: w.haltHolds,
+                visualPins: w.visualPins, heartbeat: w.heartbeat))
+        }
+
+        private static func rig() -> BorrowControllerRig {
+            let rig = T.rig(accounts: [F.ccAccount, F.account("d1"), F.account("d2")])
+            rig.setUsage(T.usage([("cc", T.ccOrg, 1.0, 0.3), ("d1", "o1", 0.1, 0.1), ("d2", "o2", 0.2, 0.2)]))
+            return rig
+        }
+
+        /// 1순위 후보를 쥔 산 실행 임대가 있으면 틱이 다음 후보로 차용을 낸다.
+        @Test func liveRunnerLeaseSkipsTheFirstCandidate() async throws {
+            let fixture = try InventoryFixture(trash: trash)
+            try fixture.writeRunnerLease(id: "0123456789abcdef0123456789abcdef", account: "d1", configDir: "/acct/d1",
+                                         holders: [(Self.runnerPid, Self.runnerStart)])
+            let rig = Self.rig()
+            await Self.controller(rig, fixture: fixture).tick(now: F.now)
+            #expect(T.borrowDonors(rig) == ["d2"])
+        }
+
+        /// 보유자가 죽은 실행 임대만 있으면 1순위 후보를 그대로 고른다.
+        @Test func deadRunnerLeaseKeepsTheFirstCandidate() async throws {
+            let fixture = try InventoryFixture(trash: trash)
+            try fixture.writeRunnerLease(id: "0123456789abcdef0123456789abcdef", account: "d1", configDir: "/acct/d1",
+                                         holders: [(777, Self.runnerStart)])
+            let rig = Self.rig()
+            await Self.controller(rig, fixture: fixture).tick(now: F.now)
+            #expect(T.borrowDonors(rig) == ["d1"])
+        }
+    }
+}

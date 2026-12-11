@@ -588,7 +588,7 @@ import Testing
             (.donorIneligible, "donor_ineligible"), (.keychainAccessDenied, "keychain_access_denied"),
             (.outgoingTokenExpiring, "outgoing_token_expiring"), (.homeNotLoggedIn, "home_not_logged_in"),
             (.laneBoundElsewhere, "lane_bound_elsewhere"), (.shareGrantExpiring, "share_grant_expiring"),
-            (.leaseGrantYoung, "lease_grant_young"), (.leaseWait, "lease_wait"),
+            (.leaseGrantYoung, "lease_grant_young"), (.leaseWait, "lease_wait"), (.leaseRunner, "lease_runner"),
             (.controllerUnavailable, "controller_unavailable"), (.visualPin, "visual_pin"),
         ]
         for (refusal, token) in expected {
@@ -1042,6 +1042,7 @@ extension BorrowCommandTests {
         @Test(arguments: [
             (RouterLeaseClassification.youngGrant, "lease_grant_young"),
             (.liveWait, "lease_wait"),
+            (.runnerHeld, "lease_runner"),
             (.undecidable, "lease_table_undecidable"),
         ])
         func unshareableLeasesRefuseWithoutSubmitting(_ leases: RouterLeaseClassification, _ token: String) async {

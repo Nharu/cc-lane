@@ -314,4 +314,199 @@ import Foundation
     }
 
     private func fixture() throws -> InventoryFixture { try InventoryFixture(trash: trash) }
+
+    // MARK: - 실행 임대 표와 함께 읽기
+
+    private static let runnerID = "0123456789abcdef0123456789abcdef"
+    private static let runnerPid = 601
+    private static let runnerStart = InventoryFixture.bootEpoch + 100
+
+    /// 운영 팩토리로 만든 표. 실행 임대 디렉터리는 픽스처 상태 루트 아래다.
+    private func production(_ f: InventoryFixture, _ probe: FakeProcessProbe = FakeProcessProbe(),
+                            boot: Int64? = InventoryFixture.bootEpoch) -> RouterLeaseTable {
+        RouterLeaseTable.production(f.environment, probe: probe, bootEpoch: { boot })
+    }
+
+    /// 실행 임대 보유자가 살아 있고, `extra` 의 라우터 보유자도 지문 시각으로 살아 있는 관측.
+    private func runnerProbe(alsoRouter extra: [pid_t] = []) throws -> FakeProcessProbe {
+        var starts: [pid_t: Int64] = [pid_t(Self.runnerPid): Self.runnerStart]
+        for pid in extra { starts[pid] = try recordedStart() }
+        return FakeProcessProbe(alive: Set([pid_t(Self.runnerPid)] + extra), starts: starts)
+    }
+
+    @discardableResult
+    private func runnerLease(_ f: InventoryFixture, account: String = "work", configDir: String? = nil,
+                             label: String? = nil) throws -> URL {
+        try f.writeRunnerLease(id: Self.runnerID, account: account, configDir: configDir ?? f.accountDirectory(account),
+                               holders: [(Self.runnerPid, Self.runnerStart)], label: label)
+    }
+
+    @Test func liveRunnerLeaseRefusesDirectoryAdmit() throws {
+        let f = try fixture()
+        try runnerLease(f, label: "nightly")
+        let probe = try runnerProbe()
+        #expect(production(f, probe).admit(directory: work(f)) == .refusedRunnerLease(id: Self.runnerID, label: "nightly"))
+        #expect(production(f, probe).admit(directory: URL(fileURLWithPath: f.accountDirectory("spare"))) == .allow)
+        // 맨 초기화(실행 임대 표 없음)는 실행 임대를 보지 않는다.
+        #expect(table(f, probe).admit(directory: work(f)) == .allow)
+    }
+
+    /// 경계와 보유자를 주어 라우터 `grant` 는 견디는 입장도 실행 임대에는 거부한다. 계정 id 와 디렉터리 둘 다 겨냥이다.
+    @Test func groupAdmitRefusesRunnerLeaseEvenWhereAgedGrantsAreTolerated() throws {
+        let f = try fixture()
+        try drop(f, lineage: "S2", account: "u3", modified: Self.bound - 1)
+        let probe = try runnerProbe(alsoRouter: [501])
+        #expect(production(f, probe).admit(group: group(f, "u3"), toleratingGrantsWrittenBy: Self.bound,
+                                           heldBy: group(f, "u3")) == .allow)
+
+        try runnerLease(f, account: "u3", configDir: "/elsewhere/.claude-x")
+        #expect(production(f, probe).admit(group: group(f, "u3", "u4"), toleratingGrantsWrittenBy: Self.bound,
+                                           heldBy: group(f, "u3"))
+                == .refusedRunnerLease(id: Self.runnerID, label: nil))
+        #expect(production(f, probe).admit(group: group(f, "u4")) == .allow)
+
+        try runnerLease(f, account: "renamed", configDir: f.accountDirectory("u4") + "/")
+        #expect(production(f, probe).admit(group: group(f, "u4")) == .refusedRunnerLease(id: Self.runnerID, label: nil))
+        #expect(production(f, probe).admit(group: group(f, "u3"), toleratingGrantsWrittenBy: Self.bound,
+                                           heldBy: group(f, "u3")) == .allow)
+    }
+
+    /// 실행 임대는 경계보다 오래 묵었어도 쥔 것이다.
+    @Test func classifyNamesAgedRunnerLeaseHeld() throws {
+        let f = try fixture()
+        let old = Self.bound - 500
+        let record = InventoryFixture.runnerLeaseRecord(id: Self.runnerID, account: "u3",
+                                                        configDir: f.accountDirectory("u3"),
+                                                        holders: [(Self.runnerPid, Self.runnerStart)])
+            .replacingOccurrences(of: "\"acquired_at_epoch\":1790416800", with: "\"acquired_at_epoch\":\(old)")
+        try f.writeRunnerFile(Self.runnerID + ".json", record + "\n", modified: Date(timeIntervalSince1970: TimeInterval(old)))
+        let probe = try runnerProbe(alsoRouter: [501])
+        #expect(production(f, probe).classify(group: group(f, "u3"), toleratingGrantsWrittenBy: Self.bound) == .runnerHeld)
+        try drop(f, lineage: "S2", account: "u3", modified: Self.bound - 1)
+        #expect(production(f, probe).classify(group: group(f, "u3"), toleratingGrantsWrittenBy: Self.bound) == .runnerHeld)
+        #expect(production(f, probe).classify(group: group(f, "u4"), toleratingGrantsWrittenBy: Self.bound) == .free)
+    }
+
+    /// 표를 막는 결함은 그 경로와 실행 임대 표의 사람용 문구(파일 결함이면 격리 명령)를 담는다.
+    @Test func brokenRunnerTableIsUndecidableWithThePath() throws {
+        let dir = "/elsewhere/.claude-x"
+        let valid = InventoryFixture.runnerLeaseRecord(id: Self.runnerID, configDir: dir, holders: [(601, 1)])
+        let empty = InventoryFixture.runnerLeaseRecord(id: Self.runnerID, configDir: dir, holders: [])
+        let other = "fedcba9876543210fedcba9876543210"
+        let cases: [(name: String, text: String, why: String)] = [
+            (Self.runnerID + ".json", valid.replacingOccurrences(of: "cc-lane-run-lease v1", with: "cc-lane-run-lease v2"),
+             "schema"),
+            (other + ".json", valid, "id-mismatch"),
+            (Self.runnerID + ".json", empty, "holders"),
+        ]
+        for (name, text, why) in cases {
+            let f = try fixture()
+            let url = try f.writeRunnerFile(name, text + "\n")
+            let fault = RunnerLeaseFault.invalidRecord(path: url.path, why: why)
+            #expect(fault.describe.contains("mv '\(url.path)'"), "\(why)")
+            #expect(production(f).admit(directory: work(f))
+                    == .refusedUndecidable(.runnerTable(path: url.path, why: fault.describe)), "\(why)")
+            #expect(production(f).admit(group: group(f, "u3")) == .refusedUndecidable(.runnerTable(path: url.path,
+                                                                                                    why: fault.describe)))
+            #expect(production(f).classify(group: group(f, "u3"), toleratingGrantsWrittenBy: Self.bound) == .undecidable)
+        }
+
+        let boot = InventoryFixture.bootEpoch
+        let late = try fixture()
+        let unread = try late.writeRunnerFile(Self.runnerID + ".json", "{not json",
+                                              modified: Date(timeIntervalSince1970: TimeInterval(boot + 60)))
+        let unreadFault = RunnerLeaseFault.entryUnreadable(path: unread.path)
+        #expect(production(late).admit(directory: work(late))
+                == .refusedUndecidable(.runnerTable(path: unread.path, why: unreadFault.describe)))
+        #expect(production(late).classify(group: group(late, "u3"), toleratingGrantsWrittenBy: Self.bound) == .undecidable)
+
+        // 부팅 전에 쓰인 읽을 수 없는 파일은 건너뛴다.
+        let early = try fixture()
+        try early.writeRunnerFile(Self.runnerID + ".json", "{not json",
+                                  modified: Date(timeIntervalSince1970: TimeInterval(boot - 60)))
+        #expect(production(early).admit(directory: work(early)) == .allow)
+        #expect(production(early).classify(group: group(early, "u3"), toleratingGrantsWrittenBy: Self.bound) == .free)
+
+        let notDirectory = try fixture()
+        let leases = notDirectory.environment.runnerLeasesDirectory
+        try FileManager.default.createDirectory(at: leases.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: leases)
+        let placeFault = RunnerLeaseFault.notADirectory(path: leases.path)
+        #expect(production(notDirectory).admit(directory: work(notDirectory))
+                == .refusedUndecidable(.runnerTable(path: leases.path, why: placeFault.describe)))
+        #expect(production(notDirectory).classify(group: group(notDirectory, "u3"), toleratingGrantsWrittenBy: Self.bound)
+                == .undecidable)
+    }
+
+    /// 보유자가 죽었거나 같은 pid 의 시작 시각이 기록과 다르면 풀린 임대다.
+    @Test func deadOrReusedRunnerHolderReleases() throws {
+        let f = try fixture()
+        try runnerLease(f, account: "u3")
+        let pid = pid_t(Self.runnerPid)
+        for probe in [FakeProcessProbe(alive: []),
+                      FakeProcessProbe(alive: [pid], starts: [pid: Self.runnerStart + 1])] {
+            #expect(production(f, probe).admit(directory: URL(fileURLWithPath: f.accountDirectory("u3"))) == .allow)
+            #expect(production(f, probe).admit(group: group(f, "u3")) == .allow)
+            #expect(production(f, probe).classify(group: group(f, "u3"), toleratingGrantsWrittenBy: Self.bound) == .free)
+        }
+    }
+
+    /// 실행 임대 디렉터리가 없거나 비면 운영 팩토리는 맨 초기화와 같은 판정·분류를 낸다.
+    @Test func productionJudgesLikeTheBareTableWithoutRunnerLeases() throws {
+        let absent = try fixture()
+        let empty = try fixture()
+        try FileManager.default.createDirectory(at: empty.environment.runnerLeasesDirectory,
+                                                withIntermediateDirectories: true)
+        for f in [absent, empty] {
+            try drop(f, lineage: "S2", account: "u3", modified: Self.bound - 1)
+            try drop(f, lineage: "S3", account: "u4", kind: "wait", modified: Self.bound - 1)
+            try drop(f, lineage: "S4", account: "u5", modified: Self.bound + 1)
+            let probe = try liveProbe()
+            let bare = table(f, probe)
+            let prod = production(f, probe)
+            #expect(prod.read() == bare.read())
+            for id in ["u3", "u4", "u5", "u6"] {
+                let directory = URL(fileURLWithPath: f.accountDirectory(id))
+                #expect(prod.admit(directory: directory) == bare.admit(directory: directory), "\(id)")
+                #expect(prod.admit(group: group(f, id)) == bare.admit(group: group(f, id)), "\(id)")
+                #expect(prod.admit(group: group(f, id), toleratingGrantsWrittenBy: Self.bound, heldBy: group(f, id))
+                        == bare.admit(group: group(f, id), toleratingGrantsWrittenBy: Self.bound, heldBy: group(f, id)))
+                #expect(prod.classify(group: group(f, id), toleratingGrantsWrittenBy: Self.bound)
+                        == bare.classify(group: group(f, id), toleratingGrantsWrittenBy: Self.bound), "\(id)")
+            }
+        }
+    }
+
+    /// `read()` 는 라우터 표만 돌려준다 — 라우터 표만 세는 대여 판정은 실행 임대를 보지 않는다.
+    @Test func readReturnsOnlyRouterRecords() throws {
+        let f = try fixture()
+        try drop(f, lineage: "S2", account: "u3", modified: Self.bound - 1)
+        try runnerLease(f, account: "u4")
+        let probe = try runnerProbe(alsoRouter: [501])
+        guard case .table(let leases) = production(f, probe).read() else { Issue.record("표가 읽혀야 한다"); return }
+        #expect(leases.map(\.account) == ["u3"])
+        #expect(production(f, probe).read() == table(f, probe).read())
+
+        // 실행 임대 표가 깨져도 라우터 판독은 그대로다.
+        try f.writeRunnerFile(Self.runnerID + ".json", "{not json",
+                              modified: Date(timeIntervalSince1970: TimeInterval(InventoryFixture.bootEpoch + 60)))
+        #expect(production(f, probe).read() == table(f, probe).read())
+    }
+
+    /// 운영 코드는 임대 표를 운영 팩토리로만 만든다 — 멤버별 초기화는 표 자신의 파일에만 나타난다.
+    @Test func onlyTheTableFileUsesTheMemberwiseInitializer() throws {
+        let needle = "RouterLeaseTable" + "(leasesDirectory:"
+        let sources = packageRootDirectory().appendingPathComponent("Sources", isDirectory: true)
+        let enumerator = try #require(FileManager.default.enumerator(atPath: sources.path))
+        var count = 0
+        var users: Set<String> = []
+        while let relative = enumerator.nextObject() as? String {
+            guard relative.hasSuffix(".swift") else { continue }
+            count += 1
+            let text = try String(contentsOf: sources.appendingPathComponent(relative), encoding: .utf8)
+            if text.contains(needle) { users.insert(relative) }
+        }
+        #expect(count > 100)
+        #expect(users == ["CCLaneKit/Inventory/RouterLeaseTable.swift"])
+    }
 }

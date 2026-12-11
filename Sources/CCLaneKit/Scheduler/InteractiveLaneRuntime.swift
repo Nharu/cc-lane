@@ -271,8 +271,8 @@ package final class InteractiveLaneRuntime: Sendable {
         }
         let coordinator = core.coordinator
 
-        let leases = RouterLeaseTable(leasesDirectory: inventory.leasesDirectory, probe: SystemProcessProbe(),
-                                      bootEpoch: { BootClock.epochSecond() })
+        let leases = RouterLeaseTable.production(inventory, probe: SystemProcessProbe(),
+                                                 bootEpoch: { BootClock.epochSecond() })
         let inventoryStore = InventoryStore(file: inventory.inventoryFile, prefix: inventory.configDirPrefix)
 
         // 래치를 스케줄러보다 먼저 load 한다. 첫 틱이 래치를 모른 채 제출하지 않게 하기 위해서다.

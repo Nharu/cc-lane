@@ -270,7 +270,8 @@ package struct AccountLifecycle: Sendable {
     // MARK: retire
 
     /// 인벤토리에서 한 계정을 뺀다. 거부 판정 순서: 없는 id → 대화형 예약 → `draining` 아님 →
-    /// 살아 있는 임대(대기 예약 포함) 또는 판정할 수 없는 임대 표.
+    /// 판정할 수 없는 실행 임대 표 또는 cc-lane 의 살아 있는 실행 임대 → 살아 있는 라우터 임대(대기 예약
+    /// 포함) 또는 판정할 수 없는 라우터 임대 표.
     ///
     /// **이 검사가 보는 것은 지금 살아 있는 임대뿐이다.** 라우터는 런 시작 시점의 인벤토리를 그 런이 끝날
     /// 때까지 쓰므로, 이 계정이 `draining` 으로 바뀌기 전에 시작한 런은 은퇴 뒤에도 이 디렉터리에 새
@@ -282,7 +283,7 @@ package struct AccountLifecycle: Sendable {
     package func retire(id: String) throws(InventoryError) -> AccountRetireResult {
         let path = environment.inventoryFile.path
         let prefix = environment.configDirPrefix
-        let leases = RouterLeaseTable(leasesDirectory: environment.leasesDirectory, probe: probe, bootEpoch: bootEpoch)
+        let leases = RouterLeaseTable.production(environment, probe: probe, bootEpoch: bootEpoch)
         let account = try store.mutate { (draft: inout InventoryDraft) throws(InventoryError) -> InventoryAccount in
             guard let index = draft.index(of: id) else { throw .unknownAccount(id) }
             guard let account = InventoryAccount(draft.accounts[index]) else {
@@ -298,6 +299,8 @@ package struct AccountLifecycle: Sendable {
                 break
             case .refusedLiveLease(let run, let lineage, _):
                 throw .retireLiveLease(id: id, configDir: account.configDir, run: run, lineage: lineage)
+            case .refusedRunnerLease(let lease, let label):
+                throw .retireLiveRunnerLease(id: id, configDir: account.configDir, lease: lease, label: label)
             case .refusedUndecidable(let fault):
                 throw .retireUndecidable(id: id, configDir: account.configDir, reason: Self.describe(fault))
             }
@@ -354,6 +357,8 @@ package struct AccountLifecycle: Sendable {
             return "부팅 뒤에 쓰인 임대 파일을 읽지 못했거나 JSON 이 아니다: \(path). " + quarantine(path)
         case .invalidRecord(let path, let why):
             return "라우터가 거부하는 임대 기록이다(\(why)): \(path). " + quarantine(path)
+        case .runnerTable(_, let why):
+            return why
         }
     }
 

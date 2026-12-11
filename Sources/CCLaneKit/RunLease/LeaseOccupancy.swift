@@ -22,10 +22,9 @@ package struct LeaseOccupancy: Sendable {
 
     /// 계정 id 에서 산 임대 수로. 산 임대가 없는 계정은 키가 없다. 판정할 수 없으면 `nil`.
     package func counts() -> [String: Int]? {
-        let router = RouterLeaseTable(leasesDirectory: inventory.leasesDirectory, probe: probe, bootEpoch: bootEpoch)
-        guard case .table(let routerLeases) = router.read() else { return nil }
-        let runner = RunnerLeaseTable(directory: inventory.runnerLeasesDirectory, probe: probe, bootEpoch: bootEpoch)
-        guard let runnerLeases = runner.liveLeases() else { return nil }
+        let table = RouterLeaseTable.production(inventory, probe: probe, bootEpoch: bootEpoch)
+        guard case .table(let routerLeases) = table.read() else { return nil }
+        guard let runnerLeases = table.runner?.liveLeases() else { return nil }
         var counts: [String: Int] = [:]
         for lease in routerLeases where lease.kind == "grant" && RouterLeaseTable.isLive(lease, probe: probe) {
             counts[lease.account, default: 0] += 1

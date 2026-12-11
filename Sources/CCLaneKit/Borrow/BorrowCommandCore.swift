@@ -245,6 +245,8 @@ package struct BorrowCommandCore: Sendable {
                 return refuse(Self.token(.leaseGrantYoung))
             case .liveWait:
                 return refuse(Self.token(.leaseWait))
+            case .runnerHeld:
+                return refuse(Self.token(.leaseRunner))
             case .undecidable:
                 return refuse(Self.token(.leaseTableUndecidable))
             }
@@ -460,6 +462,7 @@ package struct BorrowCommandCore: Sendable {
         case .laneBoundElsewhere: return "lane_bound_elsewhere"
         case .leaseGrantYoung: return "lease_grant_young"
         case .leaseWait: return "lease_wait"
+        case .leaseRunner: return "lease_runner"
         case .controllerUnavailable: return "controller_unavailable"
         case .visualPin: return "visual_pin"
         }
