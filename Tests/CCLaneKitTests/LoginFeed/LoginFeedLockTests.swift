@@ -81,11 +81,13 @@ import Testing
     @Test func externalHolderBlocksAndHeldLockIsSeenBusy() async throws {
         let file = try lockFile()
         let script = try FlockHelper.materialize(trash: trash)
-        let holder = try await FlockHelper.startHolder(scriptURL: script, lockPath: file.path, seconds: 30)
-        let blocked = await OffPool.runNonThrowing {
-            LoginFeedLock.acquire(at: file, budget: .milliseconds(300))
-        }
+        // 막힘 시도는 홀더가 ACQUIRED 를 낸 전용 스레드에서 곧바로 한다. 홀더의 보유 시간은 그 순간부터
+        // 흐르므로, 테스트 태스크로 돌아온 뒤에 시도하면 폭 1인 STRICT 실행에서 재개 홉이 보유 시간을 넘긴다.
+        let (holder, blocked) = try await FlockHelper.startHolder(
+            scriptURL: script, lockPath: file.path, seconds: 30,
+            onAcquired: { LoginFeedLock.acquire(at: file, budget: .milliseconds(300)) })
         #expect(blocked == nil)
+        blocked?.release()
         kill(holder.processIdentifier, SIGTERM)
         await holder.reap()
 
