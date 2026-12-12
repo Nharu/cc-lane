@@ -115,6 +115,10 @@ final class AccountRegistrationFlow {
     nonisolated static let loginFailedTitle = "로그인하지 못했습니다"
     nonisolated static let enableFailedTitle = "무인 사용을 켜지 못했습니다"
     nonisolated static let cliMissingText = "Claude Code CLI 를 찾지 못했습니다 — 설치한 뒤 다시 시도하세요"
+    /// 입력 단계에 보일 본인 계정 고지. CLI `account add` 와 같은 문면을 그대로 쓴다.
+    nonisolated static let ownAccountNotice = OwnAccountConfirmation.noticeLines
+    /// 본인 계정 확인 체크 상자의 문구.
+    nonisolated static let ownAccountConfirmationText = "본인이 소유한 계정입니다"
     nonisolated static let loginArguments = ["auth", "login", "--claudeai"]
     nonisolated static let statusArguments = ["auth", "status", "--json"]
     /// 로그인 프로세스에 물려주지 않는 변수. 델리게이트가 기동 때 지우는 두 값과 같다.
@@ -157,9 +161,10 @@ final class AccountRegistrationFlow {
 
     // MARK: - 동작
 
-    /// 「등록하고 로그인」. 입력 단계에서만 받는다.
-    func register(name: String) {
-        guard case .input = stage else { return }
+    /// 「등록하고 로그인」. 입력 단계에서만 받고, 본인 소유 계정이라는 확인이 없으면 인벤토리에 손대지 않은 채
+    /// 입력 단계에 머문다. 확인은 기록하지 않는다 — 창을 새로 열 때마다 다시 받는다.
+    func register(name: String, ownAccountConfirmed: Bool) {
+        guard case .input = stage, ownAccountConfirmed else { return }
         attempt += 1
         let token = attempt
         stage = .registering(id: name)
