@@ -87,6 +87,31 @@ import Testing
         func signal(now: Int64) -> BorrowControllerSignal { value }
     }
 
+    /// 동의 기록 대역. 정한 고지에 현재 판 동의가 있고, 기록하면 그 고지가 더해진다.
+    private final class FakeConsent: ConsentRecording, @unchecked Sendable {
+        private let lock = NSLock()
+        private var current: Set<RiskNoticeID>
+        private var recorded: [RiskNoticeID] = []
+        private let failure: FeatureConfigError?
+
+        init(_ current: Set<RiskNoticeID>, failure: FeatureConfigError? = nil) {
+            self.current = current
+            self.failure = failure
+        }
+
+        var records: [RiskNoticeID] { lock.withLock { recorded } }
+
+        func hasCurrent(_ id: RiskNoticeID) -> Bool { lock.withLock { current.contains(id) } }
+
+        func record(_ id: RiskNoticeID, at date: Date) throws(FeatureConfigError) {
+            if let failure { throw failure }
+            lock.withLock {
+                recorded.append(id)
+                current.insert(id)
+            }
+        }
+    }
+
     private struct Rig {
         let core: BorrowCommandCore
         let submitter: ScriptedSubmitter
@@ -94,6 +119,7 @@ import Testing
         let records: InMemoryBorrowRecordStore
         let leases: FakeLeases
         let audit: InMemoryAuditLog
+        let consent: FakeConsent
     }
 
     private static let inventory = [F.ccAccount, F.account("u3"), F.account("u4"), F.account("me", reserved: true)]
@@ -132,6 +158,8 @@ import Testing
                             inventory: [InventoryAccount]? = inventory, usage: Data? = usage,
                             leases: RouterLeaseClassification = .free, signal: BorrowControllerSignal = .live,
                             pins: [BorrowVisualPin]? = [],
+                            consented: Set<RiskNoticeID> = Set(RiskNoticeID.allCases),
+                            consentFailure: FeatureConfigError? = nil,
                             respond: @escaping @Sendable (MutationIntent) -> MutationOutcome = defaultOutcome)
         -> Rig {
         let submitter = ScriptedSubmitter(respond)
@@ -139,11 +167,14 @@ import Testing
         let records = InMemoryBorrowRecordStore(record)
         let fakeLeases = FakeLeases(leases)
         let audit = InMemoryAuditLog()
+        let consent = FakeConsent(consented, failure: consentFailure)
         let core = BorrowCommandCore(submitter: submitter, records: records, flag: flag,
                                      inventory: FakeInventory(rows: inventory), usage: FakeUsage(data: usage),
                                      leases: fakeLeases, controllerSignal: FakeControllerSignal(value: signal),
-                                     visualPins: FixedVisualPins(pins: pins), audit: audit, clock: { F.now })
-        return Rig(core: core, submitter: submitter, flag: flag, records: records, leases: fakeLeases, audit: audit)
+                                     visualPins: FixedVisualPins(pins: pins), audit: audit, consent: consent,
+                                     clock: { F.now })
+        return Rig(core: core, submitter: submitter, flag: flag, records: records, leases: fakeLeases, audit: audit,
+                   consent: consent)
     }
 
     /// 결과 하나와 그 기대 토큰·종료 코드. `nil` 토큰은 성공이다.
@@ -1105,16 +1136,108 @@ extension BorrowCommandTests {
             #expect(rig.audit.recorded().isEmpty)
         }
 
-        /// CLI 는 `--allow-share` 와 `--allow-pinned` 를 플래그로 받아 계정 id 하나와 함께 코어에 넘긴다.
+        /// CLI 는 `--allow-share`·`--allow-pinned`·`--accept-risk` 를 플래그로 받아 계정 id 하나와 함께 코어에 넘긴다.
         @Test func cliParsesTheAllowShareFlag() throws {
             let url = packageRootDirectory().appendingPathComponent("Sources/cc-lane/BorrowCommands.swift")
             let text = try String(contentsOf: url, encoding: .utf8)
             #expect(text.contains(
-                "CommandLineParsing.parse(rest, valued: [], flags: [\"--allow-share\", \"--allow-pinned\"])"))
+                "CommandLineParsing.parse(rest, valued: [], flags: [\"--allow-share\", \"--allow-pinned\", \"--accept-risk\"])"))
             #expect(text.contains("startID = try parsed.single(\"계정 id\")"))
             #expect(text.contains("allowPinned = parsed.flags.contains(\"--allow-pinned\")"))
-            #expect(text.contains("core.start(startID, allowShare: allowShare, allowPinned: allowPinned)"))
-            #expect(text.contains("cc-lane borrow start <계정 id> [--allow-share] [--allow-pinned]"))
+            #expect(text.contains(
+                "core.start(startID, allowShare: allowShare, allowPinned: allowPinned, input: input)"))
+            #expect(text.contains("cc-lane borrow start <계정 id> [--allow-share] [--allow-pinned] [--accept-risk]"))
+        }
+    }
+
+    /// `borrow enable`·`borrow start` 앞의 위험 고지 흐름.
+    @Suite(.offPool) struct Consent {
+        private typealias T = BorrowCommandTests
+
+        @Test func enableFirstUseShowsTheNoticeAndRefusesNonInteractive() async {
+            let rig = T.rig(enabled: false, consented: [])
+            let transcript = ConfirmationTranscript(answers: ["yes"])
+            let report = await rig.core.enable(input: transcript.input())
+            #expect(report == BorrowCommandReport(exit: 1, out: [], err: ["cc-lane: 거부: consent_required"]))
+            #expect(transcript.shown == RiskNotices.notice(.borrowEnable).lines)
+            #expect(transcript.reads == 0)
+            #expect(rig.submitter.intents.isEmpty)
+            #expect(rig.flag.writes.isEmpty)
+            #expect(rig.consent.records.isEmpty)
+        }
+
+        @Test func startFirstUseShowsTheNoticeAndRefusesNonInteractive() async {
+            let rig = T.rig(record: T.record(.none), consented: [])
+            let transcript = ConfirmationTranscript()
+            let report = await rig.core.start("u3", allowShare: true, input: transcript.input())
+            #expect(report == BorrowCommandReport(exit: 1, out: [], err: ["cc-lane: 거부: consent_required"]))
+            #expect(transcript.shown == RiskNotices.notice(.borrowStart).lines)
+            #expect(rig.submitter.intents.isEmpty)
+            #expect(rig.audit.recorded().isEmpty)
+            #expect(rig.consent.records.isEmpty)
+        }
+
+        /// `--accept-risk` 는 고지를 보인 뒤 동의를 기록하고 기존 흐름을 그대로 탄다.
+        @Test func acceptRiskRecordsConsentThenEnables() async {
+            let rig = T.rig(enabled: false, consented: [])
+            let transcript = ConfirmationTranscript()
+            let report = await rig.core.enable(input: transcript.input(flag: true))
+            #expect(report == BorrowCommandReport(exit: 0, out: ["홈 결합: cc → cc", "플래그: 켜짐"], err: []))
+            #expect(transcript.shown == RiskNotices.notice(.borrowEnable).lines)
+            #expect(rig.consent.records == [.borrowEnable])
+            #expect(rig.submitter.intents == [.migrate(lane: .cc)])
+            #expect(rig.flag.writes == [true])
+        }
+
+        /// 대화형 `yes` 로 동의를 기록하면 두 번째 `start` 는 고지만 보이고 묻지 않는다.
+        @Test func consentIsAskedOnlyOnFirstStart() async {
+            let rig = T.rig(record: T.record(.none), consented: [])
+            let transcript = ConfirmationTranscript(answers: ["yes", "yes"])
+            let first = await rig.core.start("u3", input: transcript.input(interactive: true))
+            #expect(first.exit == 0)
+            #expect(transcript.reads == 1)
+            #expect(rig.consent.records == [.borrowStart])
+            _ = await rig.core.start("u3", input: transcript.input(interactive: true))
+            #expect(transcript.reads == 1)
+            #expect(rig.consent.records == [.borrowStart])
+            let round = RiskNotices.notice(.borrowStart).lines
+            #expect(transcript.shown == round + [RiskConsentGate.question] + round)
+        }
+
+        @Test func interactiveOtherAnswerIsRefused() async {
+            let rig = T.rig(enabled: false, consented: [.borrowStart])
+            let transcript = ConfirmationTranscript(answers: ["no"])
+            let report = await rig.core.enable(input: transcript.input(interactive: true))
+            #expect(report.err == ["cc-lane: 거부: consent_required"])
+            #expect(rig.submitter.intents.isEmpty)
+            #expect(rig.consent.records.isEmpty)
+        }
+
+        /// 동의를 기록하지 못하면 아무 의도도 내지 않고 거절 꼴로 끝난다.
+        @Test func aConsentWriteFailureRefusesBeforeAnyIntent() async {
+            let rig = T.rig(enabled: false, consented: [], consentFailure: .notAnObject("consent"))
+            let report = await rig.core.enable(input: ConfirmationTranscript().input(flag: true))
+            #expect(report.exit == 1)
+            #expect(report.err.first == "cc-lane: 거부: config_key_not_object")
+            #expect(report.err.contains { $0.contains("consent") })
+            #expect(rig.submitter.intents.isEmpty)
+            #expect(rig.flag.writes.isEmpty)
+        }
+
+        /// 사용법 오류는 고지보다 먼저 끝난다.
+        @Test func usageErrorsComeBeforeTheNotice() async {
+            let rig = T.rig(consented: [])
+            let transcript = ConfirmationTranscript()
+            let report = await rig.core.start("cc", input: transcript.input(flag: true))
+            #expect(report.exit == 2)
+            #expect(transcript.shown.isEmpty)
+            #expect(rig.consent.records.isEmpty)
+        }
+
+        /// 차용의 실행 시점 판정은 동의 기록을 보지 않는다 — 동의가 없어도 켜진 스위치는 그대로 켜짐이다.
+        @Test func statusFollowsTheSwitchAlone() {
+            let rig = T.rig(enabled: true, consented: [])
+            #expect(rig.core.readStatus().enabled)
         }
     }
 }

@@ -82,6 +82,9 @@ package struct BorrowCommandCore: Sendable {
     let visualPins: any BorrowVisualPinSource
     /// `start` 의 제출 행과 제출 전 거절 행을 쓴다.
     let audit: any AuditLogWriting
+    /// `enable`·`start` 의 위험 고지 동의(`borrow-enable`·`borrow-start`). 고지를 받았다는 기록이고 차용의 실행
+    /// 시점 판정에는 쓰이지 않는다.
+    let consent: any ConsentRecording
     /// 벽시계(epoch 초).
     let clock: @Sendable () -> Int64
 
@@ -91,7 +94,7 @@ package struct BorrowCommandCore: Sendable {
     init(submitter: any BorrowSubmitting, records: any BorrowRecordStoring, flag: any BorrowSwitchControlling,
          inventory: any BorrowInventorySource, usage: any BorrowUsageSource, leases: any BorrowLeaseSource,
          controllerSignal: any BorrowControllerSignalSource, visualPins: any BorrowVisualPinSource,
-         audit: any AuditLogWriting, clock: @escaping @Sendable () -> Int64) {
+         audit: any AuditLogWriting, consent: any ConsentRecording, clock: @escaping @Sendable () -> Int64) {
         self.submitter = submitter
         self.records = records
         self.flag = flag
@@ -101,6 +104,7 @@ package struct BorrowCommandCore: Sendable {
         self.controllerSignal = controllerSignal
         self.visualPins = visualPins
         self.audit = audit
+        self.consent = consent
         self.clock = clock
     }
 
@@ -183,7 +187,11 @@ package struct BorrowCommandCore: Sendable {
     ///
     /// 제출하면 `borrow_submitted` 를, 제출 전에 거절하면 `borrow_start_refused` 를 행위자 `cli` 로 남긴다. 고정
     /// 허용이 있으면 두 행 모두 `allow_pinned` 를 싣는다. 사용법 오류는 행을 남기지 않는다.
-    package func start(_ id: String, allowShare: Bool = false, allowPinned: Bool = false) async -> BorrowCommandReport {
+    ///
+    /// 사용법 검사 뒤, 복구 앞에서 `borrow-start` 고지 흐름을 거친다. 확인을 받지 못하면 아무 의도도 내지 않고
+    /// 감사 행도 남기지 않은 채 `consent_required` 로 끝난다.
+    package func start(_ id: String, allowShare: Bool = false, allowPinned: Bool = false,
+                       input: ConfirmationInput = ConfirmationInput()) async -> BorrowCommandReport {
         guard id != LaneID.cc.rawValue else { return Self.usageError("cc 는 기증자가 될 수 없다") }
         guard let accounts = inventory.accounts() else {
             return Self.usageError("인벤토리를 읽지 못해 기증자를 확인할 수 없다")
@@ -194,6 +202,7 @@ package struct BorrowCommandCore: Sendable {
         guard !account.interactiveReserved else {
             return Self.usageError("대화형 예약 계정은 기증자가 될 수 없다: \(account.id)")
         }
+        if let refusal = consentGate(.borrowStart, input: input) { return refusal }
         let step = await recover()
         /// 고정 허용으로 넘은 고정의 첫 런. 이 뒤의 거절 행과 제출 행에 싣는다.
         var passedPinRun: String?
@@ -304,7 +313,11 @@ package struct BorrowCommandCore: Sendable {
 
     /// `.migrate` 로 홈을 결합하고, 그 결과가 `.applied` 일 때만 플래그를 켠다. 기록이 `none` 이 아니면
     /// 조정자의 배제가 `.migrate` 를 거부하므로 플래그는 그대로다.
-    package func enable() async -> BorrowCommandReport {
+    ///
+    /// 복구 앞에서 `borrow-enable` 고지 흐름을 거친다. 확인을 받으면 동의를 먼저 기록하고, 스위치는 그 뒤 기존
+    /// 흐름이 쓴다 — 사이에 끊기거나 결합이 실패하면 동의만 남고 플래그는 그대로다.
+    package func enable(input: ConfirmationInput = ConfirmationInput()) async -> BorrowCommandReport {
+        if let refusal = consentGate(.borrowEnable, input: input) { return refusal }
         var step = await recover()
         if let failure = step.failure { return step.report(failure.exit) }
         let outcome = await submit(.migrate(lane: .cc), key: .migrate(.cc))
@@ -336,6 +349,27 @@ package struct BorrowCommandCore: Sendable {
         }
         if Self.holdsLane(records.read()) { step.out.append(Self.returnGuidance) }
         return step.report(exit)
+    }
+
+    // MARK: 고지
+
+    /// 위험 고지 흐름. 진행하면 `nil` 이고, 끝내야 하면 그 결과다. 이번에 확인을 받았으면 동의를 기록한 뒤
+    /// 진행하며, 기록하지 못하면(`consent` 형태 오류 포함) 파일을 바꾸지 않은 채 거절 꼴로 끝난다.
+    private func consentGate(_ id: RiskNoticeID, input: ConfirmationInput) -> BorrowCommandReport? {
+        switch RiskConsentGate.decide(id, hasCurrent: { consent.hasCurrent(id) }, input: input) {
+        case .alreadyConsented:
+            return nil
+        case .refused:
+            return BorrowCommandReport(exit: Code.refused, out: [],
+                                       err: [Self.refusalLine(RiskConsentGate.refusalToken)])
+        case .accepted:
+            do throws(FeatureConfigError) {
+                try consent.record(id, at: Date(timeIntervalSince1970: TimeInterval(clock())))
+            } catch {
+                return BorrowCommandReport(exit: Code.refused, out: [], err: FeatureConfigRefusal.lines(error))
+            }
+            return nil
+        }
     }
 
     // MARK: 복구

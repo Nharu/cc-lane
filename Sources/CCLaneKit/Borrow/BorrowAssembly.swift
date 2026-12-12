@@ -339,7 +339,7 @@ extension BorrowCommandCore {
     ///
     /// - Parameters:
     ///   - accountHome: 사용자 데이터베이스의 절대 홈 디렉터리. 키체인 파일을 그 아래에서 찾는다.
-    ///   - policyConfigFile: 차용 스위치가 든 정책 설정 파일.
+    ///   - policyConfigFile: 차용 스위치와 `borrow-enable`·`borrow-start` 동의 기록이 든 정책 설정 파일.
     package static func production(env: EngineEnv, usageEnvironment: UsageEnvironment, audit: any AuditLogWriting,
                                    accountHome: String, policyConfigFile: URL) -> BorrowCommandCore {
         let clock: @Sendable () -> Int64 = { BorrowAssembly.epochSeconds(Date()) }
@@ -390,6 +390,6 @@ extension BorrowCommandCore {
             controllerSignal: BorrowControllerHeartbeatFile(
                 url: BorrowControllerHeartbeatFile.file(usageDirectory: usageEnvironment.usageDirectory)),
             visualPins: BorrowVisualPins(table: VisualPinTable(directory: usageEnvironment.inventory.visualPinsDirectory)),
-            audit: audit, clock: clock)
+            audit: audit, consent: PolicyFileConsent(file: policyConfigFile), clock: clock)
     }
 }
