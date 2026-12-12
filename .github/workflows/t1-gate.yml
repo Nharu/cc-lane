@@ -67,6 +67,11 @@ permissions:
 #   (3) **리눅스 잡 둘이 macOS 에서 돈다** — `access-level-freeze` 의 스크립트는 BSD `grep`·`sed`
 #       로 돌고(해석이 다르면 스크립트의 술어 자기 점검이 배선 실패로 끝낸다), `workflow-lint` 는
 #       러너 기기에 `go` 가 설치돼 있어야 한다. 없으면 그 잡은 건너뛰지 않고 실패한다.
+#
+# **포크에서 온 PR 에서는 여섯 잡 모두 건너뛴다.** `ci.yml` 의 러너 절과 같은 잡 수준 `if` 로,
+# 보통의 포크 PR 은 이 러너 호스트에 닿지 않는다. 이 `if` 는 워크플로 파일을 고치는 포크를 막는
+# 경계가 아니고, 그 경로를 닫는 통제는 공개 전 확인표 항목인 포크 PR 워크플로 승인 설정과 승인
+# 전 워크플로 파일 검토다(`ci.yml` 의 러너 절).
 
 jobs:
   # ── 협력 풀 폭 회귀 게이트 ────────────────────────────────────────────────
@@ -81,6 +86,7 @@ jobs:
     name: pool-width-canary
     runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 265
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -303,6 +309,7 @@ jobs:
     name: pool-saturation-deadline
     runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 255
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -394,6 +401,7 @@ jobs:
     name: t1-strict-pool-gate
     runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 275
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -574,6 +582,7 @@ jobs:
     name: coordination-suite-guard
     runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 275
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -842,6 +851,7 @@ jobs:
     name: access-level-freeze
     runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 5
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -867,6 +877,7 @@ jobs:
     name: workflow-lint
     runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 130
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -930,8 +941,8 @@ jobs:
           "$CC_LANE_HOST_LOCK_STATE_DIR/ci-host-lock.sh" release || fail=1
           exit "$fail"
 
-      # 인자 없이 부르면 `.github/workflows/` 전량을 잰다. 셸 린터를 **끄지 않는다** —
-      # 세 워크플로 다 지금 지적 0건이라 끄지 않아도 기준선이 초록이고, 끄면 이 게이트가
+      # 인자 없이 부르면 이 저장소의 워크플로 파일 전량을 잰다. 셸 린터를 **끄지 않는다** —
+      # 모든 워크플로가 지금 지적 0건이라 끄지 않아도 기준선이 초록이고, 끄면 이 게이트가
       # 재는 면이 좁아진다.
       - name: Lint workflows
         run: actionlint -color
