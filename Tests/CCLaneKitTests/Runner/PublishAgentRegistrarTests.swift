@@ -336,12 +336,8 @@ import Foundation
     /// 정상 설치 — 실재하는 실행 파일을 고정 경로로 둔 plist, 로그의 실행 줄, 신선한 사용량 파일.
     private func installed(_ fixture: RunnerFixture, xdgStateHome: String? = nil,
                            interval: Int64 = RunnerFixture.interval) throws -> PublishAgentSpec {
-        let program = URL(fileURLWithPath: fixture.home).appendingPathComponent("bin/cc-lane")
-        try FileManager.default.createDirectory(at: program.deletingLastPathComponent(),
-                                                withIntermediateDirectories: true)
-        try Data("#!/bin/sh\n".utf8).write(to: program)
-        #expect(chmod(program.path, 0o755) == 0)
-        let spec = try fixture.spec(programPath: program.path, xdgStateHome: xdgStateHome, interval: interval)
+        let program = try fixture.makeProgram()
+        let spec = try fixture.spec(programPath: program, xdgStateHome: xdgStateHome, interval: interval)
         try fixture.writePlist(spec)
         let environment = try fixture.environment(xdgStateHome: xdgStateHome)
         try fixture.publish(into: environment)
@@ -461,5 +457,140 @@ import Foundation
         #expect(report.out.contains("마지막 실행 줄: \(manual) (\(PublishAgentLog.fileName))"))
         #expect(report.out.contains("이 plist 토큰의 마지막 실행 줄: \(RunnerFixture.runnerLine(token: spec.token)) "
                                     + "(\(PublishAgentLog.fileName))"))
+    }
+
+    // MARK: 등록 잠금
+
+    @Test func registerWaitsForTheLockBudgetThenRefusesUnchanged() throws {
+        let fixture = try fixture()
+        let held = try fixture.holdRegisterLock()
+        defer { close(held) }
+        let launchctl = FakeLaunchctl(onBootstrap: fixture.standardRun())
+        let sleeps = SleepRecorder()
+        let report = fixture.registrar(launchctl: launchctl, sleeps: sleeps, lockBudget: .seconds(1)).register()
+        #expect(report.exit == .refused)
+        #expect(report.err == [Self.unchanged, "다른 발행 에이전트 등록이 끝나지 않음(1초)"], "\(report)")
+        #expect(sleeps.total == .seconds(1))
+        #expect(!launchctl.calls.contains { $0.first == "bootout" || $0.first == "bootstrap" })
+        #expect(plistBytes(fixture) == nil)
+    }
+
+    @Test func registerReleasesTheLockWhenItEnds() throws {
+        let fixture = try fixture()
+        let first = fixture.registrar(launchctl: FakeLaunchctl(onBootstrap: fixture.standardRun())).register()
+        #expect(first.exit == .success, "\(first)")
+        let held = try fixture.holdRegisterLock()
+        close(held)
+    }
+
+    // MARK: ensure
+
+    @Test func ensureRegistersWhenNothingIsInstalled() throws {
+        let fixture = try fixture()
+        let launchctl = FakeLaunchctl(onBootstrap: fixture.standardRun())
+        let outcome = fixture.registrar(launchctl: launchctl).ensure()
+        #expect(outcome == .registered(trackerDefect: false))
+        #expect(launchctl.calls.contains(["bootstrap", gui(fixture), fixture.plistURL.path]))
+        #expect(writtenSpec(fixture)?.programPath == RunnerFixture.programPath)
+    }
+
+    @Test func ensureRepinsAnotherExecutable() throws {
+        for existing in [true, false] {
+            let fixture = try fixture()
+            let other = existing ? try fixture.makeProgram("libexec/cc-lane") : fixture.home + "/gone/cc-lane"
+            try fixture.writePlist(try fixture.spec(programPath: other, token: RunnerFixture.tokenB))
+            try StoreIO.ensureDirectory(at: try fixture.log().directory)
+            let launchctl = FakeLaunchctl(serviceLoaded: true, onBootstrap: fixture.standardRun())
+            let outcome = fixture.registrar(launchctl: launchctl, token: RunnerFixture.tokenC).ensure()
+            #expect(outcome == .registered(trackerDefect: false), "\(existing)")
+            #expect(launchctl.calls.contains(["bootout", service(fixture)]), "\(existing)")
+            #expect(launchctl.calls.contains(["bootstrap", gui(fixture), fixture.plistURL.path]), "\(existing)")
+            #expect(writtenSpec(fixture)?.programPath == RunnerFixture.programPath, "\(existing)")
+        }
+    }
+
+    @Test func ensureLeavesAMatchingConfigurationWithAStaleEnvelope() throws {
+        let fixture = try fixture()
+        let spec = try installed(fixture)
+        let stale = RunnerFixture.now.addingTimeInterval(181)
+        let launchctl = FakeLaunchctl(serviceLoaded: true)
+        let registrar = fixture.registrar(launchctl: launchctl, executablePath: spec.programPath,
+                                          isExecutable: { access($0, X_OK) == 0 }, clock: stale)
+        #expect(registrar.status().exit == .drifted)
+        #expect(registrar.ensure() == .current)
+        #expect(!launchctl.calls.contains { $0.first == "bootout" || $0.first == "bootstrap" })
+        #expect(writtenSpec(fixture)?.token == spec.token)
+    }
+
+    @Test func ensureFailsWhenHomeDiffersFromTheAccountHome() throws {
+        let fixture = try fixture()
+        let launchctl = FakeLaunchctl(onBootstrap: fixture.standardRun())
+        let outcome = fixture.registrar(launchctl: launchctl, accountHome: { .value("/Users/someone-else") }).ensure()
+        guard case .failed(let reason, let lines) = outcome else {
+            Issue.record("\(outcome)")
+            return
+        }
+        #expect(reason == "셸의 HOME 이 계정 홈과 다름")
+        #expect(lines.first == Self.unchanged)
+        #expect(!launchctl.calls.contains { $0.first == "bootout" || $0.first == "bootstrap" })
+    }
+
+    @Test func ensureFailsOnAForeignPlist() throws {
+        let fixture = try fixture()
+        try StoreIO.ensureDirectory(at: fixture.launchAgents)
+        let bytes = try PropertyListSerialization.data(fromPropertyList: ["Label": "com.example.other"],
+                                                       format: .xml, options: 0)
+        try bytes.write(to: fixture.plistURL)
+        let launchctl = FakeLaunchctl()
+        let outcome = fixture.registrar(launchctl: launchctl).ensure()
+        #expect(outcome == .failed(reason: "기존 plist 의 Label 이 우리 것이 아님: \(fixture.plistURL.path)",
+                                   lines: [Self.unchanged, "기존 plist 의 Label 이 우리 것이 아님: \(fixture.plistURL.path)"]))
+        #expect(plistBytes(fixture) == bytes)
+    }
+
+    @Test func ensureSkipsWhileAnotherRegistrationHoldsTheLock() throws {
+        let fixture = try fixture()
+        let held = try fixture.holdRegisterLock()
+        defer { close(held) }
+        let launchctl = FakeLaunchctl(onBootstrap: fixture.standardRun())
+        let sleeps = SleepRecorder()
+        let outcome = fixture.registrar(launchctl: launchctl, sleeps: sleeps, lockBudget: .seconds(30)).ensure()
+        #expect(outcome == .skipped)
+        #expect(sleeps.total == .zero)
+        #expect(launchctl.calls.isEmpty)
+        #expect(plistBytes(fixture) == nil)
+    }
+
+    @Test func ensureWithoutAFirstRunnerLineIsUnconfirmed() throws {
+        let fixture = try fixture()
+        let outcome = fixture.registrar(launchctl: FakeLaunchctl()).ensure()
+        guard case .registeredUnconfirmed(let reason, let lines) = outcome else {
+            Issue.record("\(outcome)")
+            return
+        }
+        #expect(lines.first == Self.retained)
+        #expect(reason.hasPrefix("20초 안에 이 등록의 토큰을 단 실행 줄이 없음"))
+        #expect(writtenSpec(fixture) != nil)
+    }
+
+    @Test func ensureRegistersWithAnEmptyInventory() throws {
+        let fixture = try fixture()
+        try fixture.usage.writeInventory([])
+        let launchctl = FakeLaunchctl(onBootstrap: fixture.standardRun())
+        let outcome = fixture.registrar(launchctl: launchctl).ensure()
+        #expect(launchctl.calls.contains(["bootstrap", gui(fixture), fixture.plistURL.path]), "\(outcome)")
+        #expect(writtenSpec(fixture) != nil)
+        switch outcome {
+        case .registered, .registeredUnconfirmed: break
+        default: Issue.record("\(outcome)")
+        }
+    }
+
+    @Test func failureReasonSkipsStatusWordsAndFoldsNewlines() {
+        #expect(PublishAgentRegistrar.failureReason([Self.unchanged, "첫\n사유", "둘째"]) == "첫 사유")
+        #expect(PublishAgentRegistrar.failureReason([PublishAgentRegistrar.notRegistered, Self.retained, "a\r\nb"])
+                == "a b")
+        #expect(PublishAgentRegistrar.failureReason([Self.unchanged]) == PublishAgentRegistrar.noReason)
+        #expect(PublishAgentRegistrar.failureReason([]) == "사유 없음")
     }
 }

@@ -70,14 +70,36 @@ struct RunnerFixture {
                    sleeps: SleepRecorder = SleepRecorder(),
                    launchdStateHome: @escaping () -> PublishAgentRegistrar.LookupResult = { .value("") },
                    accountHome: (() -> PublishAgentRegistrar.LookupResult)? = nil,
-                   token: String = RunnerFixture.tokenA) -> PublishAgentRegistrar {
+                   token: String = RunnerFixture.tokenA,
+                   lockBudget: Duration = .seconds(1)) -> PublishAgentRegistrar {
         let accountHomeValue = self.home
         return PublishAgentRegistrar(
             launchAgentsDirectory: launchAgents, uid: uid, executablePath: executablePath,
             isExecutable: isExecutable, home: home ?? self.home, xdgConfigHome: nil, xdgStateHome: xdgStateHome,
             interval: interval, clock: { clock }, sleep: { sleeps.record($0) }, launchctl: launchctl,
             launchdStateHome: launchdStateHome, stateHomePrescription: Self.prescription,
-            accountHome: accountHome ?? { .value(accountHomeValue) }, token: { token })
+            accountHome: accountHome ?? { .value(accountHomeValue) }, token: { token }, lockBudget: lockBudget)
+    }
+
+    /// 등록 잠금을 이 시험의 열린 파일 기술로 쥔다. 돌려받은 기술자를 닫으면 풀린다.
+    func holdRegisterLock(xdgStateHome: String? = nil) throws -> Int32 {
+        let log = try self.log(xdgStateHome: xdgStateHome)
+        try StoreIO.ensureDirectory(at: log.directory)
+        let path = PublishAgentRegistrar.registerLockPath(log).path
+        let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        #expect(fd >= 0)
+        #expect(flock(fd, LOCK_EX | LOCK_NB) == 0)
+        return fd
+    }
+
+    /// 실재하는 실행 파일을 홈 아래에 만들고 그 경로를 돌려준다.
+    func makeProgram(_ name: String = "bin/cc-lane") throws -> String {
+        let program = URL(fileURLWithPath: home).appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: program.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n".utf8).write(to: program)
+        #expect(chmod(program.path, 0o755) == 0)
+        return program.path
     }
 
     /// 잡이 한 번 돈 모양 — LF 의 요약 줄과 실행 줄을 남기고 사용량 파일을 쓴다.

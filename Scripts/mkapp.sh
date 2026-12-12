@@ -719,11 +719,13 @@ install_and_register() {
     # 8. 발행 에이전트. 매 설치마다 번들 안의 CLI 로 다시 등록한다 — 교체가 옛 번들을 치웠으므로
     # 그 번들이나 다른 사본을 고정한 발행기를 남기지 않기 위해서다. 0 은 등록, 4 는 추적기 결함과 함께
     # 등록이다. 등록기는 옛 잡을 내린 뒤 plist 를 쓰고 올리므로 실패하면 발행 에이전트가 내려간 채일 수
-    # 있다. 되돌리지 않고 그 상태를 실패 줄에 함께 남긴다.
-    run_with_deadline 40 "$WORK/agent.out" "$WORK/agent.err" "$B/Contents/MacOS/$CLI_EXE" publish-agent register
+    # 있다. 되돌리지 않고 그 상태를 실패 줄에 함께 남긴다. 6단계가 띄운 앱도 시작할 때 같은 등록기로
+    # 에이전트를 확인하고, 둘은 등록 잠금으로 줄을 선다. 기한은 앱 쪽 등록이 잠금을 쥘 수 있는 시간(첫
+    # 실행 줄 대기 20초와 launchctl 호출)에 이 등록의 시간을 더한 값을 덮는다.
+    run_with_deadline 70 "$WORK/agent.out" "$WORK/agent.err" "$B/Contents/MacOS/$CLI_EXE" publish-agent register
     rc=$?
     if [ "$DEADLINE_HIT" -eq 1 ]; then
-        publish_agent_fail "발행 에이전트 등록이 40초 안에 끝나지 않았습니다"
+        publish_agent_fail "발행 에이전트 등록이 70초 안에 끝나지 않았습니다"
     fi
     case "$rc" in
         0) : ;;

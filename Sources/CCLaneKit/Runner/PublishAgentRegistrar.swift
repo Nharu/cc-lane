@@ -21,7 +21,21 @@ package struct PublishAgentReport: Equatable, Sendable {
     }
 }
 
-/// 주기 발행 LaunchAgent 의 `register`·`unregister`·`status` 순서.
+/// 앱이 시작할 때 부르는 `ensure()` 의 결과.
+package enum PublishAgentEnsureOutcome: Equatable, Sendable {
+    /// 구성이 맞아 아무것도 하지 않았다.
+    case current
+    /// 등록 순서가 종료 0(`false`) 또는 4(`true`) 로 끝났다.
+    case registered(trackerDefect: Bool)
+    /// 잡은 올라갔으나 첫 실행 줄이나 봉투 확인이 실패했다. 다음 발행 틱에 스스로 회복할 수 있다.
+    case registeredUnconfirmed(reason: String, lines: [String])
+    /// 다른 등록이 등록 잠금을 쥐고 있어 이번에는 확인하지 않았다.
+    case skipped
+    /// 사전 거부, plist 쓰기 실패, bootstrap 실패, 환경 해석 실패.
+    case failed(reason: String, lines: [String])
+}
+
+/// 주기 발행 LaunchAgent 의 `register`·`unregister`·`status` 순서와 앱 시작 때의 `ensure`.
 ///
 /// 환경을 직접 읽지 않는다. 셸 값, launchd 사용자 문맥의 상태 루트, 계정 홈, 실행 파일 경로는 모두
 /// 합성 루트가 구해 넘긴다 — Kit 은 엔진 가드 아래에 있고, 시험이 기기의 실제 계정과 launchd 도메인에
@@ -37,6 +51,10 @@ package struct PublishAgentRegistrar {
     package static let notRegistered = "등록되지 않음"
     package static let retained = "등록은 유지됨"
     package static let nothingInstalled = "설치된 것이 없음"
+    /// 상태 낱말이 아닌 사유 줄이 없을 때의 사유.
+    package static let noReason = "사유 없음"
+    /// 등록 잠금 파일의 이름. 로그 디렉터리 아래에 둔다.
+    package static let registerLockFileName = "publish-agent-register.lock"
 
     /// 실제 경로끼리 비교한다 — `/tmp` 는 `/private/tmp` 로 풀린다. 사용자별 임시 디렉터리는
     /// `/private/var/folders` 아래로 풀리므로 따로 두지 않는다.
@@ -63,8 +81,10 @@ package struct PublishAgentRegistrar {
     private let token: PublishAgentToken.Generator
     private let waitBudget: Duration
     private let pollInterval: Duration
+    private let lockBudget: Duration
 
-    /// `executablePath` 는 호출자가 실제 경로까지 푼 값이고, 구하지 못했으면 nil 이다.
+    /// `executablePath` 는 호출자가 실제 경로까지 푼 값이고, 구하지 못했으면 nil 이다. `lockBudget` 은
+    /// `register()` 가 등록 잠금을 기다리는 상한이며, `ensure()` 는 이 값과 상관없이 기다리지 않는다.
     package init(launchAgentsDirectory: URL, uid: uid_t, executablePath: String?,
                  isExecutable: @escaping (String) -> Bool = { access($0, X_OK) == 0 },
                  home: String?, xdgConfigHome: String?, xdgStateHome: String?, interval: Int64,
@@ -73,7 +93,8 @@ package struct PublishAgentRegistrar {
                  launchdStateHome: @escaping () -> LookupResult, stateHomePrescription: String,
                  accountHome: @escaping () -> LookupResult,
                  token: @escaping PublishAgentToken.Generator = PublishAgentToken.system,
-                 waitBudget: Duration = .seconds(20), pollInterval: Duration = .milliseconds(500)) {
+                 waitBudget: Duration = .seconds(20), pollInterval: Duration = .milliseconds(500),
+                 lockBudget: Duration = .seconds(30)) {
         self.launchAgentsDirectory = launchAgentsDirectory
         self.uid = uid
         self.executablePath = executablePath
@@ -91,6 +112,7 @@ package struct PublishAgentRegistrar {
         self.token = token
         self.waitBudget = waitBudget
         self.pollInterval = pollInterval
+        self.lockBudget = lockBudget
     }
 
     package var plistURL: URL { launchAgentsDirectory.appendingPathComponent(PublishAgentSpec.plistFileName) }
@@ -104,15 +126,122 @@ package struct PublishAgentRegistrar {
         let started = Self.seconds(clock())
         let registrationToken = token()
 
-        // 2. 사전 거부. launchctl 을 부르는 두 검사가 마지막이다.
+        // 2. 사전 거부.
+        let checked: Preflight
+        switch preflight() {
+        case .refused(let report): return report
+        case .passed(let passed): checked = passed
+        }
+
+        // 3. 로그 디렉터리.
+        let log = PublishAgentLog(environment: checked.environment)
+        let directoryResult = log.ensureDirectory()
+        if directoryResult != 0 {
+            return refuse(["로그 디렉터리를 만들지 못함: \(log.directory.path) (errno \(directoryResult))"])
+        }
+
+        // 잡을 내리기 전에 등록 잠금을 기다린다. 다른 등록과 겹치면 서로의 plist 를 지울 수 있다.
+        let lock: RegisterLock
+        switch RegisterLock.acquire(path: Self.registerLockPath(log), budget: lockBudget,
+                                    pollInterval: pollInterval, sleep: sleep) {
+        case .acquired(let acquired): lock = acquired
+        case .busy:
+            return refuse(["다른 발행 에이전트 등록이 끝나지 않음(\(lockBudget.components.seconds)초)"])
+        case .failed(let reason):
+            return refuse([reason])
+        }
+        defer { lock.release() }
+        return install(checked, log: log, started: started, token: registrationToken)
+    }
+
+    // MARK: ensure
+
+    /// 앱이 시작할 때 부른다. 등록 잠금을 기다리지 않고 한 번만 시도하며, 잠금을 얻으면 구성 어긋남을
+    /// 계산해 어긋남이 있을 때만 잠금을 쥔 채 `register()` 와 같은 순서로 등록한다. 봉투의 낡음과 틀림은
+    /// 어긋남으로 보지 않는다 — 기기를 꺼 두었다 켠 것만으로 발행기를 내렸다 올리지 않기 위해서다.
+    package func ensure() -> PublishAgentEnsureOutcome {
+        let started = Self.seconds(clock())
+        let registrationToken = token()
+
+        let environment: UsageEnvironment
+        do {
+            environment = try UsageEnvironment.resolve(home: home, xdgConfigHome: xdgConfigHome,
+                                                       xdgStateHome: xdgStateHome)
+        } catch {
+            return Self.outcome(refuse(["HOME·XDG_CONFIG_HOME·XDG_STATE_HOME 이 해석되지 않음: \(error)"]))
+        }
+        let log = PublishAgentLog(environment: environment)
+        let directoryResult = log.ensureDirectory()
+        if directoryResult != 0 {
+            return Self.outcome(refuse(["로그 디렉터리를 만들지 못함: \(log.directory.path) (errno \(directoryResult))"]))
+        }
+
+        let lock: RegisterLock
+        switch RegisterLock.acquire(path: Self.registerLockPath(log), budget: .zero,
+                                    pollInterval: pollInterval, sleep: sleep) {
+        case .acquired(let acquired): lock = acquired
+        case .busy: return .skipped
+        case .failed(let reason): return Self.outcome(refuse([reason]))
+        }
+        defer { lock.release() }
+
+        if configuration().isCurrent { return .current }
+        let checked: Preflight
+        switch preflight() {
+        case .refused(let report): return Self.outcome(report)
+        case .passed(let passed): checked = passed
+        }
+        let checkedLog = PublishAgentLog(environment: checked.environment)
+        return Self.outcome(install(checked, log: checkedLog, started: started, token: registrationToken))
+    }
+
+    /// 등록 보고를 `ensure()` 의 결과로 옮긴다.
+    private static func outcome(_ report: PublishAgentReport) -> PublishAgentEnsureOutcome {
+        switch report.exit {
+        case .success: return .registered(trackerDefect: false)
+        case .trackerDefect: return .registered(trackerDefect: true)
+        case .refused, .drifted:
+            let reason = failureReason(report.err)
+            if report.err.first == retained {
+                return .registeredUnconfirmed(reason: reason, lines: report.err)
+            }
+            return .failed(reason: reason, lines: report.err)
+        }
+    }
+
+    /// 보고의 `err` 가운데 상태 낱말이 아닌 첫 줄. 줄바꿈은 공백으로 바꾸고, 그런 줄이 없으면 `사유 없음` 이다.
+    package static func failureReason(_ err: [String]) -> String {
+        let statusWords: Set<String> = [unchanged, notRegistered, retained]
+        guard let line = err.first(where: { !statusWords.contains($0) }) else { return noReason }
+        return line.replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+    }
+
+    // MARK: 등록 순서
+
+    /// 사전 거부를 통과한 값.
+    private struct Preflight {
+        let programPath: String
+        let environment: UsageEnvironment
+    }
+
+    private enum PreflightResult {
+        case passed(Preflight)
+        case refused(PublishAgentReport)
+    }
+
+    /// 사전 거부. launchctl 을 부르는 두 검사가 마지막이다.
+    private func preflight() -> PreflightResult {
+        func refused(_ reasons: [String]) -> PreflightResult { .refused(refuse(reasons)) }
         guard let programPath = executablePath else {
-            return refuse(["실행 파일의 실제 경로를 구하지 못함"])
+            return refused(["실행 파일의 실제 경로를 구하지 못함"])
         }
         guard isExecutable(programPath) else {
-            return refuse(["실행할 수 없음: \(programPath)"])
+            return refused(["실행할 수 없음: \(programPath)"])
         }
         if Self.isEphemeral(programPath) {
-            return refuse([
+            return refused([
                 "프로그램 경로가 임시 루트 아래이거나 .build 성분을 가짐: \(programPath)",
                 "이 경로를 잡에 고정하면 make clean 이나 다시 빌드할 때 잡이 죽는다.",
                 "레포 루트에서 다음 한 줄로 고정 사본을 만들고 등록한다:",
@@ -121,52 +250,53 @@ package struct PublishAgentRegistrar {
         }
         switch readPlist() {
         case .absent, .ours: break
-        case .unparseable: return refuse(["기존 plist 를 해석하지 못함: \(plistURL.path)"])
-        case .foreign: return refuse(["기존 plist 의 Label 이 우리 것이 아님: \(plistURL.path)"])
+        case .unparseable: return refused(["기존 plist 를 해석하지 못함: \(plistURL.path)"])
+        case .foreign: return refused(["기존 plist 의 Label 이 우리 것이 아님: \(plistURL.path)"])
         }
         let environment: UsageEnvironment
         do {
             environment = try UsageEnvironment.resolve(home: home, xdgConfigHome: xdgConfigHome,
                                                        xdgStateHome: xdgStateHome)
         } catch {
-            return refuse(["HOME·XDG_CONFIG_HOME·XDG_STATE_HOME 이 해석되지 않음: \(error)"])
+            return refused(["HOME·XDG_CONFIG_HOME·XDG_STATE_HOME 이 해석되지 않음: \(error)"])
         }
         let homePrescription = "HOME 을 계정 홈으로 둔 셸(새 로그인 셸 등)에서 다시 등록한다."
         switch accountHome() {
         case .failed(let reason):
-            return refuse(["계정 홈을 조회하지 못함: \(reason)",
-                           "셸의 HOME: \(environment.inventory.home)", homePrescription])
+            return refused(["계정 홈을 조회하지 못함: \(reason)",
+                            "셸의 HOME: \(environment.inventory.home)", homePrescription])
         case .value(let accountHome) where accountHome != environment.inventory.home:
-            return refuse(["셸의 HOME 이 계정 홈과 다름",
-                           "셸의 HOME: \(environment.inventory.home)", "계정 홈: \(accountHome)",
-                           homePrescription])
+            return refused(["셸의 HOME 이 계정 홈과 다름",
+                            "셸의 HOME: \(environment.inventory.home)", "계정 홈: \(accountHome)",
+                            homePrescription])
         case .value:
             break
         }
         let domainResult = launchctl.run(["print", domain])
         if domainResult.exitCode != 0 {
-            return refuse(["launchctl print \(domain) 가 0 이 아님 (exit \(domainResult.exitCode)): gui 도메인이 없음"])
+            return refused(["launchctl print \(domain) 가 0 이 아님 (exit \(domainResult.exitCode)): gui 도메인이 없음"])
         }
         let shellStateHome = Self.normalized(xdgStateHome)
         switch launchdStateHome() {
         case .failed(let reason):
-            return refuse(["launchd 사용자 문맥의 XDG_STATE_HOME 을 읽지 못함: \(reason)",
-                           "셸: \(shellStateHome ?? "없음")", stateHomePrescription])
+            return refused(["launchd 사용자 문맥의 XDG_STATE_HOME 을 읽지 못함: \(reason)",
+                            "셸: \(shellStateHome ?? "없음")", stateHomePrescription])
         case .value(let raw):
             let launchdValue = Self.normalized(Self.trimmingTrailingNewlines(raw))
             if launchdValue != shellStateHome {
-                return refuse(["셸의 XDG_STATE_HOME 이 launchd 사용자 문맥의 값과 다름",
-                               "셸: \(shellStateHome ?? "없음")", "launchd: \(launchdValue ?? "없음")",
-                               stateHomePrescription])
+                return refused(["셸의 XDG_STATE_HOME 이 launchd 사용자 문맥의 값과 다름",
+                                "셸: \(shellStateHome ?? "없음")", "launchd: \(launchdValue ?? "없음")",
+                                stateHomePrescription])
             }
         }
+        return .passed(Preflight(programPath: programPath, environment: environment))
+    }
 
-        // 3. 로그 디렉터리.
-        let log = PublishAgentLog(environment: environment)
-        let directoryResult = log.ensureDirectory()
-        if directoryResult != 0 {
-            return refuse(["로그 디렉터리를 만들지 못함: \(log.directory.path) (errno \(directoryResult))"])
-        }
+    /// 등록 잠금을 쥔 채 도는 4~9단계. 로그 디렉터리는 호출자가 이미 만들었다.
+    private func install(_ checked: Preflight, log: PublishAgentLog, started: Int64,
+                         token registrationToken: String) -> PublishAgentReport {
+        let programPath = checked.programPath
+        let environment = checked.environment
 
         // 4. 올라와 있는 잡을 내린다. `print` 는 종료 상태만 본다.
         var bootedOut = false
@@ -313,30 +443,19 @@ package struct PublishAgentRegistrar {
     // MARK: status
 
     package func status() -> PublishAgentReport {
-        let plist = readPlist()
-        let jobLoaded = launchctl.run(["print", service]).exitCode == 0
+        let configuration = configuration()
+        let jobLoaded = configuration.jobLoaded
+        let spec = configuration.spec
+        let environment = configuration.environment
 
         var out: [String] = []
-        var drift: [String] = []
-        let spec: PublishAgentSpec?
-        switch plist {
-        case .absent: out.append("plist: 없음 (\(plistURL.path))"); spec = nil
-        case .unparseable: out.append("plist: 해석 불가 (\(plistURL.path))"); spec = nil
-        case .foreign: out.append("plist: 우리 것이 아님 (\(plistURL.path))"); spec = nil
-        case .ours(let found): out.append("plist: \(plistURL.path)"); spec = found
+        switch configuration.plist {
+        case .absent: out.append("plist: 없음 (\(plistURL.path))")
+        case .unparseable: out.append("plist: 해석 불가 (\(plistURL.path))")
+        case .foreign: out.append("plist: 우리 것이 아님 (\(plistURL.path))")
+        case .ours: out.append("plist: \(plistURL.path)")
         }
         out.append("잡: " + (jobLoaded ? "올라와 있음" : "없음"))
-
-        // 상태 루트는 잡이 실제로 쓰는 루트다. plist 를 읽지 못할 때만 셸 값으로 정한다.
-        let environment: UsageEnvironment?
-        if let spec {
-            environment = try? UsageEnvironment.resolve(home: spec.home, xdgConfigHome: spec.xdgConfigHome,
-                                                        xdgStateHome: spec.xdgStateHome)
-        } else {
-            environment = try? UsageEnvironment.resolve(home: home, xdgConfigHome: xdgConfigHome,
-                                                        xdgStateHome: xdgStateHome)
-        }
-
         if let spec {
             out.append("고정 경로: \(spec.programPath)")
             out.append("StartInterval: \(spec.interval)")
@@ -344,23 +463,11 @@ package struct PublishAgentRegistrar {
             out.append("환경 XDG_CONFIG_HOME: \(spec.xdgConfigHome ?? "없음")")
             out.append("환경 XDG_STATE_HOME: \(spec.xdgStateHome ?? "없음")")
             out.append("토큰: \(spec.token)")
-            drift += programDrift(spec.programPath)
-            if spec.interval != interval {
-                drift.append("StartInterval 어긋남 (\(spec.interval), 기대 \(interval))")
-            }
-            if environment == nil {
-                drift.append("plist 의 HOME·XDG 값이 해석되지 않음")
-            }
-            drift += launchdDrift(spec)
         }
 
+        var drift = configuration.drift
         if let environment {
             let log = PublishAgentLog(environment: environment)
-            var info = stat()
-            let directoryExists = stat(log.directory.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR
-            if spec != nil && !directoryExists {
-                drift.append("로그 디렉터리 없음: \(log.directory.path)")
-            }
             out.append("마지막 실행 줄: " + Self.describe(log.lastRunnerLine()))
             if let spec {
                 out.append("이 plist 토큰의 마지막 실행 줄: " + Self.describe(log.lastRunnerLine(token: spec.token)))
@@ -383,6 +490,57 @@ package struct PublishAgentRegistrar {
             return PublishAgentReport(exit: .drifted, out: out, err: drift)
         }
         return PublishAgentReport(exit: .success, out: out + ["정상"])
+    }
+
+    /// 에이전트 구성의 판독. 봉투는 보지 않는다 — `status()` 가 이 위에 봉투 검사를 더한다.
+    private struct Configuration {
+        let plist: PlistState
+        let jobLoaded: Bool
+        let spec: PublishAgentSpec?
+        /// 잡이 실제로 쓰는 상태 루트. plist 를 읽지 못할 때만 셸 값으로 정한다.
+        let environment: UsageEnvironment?
+        /// plist 가 우리 것일 때의 구성 어긋남.
+        let drift: [String]
+
+        /// plist 와 잡이 둘 다 있고 구성 어긋남이 없다.
+        var isCurrent: Bool { spec != nil && jobLoaded && drift.isEmpty }
+    }
+
+    private func configuration() -> Configuration {
+        let plist = readPlist()
+        let jobLoaded = launchctl.run(["print", service]).exitCode == 0
+        let spec: PublishAgentSpec?
+        if case .ours(let found) = plist { spec = found } else { spec = nil }
+
+        let environment: UsageEnvironment?
+        if let spec {
+            environment = try? UsageEnvironment.resolve(home: spec.home, xdgConfigHome: spec.xdgConfigHome,
+                                                        xdgStateHome: spec.xdgStateHome)
+        } else {
+            environment = try? UsageEnvironment.resolve(home: home, xdgConfigHome: xdgConfigHome,
+                                                        xdgStateHome: xdgStateHome)
+        }
+
+        var drift: [String] = []
+        if let spec {
+            drift += programDrift(spec.programPath)
+            if spec.interval != interval {
+                drift.append("StartInterval 어긋남 (\(spec.interval), 기대 \(interval))")
+            }
+            if environment == nil {
+                drift.append("plist 의 HOME·XDG 값이 해석되지 않음")
+            }
+            drift += launchdDrift(spec)
+            if let environment {
+                let directory = PublishAgentLog(environment: environment).directory
+                var info = stat()
+                let directoryExists = stat(directory.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR
+                if !directoryExists {
+                    drift.append("로그 디렉터리 없음: \(directory.path)")
+                }
+            }
+        }
+        return Configuration(plist: plist, jobLoaded: jobLoaded, spec: spec, environment: environment, drift: drift)
     }
 
     private func programDrift(_ pinned: String) -> [String] {
@@ -441,6 +599,50 @@ package struct PublishAgentRegistrar {
         case .ours(let spec): return .ours(spec)
         case .foreign: return .foreign
         case .unparseable: return .unparseable
+        }
+    }
+
+    package static func registerLockPath(_ log: PublishAgentLog) -> URL {
+        log.directory.appendingPathComponent(registerLockFileName)
+    }
+
+    /// 등록 순서 하나를 다른 프로세스의 등록과 줄 세우는 `flock`. 열린 파일 기술 하나를 쥔 채 등록을 이어
+    /// 가고, 끝나면 풀고 닫는다 — 같은 프로세스가 새로 열어 다시 잡으면 자기 자신과 막힌다. 무바운드
+    /// 대기는 두지 않는다. 경합은 `EWOULDBLOCK` 이므로 상한 소진은 `.busy` 이고, 그 밖의 errno 는 실패다.
+    private struct RegisterLock {
+        enum Acquisition {
+            case acquired(RegisterLock)
+            case busy
+            case failed(String)
+        }
+
+        let fd: Int32
+
+        static func acquire(path: URL, budget: Duration, pollInterval: Duration,
+                            sleep: (Duration) -> Void) -> Acquisition {
+            let fd = open(path.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+            if fd < 0 { return .failed("등록 잠금을 열지 못함: \(path.path) (errno \(errno))") }
+            var waited: Duration = .zero
+            while true {
+                if flock(fd, LOCK_EX | LOCK_NB) == 0 { return .acquired(RegisterLock(fd: fd)) }
+                let captured = errno
+                if captured == EINTR { continue }
+                guard captured == EWOULDBLOCK || captured == EAGAIN else {
+                    close(fd)
+                    return .failed("등록 잠금을 얻지 못함: \(path.path) (errno \(captured))")
+                }
+                if waited >= budget {
+                    close(fd)
+                    return .busy
+                }
+                sleep(pollInterval)
+                waited += pollInterval
+            }
+        }
+
+        func release() {
+            _ = flock(fd, LOCK_UN)
+            close(fd)
         }
     }
 
