@@ -1,4 +1,5 @@
 #!/bin/bash
+# cc-apply-check: v1
 # CC Lane.app 조립 + 서명 + 서명 후 산출물 게이트.
 #
 # SwiftPM 은 .app 을 조립하지 않으므로 번들 레이아웃·Info.plist·LaunchAgent plist·codesign 은
@@ -14,6 +15,9 @@
 #       BIN/cc-lane 링크 → 로그인 항목 등록 → 사후 조건 → 번들 CLI 로 발행 에이전트 재등록.
 #       설치 이름은 cc-lane.app 이다. INSTALL 기본값은 /Applications, BIN 기본값은 사용자
 #       데이터베이스의 홈 아래 .local/bin 이다.
+#       CC_APPLY_CHECK 가 kickoff 또는 pre-apply 이면 적용 대신 점검만 한다 — 명령·서명 신원·설치
+#       디렉토리 쓰기 권한·입력 스탬프·링크 자리를 읽고, 통과하면 마지막 줄 `cc-apply-check: ok` 와 0 으로
+#       끝난다. 빌드·서명·설치·등록은 하지 않는다. 그 밖의 비어 있지 않은 값은 사용법 실패다.
 #   Scripts/mkapp.sh --check-installed [--install-dir DIR] [--bin-dir DIR] [--launch-agents-dir DIR]
 #       읽기 전용 프로브. 설치본·입력 스탬프·등록 상태·링크·발행 에이전트 고정 경로로 적용이 필요한지
 #       판정한다. LaunchAgents 기본값은 사용자 데이터베이스의 홈 아래 Library/LaunchAgents 다.
@@ -736,6 +740,35 @@ install_and_register() {
     exit 0
 }
 
+# apply_check — 적용 모드의 점검. 적용이 기대는 전제만 읽고 아무것도 쓰거나 바꾸지 않는다. 실패는
+# 적용과 같은 종료 코드(1 사전 점검 실패, 3 서명 신원 부재)로 끝나고, 통과하면 stdout 마지막 줄이
+# `cc-apply-check: ok` 다.
+apply_check() {
+    local B="$INSTALL_DIR/$INSTALL_NAME" L="$BIN_DIR/$LINK_NAME"
+    local cmd rc
+
+    for cmd in swift codesign security plutil ditto dscl launchctl git ps pgrep ln open; do
+        command -v "$cmd" >/dev/null 2>&1 || apply_fail "점검: 명령이 없습니다: $cmd"
+    done
+    if ! identity_available "$IDENTITY"; then
+        echo "mkapp: 서명 신원을 찾을 수 없습니다: $IDENTITY" >&2
+        exit 3
+    fi
+    [ -w "$INSTALL_DIR" ] || apply_fail "점검: 설치 디렉토리에 쓸 수 없습니다: $INSTALL_DIR"
+    stamp_inputs >/dev/null; rc=$?
+    case "$rc" in
+        0) : ;;
+        3) apply_fail "점검: 입력 경로(Package.swift Sources Plugins Scripts/mkapp.sh)에 수정되었거나 추적되지 않는 파일이 있습니다" ;;
+        *) apply_fail "점검: 입력 스탬프를 계산할 수 없습니다: $ROOT" ;;
+    esac
+    if [ -e "$L" ] && [ ! -L "$L" ]; then
+        apply_fail "점검: 링크 자리에 심볼릭 링크가 아닌 것이 있어 덮어쓰지 않습니다: $L"
+    fi
+    echo "mkapp: 점검 통과 — 설치 자리 $B, 링크 $L"
+    echo "cc-apply-check: ok"
+    exit 0
+}
+
 # publish_agent_fail <사유> — 발행 에이전트 등록 실패. 등록의 stderr 첫 줄과 다시 읽은
 # `publish-agent status` 의 종료 코드(또는 기한 초과)를 같은 적용 실패 줄에 남긴다. status 의 stdout 은
 # 토큰을 담으므로 내보내지 않는다.
@@ -1049,7 +1082,11 @@ case "$MODE" in
         probe_installed ;;
     apply)
         resolve_install_paths
-        install_and_register ;;
+        case "${CC_APPLY_CHECK:-}" in
+            "") install_and_register ;;
+            kickoff|pre-apply) apply_check ;;
+            *) usage_fail "CC_APPLY_CHECK 는 kickoff 또는 pre-apply 만 받습니다: $CC_APPLY_CHECK" ;;
+        esac ;;
     build)
         build_app "$OUT_DIR" "$IDENTITY" "$SKIP_BUILD" ;;
     check)
