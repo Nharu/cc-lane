@@ -15,6 +15,14 @@ enum ExitCode: Int32 {
     /// 도는데 우리가 읽지 못하는 결함이라 사람이 들여다봐야 한다. 라우터 엔진이 쓰는 종료 코드 4 와는
     /// 다른 뜻이다.
     case trackerDefect = 4
+    /// `lease acquire`·`run` 에서 지금은 줄 계정이 없다. 다시 해 볼 수 있다(`sysexits.h` 의 `EX_TEMPFAIL`).
+    case tempFail = 75
+    /// `run` 이 exec 전에 거부했거나 사용법이 틀렸다.
+    case runRefused = 125
+    /// `run` 의 명령을 실행할 수 없다.
+    case cannotExecute = 126
+    /// `run` 의 명령을 찾을 수 없다.
+    case commandNotFound = 127
 }
 
 enum Console {
@@ -51,8 +59,9 @@ enum AccountCommands {
         add 는 --config-dir 가 없으면 $HOME/.claude-<id> 를 만들고 공유 링크를 준비한다. 새 계정의
         unattended 기본값은 disabled 다 — 사람이 그 디렉터리 안에서 로그인한 뒤 set 으로 enabled 로 올린다.
         사람의 대화형 디렉터리 $HOME/.claude-cc 는 --config-dir 와 --interactive-reserved 로만 올린다.
-        set --interactive-lending auto 는 대화형 예약 계정의 남는 한도 대여를 허용하고, 예약이 아닌 계정에는
-        거부된다. 손으로 고친 잘못된 값은 --interactive-lending off 로 지운다.
+        set --interactive-lending auto 는 대화형 예약 계정의 남는 한도를 cc-cmds 런에 빌려주는 것을 허용하고,
+        예약이 아닌 계정에는 거부된다. 대여는 cc-cmds 런에만 가고 cc-lane run·lease 로 받은 실행에는 가지 않는다.
+        손으로 고친 잘못된 값은 --interactive-lending off 로 지운다.
         --publish-only 는 같은 계정(cc)으로 로그인한 두 번째 디렉터리를 발행 전용 행으로 올린다. 발행 전용
         행은 예약이 아니고 무인 사용이 꺼져 있어야 하며, 그 행에 예약·무인 사용·대여 auto 를 거는 변경은
         거부된다. 퇴역하려면 set --publish-only false 로 먼저 끈다.
@@ -222,6 +231,13 @@ enum AccountCommands {
                 if lending != nil {
                     Console.out("interactive_lending=\(account.interactiveLending.rawValue) "
                                 + "등록=\(account.isLendingEnrolled ? "yes" : "no")")
+                }
+                if lending == .auto {
+                    let present = CCCmdsPresence.probe(stateDirectory: engine.environment.ccCmdsStateDirectory)
+                    if let note = AccountGuidance.lendingEnrollmentNote(lending: lending,
+                                                                        ccCmdsStatePresent: present == .present) {
+                        Console.out(note)
+                    }
                 }
                 if publishOnly != nil {
                     Console.out("publish_only=\(account.publishOnly) 발행전용=\(account.isPublishOnly)")
