@@ -327,6 +327,35 @@ import Testing
         #expect(sink.recorded() == [.accountMoveContractBroken(version: "unknown")])
     }
 
+    /// 판정할 수 없는 실행 파일은 `undetermined` 행을 한 번 남기고 알리지 않는다.
+    @Test func undeterminedContractIsRecordedOnceWithoutNotice() async throws {
+        let home = "/home/fixture"
+        let binary = home + "/.local/bin/claude"
+        var bytes = Data([0xcf, 0xfa, 0xed, 0xfe])
+        bytes.append(Data("sessionOwnerHold approvedAccountMoves".utf8))
+        let fixed = bytes
+        let probe = AccountMoveContractProbe(fileSystem: AccountMoveContractFileSystem(
+            isExecutableFile: { $0 == binary }, resolve: { $0 },
+            identity: { _ in .init(size: Int64(fixed.count), modified: 1) }, read: { _ in fixed }))
+        let audit = InMemoryAuditLog()
+        let slot = AccountMoveHomeSlot()
+        slot.install(home)
+        let notices = AccountMoveNoticeSlot()
+        let sink = RecordingNoticeSink()
+        notices.install(sink)
+        let signal = AccountMoveApprovalSignal(
+            snapshots: { () throws(VaultError) in [] }, audit: audit, actor: .scheduler, home: slot,
+            notices: notices, probe: probe)
+
+        signal.requestContractCheck()
+        signal.requestContractCheck()
+        await OffPool.runNonThrowing { signal.waitForContractChecks() }
+        #expect(audit.recorded() == [AuditEvent(
+            event: AccountMoveApprovalSignal.contractEvent, actor: .scheduler,
+            fields: ["verdict": .string("undetermined"), "version": .string("unknown")])])
+        #expect(sink.recorded().isEmpty)
+    }
+
     // MARK: - 레인 핵심의 시작 진입점
 
     private func core(_ fixture: RebindFixture, audit: InMemoryAuditLog) throws -> InteractiveLaneCore {
