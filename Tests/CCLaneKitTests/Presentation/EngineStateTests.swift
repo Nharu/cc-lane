@@ -22,6 +22,7 @@ private actor CollectingPoster: NotificationPosting {
 @MainActor
 @Suite struct EngineStateTests {
     private static let now = Date(timeIntervalSince1970: 1_800_000_000)
+    private let trash = FixtureTrash()
 
     private func state(_ status: NotificationAuthorization = .authorized) -> EngineState {
         EngineState(notifications: NotificationGate(authorizer: FixedAuthorizer(status: status)))
@@ -308,6 +309,23 @@ private actor CollectingPoster: NotificationPosting {
         s.applyTick(knownTick(), at: Self.now)
         #expect(s.occupancy == nil)
         #expect(s.rows.map(\.runnerCount) == [nil])
+    }
+
+    /// 틱의 인벤토리가 행의 역할로 닿고, 인벤토리가 없는 틱을 반영하면 역할을 모른다.
+    @Test func inventoryRidesTheTickIntoTheRowRoles() throws {
+        let fixture = try InventoryFixture(trash: trash)
+        try fixture.write(InventoryFixture.document([
+            InventoryFixture.account("a", fixture.accountDirectory("a"), unattended: "enabled"),
+        ]))
+        let s = state()
+        var tick = knownTick()
+        tick.inventoryAccounts = try #require(TickWork.inventoryAccounts(fixture.environment))
+        s.applyTick(tick, at: Self.now)
+        #expect(s.rows.map(\.role) == [.unattended])
+        #expect(s.derived(at: Self.now).accounts.map(\.monitorOnly) == [false])
+        s.applyTick(knownTick(), at: Self.now)
+        #expect(s.inventoryAccounts == nil)
+        #expect(s.rows.map(\.role) == [nil])
     }
 
     /// 같은 리셋권 기록으로 있음 → 없음 틱을 차례로 반영해도 알림 식별자가 같아 다시 나가지 않는다.
