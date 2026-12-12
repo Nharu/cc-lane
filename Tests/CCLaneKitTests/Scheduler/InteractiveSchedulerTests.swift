@@ -142,7 +142,7 @@ import Foundation
         let sink: RecordingNoticeSink
         let store: SchedulerEnvelopeStore
         let heartbeat: TickHeartbeat
-        /// 자동 스왑 스위치가 읽는 정책 설정 파일. 처음에는 없다.
+        /// 자동 스왑 스위치가 읽는 정책 설정 파일. 처음에는 스위치 `true` 와 현재 판 `auto-swap` 동의가 들어 있다.
         let configFile: URL
 
         func setAutoSwap(_ text: String) throws {
@@ -165,8 +165,14 @@ import Foundation
         var now: Int64 { Int64(clocks.wall().timeIntervalSince1970.rounded(.down)) }
     }
 
+    /// 자동 스왑을 켜는 설정: 스위치 `true` 와 현재 판 `auto-swap` 동의.
+    private static let autoSwapOn =
+        #"{"autoSwap":{"enabled":true},"consent":{"auto-swap":{"version":1,"acceptedAt":"2026-01-01T00:00:00Z"}}}"#
+
+    /// `autoSwapConfig` 가 `nil` 이면 설정 파일을 만들지 않는다.
     private func makeHarness(envelope: TimingEnvelope = .empty, envelopeOnDisk: Bool = true,
-                             config: CoordinatorConfig = .init()) throws -> Harness {
+                             config: CoordinatorConfig = .init(),
+                             autoSwapConfig: String? = autoSwapOn) throws -> Harness {
         let fm = FileManager.default
         let root = testTemporaryRoot.appendingPathComponent("cc-lane-scheduler-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
@@ -195,6 +201,7 @@ import Foundation
         let facts = ScriptedFacts(documentFile: documentFile)
         let heartbeat = TickHeartbeat()
         let configFile = root.appendingPathComponent("cc-swap.config.json")
+        if let autoSwapConfig { try Data(autoSwapConfig.utf8).write(to: configFile) }
         let scheduler = InteractiveScheduler(
             gate: gate, facts: facts, submitter: submitter, store: store, notices: notices, audit: audit,
             heartbeat: heartbeat, clocks: clocks, mutationClock: MutationClock(), wakeHint: wakeHint,
@@ -550,9 +557,44 @@ import Foundation
         #expect(harness.audit.last(event: "scheduler_hold")?.fields["reason"] == .string("auto_swap_disabled"))
         #expect(harness.coordinator.submitted.isEmpty)
 
-        try harness.setAutoSwap(#"{"autoSwap":{"enabled":true}}"#)
+        try harness.setAutoSwap(Self.autoSwapOn)
         harness.scheduler.runTick()
         #expect(harness.coordinator.submitted.count == 1)
+        harness.coordinator.fulfillLast(Self.quietOutcome)
+        await harness.scheduler.waitForOutcome()
+    }
+
+    /// 설정 파일이 없거나, 스위치가 없거나, 스위치만 `true` 이고 동의가 없으면 자동 스왑은 꺼짐이다 — 보류하고
+    /// 제출하지 않는다.
+    @Test(arguments: [
+        nil,
+        #"{"lanes":{}}"#,
+        #"{"autoSwap":{}}"#,
+        #"{"autoSwap":{"enabled":true}}"#,
+        #"{"autoSwap":{"enabled":true},"consent":{"auto-swap":{"version":0,"acceptedAt":"2026-01-01T00:00:00Z"}}}"#,
+        #"{"consent":{"auto-swap":{"version":1,"acceptedAt":"2026-01-01T00:00:00Z"}}}"#,
+    ] as [String?])
+    func switchWithoutConsentHolds(config: String?) throws {
+        let harness = try makeHarness(autoSwapConfig: config)
+        harness.scheduler.runTick()
+        harness.clocks.awake(30)
+        harness.scheduler.runTick()
+        let holds = harness.events("scheduler_hold")
+        #expect(holds.count == 1)
+        #expect(holds.first?.fields["reason"] == .string("auto_swap_disabled"))
+        #expect(harness.coordinator.submitted.isEmpty)
+        #expect(harness.facts.gatherCount == 0)
+    }
+
+    /// 스위치와 동의가 함께 있으면 기존 제출 경로를 탄다. 동의를 나중에 기록해도 다음 틱이 제출한다.
+    @Test func switchWithConsentSubmits() async throws {
+        let harness = try makeHarness(autoSwapConfig: #"{"autoSwap":{"enabled":true}}"#)
+        harness.scheduler.runTick()
+        #expect(harness.coordinator.submitted.isEmpty)
+        try FeatureConsent(file: harness.configFile).record(.autoSwap, at: Date(timeIntervalSince1970: 1_700_000_000))
+        harness.scheduler.runTick()
+        let request = try #require(harness.coordinator.submitted.first)
+        #expect(request.intent == .rebind(lane: .cc, targetSlug: "b"))
         harness.coordinator.fulfillLast(Self.quietOutcome)
         await harness.scheduler.waitForOutcome()
     }

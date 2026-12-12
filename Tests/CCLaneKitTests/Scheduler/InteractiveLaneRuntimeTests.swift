@@ -267,6 +267,28 @@ import Foundation
         #expect(hold.fields["reason"] == .string("latched"))
     }
 
+    /// 조립 런타임의 스케줄러는 받은 정책 설정 파일로 자동 스왑 스위치를 읽는다. 키 없는 설치(파일 없음)에서 첫
+    /// 틱은 사실을 모으지 않고 `auto_swap_disabled` 로 보류한다.
+    @Test func missingPolicyConfigHoldsTheFirstTick() throws {
+        let rig = try makeRig()
+        #expect(!FileManager.default.fileExists(atPath: rig.policyConfigFile.path))
+        let runtime = try assemble(rig)
+        runtime.scheduler.runTick()
+        let hold = try #require(rig.audit.last(event: "scheduler_hold"))
+        #expect(hold.fields["reason"] == .string("auto_swap_disabled"))
+        #expect(rig.audit.last(event: "scheduler_submitted") == nil)
+    }
+
+    /// 스위치만 `true` 이고 동의가 없는 설정 파일도 같은 보류다.
+    @Test func switchWithoutConsentHoldsTheFirstTick() throws {
+        let rig = try makeRig()
+        try Data(#"{"autoSwap":{"enabled":true}}"#.utf8).write(to: rig.policyConfigFile)
+        let runtime = try assemble(rig)
+        runtime.scheduler.runTick()
+        let hold = try #require(rig.audit.last(event: "scheduler_hold"))
+        #expect(hold.fields["reason"] == .string("auto_swap_disabled"))
+    }
+
     // MARK: - 틱 미시작
 
     /// 시작하지 않은 런타임은 조립 시각부터 잰다.

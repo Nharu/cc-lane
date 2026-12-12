@@ -44,7 +44,7 @@ struct AppPaths {
         return AppPaths(
             env: env,
             auditLogFile: AppLayout.auditLogFile(env: env),
-            configFile: ccLane.appendingPathComponent(AppLayout.configFileName),
+            configFile: FeatureSwitch.policyConfigFile(accountHome: home),
             usageFile: UsageSnapshotReader.defaultPath(environment: environment),
             resetPassFile: usageEnvironment?.resetPassFile,
             ccCmdsStateDirectory: usageEnvironment?.inventory.ccCmdsStateDirectory,
