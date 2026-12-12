@@ -70,6 +70,8 @@ final class EngineState {
     private(set) var ccCmds: CCCmdsPresence = .present
     /// 마지막 틱의 계정별 산 임대 수. 판정할 수 없었거나 틱 전이면 `nil` 이고 실행 수 줄이 없다.
     private(set) var occupancy: [String: Int]?
+    /// 마지막 틱의 인벤토리 계정 목록. 읽지 못했거나 틱 전이면 `nil` 이고 카드에 역할이 보이지 않는다.
+    private(set) var inventoryAccounts: [InventoryAccount]?
     let notifications: NotificationGate
 
     init(notifications: NotificationGate) {
@@ -79,7 +81,8 @@ final class EngineState {
     /// 리셋권 칸은 마지막 틱 시각으로 판정한다 — 틱 사이에 배지가 바뀌면 알림 장부와 어긋난다.
     var rows: [AccountRow] {
         AccountPresentation.rows(usage: usage, config: config, resetPasses: resetPasses,
-                                 now: Self.epochSeconds(lastTickAt ?? Date()), ccCmds: ccCmds, occupancy: occupancy)
+                                 now: Self.epochSeconds(lastTickAt ?? Date()), ccCmds: ccCmds, occupancy: occupancy,
+                                 inventory: inventoryAccounts)
     }
 
     /// 폭 판정과 접근성 설정 없이 만든 제목. 상태 내보내기와 시험이 쓴다 — 그리는 쪽은 아래 메서드로
@@ -160,6 +163,7 @@ final class EngineState {
         resetPasses = result.resetPasses
         ccCmds = result.ccCmds
         occupancy = result.occupancy
+        inventoryAccounts = result.inventoryAccounts
         presentResetPassAlerts(at: now)
     }
 
@@ -316,6 +320,7 @@ final class EngineState {
         config = scene.config
         resetPasses = nil
         occupancy = nil
+        inventoryAccounts = nil
         borrow = scene.borrow
         menuNotices = scene.notices
         schedulerNotices = []
@@ -443,7 +448,7 @@ struct DerivedAccount: Codable, Sendable, Equatable {
 
     init(_ row: AccountRow) {
         id = row.id
-        monitorOnly = row.isMonitorOnly
+        monitorOnly = row.role == .monitorOnly
         showInMenuBar = row.showsInMenuBar
         fiveHour = DerivedWindow(row.usage.fiveHour)
         sevenDay = DerivedWindow(row.usage.sevenDay)

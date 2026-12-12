@@ -6,12 +6,11 @@ struct AccountRow: Identifiable, Equatable, Sendable {
     /// 계정 slug. 사용량 파일의 `id` 와 config 의 slug 는 같은 이름공간이다.
     let id: String
     let usage: AccountUsage
-    /// 어느 레인 우선순위에도 없는 계정. 스왑 대상이 아니고 사용량만 본다.
-    let isMonitorOnly: Bool
     /// 「메뉴에 표시」 토글 — 드롭다운에 이 계정 카드를 보인다.
     let showsInMenuBar: Bool
-    /// 이 계정을 우선순위에 올린 레인.
-    let lanes: [String]
+    /// 인벤토리 상태에서 정한 역할. 인벤토리를 읽지 못했거나 인벤토리에 이 id 가 없으면 `nil` 이고, 카드와 접근성
+    /// 문장에 역할이 보이지 않는다.
+    var role: AccountRole? = nil
     /// 리셋권 요약 줄. 보유가 없거나 기록이 없으면 `nil`, 기록을 읽지 못했으면 그 사실이다.
     var resetPassLine: String? = nil
     var resetPassBadges: [ResetPassBadge] = []
@@ -20,6 +19,34 @@ struct AccountRow: Identifiable, Equatable, Sendable {
     /// 이 계정을 쓰고 있는 산 임대(라우터 `grant` 와 실행 임대)의 수. 점유를 판정할 수 없었으면 `nil`, 점유 표에 이 id 가
     /// 없으면 0 이다.
     var runnerCount: Int? = nil
+}
+
+/// 계정 카드의 역할. 인벤토리 항목의 무인 상태와 대화형 예약·대여 등록·발행 전용에서 정한다.
+enum AccountRole: Equatable, Sendable {
+    /// 무인 사용이 켜져 있다(`unattended=enabled`).
+    case unattended
+    /// 새 무인 임대를 받지 않고 살아 있는 임대만 끝까지 간다(`unattended=draining`).
+    case draining
+    /// 무인 꺼짐이고 대여에 등록돼 있다.
+    case lendingEnrolled
+    /// 무인 꺼짐이고 대화형 예약이다.
+    case interactiveReserved
+    /// 무인 꺼짐이고 발행 전용이다.
+    case publishOnly
+    /// 그 밖의 무인 꺼짐 — 사용량만 본다.
+    case monitorOnly
+
+    /// 카드 오른쪽 위와 접근성 문장의 역할 문구.
+    var label: String {
+        switch self {
+        case .unattended: return "무인 사용"
+        case .draining: return "무인 정리 중"
+        case .lendingEnrolled: return "대여 등록"
+        case .interactiveReserved: return "대화형 예약"
+        case .publishOnly: return "발행 전용"
+        case .monitorOnly: return "모니터 전용"
+        }
+    }
 }
 
 /// 드롭다운 계정 목록의 정렬 기준. 사례 순서가 메뉴 항목 순서이고, 원값이 설정 파일에 적히는 문자열이다.
@@ -175,17 +202,36 @@ enum AccountPresentation {
     /// 계정 집합 = 사용량 파일의 계정 ∪ config 우선순위의 slug. 이름순.
     ///
     /// 한쪽만 쓰면 사라지는 계정이 생긴다 — 우선순위에만 있고 아직 사용량이 발행되지 않은 계정,
-    /// 사용량은 발행되지만 어느 레인에도 오르지 않은(monitor-only) 계정.
+    /// 사용량은 발행되지만 어느 레인에도 오르지 않은 계정.
     static func accountIDs(usage: UsageSnapshot, config: PolicyConfig) -> [String] {
         usage.accountIDs.union(config.pooledSlugs).sorted()
     }
 
+    /// 인벤토리 항목의 역할. 무인 상태(사용·정리 중)를 먼저 보고, 무인 꺼짐이면 대여 등록 → 대화형 예약 → 발행 전용
+    /// 순서로 처음 맞는 것이며, 어느 것도 아니면 모니터 전용이다. 대여 등록은 대화형 예약을 전제로 하므로 먼저 본다.
+    static func role(of account: InventoryAccount) -> AccountRole {
+        switch account.unattended {
+        case .enabled: return .unattended
+        case .draining: return .draining
+        case .disabled:
+            if account.isLendingEnrolled { return .lendingEnrolled }
+            if account.interactiveReserved { return .interactiveReserved }
+            if account.isPublishOnly { return .publishOnly }
+            return .monitorOnly
+        }
+    }
+
     /// `resetPasses` 가 `nil` 이면 기록을 읽지 않은 것이고 리셋권 칸은 비어 있다. `now` 는 epoch 초다. `ccCmds` 는
     /// 리셋권 요약 줄의 종류 이름에 넘기는 판정이다. `occupancy` 는 인벤토리 id 로 키를 잡은 산 임대 수이고, `nil` 이면
-    /// 모든 행의 실행 수가 `nil` 이다.
+    /// 모든 행의 실행 수가 `nil` 이다. `inventory` 는 인벤토리 계정 목록이고, 행의 역할을 같은 id 의 항목에서 정한다 —
+    /// `nil` 이거나 그 id 가 없으면 역할이 `nil` 이다.
     static func rows(usage: UsageSnapshot, config: PolicyConfig, resetPasses: ResetPassRead? = nil, now: Int64 = 0,
                      calendar: Calendar = .autoupdatingCurrent, ccCmds: CCCmdsPresence = .present,
-                     occupancy: [String: Int]? = nil) -> [AccountRow] {
+                     occupancy: [String: Int]? = nil, inventory: [InventoryAccount]? = nil) -> [AccountRow] {
+        var roles: [String: AccountRole] = [:]
+        for account in inventory ?? [] where roles[account.id] == nil {
+            roles[account.id] = role(of: account)
+        }
         var record: ResetPassRecord?
         var alerts: [ResetPassAlert] = []
         if case .present(let present)? = resetPasses {
@@ -196,9 +242,8 @@ enum AccountPresentation {
         return accountIDs(usage: usage, config: config).map { id in
             var row = AccountRow(id: id,
                                  usage: usage.usage(for: id),
-                                 isMonitorOnly: config.isMonitorOnly(id),
                                  showsInMenuBar: config.showsInMenuBar(id),
-                                 lanes: config.lanes(containing: id))
+                                 role: roles[id])
             if case .unreadable? = resetPasses {
                 row.resetPassLine = ResetPassPresentation.unreadableLine
             } else if let record {
@@ -664,7 +709,14 @@ enum AccountPresentation {
         return "실행 \(count)건 사용 중"
     }
 
-    /// 계정 카드 한 요소의 문장. 기증자는 id 뒤에 역할이 들어간다. 창 문장은 카드가 그리는 막대 행
+    /// 계정 카드 오른쪽 위의 문구. 기증 설명이 있으면 그것, 없으면 행 역할의 문구이고, 역할도 없으면 `nil` 이라 그리지
+    /// 않는다.
+    static func cardDescription(row: AccountRow, donorDescription: String?) -> String? {
+        donorDescription ?? row.role?.label
+    }
+
+    /// 계정 카드 한 요소의 문장. 머리는 id, 기증 설명이 있으면 `, 기증 중, <설명>`, 역할이 있으면 `, <역할 문구>`
+    /// 순서다 — 역할 문구는 카드 오른쪽 위와 같은 ``AccountRole/label`` 이다. 창 문장은 카드가 그리는 막대 행
     /// (`visibleWindows`)만 읽고, 행마다 단계·창 경과·예상 소진을 화면과 같이 더한다. 실행 수 줄은 창 문장 뒤에 오고,
     /// `suppressesRunnerLine` 이 참이면 카드와 같이 넣지 않는다.
     static func accountCardAccessibilityLabel(row: AccountRow, now: Date, donorDescription: String? = nil,
@@ -673,11 +725,7 @@ enum AccountPresentation {
                                               locale: Locale = .autoupdatingCurrent) -> String {
         var head = row.id
         if let donorDescription { head += ", 기증 중, \(donorDescription)" }
-        if row.isMonitorOnly {
-            head += ", 모니터 전용"
-        } else if !row.lanes.isEmpty {
-            head += ", 레인 \(row.lanes.joined(separator: ", "))"
-        }
+        if let role = row.role { head += ", \(role.label)" }
         let windows = visibleWindows(row.usage).map { span in
             windowAccessibilityText(span, reading(row.usage, span), now: now, calendar: calendar, locale: locale)
         }
