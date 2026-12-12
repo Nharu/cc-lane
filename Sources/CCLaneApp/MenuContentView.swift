@@ -355,6 +355,9 @@ struct MenuContentView: View {
             NoticeBanner(text: "키체인이 잠겨 있습니다. 잠금이 풀릴 때까지 자격증명 작업을 하지 않습니다.",
                          symbol: "lock.fill")
         }
+        if let problem = state.publishAgentProblem {
+            NoticeBanner(text: problem)
+        }
         if state.showsStaleUsageNotice {
             NoticeBanner(text: EngineState.staleUsageNoticeText)
         }

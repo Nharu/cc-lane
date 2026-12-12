@@ -87,6 +87,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
     private let configQueue = DispatchQueue(label: "cc-lane.app.config-watch")
     /// 리셋권 기록 쓰기. 잠금을 기다릴 수 있으므로 메인에서 하지 않는다.
     private let resetPassQueue = DispatchQueue(label: "cc-lane.app.reset-pass")
+    /// 발행 에이전트 확인. 등록은 첫 실행 줄을 기다리며 스레드를 재우므로 메인과 협력 풀 밖에서 한다.
+    private let publishAgentQueue = DispatchQueue(label: "cc-lane.app.publish-agent")
 
     private var daemonLock: DaemonLock?
     private var auditLog: AuditLog?
@@ -150,6 +152,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
 
         auditLog = AuditLog(path: paths.auditLogFile)
         healCLILink()
+        ensurePublishAgent()
         recordBorrowEnvironment()
         let store = StateStore<AppDurableState, AppDerivedState>(path: paths.env.vault.stateFile)
         stateStore = store
@@ -381,6 +384,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
                                   "target": .string(healer.targetPath)])
     }
 
+    // MARK: - 발행 에이전트
+
+    /// 잠금을 얻은 인스턴스만 부른다. 사용량 발행 에이전트가 없거나 구성이 어긋나 있으면 번들 CLI 를 고정해
+    /// 등록한다. 설치 스크립트의 등록과는 등록 잠금으로 줄을 서고, 잠금이 점유 중이면 이번에는 건너뛴다.
+    /// 행위자는 `.watchdog` 이다 — 사람이 촉발하지 않은 자동 교정이다.
+    private func ensurePublishAgent() {
+        let bundleURL = Bundle.main.bundleURL.resolvingSymlinksInPath()
+        guard PublishAgentNotice.isApplicable(bundleURL: bundleURL) else { return }
+        let environment = ProcessInfo.processInfo.environment
+        publishAgentQueue.async { [weak self] in
+            let outcome = PublishAgentNotice.check(bundleURL: bundleURL) {
+                Self.makePublishAgentRegistrar(bundleURL: bundleURL, environment: environment)
+            }
+            guard let outcome else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.publishAgentChecked(outcome) }
+            }
+        }
+    }
+
+    private func publishAgentChecked(_ outcome: PublishAgentEnsureOutcome) {
+        if let event = PublishAgentNotice.auditEvent(outcome) {
+            auditLog?.append(event: event, actor: .watchdog, fields: PublishAgentNotice.auditFields(outcome))
+        }
+        if let line = PublishAgentNotice.problemLine(outcome) {
+            Self.log.error("publish agent not registered: \(line, privacy: .public)")
+        }
+        engineState.applyPublishAgentProblem(PublishAgentNotice.problemLine(outcome))
+    }
+
+    /// 실제 의존성으로 등록기를 만든다. LaunchAgents 위치·계정 홈·launchd 의 `XDG_STATE_HOME` 은 CLI 합성
+    /// 루트와 같은 규칙이다 — Kit 은 엔진 가드 때문에 계정 데이터베이스와 launchd 를 스스로 읽지 않는다.
+    nonisolated private static func makePublishAgentRegistrar(
+        bundleURL: URL, environment: [String: String]
+    ) -> PublishAgentRegistrar? {
+        let home = environment["HOME"]
+        let account = publishAgentAccountHome()
+        let base: String
+        if let home, home.hasPrefix("/") {
+            base = home
+        } else if case .value(let value) = account {
+            base = value
+        } else {
+            return nil
+        }
+        let launchAgents = URL(fileURLWithPath: base, isDirectory: true)
+            .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+        return PublishAgentRegistrar(
+            launchAgentsDirectory: launchAgents, uid: getuid(),
+            executablePath: PublishAgentNotice.executablePath(bundleURL: bundleURL),
+            home: home, xdgConfigHome: environment["XDG_CONFIG_HOME"], xdgStateHome: environment["XDG_STATE_HOME"],
+            interval: PublishSchedule.intervalSeconds,
+            clock: { Date() },
+            sleep: { duration in
+                let components = duration.components
+                Thread.sleep(forTimeInterval: Double(components.seconds) + Double(components.attoseconds) / 1e18)
+            },
+            launchctl: LaunchctlRunner(),
+            launchdStateHome: {
+                let result = LaunchctlRunner().run(["getenv", "XDG_STATE_HOME"])
+                guard result.exitCode == 0 else {
+                    return .failed("launchctl getenv XDG_STATE_HOME exit \(result.exitCode)"
+                                   + (result.firstStderrLine.map { ": \($0)" } ?? ""))
+                }
+                return .value(String(decoding: result.stdout, as: UTF8.self))
+            },
+            stateHomePrescription: PublishAgentNotice.stateHomePrescription,
+            accountHome: { account })
+    }
+
+    /// 계정 데이터베이스의 홈을 등록기의 조회 결과로 감싼다.
+    nonisolated private static func publishAgentAccountHome() -> PublishAgentRegistrar.LookupResult {
+        let home = accountHome()
+        return home.isEmpty ? .failed("uid \(getuid()) 의 계정 홈을 조회하지 못함") : .value(home)
+    }
+
     private func refuseToRun(_ message: String) {
         let alert = NSAlert()
         alert.messageText = "cc-lane 을 시작할 수 없습니다"
@@ -461,7 +540,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
     }
 
     /// 계정 데이터베이스의 홈. `$HOME` 이 아니다. 얻지 못하면 빈 문자열이고 팩토리가 강등한다.
-    private static func accountHome() -> String {
+    nonisolated private static func accountHome() -> String {
         guard let entry = getpwuid(getuid()), let directory = entry.pointee.pw_dir else { return "" }
         return String(cString: directory)
     }
