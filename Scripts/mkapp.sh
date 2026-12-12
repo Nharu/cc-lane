@@ -30,13 +30,18 @@
 #       CC_LANE_SELF_CHECK_IDENTITY=1 일 때만 돌고(키체인 개인 키와 Apple 타임스탬프 서버를 쓴다)
 #       그 밖에는 사유를 인쇄하고 SKIP 한다.
 #
-# 서명 신원: --identity > CC_LANE_SIGN_IDENTITY > 기본 개발 신원.
+# 서명 신원: --identity > CC_LANE_SIGN_IDENTITY > 키체인 후보. 키체인 후보는 유효한 코드 서명 신원 가운데
+# 이름이 `Apple Development:` 로 시작하는 것을 SHA-1 지문으로 중복을 지운 뒤, 정확히 하나일 때의 그 신원이다.
+# 신원은 서명하는 모드(빌드·적용)와 적용 점검만 정하고, 정하지 못하면(후보 없음·둘 이상) 이유를 적고 3 으로
+# 끝난다. 옵트인 자기 점검은 정하지 못하면 개발 신원 서명을 SKIP 하고, 프로브와 옵트인 없는 자기 점검은 신원을
+# 정하지 않는다. 신원 목록을 읽는 security 실행 파일은 CC_LANE_SECURITY 로 바꿔 끼울 수 있다(시험용).
 #
-# 종료 코드: 0=통과 / 1=게이트 위반 또는 자기 점검 실패 / 2=사용법·배선 실패 / 3=서명 신원 부재.
+# 종료 코드: 0=통과 / 1=게이트 위반 또는 자기 점검 실패 / 2=사용법·배선 실패 / 3=서명 신원을 정하지 못함(후보
+#   없음·둘 이상) 또는 키체인에 없음.
 #   프로브 모드(--check-installed): 0=수렴 / 2=적용 필요 / 4=판정 불가(사용법·배선 실패 포함).
 #   적용 모드(--install --register-login-item): 0=성공 / 1=사전 점검·감시 시간 초과·게이트·정지·등록·
-#   사후 조건·발행 에이전트 등록 실패 / 2=사용법·배선 실패 / 3=서명 신원 부재. 실패한 단계를 되돌리지
-#   않는다.
+#   사후 조건·발행 에이전트 등록 실패 / 2=사용법·배선 실패 / 3=서명 신원을 정하지 못함 또는 키체인에 없음.
+#   실패한 단계를 되돌리지 않는다.
 set -u
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -49,7 +54,8 @@ CLI_EXE="cc-lane"
 # 번들 식별자와 LaunchAgent 레이블은 같은 값이다. 앱 로그의 subsystem 네임스페이스를 따른다.
 BUNDLE_ID="cc-lane.app"
 MIN_MACOS="14.0"
-DEFAULT_IDENTITY="Apple Development: Jae Hyun Lee (LDR64SH4N5)"
+# 코드 서명 신원 목록을 읽는 실행 파일. 없으면 PATH 의 security 다.
+SECURITY="${CC_LANE_SECURITY:-security}"
 # 설치본의 디렉토리 이름과 CLI 링크 이름. 문자열이 같아도 BUNDLE_ID 를 파일 이름으로 쓰지 않는다 —
 # 파일 이름과 launchd 레이블을 묶지 않기 위해서다.
 INSTALL_NAME="cc-lane.app"
@@ -306,7 +312,55 @@ gate_bundle() {
 
 # identity_available <이름 또는 SHA-1> — 코드 서명 신원 목록(메타데이터)만 판독한다.
 identity_available() {
-    security find-identity -v -p codesigning 2>/dev/null | grep -Fq -e "\"$1\"" -e " $1 "
+    "$SECURITY" find-identity -v -p codesigning 2>/dev/null | grep -Fq -e "\"$1\"" -e " $1 "
+}
+
+# resolve_identity — 서명 신원을 IDENTITY 에 둔다. --identity > CC_LANE_SIGN_IDENTITY > 키체인 후보 순이고,
+# 비어 있지 않은 이름만 낸다. 키체인 후보는 `find-identity -v -p codesigning` 의 유효 신원 가운데 이름이
+# `Apple Development:` 로 시작하는 것을 SHA-1 지문으로 중복을 지운 뒤(같은 인증서가 키체인 둘에 있으면 두 줄로
+# 나온다) 정확히 하나일 때만 쓴다. 정하지 못하면 IDENTITY 를 비우고 IDENTITY_REASON 에 이유를 둔 채 1 이다.
+resolve_identity() {
+    local candidates count
+    IDENTITY=""
+    IDENTITY_REASON=""
+    if [ -n "$IDENTITY_ARG" ]; then
+        IDENTITY="$IDENTITY_ARG"
+        return 0
+    fi
+    if [ -n "${CC_LANE_SIGN_IDENTITY:-}" ]; then
+        IDENTITY="$CC_LANE_SIGN_IDENTITY"
+        return 0
+    fi
+    candidates="$("$SECURITY" find-identity -v -p codesigning 2>/dev/null \
+        | sed -n 's/^[[:space:]]*[0-9][0-9]*)[[:space:]]*\([0-9A-Fa-f]\{40\}\)[[:space:]]*"\(Apple Development:[^"]*\)".*$/\1 \2/p' \
+        | sort -u -k1,1)"
+    count=0
+    [ -n "$candidates" ] && count="$(printf '%s\n' "$candidates" | wc -l | tr -d '[:space:]')"
+    case "$count" in
+        1)
+            IDENTITY="${candidates#* }"
+            [ -n "$IDENTITY" ] && return 0
+            IDENTITY_REASON="키체인 후보의 이름이 비어 있습니다" ;;
+        0)
+            IDENTITY_REASON="키체인에 Apple Development: 로 시작하는 유효한 코드 서명 신원이 없습니다 — --identity 나 CC_LANE_SIGN_IDENTITY 로 정하십시오" ;;
+        *)
+            IDENTITY_REASON="키체인에 Apple Development: 로 시작하는 유효한 코드 서명 신원이 ${count}개 있어 하나를 고를 수 없습니다 — --identity 나 CC_LANE_SIGN_IDENTITY 로 정하십시오" ;;
+    esac
+    return 1
+}
+
+# require_identity — 서명하는 모드와 적용 점검의 신원. 정하지 못했거나 키체인에 없으면 3 으로 끝난다. 정하지
+# 못했으면 identity_available 을 부르지 않는다 — 빈 인자는 공백 두 칸 패턴이 되어 목록의 들여쓰기에 걸린다.
+require_identity() {
+    if ! resolve_identity; then
+        echo "mkapp: 서명 신원을 정하지 못했습니다: $IDENTITY_REASON" >&2
+        exit 3
+    fi
+    if ! identity_available "$IDENTITY"; then
+        echo "mkapp: 서명 신원을 찾을 수 없습니다: $IDENTITY" >&2
+        exit 3
+    fi
+    echo "mkapp: 서명 신원 — $IDENTITY" >&2
 }
 
 # ── 조립 ────────────────────────────────────────────────────────────────────
@@ -608,10 +662,7 @@ install_and_register() {
     local stamp rc entry pid n token tmp
 
     # 1. 사전 점검 — 아무것도 바꾸지 않는다.
-    if ! identity_available "$IDENTITY"; then
-        echo "mkapp: 서명 신원을 찾을 수 없습니다: $IDENTITY" >&2
-        exit 3
-    fi
+    require_identity
     stamp="$(stamp_inputs)"; rc=$?
     case "$rc" in
         0) : ;;
@@ -749,13 +800,10 @@ apply_check() {
     local B="$INSTALL_DIR/$INSTALL_NAME" L="$BIN_DIR/$LINK_NAME"
     local cmd rc
 
-    for cmd in swift codesign security plutil ditto dscl launchctl git ps pgrep ln open; do
+    for cmd in swift codesign "$SECURITY" plutil ditto dscl launchctl git ps pgrep ln open; do
         command -v "$cmd" >/dev/null 2>&1 || apply_fail "점검: 명령이 없습니다: $cmd"
     done
-    if ! identity_available "$IDENTITY"; then
-        echo "mkapp: 서명 신원을 찾을 수 없습니다: $IDENTITY" >&2
-        exit 3
-    fi
+    require_identity
     [ -w "$INSTALL_DIR" ] || apply_fail "점검: 설치 디렉토리에 쓸 수 없습니다: $INSTALL_DIR"
     stamp_inputs >/dev/null; rc=$?
     case "$rc" in
@@ -790,7 +838,7 @@ publish_agent_fail() {
 # ── 자기 점검 ───────────────────────────────────────────────────────────────
 
 run_self_check() {
-    local identity="$1"
+    local identity=""
     local FIX="$WORK/fix" OUTF="$WORK/.stdout" ERRF="$WORK/.stderr"
     local HELLO="$WORK/hello"
     local PASS=0 FAILS=0 SKIP=0
@@ -971,7 +1019,10 @@ EOF
     if [ "${CC_LANE_SELF_CHECK_IDENTITY:-}" != 1 ]; then
         echo "SKIP: CC_LANE_SELF_CHECK_IDENTITY=1 옵트인이 없어 개발 신원 서명 2건(엄격 통과·타임스탬프 없음)을 건너뜁니다 — 키체인 개인 키와 타임스탬프 서버를 쓰는 경우입니다"
         SKIP=$((SKIP + 2))
-    elif identity_available "$identity"; then
+    elif ! resolve_identity; then
+        echo "SKIP: 서명 신원을 정하지 못해 개발 신원 서명 2건(엄격 통과·타임스탬프 없음)을 건너뜁니다 — $IDENTITY_REASON"
+        SKIP=$((SKIP + 2))
+    elif identity="$IDENTITY"; identity_available "$identity"; then
         app="$(mkfixture identity-ts true dict)"
         if prep "identity-ts" codesign --force --options runtime --timestamp --sign "$identity" "$app/Contents/MacOS/$CLI_EXE" \
             && prep "identity-ts" codesign --force --options runtime --timestamp --sign "$identity" "$app"; then
@@ -1076,7 +1127,8 @@ fi
 
 [ "$ALLOW_ADHOC" -eq 1 ] && [ "$MODE" != check ] && usage_fail "--allow-adhoc 은 --check 와 함께만 씁니다"
 
-IDENTITY="${IDENTITY_ARG:-${CC_LANE_SIGN_IDENTITY:-$DEFAULT_IDENTITY}}"
+IDENTITY=""
+IDENTITY_REASON=""
 
 case "$MODE" in
     probe)
@@ -1090,6 +1142,7 @@ case "$MODE" in
             *) usage_fail "CC_APPLY_CHECK 는 kickoff 또는 pre-apply 만 받습니다: $CC_APPLY_CHECK" ;;
         esac ;;
     build)
+        require_identity
         build_app "$OUT_DIR" "$IDENTITY" "$SKIP_BUILD" ;;
     check)
         if gate_bundle "$CHECK_APP" $((1 - ALLOW_ADHOC)); then
@@ -1099,5 +1152,5 @@ case "$MODE" in
             exit 1
         fi ;;
     self)
-        run_self_check "$IDENTITY" ;;
+        run_self_check ;;
 esac

@@ -533,4 +533,183 @@ import Foundation
         #expect(outcome.installEntries.isEmpty, "\(outcome.installEntries)")
         #expect(outcome.binEntries.isEmpty, "\(outcome.binEntries)")
     }
+
+    // MARK: - 서명 신원 결정(CC_LANE_SECURITY)
+
+    private static let developmentA = "Apple Development: Test Person (TEAM000001)"
+    private static let developmentB = "Apple Development: Other Person (TEAM000002)"
+    private static let developerID = "Developer ID Application: Test Person (TEAM000001)"
+    private static let fingerprintA = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    private static let fingerprintB = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+    private static let fingerprintC = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+
+    /// 가짜 `security` 가 내는 신원 목록 줄. 실제 `find-identity -v` 의 꼴(번호·지문·따옴표 이름)을 따른다.
+    private static func identityLines(_ entries: [(fingerprint: String, name: String)]) -> [String] {
+        entries.enumerated().map { "  \($0.offset + 1)) \($0.element.fingerprint) \"\($0.element.name)\"" }
+            + ["     \(entries.count) valid identities found"]
+    }
+
+    private struct IdentityOutcome {
+        let status: Int32
+        let stdout: String
+        let stderr: String
+        /// 가짜 `security` 가 불린 횟수.
+        let securityCalls: Int
+    }
+
+    enum IdentityMode { case build, preApply, probe, selfCheck }
+
+    /// `CC_LANE_SECURITY` 로 가짜 `security` 를 끼워 스크립트를 부른다. 가짜는 부를 때마다 인자를 기록하고
+    /// `lines` 를 낸다. 서명 모드는 PATH 앞의 `swift` 스텁이 실패해 빌드·서명에 이르지 않고 끝나므로, 신원
+    /// 결정 뒤 다음 단계로 넘어갔는지는 그 실패의 종료 코드와 신원 줄로 잰다.
+    private func identityRun(_ mode: IdentityMode,
+                             lines: [String],
+                             identityArgument: String? = nil,
+                             signIdentity: String? = nil) async throws -> IdentityOutcome {
+        let paths = try Self.makePaths()
+        defer { try? FileManager.default.removeItem(at: paths.root) }
+        return try await OffPool.run("cc-lane.test.install-probe") {
+            let fixture = mode == .preApply ? Fixture(bundle: false, link: .absent) : Fixture()
+            try Self.prepare(fixture, at: paths)
+            let stubBin = paths.root.appendingPathComponent("stubbin", isDirectory: true)
+            let log = paths.root.appendingPathComponent("security-calls")
+            let output = lines.map { "printf '%s\\n' '\($0)'" }.joined(separator: "\n")
+            let security = """
+                #!/bin/bash
+                printf '%s\\n' "$*" >> '\(log.path)'
+                [ "$*" = "find-identity -v -p codesigning" ] || exit 1
+                \(output)
+
+                """
+            let fakeSecurity = stubBin.appendingPathComponent("fake-security")
+            try Self.write(security, to: fakeSecurity, executable: true)
+            try Self.write("#!/bin/bash\nexit 1\n", to: stubBin.appendingPathComponent("swift"), executable: true)
+
+            var environment = Self.childEnvironment(tmp: paths.scratch)
+            environment["CC_LANE_SIGN_IDENTITY"] = signIdentity
+            environment["CC_LANE_SELF_CHECK_IDENTITY"] = nil
+            environment["CC_APPLY_CHECK"] = nil
+            environment["CC_LANE_SECURITY"] = fakeSecurity.path
+            environment["PATH"] = stubBin.path + ":" + (environment["PATH"] ?? "/usr/bin:/bin")
+
+            var arguments = [paths.repo.appendingPathComponent("Scripts/mkapp.sh").path]
+            switch mode {
+            case .build:
+                arguments += ["--skip-build", "--out", paths.root.appendingPathComponent("out").path]
+            case .preApply:
+                environment["CC_APPLY_CHECK"] = "pre-apply"
+                arguments += ["--install", "--register-login-item",
+                              "--install-dir", paths.install.path, "--bin-dir", paths.bin.path]
+            case .probe:
+                arguments += ["--check-installed", "--install-dir", paths.install.path, "--bin-dir", paths.bin.path,
+                              "--launch-agents-dir", paths.launchAgents.path]
+            case .selfCheck:
+                arguments += ["--self-check"]
+            }
+            if let identityArgument { arguments += ["--identity", identityArgument] }
+            let result = try Self.runBlocking("/bin/bash", arguments, environment: environment)
+            let calls = ((try? String(contentsOf: log, encoding: .utf8)) ?? "")
+                .split(separator: "\n").count
+            return IdentityOutcome(status: result.status, stdout: result.stdout, stderr: result.stderr,
+                                   securityCalls: calls)
+        }
+    }
+
+    /// 서명 모드가 신원을 정한 뒤 빌드 단계로 넘어갔다 — `swift` 스텁의 실패(배선 실패 2)로 끝난다.
+    private func expectProceeded(_ outcome: IdentityOutcome, with identity: String,
+                                 sourceLocation: SourceLocation = #_sourceLocation) {
+        #expect(outcome.status == 2, "\(outcome.stderr)", sourceLocation: sourceLocation)
+        #expect(outcome.stderr.contains("mkapp: 서명 신원 — \(identity)\n"), "\(outcome.stderr)",
+                sourceLocation: sourceLocation)
+        #expect(outcome.stderr.contains("빌드 산출물 경로를 해소하지 못했습니다"), "\(outcome.stderr)",
+                sourceLocation: sourceLocation)
+    }
+
+    @Test func buildSignsWithTheSingleDevelopmentCandidate() async throws {
+        let outcome = try await identityRun(.build, lines: Self.identityLines([
+            (Self.fingerprintA, Self.developmentA), (Self.fingerprintC, Self.developerID)]))
+        expectProceeded(outcome, with: Self.developmentA)
+    }
+
+    /// 같은 인증서가 키체인 두 곳에 있으면 같은 지문이 두 줄로 나온다 — 후보는 하나다.
+    @Test func duplicateFingerprintIsOneCandidate() async throws {
+        let outcome = try await identityRun(.build, lines: Self.identityLines([
+            (Self.fingerprintA, Self.developmentA), (Self.fingerprintA, Self.developmentA)]))
+        expectProceeded(outcome, with: Self.developmentA)
+    }
+
+    @Test func buildWithoutCandidateExitsThreeWithReason() async throws {
+        let outcome = try await identityRun(.build, lines: Self.identityLines([(Self.fingerprintC, Self.developerID)]))
+        #expect(outcome.status == 3, "\(outcome.stderr)")
+        #expect(outcome.stderr.contains("서명 신원을 정하지 못했습니다"), "\(outcome.stderr)")
+        #expect(outcome.stderr.contains("신원이 없습니다"), "\(outcome.stderr)")
+        #expect(!outcome.stderr.contains("빌드 산출물"), "\(outcome.stderr)")
+    }
+
+    /// 후보가 없으면 목록을 한 번만 읽는다 — 빈 신원으로 키체인 대조를 하지 않는다.
+    @Test func missingCandidateDoesNotLookUpAnEmptyIdentity() async throws {
+        let outcome = try await identityRun(.build, lines: Self.identityLines([]))
+        #expect(outcome.status == 3, "\(outcome.stderr)")
+        #expect(outcome.securityCalls == 1, "\(outcome.securityCalls)")
+    }
+
+    @Test func buildWithTwoCandidatesExitsThreeWithReason() async throws {
+        let outcome = try await identityRun(.build, lines: Self.identityLines([
+            (Self.fingerprintA, Self.developmentA), (Self.fingerprintB, Self.developmentB)]))
+        #expect(outcome.status == 3, "\(outcome.stderr)")
+        #expect(outcome.stderr.contains("2개 있어 하나를 고를 수 없습니다"), "\(outcome.stderr)")
+        #expect(outcome.securityCalls == 1, "\(outcome.securityCalls)")
+    }
+
+    @Test func identityArgumentPrecedesTheKeychainCandidate() async throws {
+        let lines = Self.identityLines([(Self.fingerprintA, Self.developmentA), (Self.fingerprintC, Self.developerID)])
+        let outcome = try await identityRun(.build, lines: lines, identityArgument: Self.developerID,
+                                            signIdentity: Self.developmentA)
+        expectProceeded(outcome, with: Self.developerID)
+    }
+
+    @Test func signIdentityVariablePrecedesTheKeychainCandidate() async throws {
+        let lines = Self.identityLines([(Self.fingerprintA, Self.developmentA), (Self.fingerprintC, Self.developerID)])
+        let outcome = try await identityRun(.build, lines: lines, signIdentity: Self.developerID)
+        expectProceeded(outcome, with: Self.developerID)
+    }
+
+    @Test func preApplyCheckUsesTheSingleCandidate() async throws {
+        let outcome = try await identityRun(.preApply, lines: Self.identityLines([
+            (Self.fingerprintA, Self.developmentA), (Self.fingerprintC, Self.developerID)]))
+        #expect(outcome.status == 0, "\(outcome.stderr)")
+        #expect(outcome.stderr.contains("mkapp: 서명 신원 — \(Self.developmentA)\n"), "\(outcome.stderr)")
+        #expect(outcome.stdout.hasSuffix("cc-apply-check: ok\n"), "\(outcome.stdout)")
+    }
+
+    @Test func preApplyCheckWithoutCandidateExitsThree() async throws {
+        let outcome = try await identityRun(.preApply, lines: Self.identityLines([]))
+        #expect(outcome.status == 3, "\(outcome.stderr)")
+        #expect(outcome.stderr.contains("신원이 없습니다"), "\(outcome.stderr)")
+        #expect(outcome.securityCalls == 1, "\(outcome.securityCalls)")
+        #expect(!outcome.stdout.contains("cc-apply-check: ok"), "\(outcome.stdout)")
+    }
+
+    @Test func preApplyCheckWithTwoCandidatesExitsThree() async throws {
+        let outcome = try await identityRun(.preApply, lines: Self.identityLines([
+            (Self.fingerprintA, Self.developmentA), (Self.fingerprintB, Self.developmentB)]))
+        #expect(outcome.status == 3, "\(outcome.stderr)")
+        #expect(outcome.stderr.contains("2개 있어 하나를 고를 수 없습니다"), "\(outcome.stderr)")
+        #expect(!outcome.stdout.contains("cc-apply-check: ok"), "\(outcome.stdout)")
+    }
+
+    /// 프로브는 서명하지 않으므로 신원 목록을 읽지 않는다.
+    @Test func probeDoesNotResolveAnIdentity() async throws {
+        let outcome = try await identityRun(.probe, lines: Self.identityLines([]))
+        #expect(outcome.status == 0, "\(outcome.stderr)")
+        #expect(outcome.securityCalls == 0, "\(outcome.securityCalls)")
+    }
+
+    /// 옵트인 없는 자기 점검은 신원을 정하지 않고 개발 신원 서명을 건너뛴다.
+    @Test func selfCheckWithoutOptInDoesNotResolveAnIdentity() async throws {
+        let outcome = try await identityRun(.selfCheck, lines: Self.identityLines([]))
+        #expect(outcome.stdout.contains("mkapp self-check: PASS="), "\(outcome.stdout)\n\(outcome.stderr)")
+        #expect(outcome.securityCalls == 0, "\(outcome.securityCalls)")
+        #expect(outcome.stdout.contains("CC_LANE_SELF_CHECK_IDENTITY=1 옵트인이 없어"), "\(outcome.stdout)")
+    }
 }
