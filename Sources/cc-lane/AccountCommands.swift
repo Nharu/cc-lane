@@ -204,7 +204,19 @@ enum AccountCommands {
         }
     }
 
-    static func execute(_ command: Command, _ engine: AccountLifecycle) -> ExitCode {
+    /// 상주 로그인 피드에 즉시 발행을 요청한다. 사용량 경로를 풀지 못했거나 쓰지 못하면 조용히 넘어간다 — 요청이
+    /// 없어도 다음 정규 틱이 같은 발행을 한다.
+    static func requestPublish() {
+        let environment = ProcessInfo.processInfo.environment
+        guard let usage = try? UsageEnvironment.resolve(home: environment["HOME"],
+                                                        xdgConfigHome: environment["XDG_CONFIG_HOME"],
+                                                        xdgStateHome: environment["XDG_STATE_HOME"]) else { return }
+        try? PublishRequest.request(directory: usage.usageDirectory)
+    }
+
+    /// `requestPublish` 는 계정을 더한 뒤와 무인 사용을 켠 뒤에 한 번 불린다. 종료 코드와 출력은 바꾸지 않는다.
+    static func execute(_ command: Command, _ engine: AccountLifecycle,
+                        requestPublish: () -> Void = AccountCommands.requestPublish) -> ExitCode {
         do throws(InventoryError) {
             switch command {
             case .help:
@@ -212,6 +224,7 @@ enum AccountCommands {
                 return .success
             case .add(let request):
                 let result = try engine.add(request)
+                requestPublish()
                 Console.out("추가함: \(row(result.account))")
                 if let provisioning = result.provisioning {
                     Console.out("디렉터리: \(render(provisioning.status))")
@@ -227,6 +240,7 @@ enum AccountCommands {
                 let account = try engine.set(id: id, unattended: unattended, interactiveReserved: reserved, label: label,
                                              interactiveLending: lending, publishOnly: publishOnly,
                                              fiveHourLimit: limit)
+                if unattended == .enabled { requestPublish() }
                 Console.out("바꿈: \(row(account))")
                 if lending != nil {
                     Console.out("interactive_lending=\(account.interactiveLending.rawValue) "
