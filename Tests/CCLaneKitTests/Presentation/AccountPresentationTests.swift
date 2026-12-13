@@ -632,6 +632,66 @@ import Foundation
             + " 지금 속도면 14:09경 소진. 주간 20퍼센트.")
     }
 
+    /// 확인 중 카드는 창 문장 대신 확인 중 문구를 읽고, 실행 수 줄은 그 뒤에 그대로 붙는다.
+    @Test func pendingCardReadsTheCheckingText() {
+        var row = Self.row("work2", fiveHour: .unknown(.accountAbsent), sevenDay: .unknown(.accountAbsent), lanes: [])
+        row.usagePending = true
+        #expect(AccountPresentation.accountCardAccessibilityLabel(row: row, now: Self.now, calendar: Self.calendar)
+            == "work2. 사용량 확인 중.")
+        row.runnerCount = 2
+        #expect(AccountPresentation.accountCardAccessibilityLabel(row: row, now: Self.now, calendar: Self.calendar)
+            == "work2. 사용량 확인 중. 실행 2건 사용 중.")
+    }
+
+    // MARK: 인벤토리 계정
+
+    /// 임시 홈의 인벤토리에 계정을 적고 틱과 같은 경로로 읽는다.
+    private static func inventory(_ ids: [String]) throws -> [InventoryAccount] {
+        let dir = try presentationTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let environment = try InventoryEnvironment.resolve(home: dir.path, xdgConfigHome: nil, xdgStateHome: nil)
+        try FileManager.default.createDirectory(at: environment.inventoryDirectory, withIntermediateDirectories: true)
+        try Data(InventoryFixture.document(ids.map { InventoryFixture.account($0, environment.configDirPrefix + $0) })
+            .utf8).write(to: environment.inventoryFile)
+        return try #require(TickWork.inventoryAccounts(environment))
+    }
+
+    private static let publishedA = UsageSnapshot(fileFailure: nil, accounts: [
+        "a": AccountUsage(id: "a", fiveHour: .known(utilization: 0.1, resetsAtEpoch: nil),
+                          sevenDay: .unknown(.windowAbsent), exhaustedUntilEpoch: nil, status: nil),
+    ])
+
+    /// 계정 집합은 사용량 파일·우선순위·인벤토리의 합집합이다. 인벤토리를 읽지 못했으면 앞의 둘만이다.
+    @Test func accountIDsJoinTheInventory() throws {
+        let config = PolicyConfig(priorityByLane: ["cc": ["b"]], menuBarToggles: [:])
+        let inventory = try Self.inventory(["a", "c"])
+        #expect(AccountPresentation.accountIDs(usage: Self.publishedA, config: config, inventory: inventory)
+                    == ["a", "b", "c"])
+        #expect(AccountPresentation.accountIDs(usage: Self.publishedA, config: config, inventory: nil) == ["a", "b"])
+        #expect(AccountPresentation.accountIDs(usage: Self.publishedA, config: config) == ["a", "b"])
+    }
+
+    /// 확인 중은 사용량 파일이 유효하고 그 계정이 실리지 않았을 때만이다. 파일 실패와 창 없음은 확인 중이 아니다.
+    @Test func usagePendingOnlyWhenTheValidFileLacksTheAccount() throws {
+        let inventory = try Self.inventory(["a", "c"])
+        let rows = AccountPresentation.rows(usage: Self.publishedA, config: .empty, inventory: inventory)
+        #expect(rows.map(\.id) == ["a", "c"])
+        #expect(rows.first { $0.id == "a" }?.usagePending == false)
+        #expect(rows.first { $0.id == "c" }?.usagePending == true)
+        #expect(rows.first { $0.id == "c" }?.usage.fiveHour == .unknown(.accountAbsent))
+
+        for failure in [UsageUnknownReason.fileMissing, .fileStale] {
+            let failed = AccountPresentation.rows(usage: .unusable(failure), config: .empty, inventory: inventory)
+            #expect(failed.allSatisfy { !$0.usagePending }, "\(failure)")
+        }
+        let windowless = UsageSnapshot(fileFailure: nil, accounts: [
+            "c": AccountUsage(id: "c", fiveHour: .unknown(.windowAbsent), sevenDay: .unknown(.windowAbsent),
+                              exhaustedUntilEpoch: nil, status: nil),
+        ])
+        #expect(AccountPresentation.rows(usage: windowless, config: .empty, inventory: inventory)
+                    .first { $0.id == "c" }?.usagePending == false)
+    }
+
     @Test func interactiveCardAccessibilitySentence() {
         #expect(AccountPresentation.interactiveCardAccessibilityLabel(interactiveID: "cc", mode: .gauges) == nil)
         #expect(AccountPresentation.interactiveCardAccessibilityLabel(interactiveID: "cc", mode: .borrowed(donorID: "u3"))
