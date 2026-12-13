@@ -434,7 +434,7 @@ struct LoginJudgeRig {
          relay: LoginKeychainRelay? = nil,
          failingSleep: Bool = false,
          onSleep: (@Sendable () async -> Void)? = nil,
-         policy: LoginJudgePolicy = LoginJudgePolicy()!) {
+         policy: LoginJudgePolicy = LoginJudgePolicy(remoteCheckAllowed: { true })!) {
         self.clock = clock
         self.credentials = credentials
         self.plaintext = plaintext

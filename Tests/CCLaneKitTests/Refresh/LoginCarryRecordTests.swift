@@ -243,6 +243,7 @@ import Testing
         #expect(policy.maxRetryAfterHold == .seconds(21_600))
         #expect(policy.readSuspensionPeriod == .seconds(86_400))
         #expect(policy.wedgeReleaseAfter == .seconds(1800))
+        #expect(policy.remoteCheckAllowed() == false)
     }
 
     // MARK: - C10–C12 복원 뒤 판정기가 보는 깊이
