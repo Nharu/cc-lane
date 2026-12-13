@@ -3,7 +3,7 @@ import Foundation
 @testable import CCLaneKit
 
 /// 등록 뒤 카드의 후속 확인 — 발행본에 그 계정이 없고 상한 안이면 짧은 간격으로 다시 보고, 그 밖은 멈춘다.
-@Suite struct RegistrationFollowUpTests {
+@Suite(.offPool) struct RegistrationFollowUpTests {
     private static let start = Date(timeIntervalSince1970: 1_800_000_000)
     private static let followUp = RegistrationFollowUp(accountID: "work2", startedAt: start)
 

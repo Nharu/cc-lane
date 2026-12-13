@@ -114,7 +114,7 @@ import Testing
 
     // MARK: - 즉시 발행 요청
 
-    @Test func newRequestPublishesBeforeTheTickAndMovesTheNextTick() async throws {
+    @Test(.offPool) func newRequestPublishesBeforeTheTickAndMovesTheNextTick() async throws {
         let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(),
                                            steps: [.failed(.keychainPathOutsideHome)])
         await harness.start()
@@ -130,7 +130,7 @@ import Testing
         #expect(harness.recorder.publishCount == published + 2)
     }
 
-    @Test func consumedRequestDoesNotPublishAgain() async throws {
+    @Test(.offPool) func consumedRequestDoesNotPublishAgain() async throws {
         let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(),
                                            steps: [.failed(.keychainPathOutsideHome)])
         // 기동 때 이미 있던 요청은 첫 틱이 반영한다.
