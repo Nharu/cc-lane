@@ -128,6 +128,10 @@ final class AccountRegistrationFlow {
     @ObservationIgnored private let runner: any ClaudeAuthRunning
     @ObservationIgnored private let baseEnvironment: [String: String]
     @ObservationIgnored private let openTerminal: @MainActor (String) -> Void
+    /// 무인 사용을 켠 직후 흐름 전용 큐에서 한 번 부른다 — 상주 발행기에 즉시 발행을 요청한다.
+    @ObservationIgnored private let requestPublish: @Sendable () -> Void
+    /// 등록이 끝난 직후 메인에서 한 번 부른다. 델리게이트가 카드의 후속 확인을 건다.
+    @ObservationIgnored var onCompleted: (@MainActor (RegistrationAccount) -> Void)?
     /// 시도마다 오른다. 취소된 시도의 늦은 콜백을 버리는 데 쓴다.
     @ObservationIgnored private var attempt = 0
     @ObservationIgnored private var loginHandle: (any ClaudeAuthCancelling)?
@@ -135,13 +139,15 @@ final class AccountRegistrationFlow {
 
     init(lifecycle: AccountLifecycle, queue: DispatchQueue, locator: ClaudeCLILocator,
          runner: any ClaudeAuthRunning, baseEnvironment: [String: String],
-         openTerminal: @escaping @MainActor (String) -> Void) {
+         openTerminal: @escaping @MainActor (String) -> Void,
+         requestPublish: @escaping @Sendable () -> Void) {
         self.lifecycle = lifecycle
         self.queue = queue
         self.locator = locator
         self.runner = runner
         self.baseEnvironment = baseEnvironment
         self.openTerminal = openTerminal
+        self.requestPublish = requestPublish
     }
 
     /// 입력 단계 칸 아래에 보일 디렉터리 — 홈은 `~` 로 줄인다.
@@ -297,10 +303,12 @@ final class AccountRegistrationFlow {
     private func enable(_ account: RegistrationAccount, token: Int) {
         stage = .enabling(account)
         let lifecycle = lifecycle
+        let requestPublish = requestPublish
         queue.async { [weak self] in
             let result: Result<InventoryAccount, InventoryError>
             do throws(InventoryError) {
                 result = .success(try lifecycle.set(id: account.id, unattended: .enabled))
+                requestPublish()
             } catch {
                 result = .failure(error)
             }
@@ -316,6 +324,7 @@ final class AccountRegistrationFlow {
         switch result {
         case .success:
             stage = .completed(account)
+            onCompleted?(account)
         case .failure(let error):
             stage = .failed(account, RegistrationFailure(title: Self.enableFailedTitle,
                                                          detail: Self.rejectionText(for: error),

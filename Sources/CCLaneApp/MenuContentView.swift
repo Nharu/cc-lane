@@ -923,9 +923,16 @@ struct AccountCardView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
-            VStack(alignment: .leading, spacing: 2) {
-                ForEach(AccountPresentation.visibleWindows(row.usage), id: \.self) { span in
-                    UsageWindowRow(span: span, reading: AccountPresentation.reading(row.usage, span), now: now)
+            if row.usagePending {
+                Text(AccountPresentation.usagePendingText)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(AccountPresentation.visibleWindows(row.usage), id: \.self) { span in
+                        UsageWindowRow(span: span, reading: AccountPresentation.reading(row.usage, span), now: now)
+                    }
                 }
             }
             if let line = AccountPresentation.runnerLine(row: row, suppressed: suppressesRunnerLine) {

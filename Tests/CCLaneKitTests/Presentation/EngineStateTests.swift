@@ -203,6 +203,29 @@ private actor CollectingPoster: NotificationPosting {
         #expect(s.autoSwapStatusText == "자동 스왑 켜짐")
     }
 
+    /// 인벤토리에만 있는 계정은 틱 뒤 카드 목록에 확인 중으로 보인다. 다음 틱이 인벤토리를 싣지 않으면 빠진다.
+    @Test func inventoryOnlyAccountShowsAsPendingAfterATick() throws {
+        let dir = try presentationTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let environment = try InventoryEnvironment.resolve(home: dir.path, xdgConfigHome: nil, xdgStateHome: nil)
+        try FileManager.default.createDirectory(at: environment.inventoryDirectory, withIntermediateDirectories: true)
+        try Data(InventoryFixture.document([
+            InventoryFixture.account("a", environment.configDirPrefix + "a"),
+            InventoryFixture.account("work2", environment.configDirPrefix + "work2"),
+        ]).utf8).write(to: environment.inventoryFile)
+
+        let s = state()
+        var tick = knownTick()
+        tick.inventoryAccounts = TickWork.inventoryAccounts(environment)
+        s.applyTick(tick, at: Self.now)
+        let pending = try #require(s.orderedAccountRows.first { $0.id == "work2" })
+        #expect(pending.usagePending)
+        #expect(s.orderedAccountRows.first { $0.id == "a" }?.usagePending == false)
+
+        s.applyTick(knownTick(), at: Self.now)
+        #expect(!s.rows.contains { $0.id == "work2" })
+    }
+
     /// 해제 결과: 해제됨은 메뉴 항목만, 거부·실패는 메뉴와 배너, 래치 아님·낡은 사건은 아무것도 없다.
     @Test func latchReleaseResultsFollowTheirSurfaces() async {
         let poster = CollectingPoster()

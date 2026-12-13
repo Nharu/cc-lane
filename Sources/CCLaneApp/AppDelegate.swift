@@ -109,6 +109,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
     /// 빈 durable 로 덮으면 그 파일이 지키던 상태가 사라진다.
     private var stateWritable = false
     private var tickInFlight = false
+    /// 틱이 도는 사이에 다른 틱이 요청됐다. 지금 틱이 끝나면 한 번 더 돈다.
+    private var tickPending = false
+    /// 등록을 마친 계정의 카드가 사용량을 얻을 때까지의 후속 확인. 없으면 정규 틱만 돈다.
+    private var registrationFollowUp: RegistrationFollowUp?
+    /// 후속 확인의 다음 틱이 이미 예약돼 있다.
+    private var followUpCheckScheduled = false
     private var workspaceObservers: [NSObjectProtocol] = []
 
     override init() {
@@ -132,6 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
                                             poster: UserNotificationPoster()))
         self.registrationFlow = Self.makeRegistrationFlow()
         super.init()
+        registrationFlow?.onCompleted = { [weak self] account in self?.registrationCompleted(account) }
         ApplicationDelegateRegistry.shared.register(self)
     }
 
@@ -488,15 +495,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
         // 틱 침묵은 겹친 틱 가드보다 앞에서 잰다 — 사용량 틱이 걸려 있어도 스케줄러 침묵은 보여야 한다.
         observeTickSilence()
         refreshLatch()
-        guard !tickInFlight else { return }
+        guard !tickInFlight else {
+            tickPending = true
+            return
+        }
         tickInFlight = true
         defer { tickInFlight = false }
-        let work = tickWork
-        let known = engineState.knownSlugs
-        let result = await work.run(knownSlugs: known, now: Date())
-        engineState.applyTick(result, at: Date())
-        await engineState.notifications.refresh()
-        exportState()
+        repeat {
+            tickPending = false
+            let work = tickWork
+            let known = engineState.knownSlugs
+            let result = await work.run(knownSlugs: known, now: Date())
+            engineState.applyTick(result, at: Date())
+            advanceRegistrationFollowUp(result, now: Date())
+            await engineState.notifications.refresh()
+            exportState()
+        } while tickPending
+    }
+
+    /// 후속 확인에 틱 결과를 넘긴다. 이어 가면 예약된 확인이 없을 때만 다음 틱을 메인 큐에 예약하고, 끝나면 내린다.
+    private func advanceRegistrationFollowUp(_ result: TickResult, now: Date) {
+        guard let followUp = registrationFollowUp else { return }
+        switch followUp.next(after: result, now: now) {
+        case .done:
+            registrationFollowUp = nil
+        case .checkAfter(let interval):
+            guard !followUpCheckScheduled else { return }
+            followUpCheckScheduled = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + interval) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.followUpCheckScheduled = false
+                    Task { await self.tick() }
+                }
+            }
+        }
     }
 
     // MARK: - 차용
@@ -611,7 +644,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
             queue: DispatchQueue(label: "cc-lane.app.account-registration"),
             locator: .system(home: inventory.home, shell: environment["SHELL"]),
             runner: ClaudeAuthProcess(), baseEnvironment: environment,
-            openTerminal: { command in Self.openTerminal(with: command) })
+            openTerminal: { command in Self.openTerminal(with: command) },
+            requestPublish: { try? PublishRequest.request(directory: usage.usageDirectory) })
+    }
+
+    /// 등록을 마친 계정의 후속 확인을 걸고 곧바로 틱을 돌린다 — 카드가 다음 정규 틱을 기다리지 않고 보인다.
+    private func registrationCompleted(_ account: RegistrationAccount) {
+        registrationFollowUp = RegistrationFollowUp(accountID: account.id, startedAt: Date())
+        Task { await tick() }
     }
 
     /// 로그인 명령을 클립보드에 넣고 터미널 앱을 연다. 붙여 넣어 실행하는 것은 사람이다.
