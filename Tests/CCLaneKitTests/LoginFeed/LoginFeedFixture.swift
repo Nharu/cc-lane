@@ -276,6 +276,17 @@ final class LoginFeedTestInventory: Sendable {
     var subjects: [LoginSubject]? { state.withLock { $0 } }
 }
 
+/// 즉시 발행 요청 파일 대역. nil 이면 요청이 없다.
+final class LoginFeedTestPublishRequest: Sendable {
+    private let state = OSAllocatedUnfairLock<String?>(initialState: nil)
+
+    func set(_ token: String?) {
+        state.withLock { $0 = token }
+    }
+
+    var token: String? { state.withLock { $0 } }
+}
+
 enum LoginFeedFixture {
     static let policy = LoginJudgePolicy()!
 
@@ -316,6 +327,7 @@ struct LoginFeedHarness {
     let recorder: LoginFeedRecorder
     let sink: LoginFeedLedgerSink
     let inventory: LoginFeedTestInventory
+    let publishRequest: LoginFeedTestPublishRequest
     let judge: LoginFeedTestJudge
     let assembler: LoginFeedAssembler
     let loop: LoginFeedLoop
@@ -341,6 +353,8 @@ struct LoginFeedHarness {
         self.sink = sink
         let inventory = LoginFeedTestInventory(names.map { LoginFixtures.subject($0) })
         self.inventory = inventory
+        let publishRequest = LoginFeedTestPublishRequest()
+        self.publishRequest = publishRequest
         let judge = LoginFeedTestJudge(inner ?? LoginFeedFixture.rig(names, clock: clocks.wall).judge)
         self.judge = judge
         let assembler = LoginFeedAssembler(steps, judge: judge, recorder: recorder)
@@ -360,7 +374,8 @@ struct LoginFeedHarness {
                 try sink.write(data, to: url)
             },
             ledgerFile: LoginFeedLedger.file(in: directory),
-            assemble: { try assembler.assemble() })
+            assemble: { try assembler.assemble() },
+            publishRequest: { publishRequest.token })
         loop = LoginFeedLoop(wiring: wiring, policy: policy, o7Fallback: o7Fallback, userEnvironmentSet: true,
                              pacing: .manual)
     }

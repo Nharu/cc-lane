@@ -112,6 +112,44 @@ import Testing
         #expect(harness.recorder.exits.isEmpty, "presence 배치의 완료로는 끝나지 않는다")
     }
 
+    // MARK: - 즉시 발행 요청
+
+    @Test func newRequestPublishesBeforeTheTickAndMovesTheNextTick() async throws {
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(),
+                                           steps: [.failed(.keychainPathOutsideHome)])
+        await harness.start()
+        let published = harness.recorder.publishCount
+        harness.clocks.advance(30)
+        harness.publishRequest.set("6F9619FF-8B86-D011-B42D-00C04FC964FF")
+        await harness.poll()                       // 30 초 — 틱이 아니지만 새 요청이다.
+        #expect(harness.recorder.publishCount == published + 1)
+        harness.clocks.advance(45)
+        await harness.poll()                       // 75 초 — 요청 틱에서 45 초라 틱이 아니다.
+        #expect(harness.recorder.publishCount == published + 1)
+        await harness.tick(15)                     // 90 초 — 요청 틱에서 60 초.
+        #expect(harness.recorder.publishCount == published + 2)
+    }
+
+    @Test func consumedRequestDoesNotPublishAgain() async throws {
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(),
+                                           steps: [.failed(.keychainPathOutsideHome)])
+        // 기동 때 이미 있던 요청은 첫 틱이 반영한다.
+        harness.publishRequest.set("6F9619FF-8B86-D011-B42D-00C04FC964FF")
+        await harness.start()
+        let published = harness.recorder.publishCount
+        await harness.tick(10)
+        #expect(harness.recorder.publishCount == published)
+
+        harness.publishRequest.set("6F9619FF-8B86-D011-B42D-00C04FC964FE")
+        await harness.tick(10)
+        #expect(harness.recorder.publishCount == published + 1)
+        await harness.tick(10)
+        #expect(harness.recorder.publishCount == published + 1, "같은 토큰으로는 다시 발행하지 않는다")
+        harness.publishRequest.set(nil)
+        await harness.tick(10)
+        #expect(harness.recorder.publishCount == published + 1, "요청이 사라져도 발행하지 않는다")
+    }
+
     // MARK: - 첫 실행 줄과 수명 줄
 
     @Test func firstPublishAndRunLinePrecedeTheFirstAssemblyAttempt() async throws {

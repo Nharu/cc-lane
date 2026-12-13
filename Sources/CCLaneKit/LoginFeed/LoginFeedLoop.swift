@@ -46,6 +46,8 @@ struct LoginFeedWiring: Sendable {
     let write: @Sendable (Data, URL) throws -> Void
     let ledgerFile: URL
     let assemble: @Sendable () throws -> LoginFeedAssembly
+    /// 즉시 발행 요청의 지금 토큰. 요청이 없거나 읽을 수 없으면 nil.
+    let publishRequest: @Sendable () -> String?
 }
 
 /// 폴과 감시견을 누가 미는가. 시험은 손으로 민다.
@@ -94,6 +96,8 @@ final class LoginFeedLoop: @unchecked Sendable {
     private var memory: [String: LoginCarry] = [:]
     private let started: Duration
     private var lastTick: LoginFeedTickMark?
+    /// 마지막으로 발행에 반영한 즉시 발행 요청 토큰. 기동 때의 토큰은 첫 틱이 반영한다.
+    private var consumedRequest: String?
     private var remoteDeadline: Duration
     private var batch: Batch?
     private var assembly: AssemblyPhase = .idle(threw: false)
@@ -141,6 +145,7 @@ final class LoginFeedLoop: @unchecked Sendable {
         if pacing == .dispatch { scheduleWatchdog() }
         queue.async { [self] in
             wiring.log("assembled=no " + lifetimeTokens)
+            consumedRequest = wiring.publishRequest()
             poll(forced: true)
             if o7Fallback {
                 settleAssembly(.failed(nil))
@@ -166,11 +171,17 @@ final class LoginFeedLoop: @unchecked Sendable {
         guard !finished else { return }
         let wall = wiring.clocks.wall()
         let now = wiring.clocks.continuous()
-        guard forced || LoginFeedSchedule.isTick(wall: wall, continuous: now, previous: lastTick) else { return }
+        // 소비한 것과 다른 요청 토큰은 정규 틱을 기다리지 않는 틱이다. 다음 정규 틱은 이 시각부터 다시 센다.
+        let request = wiring.publishRequest()
+        let requested = request != nil && request != consumedRequest
+        guard forced || requested || LoginFeedSchedule.isTick(wall: wall, continuous: now, previous: lastTick) else {
+            return
+        }
         lastTick = LoginFeedTickMark(wall: wall, continuous: now)
 
         let subjects = wiring.inventory()
         publish(subjects: subjects, at: wall)
+        consumedRequest = request
 
         let canRunRemote: Bool
         if case .assembled = assembly { canRunRemote = true } else { canRunRemote = false }
