@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import os
 @testable import CCLaneKit
 
 /// 앱 등록 흐름 — 임시 홈의 실제 인벤토리와, 종료 시점과 결과를 시험이 정하는 가짜 실행기로 잰다.
@@ -79,13 +80,27 @@ import Foundation
                                          "CLAUDE_CODE_ENTRYPOINT": "cli", "LANG": "ko_KR.UTF-8"]
 
     private func flow(_ fixture: InventoryFixture, runner: FakeRunner, cliFound: Bool = true,
+                      requests: PublishRequests = PublishRequests(),
                       terminal: @escaping @MainActor (String) -> Void = { _ in }) -> AccountRegistrationFlow {
         // 고정 후보는 모두 없고, 셸 질의가 찾았는지를 정한다.
         let locator = ClaudeCLILocator(home: fixture.home, isExecutableFile: { cliFound && $0 == Self.claudePath },
                                        loginShellQuery: { cliFound ? Self.claudePath : nil })
         return AccountRegistrationFlow(
             lifecycle: fixture.lifecycle(), queue: DispatchQueue(label: "cc-lane.test.account-registration"),
-            locator: locator, runner: runner, baseEnvironment: Self.appEnvironment, openTerminal: terminal)
+            locator: locator, runner: runner, baseEnvironment: Self.appEnvironment, openTerminal: terminal,
+            requestPublish: { requests.record() })
+    }
+
+    /// 즉시 발행 요청을 센다. 흐름 전용 큐에서 불린다.
+    private final class PublishRequests: Sendable {
+        private let state = OSAllocatedUnfairLock(initialState: 0)
+        func record() { state.withLock { $0 += 1 } }
+        var count: Int { state.withLock { $0 } }
+    }
+
+    /// 완료 통지를 받은 계정.
+    @MainActor private final class Completions {
+        var accounts: [RegistrationAccount] = []
     }
 
     /// 터미널 대체 훅이 받은 명령.
@@ -128,7 +143,10 @@ import Foundation
     @Test func registersLogsInAndEnablesUnattendedUse() async throws {
         let fixture = try InventoryFixture(trash: trash)
         let runner = FakeRunner()
-        let flow = flow(fixture, runner: runner)
+        let requests = PublishRequests()
+        let completions = Completions()
+        let flow = flow(fixture, runner: runner, requests: requests)
+        flow.onCompleted = { completions.accounts.append($0) }
         try await startLogin(flow, "work2")
 
         let added = try #require(try row(fixture, "work2"))
@@ -148,6 +166,9 @@ import Foundation
             flow.stage == .completed(RegistrationAccount(id: "work2", configDir: added.configDir))
         }, "\(flow.stage)")
         #expect(try row(fixture, "work2")?.unattended == .enabled)
+        // 무인 사용을 켠 뒤 즉시 발행을 한 번 요청하고, 완료를 한 번 알린다.
+        #expect(requests.count == 1)
+        #expect(completions.accounts == [RegistrationAccount(id: "work2", configDir: added.configDir)])
         #expect(runner.statuses.map(\.arguments) == [["auth", "status", "--json"]])
         #expect(runner.statuses.first?.environment["CLAUDE_CONFIG_DIR"] == added.configDir)
     }
@@ -293,7 +314,10 @@ import Foundation
     @Test func enableFailureUnderAHeldLockCanBeRetried() async throws {
         let fixture = try InventoryFixture(trash: trash)
         let runner = FakeRunner()
-        let flow = flow(fixture, runner: runner)
+        let requests = PublishRequests()
+        let completions = Completions()
+        let flow = flow(fixture, runner: runner, requests: requests)
+        flow.onCompleted = { completions.accounts.append($0) }
         try await startLogin(flow, "work2")
 
         let lockPath = InventoryStore(file: fixture.inventory, prefix: fixture.prefix).lockFile.path
@@ -313,6 +337,9 @@ import Foundation
             detail: "다른 cc-lane 작업이 계정 목록을 쓰고 있습니다 — 잠시 뒤 다시 시도하세요",
             retry: .enableUnattended))
         #expect(try row(fixture, "work2")?.unattended == .disabled)
+        // 켜지 못한 시도는 요청도 통지도 하지 않는다.
+        #expect(requests.count == 0)
+        #expect(completions.accounts.isEmpty)
 
         close(holder)
         released = true
@@ -322,6 +349,8 @@ import Foundation
             flow.stage == .completed(RegistrationAccount(id: "work2", configDir: configDir))
         }, "\(flow.stage)")
         #expect(try row(fixture, "work2")?.unattended == .enabled)
+        #expect(requests.count == 1)
+        #expect(completions.accounts.map(\.id) == ["work2"])
     }
 
     @Test func missingCLILeavesTheRowDisabledWithInstallGuidance() async throws {
