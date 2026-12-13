@@ -124,9 +124,12 @@ enum PublishAgentCommands {
         // 0 이 아닌 종료(수명 잠금 실패·감시견)는 막힌 상태 큐를 기다리지 않고 곧바로 끝낸다. 그래서 세마포어로
         // 돌아오는 것은 계획된 수명 종료 0 뿐이다.
         let finished = DispatchSemaphore(value: 0)
+        // profile 원격 확인 허용은 발행기와 같은 계정 홈의 정책 설정 파일에서 읽는다.
+        let configFile = FeatureSwitch.policyConfigFile(
+            accountHome: URL(fileURLWithPath: environment.inventory.home, isDirectory: true))
         let lifetime = LoginFeed.start(
             environment: environment,
-            assemble: LoginJudgeAssembly.closure(home: home, environmentUser: inputs.user),
+            assemble: LoginJudgeAssembly.closure(home: home, environmentUser: inputs.user, configFile: configFile),
             o7: inputs.o7,
             userEnvironmentSet: inputs.user != nil,
             publish: { source in

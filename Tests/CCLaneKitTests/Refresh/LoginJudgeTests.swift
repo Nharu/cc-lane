@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import CCLaneKit
 
@@ -195,6 +196,95 @@ import Testing
             let result = await rig.judge.judge([loginRequest("a", previous: prior)])
             #expect(result[0].carry.token == expected)
         }
+    }
+
+    // MARK: - profile 원격 확인 허용
+
+    /// 살아 있는 자격 하나와 그 토큰에 늘 확인으로 답하는 원격 대역을 가진 판정기.
+    private static func allowanceRig(_ names: [String], clock: LoginTestClock,
+                                     allowed: @escaping @Sendable () -> Bool) -> LoginJudgeRig {
+        var exists: [String: [LoginSlotPresence]] = [:]
+        var reads: [String: [LoginCredentialRead]] = [:]
+        for (index, name) in names.enumerated() {
+            exists[F.service(name)] = Array(repeating: .present, count: 4)
+            reads[F.service(name)] = Array(repeating: F.live(index, expiresAt: expiry(clock)), count: 4)
+        }
+        let remote = LoginScriptedRemote(clock: clock, answers: names.indices.map { (F.bearer($0), [.confirmed]) })
+        return LoginJudgeRig(clock: clock, credentials: LoginScriptedCredentials(exists: exists, reads: reads),
+                             remote: remote, policy: LoginJudgePolicy(remoteCheckAllowed: allowed)!)
+    }
+
+    @Test(.offPool) func disallowedRemoteDepthAnswersLocallyWithoutProbing() async {
+        let clock = LoginTestClock()
+        let rig = Self.allowanceRig(["a"], clock: clock, allowed: { false })
+        let result = await rig.judge.judge([loginRequest("a", depth: .remote)])
+        #expect(result[0].verdict == Self.local(.remoteNotRequested))
+        #expect(result[0].remoteAttemptAt == nil)
+        #expect(result[0].carry.lastRemoteAttemptAt == nil)
+        #expect(await rig.remote.calls.isEmpty)
+    }
+
+    @Test(.offPool) func allowedRemoteDepthTakesTheRemotePath() async {
+        let clock = LoginTestClock()
+        let rig = Self.allowanceRig(["a"], clock: clock, allowed: { true })
+        let result = await rig.judge.judge([loginRequest("a", depth: .remote)])
+        #expect(result[0].verdict == .ok(.remoteConfirmed))
+        #expect(await rig.remote.calls.count == 1)
+    }
+
+    @Test(.offPool) func allowanceIsReadOncePerRemoteDepthRequestOnEveryBatch() async {
+        let clock = LoginTestClock()
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let rig = Self.allowanceRig(["a", "b", "c", "d"], clock: clock, allowed: {
+            reads.withLock { $0 += 1 }
+            return false
+        })
+        let batch = [loginRequest("a", depth: .remote), loginRequest("b", depth: .remote),
+                     loginRequest("c", depth: .credential), loginRequest("d", depth: .presence)]
+        _ = await rig.judge.judge(batch)
+        #expect(reads.withLock { $0 } == 2)
+        _ = await rig.judge.judge(batch)
+        #expect(reads.withLock { $0 } == 4, "판독을 담아 두지 않고 판정마다 다시 부른다")
+        #expect(await rig.remote.calls.isEmpty)
+    }
+
+    @Test(.offPool) func defaultPolicyDoesNotAllowRemoteChecks() async {
+        let policy = LoginJudgePolicy()!
+        #expect(policy.remoteCheckAllowed() == false)
+        let clock = LoginTestClock()
+        let credentials = LoginScriptedCredentials(exists: [F.service("a"): [.present]],
+                                                   reads: [F.service("a"): [F.live(1, expiresAt: Self.expiry(clock))]])
+        let remote = LoginScriptedRemote(clock: clock, answers: [(F.bearer(1), [.confirmed])])
+        let rig = LoginJudgeRig(clock: clock, credentials: credentials, remote: remote, policy: policy)
+        let result = await rig.judge.judge([loginRequest("a", depth: .remote)])
+        #expect(result[0].verdict == Self.local(.remoteNotRequested))
+        #expect(await remote.calls.isEmpty)
+    }
+
+    /// 실행 타깃은 시험 타깃이 링크하지 않으므로 소스로 본다.
+    private static func cliSource(_ name: String) throws -> String {
+        let url = packageRootDirectory().appendingPathComponent("Sources/cc-lane/" + name)
+        let data = try #require(try StoreIO.readData(at: url), "\(name) 이 없다")
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    @Test(.offPool) func cliReadsTheAllowanceFromTheSharedPolicyConfigFile() throws {
+        let configName = "cc-swap" + ".config.json"
+        let laneDirectory = ".cla" + "ude-cc"
+        let root = try Self.cliSource("PublishAgentCommands.swift")
+        let assembly = try Self.cliSource("LoginJudgeAssembly.swift")
+        for (name, text) in [("PublishAgentCommands.swift", root), ("LoginJudgeAssembly.swift", assembly)] {
+            #expect(!text.contains(configName), "\(name)")
+            #expect(!text.contains(laneDirectory), "\(name)")
+        }
+        // 합성 루트가 설정 파일 위치 함수로 얻은 파일을 판정 조립에 넘긴다.
+        #expect(root.contains("FeatureSwitch.policyConfigFile("))
+        #expect(root.contains("LoginJudgeAssembly.closure("))
+        #expect(root.contains("configFile: configFile"))
+        // 조립이 그 파일의 profile 원격 확인 효력으로 판정기 정책을 만든다.
+        #expect(assembly.contains("FeatureSwitch(feature: .profileCheck, file: configFile)"))
+        #expect(assembly.contains("LoginJudgePolicy(remoteCheckAllowed:"))
+        #expect(assembly.contains("isEffective()"))
     }
 
     // MARK: - 401 경로
