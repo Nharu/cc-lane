@@ -907,8 +907,8 @@ jobs:
 
       # 보유자가 스텝을 넘어 사는지를 실제 러너에서 본다. 가짜 Worker 없이 조상을 걸어 실제
       # `Runner.Worker` 를 기록해야 하므로, 잠금 디렉터리만 사설 경로로 바꾼다. 작업 상한은 이 잡의
-      # `timeout-minutes` 값이다 — 기준 시각이 실제 잡 시작이고 실제 공유 잠금 대기가 사설 상태에
-      # 들지 않으므로, 더 작으면 상한이 이 잡의 스텝을 끝낼 수 있다.
+      # `timeout-minutes` 값으로 넉넉히 둔다 — 기준 시각은 이 사설 상태의 첫 획득이고, 상한이 이 잡의
+      # 남은 스텝을 끝내서는 안 된다.
       - name: Host lock cross-step survival (start)
         env:
           CC_LANE_HOST_LOCK_DIR: ${{ runner.temp }}/host-lock-s12/lock
