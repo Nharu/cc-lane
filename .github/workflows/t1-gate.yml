@@ -847,15 +847,22 @@ jobs:
   # 막히기 전에는 그래서 리눅스 러너에 두었고, 지금은 다른 잡과 같은 자기호스트 러너에서 돈다.
   # 스크립트 자신이 술어 자기 점검과 스캔 바닥을 갖고 있어, 이 러너의 `grep -E` 가 다르게
   # 해석하면 그 자리에서 배선 실패로 끝난다.
+  #
+  # 이 잡은 호스트 잠금을 쓰지 않지만, 러너의 잡 시작 훅이 호스트 큐에서 차례를 기다리는 시간도
+  # `timeout-minutes` 안에서 흐른다. 작업 상한 5분만 두었을 때 기기가 붐비자 큐 대기만 7분이
+  # 걸려 체크아웃 전에 취소됐고, 검사가 한 줄도 돌지 않은 채 실패로 찍혔다. 그래서 다른 잡과
+  # 같은 대기 상한 W(120분)를 한 번 더해 잡의 `timeout-minutes` 를 작업 상한 5 + W 로 두고,
+  # 작업 상한 5분은 검사 스텝의 `timeout-minutes` 로 옮긴다 — 늘린 것은 기다리는 시간뿐이다.
   access-level-freeze:
     name: access-level-freeze
     runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 5
+    timeout-minutes: 125
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Freeze public surface of CCLaneKit
+        timeout-minutes: 5
         run: ./Scripts/check-access-levels.sh
 
   # ── 워크플로 문법 게이트 ──────────────────────────────────────────────────
