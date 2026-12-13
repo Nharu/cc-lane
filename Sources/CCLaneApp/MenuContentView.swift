@@ -263,7 +263,7 @@ private struct FlexibleSection: LayoutValueKey {
 /// 드롭다운의 세로 쌓기. 표시된 절(계정 목록)을 뺀 나머지는 제 높이를 다 갖고, 표시된 절은 화면에 남는
 /// 높이까지만 받는다 — 넘치면 그 안의 스크롤이 나머지를 맡는다. 스크롤을 정하는 것이 계정 개수가 아니라
 /// 화면 높이라서, 계정이 적어도 화면이 낮으면 스크롤하고 계정이 많아도 화면이 높으면 다 보인다. 상태를
-/// 두지 않고 배치 계산만으로 정한다.
+/// 두지 않고 배치 계산만으로 정한다. 칸 높이와 전체 높이의 산술은 `PanelLayout` 이 한다.
 struct PanelStack: Layout {
     var spacing: CGFloat
     /// 이 쌓기 전체가 넘지 말아야 할 높이.
@@ -275,7 +275,7 @@ struct PanelStack: Layout {
         let heights = heights(subviews, width: proposal.width)
         let width = proposal.width
             ?? subviews.map { $0.sizeThatFits(.unspecified).width }.max() ?? 0
-        return CGSize(width: width, height: heights.reduce(0, +) + gaps(subviews))
+        return CGSize(width: width, height: PanelLayout.stackHeight(heights, spacing: spacing))
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
@@ -287,17 +287,65 @@ struct PanelStack: Layout {
         }
     }
 
-    private func gaps(_ subviews: Subviews) -> CGFloat {
-        spacing * CGFloat(max(subviews.count - 1, 0))
+    private func heights(_ subviews: Subviews, width: CGFloat?) -> [CGFloat] {
+        let ideal = subviews.map { $0.sizeThatFits(ProposedViewSize(width: width, height: nil)).height }
+        return PanelLayout.sectionHeights(ideal: ideal,
+                                          flexibleIndex: subviews.firstIndex(where: { $0[FlexibleSection.self] }),
+                                          spacing: spacing, maxHeight: maxHeight,
+                                          minimumFlexibleHeight: minimumFlexibleHeight)
+    }
+}
+
+/// 드롭다운 창을 패널 루트 높이로 줄이는 배경 뷰. 패널 루트의 배경으로 붙어 루트와 같은 크기를 받으므로
+/// 이 뷰의 높이가 루트 높이다. 창의 안쪽 높이가 그보다 크면 루트가 창 가운데에 놓여 위아래에 바탕이 덮지
+/// 않는 띠가 남으므로, 창의 위 끝을 그대로 두고 아래 끝을 올린다. 창을 키우지는 않는다.
+private struct PanelWindowFitter: NSViewRepresentable {
+    func makeNSView(context: Context) -> FitterView { FitterView() }
+
+    func updateNSView(_ nsView: FitterView, context: Context) {
+        nsView.scheduleFit()
     }
 
-    private func heights(_ subviews: Subviews, width: CGFloat?) -> [CGFloat] {
-        var heights = subviews.map { $0.sizeThatFits(ProposedViewSize(width: width, height: nil)).height }
-        guard let flexible = subviews.firstIndex(where: { $0[FlexibleSection.self] }) else { return heights }
-        let others = heights.enumerated().filter { $0.offset != flexible }.reduce(0) { $0 + $1.element }
-        let room = maxHeight - others - gaps(subviews)
-        heights[flexible] = min(heights[flexible], max(minimumFlexibleHeight, room))
-        return heights
+    final class FitterView: NSView {
+        /// 직전에 맞춘 (창 높이, 루트 높이). 같은 조합은 다시 맞추지 않는다 — 시스템이 창 크기를 되돌릴 때
+        /// 서로 고치는 반복을 막는다.
+        private var lastFit: (window: CGFloat, root: CGFloat)?
+        private var fitScheduled = false
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            scheduleFit()
+        }
+
+        override func setFrameSize(_ newSize: NSSize) {
+            super.setFrameSize(newSize)
+            scheduleFit()
+        }
+
+        /// 다음 메인 루프 차례에 맞춘다 — 레이아웃 도중에 창 크기를 바꾸지 않는다.
+        func scheduleFit() {
+            guard !fitScheduled else { return }
+            fitScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.fitScheduled = false
+                self.fit()
+            }
+        }
+
+        private func fit() {
+            guard let window, let contentView = window.contentView else { return }
+            let root = bounds.height
+            guard root > 0 else { return }
+            let windowHeight = window.frame.height
+            if let lastFit, lastFit.window == windowHeight, lastFit.root == root { return }
+            lastFit = (windowHeight, root)
+            let insets = contentView.safeAreaInsets
+            let layoutHeight = contentView.bounds.height - insets.top - insets.bottom
+            guard let frame = PanelLayout.fittedWindowFrame(window: window.frame, layoutHeight: layoutHeight,
+                                                            contentHeight: root) else { return }
+            window.setFrame(frame, display: true)
+        }
     }
 }
 
@@ -328,6 +376,7 @@ struct MenuContentView: View {
             .padding(.top, MenuTokens.topInset)
             .padding(.bottom, MenuTokens.bottomInset)
             .frame(width: MenuTokens.width)
+            .background(PanelWindowFitter())
             .background(MenuTokens.panelLift(scheme).ignoresSafeArea())
         }
     }
