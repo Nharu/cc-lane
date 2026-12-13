@@ -832,6 +832,102 @@ extension UsagePublisherTests {
             #expect(LendingCommandCore(environment: limited.environment).status(now: Self.now).out
                         .contains("5시간: u5=6000 bp / 상한 5000"))
         }
+
+        // MARK: 자동 대여 효력
+
+        /// 임시 홈의 정책 설정 파일. 위치 함수가 계정 홈에서 낸 자리다.
+        private func policyConfig(_ fixture: UsageFixture) -> URL {
+            FeatureSwitch.policyConfigFile(accountHome: URL(fileURLWithPath: fixture.environment.inventory.home,
+                                                            isDirectory: true))
+        }
+
+        /// 자동 대여 스위치를 켜고 현재 판 동의를 기록한다.
+        private func enableAutoLending(_ fixture: UsageFixture) throws {
+            let file = policyConfig(fixture)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try FeatureSwitch(feature: .autoLending, file: file).setEnabled(true)
+            try FeatureConsent(file: file).record(.autoLending, at: UsageFixture.now)
+        }
+
+        /// 운영 원천의 효력 판독으로 발행한다 — 임시 홈의 정책 설정 파일을 발행마다 읽는다.
+        @discardableResult
+        private func publishReadingTheConfig(_ fixture: UsageFixture) throws -> UsagePublishReport {
+            let effective = LendingSources.production(fixture.environment).autoLendingEffective
+            return try fixture.publisher(sources: fixture.lendingSources(autoLendingEffective: effective))
+                .publishOnce(now: UsageFixture.now)
+        }
+
+        /// 정책 설정 파일이 없으면(설정 키 없음) 덮어쓰기 파일이 없어도 대여는 자동 대여 꺼짐으로 닫힌다.
+        @Test func missingAutoLendingKeyPublishesAutoLendingOff() throws {
+            let fixture = try enrolled()
+            #expect(!FileManager.default.fileExists(atPath: policyConfig(fixture).path))
+            try publishReadingTheConfig(fixture)
+            #expect(try reason(fixture) == "auto-lending-off")
+            let lending = try #require(try fixture.publishedLending("cc"))
+            #expect(LendingCommandCore.token(lending.get("state")) == "closed")
+            #expect(LendingCommandCore.token(lending.get("mode")) == "auto")
+
+            // 다른 키만 있는 설정 파일도 같다.
+            try Data(#"{"borrow":{"enabled":true}}"#.utf8).write(to: policyConfig(fixture))
+            try publishReadingTheConfig(fixture)
+            #expect(try reason(fixture) == "auto-lending-off")
+        }
+
+        /// 기한이 지난 강제 열기 파일이 남아 있어도 설정 키가 없으면 같은 사유로 닫힌다.
+        @Test func expiredForcedOpenWithoutTheKeyPublishesAutoLendingOff() throws {
+            let fixture = try enrolled()
+            try LendingOverrideStore(file: fixture.environment.lendingOverrideFile)
+                .writeOpen(untilEpoch: Self.now, setAtEpoch: Self.now - 3600)
+            try publishReadingTheConfig(fixture)
+            #expect(try reason(fixture) == "auto-lending-off")
+        }
+
+        /// 스위치와 현재 판 동의가 함께 있으면 지금처럼 발행한다 — 키가 없을 때와 사유만 다르다.
+        @Test func switchAndConsentKeepTheExistingPublish() throws {
+            let fixture = try enrolled()
+            try enableAutoLending(fixture)
+            try publishReadingTheConfig(fixture)
+            #expect(try reason(fixture) == "history-short")
+
+            let baseline = try enrolled()
+            try publish(baseline)
+            #expect(try fixture.publishedLending("cc") == baseline.publishedLending("cc"))
+        }
+
+        /// 기한 안의 강제 열기는 설정 키가 없어도 열린다.
+        @Test func forcedOpenWithinItsDeadlineOpensWithoutTheKey() throws {
+            let fixture = try forcedOpen(ccLimit: nil, ccSession: "10")
+            try publishReadingTheConfig(fixture)
+            let lending = try #require(try fixture.publishedLending("cc"))
+            #expect(LendingCommandCore.token(lending.get("state")) == "open")
+            #expect(LendingCommandCore.token(lending.get("mode")) == "open")
+        }
+
+        /// 운영 원천의 효력 판독은 위치 함수가 낸 파일의 스위치와 동의를 매번 새로 읽는다.
+        @Test func productionEffectFollowsTheSwitchAndConsentInThePolicyConfig() throws {
+            let fixture = try enrolled()
+            let effective = LendingSources.production(fixture.environment).autoLendingEffective
+            #expect(!effective())
+            let file = policyConfig(fixture)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try FeatureSwitch(feature: .autoLending, file: file).setEnabled(true)
+            #expect(!effective())
+            try FeatureConsent(file: file).record(.autoLending, at: UsageFixture.now)
+            #expect(effective())
+            try FeatureSwitch(feature: .autoLending, file: file).setEnabled(false)
+            #expect(!effective())
+        }
+
+        /// 발행기는 정책 설정 파일의 이름을 스스로 잇지 않고 위치 함수에서 얻는다.
+        @Test func publisherTakesThePolicyConfigFromTheLocationFunction() throws {
+            let source = try String(
+                contentsOf: packageRootDirectory().appendingPathComponent("Sources/CCLaneKit/Usage/UsagePublisher.swift"),
+                encoding: .utf8)
+            #expect(source.contains("FeatureSwitch.policyConfigFile("))
+            #expect(!source.contains("cc-swap.config.json"))
+        }
     }
 }
 

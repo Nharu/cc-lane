@@ -35,12 +35,14 @@ import Testing
 
     private static func input(fiveHour: LendingWindow? = Self.fiveHour, sevenDay: LendingWindow?,
                               ccOrg: String? = Self.org, homeOrg: String? = Self.org,
-                              override: LendingOverride = .auto, state: LendingState, lentLive: Int64 = 0,
+                              override: LendingOverride = .auto, autoLendingEffective: Bool = true,
+                              state: LendingState, lentLive: Int64 = 0,
                               netArmed: Bool = true, donorReady: Bool = true,
                               unattendedHeadroomBp: Int64 = 0) -> LendingInput {
         LendingInput(now: Self.now, fiveHour: fiveHour, sevenDay: sevenDay, ccOrgHash: ccOrg, homeOrgHash: homeOrg,
-                     override: override, state: state, lentLive: lentLive, netArmed: netArmed,
-                     donorReady: donorReady, unattendedHeadroomBp: unattendedHeadroomBp)
+                     override: override, autoLendingEffective: autoLendingEffective, state: state,
+                     lentLive: lentLive, netArmed: netArmed, donorReady: donorReady,
+                     unattendedHeadroomBp: unattendedHeadroomBp)
     }
 
     /// u7 = 4800, 리셋 18.5시간 뒤, 표본 기울기 100 bp/h 의 기준 입력. 리셋까지는 초로 준다.
@@ -394,6 +396,67 @@ import Testing
         #expect(open.effective(now: Self.now - 1) == open)
     }
 
+    // MARK: 자동 대여 효력
+
+    /// 기준 입력(열리는 v35)에 덮어쓰기와 자동 대여 효력만 바꾼 입력.
+    private static func v35(override: LendingOverride, autoLendingEffective: Bool) -> LendingInput {
+        let base = Self.v35()
+        return Self.input(sevenDay: base.sevenDay, override: override, autoLendingEffective: autoLendingEffective,
+                          state: base.state)
+    }
+
+    @Test func autoWithoutEffectiveAutoLendingCloses() {
+        let decision = LendingPolicy.decide(Self.v35(override: .auto, autoLendingEffective: false))
+        #expect(decision.state == .closed)
+        #expect(decision.reason == .autoLendingOff)
+        #expect(decision.mode == "auto")
+        guard case .object(let object) = decision.value,
+              case .present(.string(let reason)) = object.get("reason") else {
+            Issue.record("결정의 사유가 문자열이 아니다"); return
+        }
+        #expect(reason.value == "auto-lending-off")
+    }
+
+    @Test func autoWithEffectiveAutoLendingKeepsTheExistingDecision() {
+        let decision = LendingPolicy.decide(Self.v35(override: .auto, autoLendingEffective: true))
+        #expect(decision == LendingPolicy.decide(Self.v35()))
+        #expect(decision.state == .open)
+        #expect(decision.reason == nil)
+    }
+
+    /// 기한 안의 강제 열기는 사람이 명령으로 연 것이라 효력이 없어도 새 사유로 닫지 않고 다음 판정을 탄다.
+    @Test func forcedOpenWithinItsDeadlineIgnoresAutoLendingEffect() {
+        let open = LendingOverride.open(untilEpoch: Self.now + 3600, setAtEpoch: Self.now)
+        let without = LendingPolicy.decide(Self.input(sevenDay: Self.forcedSeven, override: open,
+                                                      autoLendingEffective: false, state: .empty))
+        let with = LendingPolicy.decide(Self.input(sevenDay: Self.forcedSeven, override: open,
+                                                   autoLendingEffective: true, state: .empty))
+        #expect(without.reason == nil)
+        #expect(without.state == .open)
+        #expect(without == with)
+        let downstream = LendingPolicy.decide(Self.input(sevenDay: Self.forcedSeven, override: open,
+                                                         autoLendingEffective: false, state: .empty,
+                                                         donorReady: false))
+        #expect(downstream.reason == .noDonor)
+    }
+
+    @Test func closeAndUnreadableOverridesPrecedeAutoLendingOff() {
+        let closed = LendingPolicy.decide(Self.v35(override: .close(setAtEpoch: Self.now),
+                                                   autoLendingEffective: false))
+        #expect(closed.reason == .overrideClose)
+        let unreadable = LendingPolicy.decide(Self.v35(override: .unreadable(reason: "모르는 스키마"),
+                                                       autoLendingEffective: false))
+        #expect(unreadable.reason == .overrideUnreadable)
+    }
+
+    /// 기한이 지난 강제 열기는 효력 있는 덮어쓰기로 `auto` 가 되어 같은 규칙을 탄다.
+    @Test func expiredForcedOpenWithoutEffectiveAutoLendingCloses() {
+        let expired = LendingOverride.open(untilEpoch: Self.now, setAtEpoch: Self.now - 3600).effective(now: Self.now)
+        #expect(LendingPolicy.decide(Self.v35(override: expired, autoLendingEffective: false)).reason
+                    == .autoLendingOff)
+        #expect(LendingPolicy.decide(Self.v35(override: expired, autoLendingEffective: true)).reason == nil)
+    }
+
     // MARK: 몰아 쓰기 재생
 
     /// 평가 시각마다 리셋까지 남은 초와 기대값. 시간은 7.3·18.5·30·36 이다.
@@ -411,7 +474,8 @@ import Testing
     /// 360초 간격 표본 열. 평가 시각 T=36 에서 u7 이 3000 이고 `rate` bp/h 로 오른다(한 칸 `rate / 10`). 열은
     /// 그보다 24시간 앞에서 시작한다.
     private static func replay(rate: Int64, fiveHour: LendingWindow? = Self.fiveHour,
-                               fiveHourUnlimited: Bool = false) -> [LendingReplayPoint] {
+                               fiveHourUnlimited: Bool = false, autoLendingEffective: Bool = true,
+                               override: LendingOverride = .auto) -> [LendingReplayPoint] {
         let reset = replayReset
         let start = reset - 129_600 - 86_400
         let series = stride(from: start, through: reset - 3600, by: 360).map { at in
@@ -419,7 +483,8 @@ import Testing
                           resetsAt: reset, lent: false)
         }
         let template = LendingInput(now: now, fiveHour: fiveHour, sevenDay: nil, ccOrgHash: org, homeOrgHash: org,
-                                    override: .auto, state: state(headroomOpen: true), lentLive: 0,
+                                    override: override, autoLendingEffective: autoLendingEffective,
+                                    state: state(headroomOpen: true), lentLive: 0,
                                     netArmed: true, donorReady: true, unattendedHeadroomBp: 0,
                                     fiveHourUnlimited: fiveHourUnlimited)
         return LendingPolicy.replay(series: series, evaluateAt: replaySeconds.map { reset - $0 }, template: template,
@@ -473,6 +538,16 @@ import Testing
         #expect(unlimited.count == 4)
         #expect(Self.replay(rate: 100, fiveHour: high).isEmpty)
         #expect(Self.replay(rate: 100, fiveHour: nil, fiveHourUnlimited: true).count == 4)
+    }
+
+    /// 재생은 템플릿의 자동 대여 효력을 평가 시각마다 옮긴다 — 효력이 없으면 재생 구간에 열림 점이 없다. 재생
+    /// 구간이 끝나기 전에 기한이 지나는 강제 열기도 지난 시각부터는 `auto` 로 같은 규칙을 탄다.
+    @Test func replayCarriesTheAutoLendingEffect() {
+        #expect(Self.replay(rate: 100, autoLendingEffective: true).count == 4)
+        #expect(Self.replay(rate: 100, autoLendingEffective: false).isEmpty)
+        let expired = LendingOverride.open(untilEpoch: Self.replayReset - 129_600, setAtEpoch: Self.now)
+        #expect(Self.replay(rate: 100, autoLendingEffective: false, override: expired).isEmpty)
+        #expect(Self.replay(rate: 100, autoLendingEffective: true, override: expired).count == 4)
     }
 
     // MARK: 5시간 한도 없음

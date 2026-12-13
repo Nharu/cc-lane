@@ -754,6 +754,7 @@ enum AccountPresentation {
         "trip-wire": "5시간 사용이 차서 \(lendingTimeMark)까지 멈춤",
         "override-close": "강제로 닫아 둠",
         "override-unreadable": "강제 설정을 읽지 못해 닫아 둠",
+        "auto-lending-off": "자동 대여 꺼짐",
         "net-disarmed": "차용 안전망이 꺼져 있음",
         "no-donor": "지금 빌려 올 기증 계정이 없음",
         "window-unknown": "cc 사용량을 몰라 판단 보류",

@@ -780,6 +780,12 @@ import Foundation
         }
     }
 
+    @Test func autoLendingOffHasItsLabel() {
+        #expect(AccountPresentation.lendingReasonTexts["auto-lending-off"] == "자동 대여 꺼짐")
+        #expect(Self.summary(Self.lending(reason: LendingReason.autoLendingOff.rawValue)).text
+                    == "대여 닫힘 \u{2014} 자동 대여 꺼짐")
+    }
+
     @Test func closedSentencesFollowThePhraseTable() {
         let text = { (reason: String, resetsAt: Double?, tripUntil: Double?) in
             Self.summary(Self.lending(reason: reason, resetsAtEpoch: resetsAt, tripUntilEpoch: tripUntil))

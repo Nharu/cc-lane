@@ -279,7 +279,8 @@ package struct UsagePublisher: Sendable {
             let loggedIn = Set(document.accounts.filter { $0.login == .ok }.map(\.id))
             let input = LendingInput(
                 now: now, fiveHour: fiveHour, sevenDay: sevenDay, ccOrgHash: row.orgHash?.value,
-                homeOrgHash: homeOrg, override: override, state: state, lentLive: lentLive,
+                homeOrgHash: homeOrg, override: override,
+                autoLendingEffective: lendingSources.autoLendingEffective(), state: state, lentLive: lentLive,
                 netArmed: BorrowInterlock.evaluate(enabled: lendingSources.borrowEnabled(),
                                                    inventory: lendingSources.borrowInventory()),
                 donorReady: LendingPolicy.donorReady(
@@ -341,6 +342,8 @@ package struct UsagePublisher: Sendable {
 struct LendingSources: Sendable {
     /// 차용 스위치.
     var borrowEnabled: @Sendable () -> Bool
+    /// 자동 대여 효력 — 자동 대여 스위치와 현재 판 동의가 함께 있는가. 결정을 실을 때마다 새로 읽는다.
+    var autoLendingEffective: @Sendable () -> Bool
     /// 차용 인터록이 읽는 인벤토리. 읽지 못했거나 치명 위반이면 `nil`.
     var borrowInventory: @Sendable () -> [InventoryAccount]?
     /// 금고의 cc 바인딩. 슬러그와 그 신원의 조직 해시를 같은 풀 판독에서 함께 읽는다.
@@ -362,18 +365,23 @@ struct LendingSources: Sendable {
     }
 
     /// 운영 원천. 차용 명령과 같은 자리(홈의 `.claude-cc` 아래 볼트와 정책 설정, 라우터 임대 표)를 읽기만 한다.
+    /// 정책 설정 파일은 설정 파일 위치 함수가 계정 홈에서 낸 URL 하나이고, 차용 스위치와 자동 대여 효력이 그
+    /// 파일을 함께 읽는다.
     static func production(_ environment: UsageEnvironment) -> LendingSources {
         let home = URL(fileURLWithPath: environment.inventory.home, isDirectory: true)
         let ccLane = home.appendingPathComponent(".claude-cc", isDirectory: true)
         let vault = EngineEnv(vaultRoot: ccLane.appendingPathComponent("vault", isDirectory: true),
                               runStateRoot: environment.usageDirectory,
                               laneConfigRoots: [LaneID.cc.rawValue: ccLane]).vault
-        let borrowSwitch = BorrowSwitch(file: ccLane.appendingPathComponent("cc-swap.config.json"))
+        let policyConfig = FeatureSwitch.policyConfigFile(accountHome: home)
+        let borrowSwitch = BorrowSwitch(file: policyConfig)
+        let autoLending = FeatureSwitch(feature: .autoLending, file: policyConfig)
         let inventory = BorrowInventoryFile(environment: environment.inventory)
         let table = BorrowAssembly.leaseTable(environment)
         let records = BorrowRecordFile(url: environment.usageDirectory.appendingPathComponent("borrow.json"))
         return LendingSources(
             borrowEnabled: { borrowSwitch.isEnabled() },
+            autoLendingEffective: { autoLending.isEffective() },
             borrowInventory: { inventory.accounts() },
             binding: {
                 guard let pool = BorrowVaultPool(layout: vault).read(),
