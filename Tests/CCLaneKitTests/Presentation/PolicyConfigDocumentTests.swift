@@ -318,9 +318,8 @@ private struct SilentAuthorizer: NotificationAuthorizing {
         #expect(try doc.load().accountSort == .weeklyResetSoon)
     }
 
-    /// 계정 집합은 사용량 파일 ∪ 우선순위이고, monitor-only 는 어느 레인 우선순위에도 없는 계정이다.
-    /// 우선순위에 오르거나 내려가는 전이가 곧바로 표시에 반영된다.
-    @Test func monitorOnlyIsDerivedFromLanePriorities() throws {
+    /// 계정 집합은 사용량 파일 ∪ 레인 우선순위이고, 우선순위에 오르거나 내려가는 전이가 곧바로 집합에 반영된다.
+    @Test func accountSetUnionsUsageAndLanePools() throws {
         let (doc, dir) = try document()
         defer { try? FileManager.default.removeItem(at: dir) }
         let usage = UsageSnapshot(fileFailure: nil, accounts: [
@@ -330,17 +329,14 @@ private struct SilentAuthorizer: NotificationAuthorizing {
         let config = try doc.load()
         let rows = AccountPresentation.rows(usage: usage, config: config)
         #expect(rows.map(\.id) == ["a", "b", "c", "m"])
-        #expect(rows.first { $0.id == "m" }?.isMonitorOnly == true)
-        #expect(rows.first { $0.id == "a" }?.isMonitorOnly == false)
-        #expect(rows.first { $0.id == "a" }?.lanes == ["cc"])
         // 사용량이 아직 없는 우선순위 계정도 행으로 나타나며 unknown 이다.
         #expect(rows.first { $0.id == "b" }?.usage.fiveHour == .unknown(.accountAbsent))
 
         var edited = try object(at: doc.url)
-        edited["lanes"] = ["cci": ["pool": [["slug": "m", "priority": 1]]]]
+        edited["lanes"] = ["cci": ["pool": [["slug": "m", "priority": 1], ["slug": "p", "priority": 2]]]]
         try JSONSerialization.data(withJSONObject: edited).write(to: doc.url)
         let moved = AccountPresentation.rows(usage: usage, config: try doc.load())
-        #expect(moved.first { $0.id == "m" }?.isMonitorOnly == false)
-        #expect(moved.first { $0.id == "a" }?.isMonitorOnly == true)
+        #expect(moved.map(\.id) == ["a", "m", "p"])
+        #expect(moved.first { $0.id == "p" }?.usage.fiveHour == .unknown(.accountAbsent))
     }
 }

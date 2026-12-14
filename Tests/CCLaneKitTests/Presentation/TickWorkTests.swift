@@ -104,6 +104,28 @@ private actor RecordingLockProbe: KeychainLockProbe {
         #expect(await work(keychain).run(knownSlugs: [], now: Self.now).occupancy == nil)
     }
 
+    /// 틱의 인벤토리 판독은 환경이 없거나 파일을 읽지 못하면 `nil`, 파일이 없으면 빈 목록, 정상 파일이면 그 계정
+    /// 목록이다.
+    @Test func inventoryAccountsFollowTheInventoryFile() throws {
+        let dir = try presentationTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let inventory = try InventoryEnvironment.resolve(home: dir.path, xdgConfigHome: nil, xdgStateHome: nil)
+        #expect(TickWork.inventoryAccounts(nil) == nil)
+        #expect(TickWork.inventoryAccounts(inventory) == [])
+
+        try FileManager.default.createDirectory(at: inventory.inventoryDirectory, withIntermediateDirectories: true)
+        try Data("{".utf8).write(to: inventory.inventoryFile)
+        #expect(TickWork.inventoryAccounts(inventory) == nil)
+
+        try Data(InventoryFixture.document([
+            InventoryFixture.account("u1", inventory.configDirPrefix + "u1", unattended: "enabled"),
+            InventoryFixture.account("cc", inventory.configDirPrefix + "cc", reserved: true),
+        ]).utf8).write(to: inventory.inventoryFile)
+        let accounts = try #require(TickWork.inventoryAccounts(inventory))
+        #expect(accounts.map(\.id) == ["u1", "cc"])
+        #expect(accounts.map(\.unattended) == [.enabled, .disabled])
+    }
+
     /// 인벤토리 계정 목록은 틱마다 읽혀 결과에 실린다. 환경이 없으면 `nil`, 파일이 없으면 빈 목록, 깨진 파일은 `nil` 이다.
     @Test func inventoryAccountsRideTheTick() async throws {
         let dir = try presentationTemporaryDirectory()

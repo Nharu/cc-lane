@@ -966,11 +966,14 @@ struct AccountCardView: View {
                     Badge(text: badge.rawValue, color: badge == .pressNow ? MenuTokens.red : MenuTokens.orange)
                 }
                 Spacer(minLength: 8)
-                Text(description)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                if let description = AccountPresentation.cardDescription(row: row,
+                                                                         donorDescription: donorDescription) {
+                    Text(description)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
             }
             if row.usagePending {
                 Text(AccountPresentation.usagePendingText)
@@ -1023,12 +1026,6 @@ struct AccountCardView: View {
         if let line = row.resetPassLine { text += " \(line)." }
         if !row.resetPassBadges.isEmpty { text += " \(row.resetPassBadges.map(\.rawValue).joined(separator: ", "))." }
         return text
-    }
-
-    private var description: String {
-        if let donorDescription { return donorDescription }
-        if row.isMonitorOnly { return "모니터 전용" }
-        return row.lanes.joined(separator: " \u{00B7} ")
     }
 }
 

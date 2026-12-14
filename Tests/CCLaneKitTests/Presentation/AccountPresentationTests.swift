@@ -18,13 +18,24 @@ import Foundation
     private static func at(_ hours: Double) -> Date { now.addingTimeInterval(hours * 3600) }
 
     private static func row(_ id: String, fiveHour: WindowReading, sevenDay: WindowReading = .unknown(.windowAbsent),
-                            lanes: [String] = ["cc"], showsInMenuBar: Bool = true, monitorOnly: Bool = false,
+                            showsInMenuBar: Bool = true, role: AccountRole? = nil,
                             exhaustedUntil: Double? = nil, unlimited: Bool = false) -> AccountRow {
         AccountRow(id: id,
                    usage: AccountUsage(id: id, fiveHour: fiveHour, sevenDay: sevenDay,
                                        exhaustedUntilEpoch: exhaustedUntil, status: "allowed",
                                        fiveHourUnlimited: unlimited),
-                   isMonitorOnly: monitorOnly, showsInMenuBar: showsInMenuBar, lanes: lanes)
+                   showsInMenuBar: showsInMenuBar, role: role)
+    }
+
+    private let trash = FixtureTrash()
+
+    /// 인벤토리 문서 하나를 임시 홈에 쓰고 틱과 같은 판독으로 계정 목록을 돌려받는다. `accounts` 는 픽스처의 계정
+    /// 디렉터리 이름을 받아 ``InventoryFixture/account(_:_:reserved:unattended:lending:publishOnly:fiveHourLimit:)``
+    /// 조각을 만든다.
+    private func inventory(_ accounts: (InventoryFixture) -> [String]) throws -> [InventoryAccount] {
+        let fixture = try InventoryFixture(trash: trash)
+        try fixture.write(InventoryFixture.document(accounts(fixture)))
+        return try #require(TickWork.inventoryAccounts(fixture.environment))
     }
 
     private static func borrow(_ stage: BorrowDisplay.Stage, donor: String = "u3",
@@ -492,10 +503,10 @@ import Foundation
 
     private static let roster = [
         row("cc", fiveHour: .known(utilization: 0.4, resetsAtEpoch: nil)),
-        row("m1", fiveHour: .unknown(.accountAbsent), lanes: [], monitorOnly: true),
-        row("u1", fiveHour: .known(utilization: 1.0, resetsAtEpoch: nil), lanes: ["cci"]),
-        row("u2", fiveHour: .known(utilization: 0.1, resetsAtEpoch: nil), lanes: ["cci"], showsInMenuBar: false),
-        row("u3", fiveHour: .known(utilization: 0.2, resetsAtEpoch: nil), lanes: ["cci"], showsInMenuBar: false),
+        row("m1", fiveHour: .unknown(.accountAbsent), role: .monitorOnly),
+        row("u1", fiveHour: .known(utilization: 1.0, resetsAtEpoch: nil), role: .unattended),
+        row("u2", fiveHour: .known(utilization: 0.1, resetsAtEpoch: nil), showsInMenuBar: false, role: .unattended),
+        row("u3", fiveHour: .known(utilization: 0.2, resetsAtEpoch: nil), showsInMenuBar: false, role: .unattended),
     ]
 
     @Test func orderedRowsExcludeInteractiveAndHiddenAndPinTheDonor() {
@@ -593,19 +604,106 @@ import Foundation
         let row = Self.row("u1",
                            fiveHour: .known(utilization: 0.68, resetsAtEpoch: Self.at(1.2).timeIntervalSince1970),
                            sevenDay: .known(utilization: 0.31, resetsAtEpoch: Self.at(24 * 3 + 4).timeIntervalSince1970),
-                           lanes: ["lane-a", "lane-b"])
+                           role: .unattended)
         let label = AccountPresentation.accountCardAccessibilityLabel(row: row, now: Self.now, calendar: Self.calendar,
                                                                       locale: Self.locale24h)
-        #expect(label == "u1, 레인 lane-a, lane-b. 5시간 68퍼센트, 1시간 12분 후 리셋, 15시 12분, 창 경과 76퍼센트."
+        #expect(label == "u1, 무인 사용. 5시간 68퍼센트, 1시간 12분 후 리셋, 15시 12분, 창 경과 76퍼센트."
             + " 주간 31퍼센트, 3일 4시간 후 리셋, 화요일 18시 00분, 창 경과 55퍼센트.")
 
-        let unknown = Self.row("u2", fiveHour: .unknown(.windowStale), sevenDay: .resetElapsed, lanes: [], monitorOnly: true)
-        #expect(AccountPresentation.accountCardAccessibilityLabel(row: unknown, now: Self.now, calendar: Self.calendar)
+        let monitor = Self.row("u2", fiveHour: .unknown(.windowStale), sevenDay: .resetElapsed, role: .monitorOnly)
+        #expect(AccountPresentation.accountCardAccessibilityLabel(row: monitor, now: Self.now, calendar: Self.calendar)
             == "u2, 모니터 전용. 5시간 사용률 알 수 없음. 주간 창 리셋됨.")
+    }
 
-        let donor = AccountPresentation.accountCardAccessibilityLabel(
-            row: unknown, now: Self.now, donorDescription: "cc 가 빌려 쓰는 중", calendar: Self.calendar)
-        #expect(donor.hasPrefix("u2, 기증 중, cc 가 빌려 쓰는 중, 모니터 전용."))
+    // MARK: 카드 역할
+
+    /// 무인 상태를 먼저 보고, 무인 꺼짐이면 대여 등록 → 대화형 예약 → 발행 전용 → 모니터 전용 순서로 가른다. 연성 결함
+    /// 발행 전용 행(예약 아님 + 대여 auto)은 발행 전용이 아니라 모니터 전용이다.
+    @Test func roleFollowsTheInventoryState() throws {
+        let accounts = try inventory { fixture in
+            let dir = fixture.accountDirectory
+            return [
+                InventoryFixture.account("enabled", dir("enabled"), reserved: true, unattended: "enabled",
+                                         lending: "\"auto\""),
+                InventoryFixture.account("draining", dir("draining"), unattended: "draining"),
+                InventoryFixture.account("lending", dir("lending"), reserved: true, lending: "\"auto\""),
+                InventoryFixture.account("reserved", dir("reserved"), reserved: true),
+                InventoryFixture.account("publish", dir("publish"), publishOnly: "true"),
+                InventoryFixture.account("softfault", dir("softfault"), lending: "\"auto\"", publishOnly: "true"),
+                InventoryFixture.account("plain", dir("plain")),
+            ]
+        }
+        let roles = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, AccountPresentation.role(of: $0)) })
+        #expect(roles == [
+            "enabled": .unattended,
+            "draining": .draining,
+            "lending": .lendingEnrolled,
+            "reserved": .interactiveReserved,
+            "publish": .publishOnly,
+            "softfault": .monitorOnly,
+            "plain": .monitorOnly,
+        ])
+        #expect([AccountRole.unattended, .draining, .lendingEnrolled, .interactiveReserved, .publishOnly, .monitorOnly]
+            .map(\.label) == ["무인 사용", "무인 정리 중", "대여 등록", "대화형 예약", "발행 전용", "모니터 전용"])
+    }
+
+    /// 레인 pool 이 비어 있어도 인벤토리에서 무인 사용이 켜진 계정은 카드와 접근성 문장에 무인 사용이 보이고 모니터
+    /// 전용으로 보이지 않는다.
+    @Test func unattendedAccountOutsideTheLanePoolShowsUnattendedUse() throws {
+        let accounts = try inventory { fixture in
+            [InventoryFixture.account("u1", fixture.accountDirectory("u1"), unattended: "enabled")]
+        }
+        let usage = UsageSnapshot(fileFailure: nil, accounts: [
+            "u1": AccountUsage(id: "u1", fiveHour: .unknown(.windowStale), sevenDay: .resetElapsed,
+                               exhaustedUntilEpoch: nil, status: "allowed"),
+        ])
+        let rows = AccountPresentation.rows(usage: usage, config: .empty, inventory: accounts)
+        let row = try #require(rows.first { $0.id == "u1" })
+        #expect(row.role == .unattended)
+        #expect(AccountPresentation.cardDescription(row: row, donorDescription: nil) == "무인 사용")
+        let label = AccountPresentation.accountCardAccessibilityLabel(row: row, now: Self.now, calendar: Self.calendar)
+        #expect(label.hasPrefix("u1, 무인 사용."))
+        #expect(!label.contains("모니터 전용"))
+    }
+
+    /// 인벤토리를 읽지 못했거나 인벤토리에 그 id 가 없으면 역할을 보이지 않는다.
+    @Test func unknownRoleShowsNothing() throws {
+        let usage = UsageSnapshot(fileFailure: nil, accounts: [
+            "u2": AccountUsage(id: "u2", fiveHour: .unknown(.windowStale), sevenDay: .resetElapsed,
+                               exhaustedUntilEpoch: nil, status: "allowed"),
+        ])
+        let elsewhere = try inventory { fixture in
+            [InventoryFixture.account("u1", fixture.accountDirectory("u1"), unattended: "enabled")]
+        }
+        for inventory in [nil, elsewhere] {
+            let rows = AccountPresentation.rows(usage: usage, config: .empty, inventory: inventory)
+            let row = try #require(rows.first { $0.id == "u2" })
+            #expect(row.role == nil)
+            #expect(AccountPresentation.cardDescription(row: row, donorDescription: nil) == nil)
+            #expect(AccountPresentation.accountCardAccessibilityLabel(row: row, now: Self.now, calendar: Self.calendar)
+                == "u2. 5시간 사용률 알 수 없음. 주간 창 리셋됨.")
+        }
+    }
+
+    /// 기증 설명이 있으면 카드 오른쪽 위는 기증 설명이고, 접근성 문장은 기증 설명 뒤에 역할을 읽는다.
+    @Test func donorDescriptionPrecedesTheRole() {
+        let row = Self.row("u2", fiveHour: .unknown(.windowStale), sevenDay: .resetElapsed, role: .interactiveReserved)
+        #expect(AccountPresentation.cardDescription(row: row, donorDescription: "cc 가 빌려 쓰는 중") == "cc 가 빌려 쓰는 중")
+        #expect(AccountPresentation.cardDescription(row: row, donorDescription: nil) == "대화형 예약")
+        let label = AccountPresentation.accountCardAccessibilityLabel(
+            row: row, now: Self.now, donorDescription: "cc 가 빌려 쓰는 중", calendar: Self.calendar)
+        #expect(label.hasPrefix("u2, 기증 중, cc 가 빌려 쓰는 중, 대화형 예약."))
+    }
+
+    /// 내보내는 상태 파일의 `monitorOnly` 는 역할이 모니터 전용일 때만 참이다.
+    @Test func derivedMonitorOnlyFollowsTheRole() {
+        let derived = { (role: AccountRole?) in
+            DerivedAccount(Self.row("u1", fiveHour: .unknown(.windowStale), role: role)).monitorOnly
+        }
+        #expect(derived(.monitorOnly))
+        #expect(!derived(.unattended))
+        #expect(!derived(.interactiveReserved))
+        #expect(!derived(nil))
     }
 
     /// 한도 없음 카드는 5시간 문장이 없고, 막대 행마다 단계·창 경과·예상 소진을 화면과 같이 읽는다.
@@ -616,25 +714,25 @@ import Foundation
         }
         let elevated = Self.row("u2", fiveHour: .known(utilization: 0, resetsAtEpoch: Self.at(1).timeIntervalSince1970),
                                 sevenDay: .known(utilization: 0.78, resetsAtEpoch: Self.at(28).timeIntervalSince1970),
-                                lanes: ["batch"], unlimited: true)
-        #expect(label(elevated) == "u2, 레인 batch. 주간 78퍼센트, 경고, 1일 4시간 후 리셋, 일요일 18시 00분, 창 경과 83퍼센트.")
+                                unlimited: true)
+        #expect(label(elevated) == "u2. 주간 78퍼센트, 경고, 1일 4시간 후 리셋, 일요일 18시 00분, 창 경과 83퍼센트.")
         #expect(!label(elevated).contains("5시간"))
 
         let ahead = Self.row("u4", fiveHour: .known(utilization: 0, resetsAtEpoch: nil),
                              sevenDay: .known(utilization: 0.6, resetsAtEpoch: Self.at(84).timeIntervalSince1970),
-                             lanes: ["ci"], unlimited: true)
-        #expect(label(ahead) == "u4, 레인 ci. 주간 60퍼센트, 3일 12시간 후 리셋, 수요일 2시 00분, 창 경과 50퍼센트,"
+                             unlimited: true)
+        #expect(label(ahead) == "u4. 주간 60퍼센트, 3일 12시간 후 리셋, 수요일 2시 00분, 창 경과 50퍼센트,"
             + " 지금 속도면 10/12(월) 22:00경 소진.")
 
         let critical = Self.row("w1", fiveHour: .known(utilization: 0.93, resetsAtEpoch: Self.at(3).timeIntervalSince1970),
-                                sevenDay: .known(utilization: 0.2, resetsAtEpoch: nil), lanes: ["batch"])
-        #expect(label(critical) == "w1, 레인 batch. 5시간 93퍼센트, 위험, 3시간 후 리셋, 17시 00분, 창 경과 40퍼센트,"
+                                sevenDay: .known(utilization: 0.2, resetsAtEpoch: nil))
+        #expect(label(critical) == "w1. 5시간 93퍼센트, 위험, 3시간 후 리셋, 17시 00분, 창 경과 40퍼센트,"
             + " 지금 속도면 14:09경 소진. 주간 20퍼센트.")
     }
 
     /// 확인 중 카드는 창 문장 대신 확인 중 문구를 읽고, 실행 수 줄은 그 뒤에 그대로 붙는다.
     @Test func pendingCardReadsTheCheckingText() {
-        var row = Self.row("work2", fiveHour: .unknown(.accountAbsent), sevenDay: .unknown(.accountAbsent), lanes: [])
+        var row = Self.row("work2", fiveHour: .unknown(.accountAbsent), sevenDay: .unknown(.accountAbsent))
         row.usagePending = true
         #expect(AccountPresentation.accountCardAccessibilityLabel(row: row, now: Self.now, calendar: Self.calendar)
             == "work2. 사용량 확인 중.")
@@ -713,7 +811,7 @@ import Foundation
                              usage: usage ?? AccountUsage(id: "u1", fiveHour: .unknown(.windowStale),
                                                           sevenDay: .resetElapsed, exhaustedUntilEpoch: nil,
                                                           status: "allowed"),
-                             isMonitorOnly: false, showsInMenuBar: true, lanes: [])
+                             showsInMenuBar: true)
         row.runnerCount = count
         return row
     }
@@ -811,8 +909,8 @@ import Foundation
     @Test func lendingLinesFollowTheCCCmdsPresence() {
         let lendings: [LendingReading?] = [nil, Self.lending(state: .open, reason: nil), Self.lending()]
         for lending in lendings {
-            let row = AccountRow(id: "cc", usage: Self.lendingUsage(lending), isMonitorOnly: false,
-                                 showsInMenuBar: true, lanes: ["cc"])
+            let row = AccountRow(id: "cc", usage: Self.lendingUsage(lending), showsInMenuBar: true,
+                                 role: .lendingEnrolled)
             #expect(AccountPresentation.lendingLines(row: row, ccCmds: .absent, now: Self.now) == [])
             #expect(AccountPresentation.lendingLines(row: row, ccCmds: .present, now: Self.now)
                     == [AccountPresentation.lendingSummary(usage: row.usage, now: Self.now)])

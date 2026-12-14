@@ -34,15 +34,7 @@ struct PolicyConfig: Equatable, Sendable {
     /// 어느 레인 우선순위에든 오른 slug.
     var pooledSlugs: Set<String> { Set(priorityByLane.values.joined()) }
 
-    /// monitor-only ≡ 어느 레인 우선순위에도 없는 계정. 별도 플래그 없이 파생한다.
-    func isMonitorOnly(_ slug: String) -> Bool { !pooledSlugs.contains(slug) }
-
     func showsInMenuBar(_ slug: String) -> Bool { menuBarToggles[slug] ?? true }
-
-    /// slug 가 우선순위에 오른 레인. 이름순.
-    func lanes(containing slug: String) -> [String] {
-        priorityByLane.filter { $0.value.contains(slug) }.map(\.key).sorted()
-    }
 }
 
 enum PolicyConfigError: Error, Equatable, Sendable {

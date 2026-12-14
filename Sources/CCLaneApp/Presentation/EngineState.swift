@@ -72,7 +72,8 @@ final class EngineState {
     private(set) var ccCmds: CCCmdsPresence = .present
     /// 마지막 틱의 계정별 산 임대 수. 판정할 수 없었거나 틱 전이면 `nil` 이고 실행 수 줄이 없다.
     private(set) var occupancy: [String: Int]?
-    /// 마지막 틱의 인벤토리 계정 목록. 읽지 못했거나 틱 전이면 `nil` 이고 계정 집합에 더하지 않는다.
+    /// 마지막 틱의 인벤토리 계정 목록. 읽지 못했거나 틱 전이면 `nil` 이고 계정 집합에 더하지 않으며 카드에 역할이
+    /// 보이지 않는다.
     private(set) var inventoryAccounts: [InventoryAccount]?
     let notifications: NotificationGate
 
@@ -458,7 +459,7 @@ struct DerivedAccount: Codable, Sendable, Equatable {
 
     init(_ row: AccountRow) {
         id = row.id
-        monitorOnly = row.isMonitorOnly
+        monitorOnly = row.role == .monitorOnly
         showInMenuBar = row.showsInMenuBar
         fiveHour = DerivedWindow(row.usage.fiveHour)
         sevenDay = DerivedWindow(row.usage.sevenDay)
