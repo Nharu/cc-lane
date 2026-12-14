@@ -13,9 +13,10 @@ import CCLaneKit
 //   menu.accountSort               — 드롭다운 계정 목록의 정렬 기준 원값, 없거나 모르는 값이면 id 순
 // 이 밖의 키는 해석하지 않고 전부 보존한다. 최상위 `borrow`(`{"enabled": true}` 만 켜짐)는 차용
 // 스위치의 자리이고, 그 판독과 쓰기는 Kit 의 `BorrowSwitch` 가 한다 — 토글은 이 키도 그대로 둔다.
-// 최상위 `autoSwap`(`{"enabled": false}` 만 끔, 없으면 켜짐)은 자동 스왑 스위치의 자리이고, 그 판독은
-// Kit 의 `AutoSwapSwitch` 가 한다 — 이 문서는 같은 바이트를 그 해석기에 넘겨 결과를 싣기만 하고, 토글은
-// 이 키도 그대로 둔다.
+// 최상위 `autoSwap`(`{"enabled": true}` 와 현재 판 `auto-swap` 동의가 함께 있을 때만 켜짐, 없으면 꺼짐)은
+// 자동 스왑 스위치의 자리이고, 그 판독은 Kit 의 `AutoSwapSwitch` 가 한다 — 이 문서는 같은 바이트를 그
+// 해석기에 넘겨 결과를 싣기만 하고, 토글은 이 키도 그대로 둔다. 최상위 `consent`(고지 id 별 동의 기록)도
+// Kit 의 `FeatureConsent` 가 읽고 쓰는 자리이고, 토글은 이 키도 그대로 둔다.
 
 /// 판독된 정책 중 표현 계층이 쓰는 부분.
 struct PolicyConfig: Equatable, Sendable {
@@ -24,7 +25,7 @@ struct PolicyConfig: Equatable, Sendable {
     /// 계정별 상단바 표시 토글. 키가 없는 계정은 표시한다.
     let menuBarToggles: [String: Bool]
     /// Kit 해석기가 읽은 자동 스왑 스위치.
-    var autoSwap: AutoSwapSetting = .enabled
+    var autoSwap: AutoSwapSetting = .disabled
     /// 드롭다운 계정 목록의 정렬 기준.
     var accountSort: AccountSortOrder = .id
 
@@ -72,7 +73,7 @@ struct PolicyConfigDocument: Sendable {
         self.writer = writer
     }
 
-    /// 매번 디스크에서 새로 읽는다. 파일이 없으면 빈 정책이고 자동 스왑은 켜짐이다.
+    /// 매번 디스크에서 새로 읽는다. 파일이 없으면 빈 정책이고 자동 스왑은 꺼짐이다.
     func load() throws(PolicyConfigError) -> PolicyConfig {
         guard let read = try readObject() else { return Self.interpret([:]) }
         return Self.interpret(read.root, autoSwap: AutoSwapSwitch.setting(read.data))
@@ -137,7 +138,7 @@ struct PolicyConfigDocument: Sendable {
     /// 문서에서 표현 계층이 쓰는 부분만 뽑는다. 모르는 형태는 무시하고 실패하지 않는다 —
     /// 이 판독은 표시용이고, 정책 검증은 그것을 소비하는 스케줄러의 몫이다. 자동 스왑은 Kit 해석기가 이미
     /// 판정한 값을 싣는다.
-    static func interpret(_ root: [String: Any], autoSwap: AutoSwapSetting = .enabled) -> PolicyConfig {
+    static func interpret(_ root: [String: Any], autoSwap: AutoSwapSetting = .disabled) -> PolicyConfig {
         var priorityByLane: [String: [String]] = [:]
         if let lanes = root[lanesKey] as? [String: Any] {
             for (lane, value) in lanes {

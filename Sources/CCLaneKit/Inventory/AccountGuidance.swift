@@ -28,6 +28,14 @@ package enum AccountGuidance {
                 + "`cc-lane account set \(account.id) --unattended enabled`"]
     }
 
+    /// `account set <id> --interactive-lending auto` 뒤의 안내. 대여는 cc-cmds 런에만 가므로, 이 기기에 cc-cmds
+    /// 상태가 없으면 등록이 지금은 아무 실행에도 닿지 않는다는 줄을 돌려준다. 그 밖의 수정과 cc-cmds 상태가 있는
+    /// 기기에서는 `nil` 이다.
+    package static func lendingEnrollmentNote(lending: InteractiveLending?, ccCmdsStatePresent: Bool) -> String? {
+        guard lending == .auto, !ccCmdsStatePresent else { return nil }
+        return "대여는 cc-cmds 런에만 갑니다 — 이 기기에는 cc-cmds 가 없어 지금은 빌려 갈 실행이 없습니다."
+    }
+
     /// `account retire` 뒤의 안내.
     ///
     /// 되돌릴 수 없는 정리(디렉터리 폐기·키체인 슬롯 삭제)에 조건을 붙인다. 라우터는 런 시작 시점의

@@ -19,6 +19,9 @@ struct AccountRow: Identifiable, Equatable, Sendable {
     /// 이 계정을 쓰고 있는 산 임대(라우터 `grant` 와 실행 임대)의 수. 점유를 판정할 수 없었으면 `nil`, 점유 표에 이 id 가
     /// 없으면 0 이다.
     var runnerCount: Int? = nil
+    /// 사용량 파일은 유효한데 이 계정이 아직 실리지 않았다 — 등록 직후 첫 발행 전이다. 카드는 창 막대 대신 확인 중
+    /// 문구를 보인다.
+    var usagePending = false
 }
 
 /// 계정 카드의 역할. 인벤토리 항목의 무인 상태와 대화형 예약·대여 등록·발행 전용에서 정한다.
@@ -199,12 +202,17 @@ enum AccountPresentation {
 
     private static let weekdayLetters = ["일", "월", "화", "수", "목", "금", "토"]
 
-    /// 계정 집합 = 사용량 파일의 계정 ∪ config 우선순위의 slug. 이름순.
+    /// 확인 중 카드가 창 막대 대신 보이는 문구.
+    static let usagePendingText = "사용량 확인 중"
+
+    /// 계정 집합 = 사용량 파일의 계정 ∪ config 우선순위의 slug ∪ 인벤토리 계정. 이름순. `inventory` 가 `nil` 이면
+    /// 인벤토리를 읽지 못한 것이고 앞의 둘만 쓴다.
     ///
     /// 한쪽만 쓰면 사라지는 계정이 생긴다 — 우선순위에만 있고 아직 사용량이 발행되지 않은 계정,
-    /// 사용량은 발행되지만 어느 레인에도 오르지 않은 계정.
-    static func accountIDs(usage: UsageSnapshot, config: PolicyConfig) -> [String] {
-        usage.accountIDs.union(config.pooledSlugs).sorted()
+    /// 사용량은 발행되지만 어느 레인에도 오르지 않은 계정, 방금 등록해 아직 어느 쪽에도 없는 계정.
+    static func accountIDs(usage: UsageSnapshot, config: PolicyConfig,
+                           inventory: [InventoryAccount]? = nil) -> [String] {
+        usage.accountIDs.union(config.pooledSlugs).union((inventory ?? []).map(\.id)).sorted()
     }
 
     /// 인벤토리 항목의 역할. 무인 상태(사용·정리 중)를 먼저 보고, 무인 꺼짐이면 대여 등록 → 대화형 예약 → 발행 전용
@@ -223,8 +231,8 @@ enum AccountPresentation {
 
     /// `resetPasses` 가 `nil` 이면 기록을 읽지 않은 것이고 리셋권 칸은 비어 있다. `now` 는 epoch 초다. `ccCmds` 는
     /// 리셋권 요약 줄의 종류 이름에 넘기는 판정이다. `occupancy` 는 인벤토리 id 로 키를 잡은 산 임대 수이고, `nil` 이면
-    /// 모든 행의 실행 수가 `nil` 이다. `inventory` 는 인벤토리 계정 목록이고, 행의 역할을 같은 id 의 항목에서 정한다 —
-    /// `nil` 이거나 그 id 가 없으면 역할이 `nil` 이다.
+    /// 모든 행의 실행 수가 `nil` 이다. `inventory` 는 인벤토리 계정 목록이고, 계정 집합에 더하며 행의 역할을 같은 id 의
+    /// 항목에서 정한다 — `nil` 이거나 그 id 가 없으면 역할이 `nil` 이다.
     static func rows(usage: UsageSnapshot, config: PolicyConfig, resetPasses: ResetPassRead? = nil, now: Int64 = 0,
                      calendar: Calendar = .autoupdatingCurrent, ccCmds: CCCmdsPresence = .present,
                      occupancy: [String: Int]? = nil, inventory: [InventoryAccount]? = nil) -> [AccountRow] {
@@ -239,7 +247,7 @@ enum AccountPresentation {
             alerts = ResetPassPresentation.alerts(record: present, usage: usage, now: now, calendar: calendar,
                                                   ccCmds: ccCmds)
         }
-        return accountIDs(usage: usage, config: config).map { id in
+        return accountIDs(usage: usage, config: config, inventory: inventory).map { id in
             var row = AccountRow(id: id,
                                  usage: usage.usage(for: id),
                                  showsInMenuBar: config.showsInMenuBar(id),
@@ -254,6 +262,7 @@ enum AccountPresentation {
                 row.resetPassBadges = ResetPassPresentation.badges(account: id, alerts: alerts)
             }
             row.runnerCount = occupancy.map { $0[id] ?? 0 }
+            row.usagePending = usage.fileFailure == nil && usage.accounts[id] == nil
             return row
         }
     }
@@ -717,8 +726,8 @@ enum AccountPresentation {
 
     /// 계정 카드 한 요소의 문장. 머리는 id, 기증 설명이 있으면 `, 기증 중, <설명>`, 역할이 있으면 `, <역할 문구>`
     /// 순서다 — 역할 문구는 카드 오른쪽 위와 같은 ``AccountRole/label`` 이다. 창 문장은 카드가 그리는 막대 행
-    /// (`visibleWindows`)만 읽고, 행마다 단계·창 경과·예상 소진을 화면과 같이 더한다. 실행 수 줄은 창 문장 뒤에 오고,
-    /// `suppressesRunnerLine` 이 참이면 카드와 같이 넣지 않는다.
+    /// (`visibleWindows`)만 읽고, 행마다 단계·창 경과·예상 소진을 화면과 같이 더한다. 확인 중 카드는 창 문장 대신
+    /// 확인 중 문구를 읽는다. 실행 수 줄은 창 문장 뒤에 오고, `suppressesRunnerLine` 이 참이면 카드와 같이 넣지 않는다.
     static func accountCardAccessibilityLabel(row: AccountRow, now: Date, donorDescription: String? = nil,
                                               suppressesRunnerLine: Bool = false,
                                               calendar: Calendar = .autoupdatingCurrent,
@@ -726,7 +735,7 @@ enum AccountPresentation {
         var head = row.id
         if let donorDescription { head += ", 기증 중, \(donorDescription)" }
         if let role = row.role { head += ", \(role.label)" }
-        let windows = visibleWindows(row.usage).map { span in
+        let windows = row.usagePending ? [usagePendingText] : visibleWindows(row.usage).map { span in
             windowAccessibilityText(span, reading(row.usage, span), now: now, calendar: calendar, locale: locale)
         }
         var text = "\(head). " + windows.map { "\($0)." }.joined(separator: " ")

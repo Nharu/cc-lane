@@ -441,4 +441,96 @@ import Foundation
         #expect(outcome.status == 2, "\(outcome.stderr)")
         #expect(outcome.stderr.contains("사용법"), "\(outcome.stderr)")
     }
+
+    // MARK: - 적용 점검(CC_APPLY_CHECK)
+
+    private struct CheckOutcome {
+        let status: Int32
+        let stdout: String
+        let stderr: String
+        let installEntries: [String]
+        let binEntries: [String]
+        var lastLine: String? {
+            stdout.split(separator: "\n").last { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.map(String.init)
+        }
+    }
+
+    private static let stubIdentity = "Fake Identity"
+    private static let securityStub = """
+        #!/bin/bash
+        [ "$*" = "find-identity -v -p codesigning" ] || exit 1
+        printf '  1) 0123456789ABCDEF0123456789ABCDEF01234567 "%s"\\n' '\(stubIdentity)'
+        printf '     1 valid identities found\\n'
+
+        """
+
+    /// 적용 모드를 `CC_APPLY_CHECK` 와 함께 부른다. PATH 앞의 `security` 스텁이 가짜 신원 하나만 내므로 실제
+    /// 키체인은 읽지 않는다. 끝난 뒤 설치·링크 디렉터리의 항목을 돌려줘 점검이 아무것도 바꾸지 않았는지 본다.
+    private func applyCheck(_ mode: String,
+                            fixture: Fixture = Fixture(bundle: false, link: .absent),
+                            identity: String = "Fake Identity") async throws -> CheckOutcome {
+        let paths = try Self.makePaths()
+        defer { try? FileManager.default.removeItem(at: paths.root) }
+        return try await OffPool.run("cc-lane.test.install-probe") {
+            try Self.prepare(fixture, at: paths)
+            let stubBin = paths.root.appendingPathComponent("stubbin", isDirectory: true)
+            try Self.write(Self.securityStub, to: stubBin.appendingPathComponent("security"), executable: true)
+            var environment = Self.childEnvironment(tmp: paths.scratch)
+            environment["PATH"] = stubBin.path + ":" + (environment["PATH"] ?? "/usr/bin:/bin")
+            environment["CC_APPLY_CHECK"] = mode
+            let arguments = [paths.repo.appendingPathComponent("Scripts/mkapp.sh").path,
+                             "--install", "--register-login-item", "--identity", identity,
+                             "--install-dir", paths.install.path, "--bin-dir", paths.bin.path]
+            let result = try Self.runBlocking("/bin/bash", arguments, environment: environment)
+            let fm = FileManager.default
+            return CheckOutcome(
+                status: result.status, stdout: result.stdout, stderr: result.stderr,
+                installEntries: ((try? fm.contentsOfDirectory(atPath: paths.install.path)) ?? []).sorted(),
+                binEntries: ((try? fm.contentsOfDirectory(atPath: paths.bin.path)) ?? []).sorted())
+        }
+    }
+
+    @Test(arguments: ["kickoff", "pre-apply"])
+    func applyCheckPassesWithoutInstalling(mode: String) async throws {
+        let outcome = try await applyCheck(mode)
+        #expect(outcome.status == 0, "\(outcome.stderr)")
+        #expect(outcome.lastLine == "cc-apply-check: ok", "\(outcome.stdout)")
+        #expect(outcome.installEntries.isEmpty, "\(outcome.installEntries)")
+        #expect(outcome.binEntries.isEmpty, "\(outcome.binEntries)")
+    }
+
+    /// 이미 설치된 자리에서도 점검은 옛 번들과 링크를 그대로 둔다.
+    @Test func applyCheckLeavesExistingInstallation() async throws {
+        let outcome = try await applyCheck("kickoff", fixture: Fixture())
+        #expect(outcome.status == 0, "\(outcome.stderr)")
+        #expect(outcome.lastLine == "cc-apply-check: ok", "\(outcome.stdout)")
+        #expect(outcome.installEntries == ["cc-lane.app"], "\(outcome.installEntries)")
+        #expect(outcome.binEntries == ["cc-lane"], "\(outcome.binEntries)")
+    }
+
+    @Test func applyCheckFailsOnUntrackedInput() async throws {
+        let outcome = try await applyCheck("kickoff", fixture: Fixture(bundle: false, link: .absent, repo: .untrackedInSources))
+        #expect(outcome.status == 1, "\(outcome.stderr)")
+        #expect(!outcome.stdout.contains("cc-apply-check: ok"), "\(outcome.stdout)")
+    }
+
+    @Test func applyCheckFailsOnRegularFileAtLink() async throws {
+        let outcome = try await applyCheck("kickoff", fixture: Fixture(bundle: false, link: .regularFile))
+        #expect(outcome.status == 1, "\(outcome.stderr)")
+        #expect(!outcome.stdout.contains("cc-apply-check: ok"), "\(outcome.stdout)")
+    }
+
+    @Test func applyCheckFailsWithoutIdentity() async throws {
+        let outcome = try await applyCheck("kickoff", identity: "Missing Identity")
+        #expect(outcome.status == 3, "\(outcome.stderr)")
+        #expect(!outcome.stdout.contains("cc-apply-check: ok"), "\(outcome.stdout)")
+    }
+
+    @Test func unknownApplyCheckModeIsUsageFailure() async throws {
+        let outcome = try await applyCheck("deploy")
+        #expect(outcome.status == 2, "\(outcome.stderr)")
+        #expect(outcome.stderr.contains("CC_APPLY_CHECK"), "\(outcome.stderr)")
+        #expect(outcome.installEntries.isEmpty, "\(outcome.installEntries)")
+        #expect(outcome.binEntries.isEmpty, "\(outcome.binEntries)")
+    }
 }

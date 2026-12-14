@@ -46,6 +46,8 @@ final class EngineState {
     private(set) var latch: LatchIncident?
     /// 대화형 레인을 조립하지 못한 이유. 있으면 드롭다운이 보여 준다.
     private(set) var laneProblem: String?
+    /// 앱 시작 때 사용량 발행 에이전트를 등록하지 못한 줄. 있으면 낡음 안내 대신 드롭다운이 보여 준다.
+    private(set) var publishAgentProblem: String?
     /// 배너 전달의 사슬. 다음 묶음은 앞 묶음의 전달을 기다린 뒤 보낸다.
     private(set) var bannerChain: Task<Void, Never>?
     /// 레인 알림 메뉴 항목 id 를 가르는 일련번호.
@@ -70,7 +72,8 @@ final class EngineState {
     private(set) var ccCmds: CCCmdsPresence = .present
     /// 마지막 틱의 계정별 산 임대 수. 판정할 수 없었거나 틱 전이면 `nil` 이고 실행 수 줄이 없다.
     private(set) var occupancy: [String: Int]?
-    /// 마지막 틱의 인벤토리 계정 목록. 읽지 못했거나 틱 전이면 `nil` 이고 카드에 역할이 보이지 않는다.
+    /// 마지막 틱의 인벤토리 계정 목록. 읽지 못했거나 틱 전이면 `nil` 이고 계정 집합에 더하지 않으며 카드에 역할이
+    /// 보이지 않는다.
     private(set) var inventoryAccounts: [InventoryAccount]?
     let notifications: NotificationGate
 
@@ -101,8 +104,9 @@ final class EngineState {
     /// 사용량 파일 전체가 쓸 수 없는 이유. 낡음 안내가 유일한 독자다.
     var usageFileFailure: UsageUnknownReason? { usage.fileFailure }
 
+    /// 등록 실패 줄이 있으면 그 줄이 낡음의 더 구체적인 안내이므로 세우지 않는다.
     var showsStaleUsageNotice: Bool {
-        guard let usageFileFailure else { return false }
+        guard publishAgentProblem == nil, let usageFileFailure else { return false }
         return Self.staleUsageReasons.contains(usageFileFailure)
     }
 
@@ -326,6 +330,7 @@ final class EngineState {
         schedulerNotices = []
         latch = nil
         laneProblem = nil
+        publishAgentProblem = nil
         interactiveAccountID = scene.interactiveAccountID
         lastTickAt = scene.lastTickAt
         configProblem = nil
@@ -341,6 +346,12 @@ final class EngineState {
 
     func applyStateProblem(_ problem: String?) {
         stateProblem = problem
+    }
+
+    /// 앱 시작 때의 발행 에이전트 확인 결과. 디버그 픽스처가 걸려 있으면 바꾸지 않는다.
+    func applyPublishAgentProblem(_ problem: String?) {
+        guard !displayPinned else { return }
+        publishAgentProblem = problem
     }
 
     /// 틱 침묵 구간이 열리거나 닫혔다.

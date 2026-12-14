@@ -7,12 +7,14 @@ import os
 enum AccountMoveContractVerdict: String, Sendable, Equatable {
     /// 창 기전이 있고 승인 열쇠를 계정·조직 uuid 로 조립한다.
     case intact
-    /// 창 기전은 있는데 승인 열쇠 조립을 찾지 못했다.
+    /// 창 기전은 있는데 승인 읽기 자리에 열쇠 조립이 없거나, 승인 이름이 실행 파일에서 사라졌다.
     case broken
     /// 창 기전 자체가 없다. 확인 창이 뜨지 않는 버전이다.
     case holdAbsent
     /// 실행 파일을 찾지 못했거나 Mach-O 로 읽지 못했다.
     case unreadable
+    /// 창 기전은 있고 승인 이름도 남아 있지만, 소스 텍스트가 없어 승인 열쇠 조립을 확인할 수 없다.
+    case undetermined
 }
 
 /// 검사 한 번의 결과.
@@ -66,10 +68,19 @@ struct AccountMoveContractFileSystem: Sendable {
 /// 크기, 수정 시각) 열쇠로 기억해 같은 파일을 다시 훑지 않는다. 읽지 못한 판정은 (실제 경로 또는 「없음」)
 /// 열쇠로 기억한다.
 ///
+/// 판정은 이 순서로 정한다.
+/// 1. 4 바이트 미만이거나 첫 네 바이트가 Mach-O 매직이 아니면 `unreadable`.
+/// 2. 창 기전 표지가 하나도 없으면 `holdAbsent`.
+/// 3. 승인 읽기 자리 표지가 있으면(소스 텍스트 형태) 근접 조립 검사로 `intact` 또는 `broken`.
+/// 4. 표지가 없고 승인 이름이 바이트 어디에도 없으면 `broken`.
+/// 5. 표지가 없고 승인 이름이 남아 있으면(소스 텍스트 없는 형태) `undetermined`.
+///
 /// 수십~수백 MB 를 훑으므로 호출한 스레드를 그만큼 쓴다. 메인 스레드나 협력 풀 위에서 부르지 않는다.
 final class AccountMoveContractProbe: Sendable {
     /// 승인 열쇠를 읽는 자리의 표지.
     static let approvalsMarker = Data("approvedAccountMoves?.[".utf8)
+    /// 승인 이름. 소스 텍스트가 없는 형태에도 식별자 이름으로 남는다.
+    static let approvalsName = Data("approvedAccountMoves".utf8)
     /// 승인 열쇠 조립의 두 조각. 표지 앞뒤 ``window`` 바이트 안에 함께 있어야 한다.
     static let accountMarker = Data(".accountUuid}:${".utf8)
     static let organizationMarker = Data(#".organizationUuid??""}"#.utf8)
@@ -140,7 +151,10 @@ final class AccountMoveContractProbe: Sendable {
     static func classify(_ bytes: Data) -> AccountMoveContractVerdict {
         guard bytes.count >= 4, machMagics.contains(Array(bytes.prefix(4))) else { return .unreadable }
         guard holdMarkers.contains(where: { bytes.range(of: $0) != nil }) else { return .holdAbsent }
-        return hasApprovalKeyAssembly(bytes) ? .intact : .broken
+        if bytes.range(of: approvalsMarker) != nil {
+            return hasApprovalKeyAssembly(bytes) ? .intact : .broken
+        }
+        return bytes.range(of: approvalsName) == nil ? .broken : .undetermined
     }
 
     /// 승인 표지마다 앞뒤 창 안에 두 조각이 함께 있는 자리가 있는가.

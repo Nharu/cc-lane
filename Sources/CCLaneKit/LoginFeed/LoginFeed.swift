@@ -74,7 +74,8 @@ package enum LoginFeed {
             exit: exit,
             write: write,
             ledgerFile: LoginFeedLedger.file(in: directory),
-            assemble: assemble)
+            assemble: assemble,
+            publishRequest: { PublishRequest.token(directory: directory) })
         let loop = LoginFeedLoop(wiring: wiring, policy: policy, o7Fallback: o7 == .fallback,
                                  userEnvironmentSet: userEnvironmentSet, pacing: pacing)
         loop.start()

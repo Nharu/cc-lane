@@ -1,4 +1,5 @@
 #!/bin/bash
+# cc-apply-check: v1
 # CC Lane.app 조립 + 서명 + 서명 후 산출물 게이트.
 #
 # SwiftPM 은 .app 을 조립하지 않으므로 번들 레이아웃·Info.plist·LaunchAgent plist·codesign 은
@@ -14,6 +15,9 @@
 #       BIN/cc-lane 링크 → 로그인 항목 등록 → 사후 조건 → 번들 CLI 로 발행 에이전트 재등록.
 #       설치 이름은 cc-lane.app 이다. INSTALL 기본값은 /Applications, BIN 기본값은 사용자
 #       데이터베이스의 홈 아래 .local/bin 이다.
+#       CC_APPLY_CHECK 가 kickoff 또는 pre-apply 이면 적용 대신 점검만 한다 — 명령·서명 신원·설치
+#       디렉토리 쓰기 권한·입력 스탬프·링크 자리를 읽고, 통과하면 마지막 줄 `cc-apply-check: ok` 와 0 으로
+#       끝난다. 빌드·서명·설치·등록은 하지 않는다. 그 밖의 비어 있지 않은 값은 사용법 실패다.
 #   Scripts/mkapp.sh --check-installed [--install-dir DIR] [--bin-dir DIR] [--launch-agents-dir DIR]
 #       읽기 전용 프로브. 설치본·입력 스탬프·등록 상태·링크·발행 에이전트 고정 경로로 적용이 필요한지
 #       판정한다. LaunchAgents 기본값은 사용자 데이터베이스의 홈 아래 Library/LaunchAgents 다.
@@ -719,11 +723,13 @@ install_and_register() {
     # 8. 발행 에이전트. 매 설치마다 번들 안의 CLI 로 다시 등록한다 — 교체가 옛 번들을 치웠으므로
     # 그 번들이나 다른 사본을 고정한 발행기를 남기지 않기 위해서다. 0 은 등록, 4 는 추적기 결함과 함께
     # 등록이다. 등록기는 옛 잡을 내린 뒤 plist 를 쓰고 올리므로 실패하면 발행 에이전트가 내려간 채일 수
-    # 있다. 되돌리지 않고 그 상태를 실패 줄에 함께 남긴다.
-    run_with_deadline 40 "$WORK/agent.out" "$WORK/agent.err" "$B/Contents/MacOS/$CLI_EXE" publish-agent register
+    # 있다. 되돌리지 않고 그 상태를 실패 줄에 함께 남긴다. 6단계가 띄운 앱도 시작할 때 같은 등록기로
+    # 에이전트를 확인하고, 둘은 등록 잠금으로 줄을 선다. 기한은 앱 쪽 등록이 잠금을 쥘 수 있는 시간(첫
+    # 실행 줄 대기 20초와 launchctl 호출)에 이 등록의 시간을 더한 값을 덮는다.
+    run_with_deadline 70 "$WORK/agent.out" "$WORK/agent.err" "$B/Contents/MacOS/$CLI_EXE" publish-agent register
     rc=$?
     if [ "$DEADLINE_HIT" -eq 1 ]; then
-        publish_agent_fail "발행 에이전트 등록이 40초 안에 끝나지 않았습니다"
+        publish_agent_fail "발행 에이전트 등록이 70초 안에 끝나지 않았습니다"
     fi
     case "$rc" in
         0) : ;;
@@ -733,6 +739,35 @@ install_and_register() {
 
     # 9. 실패한 단계는 되돌리지 않는다.
     echo "mkapp: 적용 완료 — $B (pid $JOB_PID)"
+    exit 0
+}
+
+# apply_check — 적용 모드의 점검. 적용이 기대는 전제만 읽고 아무것도 쓰거나 바꾸지 않는다. 실패는
+# 적용과 같은 종료 코드(1 사전 점검 실패, 3 서명 신원 부재)로 끝나고, 통과하면 stdout 마지막 줄이
+# `cc-apply-check: ok` 다.
+apply_check() {
+    local B="$INSTALL_DIR/$INSTALL_NAME" L="$BIN_DIR/$LINK_NAME"
+    local cmd rc
+
+    for cmd in swift codesign security plutil ditto dscl launchctl git ps pgrep ln open; do
+        command -v "$cmd" >/dev/null 2>&1 || apply_fail "점검: 명령이 없습니다: $cmd"
+    done
+    if ! identity_available "$IDENTITY"; then
+        echo "mkapp: 서명 신원을 찾을 수 없습니다: $IDENTITY" >&2
+        exit 3
+    fi
+    [ -w "$INSTALL_DIR" ] || apply_fail "점검: 설치 디렉토리에 쓸 수 없습니다: $INSTALL_DIR"
+    stamp_inputs >/dev/null; rc=$?
+    case "$rc" in
+        0) : ;;
+        3) apply_fail "점검: 입력 경로(Package.swift Sources Plugins Scripts/mkapp.sh)에 수정되었거나 추적되지 않는 파일이 있습니다" ;;
+        *) apply_fail "점검: 입력 스탬프를 계산할 수 없습니다: $ROOT" ;;
+    esac
+    if [ -e "$L" ] && [ ! -L "$L" ]; then
+        apply_fail "점검: 링크 자리에 심볼릭 링크가 아닌 것이 있어 덮어쓰지 않습니다: $L"
+    fi
+    echo "mkapp: 점검 통과 — 설치 자리 $B, 링크 $L"
+    echo "cc-apply-check: ok"
     exit 0
 }
 
@@ -1049,7 +1084,11 @@ case "$MODE" in
         probe_installed ;;
     apply)
         resolve_install_paths
-        install_and_register ;;
+        case "${CC_APPLY_CHECK:-}" in
+            "") install_and_register ;;
+            kickoff|pre-apply) apply_check ;;
+            *) usage_fail "CC_APPLY_CHECK 는 kickoff 또는 pre-apply 만 받습니다: $CC_APPLY_CHECK" ;;
+        esac ;;
     build)
         build_app "$OUT_DIR" "$IDENTITY" "$SKIP_BUILD" ;;
     check)

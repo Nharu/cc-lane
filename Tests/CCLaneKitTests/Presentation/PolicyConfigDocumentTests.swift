@@ -114,7 +114,7 @@ private struct SilentAuthorizer: NotificationAuthorizing {
     @Test func toggleKeepsAutoSwapSwitch() throws {
         let (doc, dir) = try document()
         defer { try? FileManager.default.removeItem(at: dir) }
-        #expect(try doc.load().autoSwap == .enabled)
+        #expect(try doc.load().autoSwap == .disabled)
         var edited = try object(at: doc.url)
         edited["autoSwap"] = ["enabled": false, "note": "x"]
         try JSONSerialization.data(withJSONObject: edited).write(to: doc.url)
@@ -128,6 +128,50 @@ private struct SilentAuthorizer: NotificationAuthorizing {
         #expect(autoSwap["enabled"] as? Bool == false)
         #expect(AutoSwapSwitch(file: doc.url).read() == .disabled)
         #expect(try doc.load() == after)
+    }
+
+    /// 키 없는 문서와 없는 문서에서 자동 스왑은 꺼짐이다.
+    @Test func autoSwapIsOffWithoutTheSwitch() throws {
+        let (doc, dir) = try document()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        #expect(try doc.load().autoSwap == .disabled)
+        #expect(PolicyConfig.empty.autoSwap == .disabled)
+        #expect(PolicyConfigDocument.interpret([:]).autoSwap == .disabled)
+        let missing = PolicyConfigDocument(url: dir.appendingPathComponent("absent.json"))
+        #expect(try missing.load().autoSwap == .disabled)
+    }
+
+    /// 스위치와 현재 판 동의가 함께 있으면 켜짐이고, 스위치만 있으면 꺼짐이다.
+    @Test func autoSwapNeedsTheSwitchAndConsent() throws {
+        let (doc, dir) = try document()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var edited = try object(at: doc.url)
+        edited["autoSwap"] = ["enabled": true]
+        try JSONSerialization.data(withJSONObject: edited).write(to: doc.url)
+        #expect(try doc.load().autoSwap == .disabled)
+        try FeatureConsent(file: doc.url).record(.autoSwap, at: Date(timeIntervalSince1970: 1_700_000_000))
+        #expect(try doc.load().autoSwap == .enabled)
+    }
+
+    /// 상단바 토글과 정렬 기준 쓰기 뒤에도 `consent` 가 값으로 남고, Kit 해석기가 여전히 켜짐으로 읽는다.
+    @Test func menuWritesKeepConsent() throws {
+        let (doc, dir) = try document()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FeatureSwitch(feature: .autoSwap, file: doc.url).setEnabled(true)
+        try FeatureConsent(file: doc.url).record(.autoSwap, at: Date(timeIntervalSince1970: 1_700_000_000))
+        try FeatureConsent(file: doc.url).record(.borrowStart, at: Date(timeIntervalSince1970: 1_700_000_100))
+        let before = try #require(try object(at: doc.url)["consent"] as? NSDictionary)
+
+        let toggled = try doc.setShowInMenuBar(false, slug: "a")
+        #expect(toggled.autoSwap == .enabled)
+        let sorted = try doc.setAccountSort(.weeklyRoom)
+        #expect(sorted.autoSwap == .enabled)
+
+        let after = try #require(try object(at: doc.url)["consent"] as? NSDictionary)
+        #expect(after == before)
+        #expect(AutoSwapSwitch(file: doc.url).read() == .enabled)
+        #expect(FeatureConsent(file: doc.url).hasCurrent(.borrowStart))
+        #expect(try doc.load().autoSwap == .enabled)
     }
 
     /// 형태가 틀린 자동 스왑 설정은 꺼짐이고 메뉴에 설정 문제로 보인다. 숫자 `1` 도 형태 오류다.

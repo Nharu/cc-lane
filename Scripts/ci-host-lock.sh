@@ -112,24 +112,6 @@ norm_ws() {
     tr -s ' \t' '  ' | sed 's/^ //; s/ $//'
 }
 
-# `ps -o etime=` 의 [[dd-]hh:]mm:ss 를 초로 바꾼다.
-etime_seconds() {
-    local e d=0 h=0 m=0 s=0 a b c
-    e="$(printf '%s' "$1" | tr -d ' ')"
-    case "$e" in
-        *-*) d="${e%%-*}"; e="${e#*-}" ;;
-    esac
-    IFS=: read -r a b c <<EOF
-$e
-EOF
-    if [ -n "$c" ]; then
-        h="$a"; m="$b"; s="$c"
-    else
-        m="$a"; s="$b"
-    fi
-    echo $((10#$d * 86400 + 10#$h * 3600 + 10#$m * 60 + 10#$s))
-}
-
 # 스텝 셸은 `Runner.Worker` 가 직접 띄운다. 그래서 `$$` 에서 위로 올라가면 `comm` 이
 # `Runner.Worker` 로 끝나는 조상이 나온다. 보유자는 곧 분리돼 PPID 가 1 이 되므로 여기서
 # 한 번 찾아 기록하고, 보유자는 그 pid 만 확인한다.
@@ -149,7 +131,7 @@ find_worker() {
 }
 
 first_acquire() {
-    local wpid="" wstart="" override=0 jstart now el
+    local wpid="" wstart="" override=0 now
     if [ "$SELF" != "$STATE_DIR/ci-host-lock.sh" ]; then
         # 이후의 모든 acquire·release·보유자는 이 사본을 실행한다. 작업 트리가 다른 커밋으로
         # 바뀌는 잡(api-surface-guard 의 베이스 덤프)에서도 같은 장치가 돌게 하기 위해서다.
@@ -168,13 +150,10 @@ first_acquire() {
             wstart="$(ps -o lstart= -p "$wpid" 2>/dev/null | norm_ws)"
         fi
     fi
-    if [ -n "$wpid" ] && el="$(ps -o etime= -p "$wpid" 2>/dev/null)" && [ -n "$el" ]; then
-        jstart=$((now - $(etime_seconds "$el")))
-    else
+    if [ -z "$wpid" ] || [ -z "$wstart" ]; then
         echo "::warning::host-lock Runner.Worker 조상 미확인 — 감시 없이 진행"
         wpid=""
         wstart=""
-        jstart="$now"
     fi
     if [ "$PERL_FALLBACK" = 1 ]; then
         echo "::warning::host-lock 보유자가 러너 잡 종료 정리 밖에 있습니다 — /opt/homebrew/bin/perl 없음"
@@ -182,7 +161,11 @@ first_acquire() {
     state_set worker_pid "$wpid" || fail_acquire "상태 파일을 쓰지 못했다"
     state_set worker_start "$wstart"
     state_set worker_override "$override"
-    state_set job_start "$jstart"
+    # 작업 상한의 기점은 이 잡의 첫 획득 시각이다. `Runner.Worker` 가 뜬 시각으로 잡으면 러너의
+    # 작업 시작 훅이 호스트 큐에서 기다린 시간과 체크아웃이 상한에 들어가, 큐가 붐빈 잡은 첫 잠금을
+    # 받는 순간 상한을 넘긴 것으로 계산돼 아무 작업도 못 하고 끝난다. 모든 잠금 잡은 체크아웃 직후
+    # 첫 획득을 하므로, 잡의 작업은 모두 이 시각 뒤에 있다.
+    state_set job_start "$now"
     state_set wait_total 0
 }
 
@@ -495,7 +478,7 @@ my $now = time;
 my $waited = $now - $arrive;
 $st{wait_total} = sprintf '%.3f', ($st{wait_total} || 0) + $waited;
 $st{waited} = sprintf '%.1f', $waited;
-# 작업 상한은 잡 시작부터의 작업 시간에 걸고 잠금 대기는 뺀다.
+# 작업 상한은 이 잡의 첫 획득부터의 작업 시간에 걸고 잠금 대기는 뺀다.
 my $cap_at = ($st{job_start} || int $now) + ($st{budget_seconds} || 0) + $st{wait_total};
 $st{cap_at} = int $cap_at;
 $st{status} = "held $mode";

@@ -23,9 +23,10 @@ package enum AutoSwapSetting: Equatable, Sendable {
 
 /// 정책 설정 파일의 최상위 `autoSwap` 객체 해석기.
 ///
-/// 해석은 「기본 켜짐」이다 — 파일이 없거나 `autoSwap` 이나 `enabled` 키가 없으면 켜짐이고, 명시적
-/// `false` 만 끈다. 객체가 아니거나 형태가 틀리거나(`1`/`0` 포함) 읽지 못하면 꺼짐에 설정 문제다.
-/// 차용 스위치(명시적 `true` 만 켜짐)와 극성이 반대다.
+/// 해석은 「명시적 `true` 와 현재 판 `auto-swap` 동의가 함께 있을 때만 켜짐」이다 — 파일이 없거나
+/// `autoSwap` 이나 `enabled` 키가 없거나 `false` 이면 꺼짐이고, 스위치가 `true` 여도 동의가 없거나 `consent`
+/// 의 형태가 틀리면 꺼짐이다. 판정은 스위치 먼저다: 문서가 객체가 아니거나 스위치의 형태가 틀리거나(`1`/`0`
+/// 포함) 읽지 못하면 동의와 무관하게 꺼짐에 설정 문제이고, 동의의 형태 오류는 설정 문제를 만들지 않는다.
 ///
 /// 읽기만 한다. 쓰기는 앱의 설정 문서가 모르는 키를 보존하므로 이 키도 그대로 남는다.
 package struct AutoSwapSwitch: Sendable {
@@ -46,22 +47,25 @@ package struct AutoSwapSwitch: Sendable {
         } catch {
             return .invalid(.readFailed)
         }
-        guard let data else { return .enabled }
+        guard let data else { return .disabled }
         return Self.setting(data)
     }
 
-    /// 이미 읽은 바이트를 해석한다. 앱의 설정 문서가 한 번 읽은 바이트로 같은 판정을 내는 자리다.
+    /// 이미 읽은 바이트를 해석한다. 앱의 설정 문서가 한 번 읽은 바이트로 같은 판정을 내는 자리다. 동의도 같은
+    /// 바이트의 `consent` 에서 본다.
     package static func setting(_ data: Data) -> AutoSwapSetting {
         guard case .object(let root)? = try? CanonJSON.parse(data) else { return .invalid(.notAJSONObject) }
         let autoSwap: JSONObject
         switch root.get(key) {
-        case .absent: return .enabled
+        case .absent: return .disabled
         case .present(.object(let object)): autoSwap = object
         case .present: return .invalid(.autoSwapNotAnObject)
         }
         switch autoSwap.get(enabledKey) {
-        case .absent: return .enabled
-        case .present(.bool(let enabled)): return enabled ? .enabled : .disabled
+        case .absent: return .disabled
+        case .present(.bool(false)): return .disabled
+        case .present(.bool(true)):
+            return FeatureConsent.hasCurrent(Feature.autoSwap.notice, in: root) ? .enabled : .disabled
         case .present: return .invalid(.enabledNotABool)
         }
     }

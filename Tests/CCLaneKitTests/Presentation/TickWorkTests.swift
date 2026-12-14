@@ -126,6 +126,31 @@ private actor RecordingLockProbe: KeychainLockProbe {
         #expect(accounts.map(\.unattended) == [.enabled, .disabled])
     }
 
+    /// 인벤토리 계정 목록은 틱마다 읽혀 결과에 실린다. 환경이 없으면 `nil`, 파일이 없으면 빈 목록, 깨진 파일은 `nil` 이다.
+    @Test func inventoryAccountsRideTheTick() async throws {
+        let dir = try presentationTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let inventory = try InventoryEnvironment.resolve(home: dir.path, xdgConfigHome: nil,
+                                                         xdgStateHome: dir.appendingPathComponent("state").path)
+        #expect(TickWork.inventoryAccounts(nil) == nil)
+        #expect(TickWork.inventoryAccounts(inventory)?.isEmpty == true)
+
+        try FileManager.default.createDirectory(at: inventory.inventoryDirectory, withIntermediateDirectories: true)
+        try Data("not json".utf8).write(to: inventory.inventoryFile)
+        #expect(TickWork.inventoryAccounts(inventory) == nil)
+
+        try Data(InventoryFixture.document([
+            InventoryFixture.account("work", inventory.configDirPrefix + "work"),
+            InventoryFixture.account("work2", inventory.configDirPrefix + "work2"),
+        ]).utf8).write(to: inventory.inventoryFile)
+        var counted = work(RecordingLockProbe(answers: [:]))
+        counted.inventory = inventory
+        let result = await counted.run(knownSlugs: [], now: Self.now)
+        #expect(result.inventoryAccounts?.map(\.id) == ["work", "work2"])
+        #expect(await work(RecordingLockProbe(answers: [:])).run(knownSlugs: [], now: Self.now)
+                    .inventoryAccounts == nil)
+    }
+
     /// 리셋권 기록은 틱마다 읽혀 결과에 실린다. 없음과 판독 실패를 가르고, 경로가 없으면 읽지 않는다.
     @Test func resetPassRecordRidesTheTick() async throws {
         let dir = try presentationTemporaryDirectory()

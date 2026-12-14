@@ -383,9 +383,40 @@ s9_s10_s11() {
     end_worker
 }
 
+# ── S12: 작업 상한은 첫 획득부터 잰다. Worker 가 작업 상한보다 오래전에 떴어도(러너의 작업 시작 훅이
+#        호스트 큐에서 기다린 경우) 첫 획득 직후에는 상한에 걸리지 않고, release 가 0 으로 끝난다 ──
+s12() {
+    local ok=1 age child out rc
+    WPID="$OLD_WPID"
+    WSPEC="$OLD_SPEC"
+    age=$(($(date +%s) - OLD_T0))
+    [ "$age" -ge 12 ] || sleep $((12 - age))
+    child="$(pgrep -P "$WPID")"
+    CC_LANE_HOST_LOCK_STATE_DIR="$T/st-s12" CC_LANE_HOST_LOCK_WORKER_PID="$WSPEC" CC_LANE_HOST_LOCK_BUDGET_SECONDS=10 \
+        "$LOCKSH" acquire ex t-s12 1 >>"$T/out-s12" 2>&1 \
+        || { fail S12 "획득 실패: $(cat "$T/out-s12")"; end_worker; return; }
+    sleep 1
+    if field_set s12 capped; then
+        fail S12 "Worker 가 뜬 시각부터 상한을 쟀다 — 첫 획득 1초 뒤에 capped 가 기록됐다"
+        ok=0
+    fi
+    alive "$child" || { fail S12 "가짜 Worker 의 자손이 끝났다"; ok=0; }
+    out="$(release s12; echo "rc=$?")"
+    rc="${out##*rc=}"
+    [ "$rc" = 0 ] || { fail S12 "release 가 $rc 로 끝났다: $(tail -n 2 "$T/out-s12")"; ok=0; }
+    end_worker
+    [ "$ok" = 1 ] && pass S12
+}
+
 own_worker
 SHARED_WPID="$WPID"
 SHARED_SPEC="$WSPEC"
+# S12 의 Worker 는 맨 처음 띄워, S12 에 이를 때 작업 상한보다 오래 산 Worker 가 되게 한다.
+own_worker
+OLD_WPID="$WPID"
+OLD_SPEC="$WSPEC"
+OLD_T0="$(date +%s)"
+WPID=""
 s1
 s2
 s3
@@ -395,6 +426,7 @@ s6
 s7
 s8
 s9_s10_s11
+s12
 
 if [ "$FAILS" -ne 0 ]; then
     echo "test-ci-host-lock: 실패 $FAILS 건"

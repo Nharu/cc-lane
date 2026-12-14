@@ -87,6 +87,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
     private let configQueue = DispatchQueue(label: "cc-lane.app.config-watch")
     /// 리셋권 기록 쓰기. 잠금을 기다릴 수 있으므로 메인에서 하지 않는다.
     private let resetPassQueue = DispatchQueue(label: "cc-lane.app.reset-pass")
+    /// 발행 에이전트 확인. 등록은 첫 실행 줄을 기다리며 스레드를 재우므로 메인과 협력 풀 밖에서 한다.
+    private let publishAgentQueue = DispatchQueue(label: "cc-lane.app.publish-agent")
 
     private var daemonLock: DaemonLock?
     private var auditLog: AuditLog?
@@ -107,6 +109,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
     /// 빈 durable 로 덮으면 그 파일이 지키던 상태가 사라진다.
     private var stateWritable = false
     private var tickInFlight = false
+    /// 틱이 도는 사이에 다른 틱이 요청됐다. 지금 틱이 끝나면 한 번 더 돈다.
+    private var tickPending = false
+    /// 등록을 마친 계정의 카드가 사용량을 얻을 때까지의 후속 확인. 없으면 정규 틱만 돈다.
+    private var registrationFollowUp: RegistrationFollowUp?
+    /// 후속 확인의 다음 틱이 이미 예약돼 있다.
+    private var followUpCheckScheduled = false
     private var workspaceObservers: [NSObjectProtocol] = []
 
     override init() {
@@ -130,6 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
                                             poster: UserNotificationPoster()))
         self.registrationFlow = Self.makeRegistrationFlow()
         super.init()
+        registrationFlow?.onCompleted = { [weak self] account in self?.registrationCompleted(account) }
         ApplicationDelegateRegistry.shared.register(self)
     }
 
@@ -150,6 +159,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
 
         auditLog = AuditLog(path: paths.auditLogFile)
         healCLILink()
+        ensurePublishAgent()
         recordBorrowEnvironment()
         let store = StateStore<AppDurableState, AppDerivedState>(path: paths.env.vault.stateFile)
         stateStore = store
@@ -381,6 +391,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
                                   "target": .string(healer.targetPath)])
     }
 
+    // MARK: - 발행 에이전트
+
+    /// 잠금을 얻은 인스턴스만 부른다. 사용량 발행 에이전트가 없거나 구성이 어긋나 있으면 번들 CLI 를 고정해
+    /// 등록한다. 설치 스크립트의 등록과는 등록 잠금으로 줄을 서고, 잠금이 점유 중이면 이번에는 건너뛴다.
+    /// 행위자는 `.watchdog` 이다 — 사람이 촉발하지 않은 자동 교정이다.
+    private func ensurePublishAgent() {
+        let bundleURL = Bundle.main.bundleURL.resolvingSymlinksInPath()
+        guard PublishAgentNotice.isApplicable(bundleURL: bundleURL) else { return }
+        let environment = ProcessInfo.processInfo.environment
+        publishAgentQueue.async { [weak self] in
+            let outcome = PublishAgentNotice.check(bundleURL: bundleURL) {
+                Self.makePublishAgentRegistrar(bundleURL: bundleURL, environment: environment)
+            }
+            guard let outcome else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.publishAgentChecked(outcome) }
+            }
+        }
+    }
+
+    private func publishAgentChecked(_ outcome: PublishAgentEnsureOutcome) {
+        if let event = PublishAgentNotice.auditEvent(outcome) {
+            auditLog?.append(event: event, actor: .watchdog, fields: PublishAgentNotice.auditFields(outcome))
+        }
+        if let line = PublishAgentNotice.problemLine(outcome) {
+            Self.log.error("publish agent not registered: \(line, privacy: .public)")
+        }
+        engineState.applyPublishAgentProblem(PublishAgentNotice.problemLine(outcome))
+    }
+
+    /// 실제 의존성으로 등록기를 만든다. LaunchAgents 위치·계정 홈·launchd 의 `XDG_STATE_HOME` 은 CLI 합성
+    /// 루트와 같은 규칙이다 — Kit 은 엔진 가드 때문에 계정 데이터베이스와 launchd 를 스스로 읽지 않는다.
+    nonisolated private static func makePublishAgentRegistrar(
+        bundleURL: URL, environment: [String: String]
+    ) -> PublishAgentRegistrar? {
+        let home = environment["HOME"]
+        let account = publishAgentAccountHome()
+        let base: String
+        if let home, home.hasPrefix("/") {
+            base = home
+        } else if case .value(let value) = account {
+            base = value
+        } else {
+            return nil
+        }
+        let launchAgents = URL(fileURLWithPath: base, isDirectory: true)
+            .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+        return PublishAgentRegistrar(
+            launchAgentsDirectory: launchAgents, uid: getuid(),
+            executablePath: PublishAgentNotice.executablePath(bundleURL: bundleURL),
+            home: home, xdgConfigHome: environment["XDG_CONFIG_HOME"], xdgStateHome: environment["XDG_STATE_HOME"],
+            interval: PublishSchedule.intervalSeconds,
+            clock: { Date() },
+            sleep: { duration in
+                let components = duration.components
+                Thread.sleep(forTimeInterval: Double(components.seconds) + Double(components.attoseconds) / 1e18)
+            },
+            launchctl: LaunchctlRunner(),
+            launchdStateHome: {
+                let result = LaunchctlRunner().run(["getenv", "XDG_STATE_HOME"])
+                guard result.exitCode == 0 else {
+                    return .failed("launchctl getenv XDG_STATE_HOME exit \(result.exitCode)"
+                                   + (result.firstStderrLine.map { ": \($0)" } ?? ""))
+                }
+                return .value(String(decoding: result.stdout, as: UTF8.self))
+            },
+            stateHomePrescription: PublishAgentNotice.stateHomePrescription,
+            accountHome: { account })
+    }
+
+    /// 계정 데이터베이스의 홈을 등록기의 조회 결과로 감싼다.
+    nonisolated private static func publishAgentAccountHome() -> PublishAgentRegistrar.LookupResult {
+        let home = accountHome()
+        return home.isEmpty ? .failed("uid \(getuid()) 의 계정 홈을 조회하지 못함") : .value(home)
+    }
+
     private func refuseToRun(_ message: String) {
         let alert = NSAlert()
         alert.messageText = "cc-lane 을 시작할 수 없습니다"
@@ -409,15 +495,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
         // 틱 침묵은 겹친 틱 가드보다 앞에서 잰다 — 사용량 틱이 걸려 있어도 스케줄러 침묵은 보여야 한다.
         observeTickSilence()
         refreshLatch()
-        guard !tickInFlight else { return }
+        guard !tickInFlight else {
+            tickPending = true
+            return
+        }
         tickInFlight = true
         defer { tickInFlight = false }
-        let work = tickWork
-        let known = engineState.knownSlugs
-        let result = await work.run(knownSlugs: known, now: Date())
-        engineState.applyTick(result, at: Date())
-        await engineState.notifications.refresh()
-        exportState()
+        repeat {
+            tickPending = false
+            let work = tickWork
+            let known = engineState.knownSlugs
+            let result = await work.run(knownSlugs: known, now: Date())
+            engineState.applyTick(result, at: Date())
+            advanceRegistrationFollowUp(result, now: Date())
+            await engineState.notifications.refresh()
+            exportState()
+        } while tickPending
+    }
+
+    /// 후속 확인에 틱 결과를 넘긴다. 이어 가면 예약된 확인이 없을 때만 다음 틱을 메인 큐에 예약하고, 끝나면 내린다.
+    private func advanceRegistrationFollowUp(_ result: TickResult, now: Date) {
+        guard let followUp = registrationFollowUp else { return }
+        switch followUp.next(after: result, now: now) {
+        case .done:
+            registrationFollowUp = nil
+        case .checkAfter(let interval):
+            guard !followUpCheckScheduled else { return }
+            followUpCheckScheduled = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + interval) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.followUpCheckScheduled = false
+                    Task { await self.tick() }
+                }
+            }
+        }
     }
 
     // MARK: - 차용
@@ -461,7 +573,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
     }
 
     /// 계정 데이터베이스의 홈. `$HOME` 이 아니다. 얻지 못하면 빈 문자열이고 팩토리가 강등한다.
-    private static func accountHome() -> String {
+    nonisolated private static func accountHome() -> String {
         guard let entry = getpwuid(getuid()), let directory = entry.pointee.pw_dir else { return "" }
         return String(cString: directory)
     }
@@ -532,7 +644,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
             queue: DispatchQueue(label: "cc-lane.app.account-registration"),
             locator: .system(home: inventory.home, shell: environment["SHELL"]),
             runner: ClaudeAuthProcess(), baseEnvironment: environment,
-            openTerminal: { command in Self.openTerminal(with: command) })
+            openTerminal: { command in Self.openTerminal(with: command) },
+            requestPublish: { try? PublishRequest.request(directory: usage.usageDirectory) })
+    }
+
+    /// 등록을 마친 계정의 후속 확인을 걸고 곧바로 틱을 돌린다 — 카드가 다음 정규 틱을 기다리지 않고 보인다.
+    private func registrationCompleted(_ account: RegistrationAccount) {
+        registrationFollowUp = RegistrationFollowUp(accountID: account.id, startedAt: Date())
+        Task { await tick() }
     }
 
     /// 로그인 명령을 클립보드에 넣고 터미널 앱을 연다. 붙여 넣어 실행하는 것은 사람이다.
