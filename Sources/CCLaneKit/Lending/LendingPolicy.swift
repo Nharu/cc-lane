@@ -47,6 +47,8 @@ extension LendingWindow {
 enum LendingReason: String, Sendable, CaseIterable {
     case overrideClose = "override-close"
     case overrideUnreadable = "override-unreadable"
+    /// 덮어쓰기가 `auto` 인데 자동 대여 스위치와 현재 판 동의가 함께 있지 않다.
+    case autoLendingOff = "auto-lending-off"
     case tripWire = "trip-wire"
     case netDisarmed = "net-disarmed"
     case noDonor = "no-donor"
@@ -69,6 +71,8 @@ struct LendingInput: Equatable, Sendable {
     let homeOrgHash: String?
     /// 효력 있는 덮어쓰기(``LendingOverride/effective(now:)`` 를 거친 값).
     let override: LendingOverride
+    /// 자동 대여 효력 — 자동 대여 스위치와 현재 판 동의가 함께 있는가. 덮어쓰기가 `auto` 일 때만 본다.
+    let autoLendingEffective: Bool
     /// 이번 발행의 관측을 이미 보탠 상태.
     let state: LendingState
     let lentLive: Int64
@@ -282,6 +286,10 @@ enum LendingPolicy {
 
     /// 열림 조건 표를 순서대로 보아 처음 거짓인 조건의 이유. 모두 참이면 `nil`.
     ///
+    /// 덮어쓰기가 `close`·`unreadable` 이면 그 사유가 가장 먼저다. `auto`(파일 없음, 기한이 지난 강제 열기,
+    /// `lending auto` 로 지운 경우 모두)이면 자동 대여 효력이 있을 때만 다음 조건으로 넘어가고, 기한 안의 강제
+    /// 열기는 사람이 명령으로 연 것이라 효력과 무관하게 넘어간다.
+    ///
     /// cc 행이 5시간 한도 없음이면 5시간 창이 없어도 창을 아는 것으로 보고, 5시간 창의 신선도와 5시간 상한을
     /// 따지지 않는다. 7일 창의 요구와 신선도는 그대로다.
     private static func firstFailing(_ input: LendingInput, numbers: KeepNumbers?, forced: Bool,
@@ -289,7 +297,8 @@ enum LendingPolicy {
         switch input.override {
         case .close: return .overrideClose
         case .unreadable: return .overrideUnreadable
-        case .auto, .open: break
+        case .auto: if !input.autoLendingEffective { return .autoLendingOff }
+        case .open: break
         }
         if tripActive { return .tripWire }
         if !input.netArmed { return .netDisarmed }
@@ -358,8 +367,8 @@ enum LendingPolicy {
     /// 표본 열을 시각 순으로 결정에 넣는다.
     ///
     /// 평가 시각마다 그 시각까지의 표본을 상태로, 마지막 표본을 cc 7일 창(그 시각에 관측)으로 삼아 `template`
-    /// 의 나머지 입력과 함께 `decide` 를 부른다. 열린 시각마다 ceiling 까지 빌려 준 뒤 사람이
-    /// `burstRateBpPerHour` 로 리셋까지 쓴 끝 수준을 낸다.
+    /// 의 나머지 입력(자동 대여 효력 포함)과 함께 `decide` 를 부른다. 열린 시각마다 ceiling 까지 빌려 준 뒤
+    /// 사람이 `burstRateBpPerHour` 로 리셋까지 쓴 끝 수준을 낸다.
     static func replay(series: [LendingSample], evaluateAt times: [Int64], template: LendingInput,
                        burstRateBpPerHour: Double) -> [LendingReplayPoint] {
         let ordered = series.sorted { $0.at < $1.at }
@@ -377,7 +386,8 @@ enum LendingPolicy {
             }
             let input = LendingInput(now: now, fiveHour: fiveHour, sevenDay: sevenDay,
                                      ccOrgHash: template.ccOrgHash, homeOrgHash: template.homeOrgHash,
-                                     override: template.override.effective(now: now), state: state,
+                                     override: template.override.effective(now: now),
+                                     autoLendingEffective: template.autoLendingEffective, state: state,
                                      lentLive: template.lentLive, netArmed: template.netArmed,
                                      donorReady: template.donorReady,
                                      unattendedHeadroomBp: template.unattendedHeadroomBp,
