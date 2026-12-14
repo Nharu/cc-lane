@@ -3,7 +3,7 @@ import os
 import Testing
 @testable import CCLaneKit
 
-/// 설치된 Claude Code 의 승인 계약 정적 검사 — 네 판정, 근접 조건, 기억 열쇠, 버전 성분.
+/// 설치된 Claude Code 의 승인 계약 정적 검사 — 다섯 판정, 근접 조건, 기억 열쇠, 버전 성분.
 @Suite(.offPool) struct AccountMoveContractProbeTests {
     private let trash = FixtureTrash()
     private static let machHeader: [UInt8] = [0xcf, 0xfa, 0xed, 0xfe]
@@ -23,10 +23,13 @@ import Testing
 
     // MARK: - 판정
 
-    @Test func fourVerdicts() {
+    @Test func fiveVerdicts() {
         #expect(AccountMoveContractProbe.classify(Self.binary("sessionOwnerHold", Self.assembly)) == .intact)
         #expect(AccountMoveContractProbe.classify(Self.binary("sessionOwnerHold", "approvedAccountMoves?.[x]"))
             == .broken)
+        #expect(AccountMoveContractProbe.classify(Self.binary("sessionOwnerHold")) == .broken)
+        #expect(AccountMoveContractProbe.classify(Self.binary("sessionOwnerHold", "approvedAccountMoves"))
+            == .undetermined)
         #expect(AccountMoveContractProbe.classify(Self.binary(Self.assembly)) == .holdAbsent)
         #expect(AccountMoveContractProbe.classify(Self.binary("sessionOwnerHold", Self.assembly, header: [0, 1, 2, 3]))
             == .unreadable)
@@ -37,6 +40,21 @@ import Testing
         #expect(AccountMoveContractProbe.classify(Self.binary("tengu_serene_hammock", Self.assembly)) == .intact)
         #expect(AccountMoveContractProbe.classify(Self.binary("sessionOwnerHold", Self.assembly)) == .intact)
         #expect(AccountMoveContractProbe.classify(Self.binary("tengu_serene_hammock")) == .broken)
+    }
+
+    /// 읽기 자리 표지가 없는 형태는 승인 이름이 남아 있으면 판정할 수 없고, 사라졌으면 깨졌다.
+    @Test func withoutTheReadSiteTheNameDecides() {
+        for hold in ["sessionOwnerHold", "tengu_serene_hammock"] {
+            #expect(AccountMoveContractProbe.classify(Self.binary(hold, "approvedAccountMoves")) == .undetermined,
+                    "\(hold)")
+            #expect(AccountMoveContractProbe.classify(Self.binary(hold, "accountUuid", "organizationUuid")) == .broken,
+                    "\(hold)")
+        }
+        // 이름만 남고 창 기전이 없으면 창 기전 판정이 앞선다.
+        #expect(AccountMoveContractProbe.classify(Self.binary("approvedAccountMoves")) == .holdAbsent)
+        // 읽기 자리 표지가 있으면 이름만으로 판정하지 않는다.
+        #expect(AccountMoveContractProbe.classify(Self.binary("sessionOwnerHold", "approvedAccountMoves?.[k]"))
+            == .broken)
     }
 
     @Test func everyMachMagicIsReadable() {
@@ -133,6 +151,17 @@ import Testing
         disk.set(Self.real, Self.file(Self.binary("sessionOwnerHold", Self.assembly), modified: 2))
         #expect(probe.check(home: Self.home) == .init(verdict: .intact, version: "2.1.7", isFirstSight: true))
         #expect(disk.reads == 2)
+    }
+
+    /// 판정할 수 없는 판정도 파일 열쇠로 기억해 다시 훑지 않는다.
+    @Test func undeterminedIsRememberedByFileKey() {
+        let disk = FakeDisk(files: [Self.real: Self.file(Self.binary("sessionOwnerHold", "approvedAccountMoves"))],
+                            links: [Self.link: Self.real])
+        let probe = AccountMoveContractProbe(fileSystem: disk.fileSystem)
+
+        #expect(probe.check(home: Self.home) == .init(verdict: .undetermined, version: "2.1.7", isFirstSight: true))
+        #expect(probe.check(home: Self.home) == .init(verdict: .undetermined, version: "2.1.7", isFirstSight: false))
+        #expect(disk.reads == 1)
     }
 
     @Test func missingBinaryIsRememberedUnderTheNoneKey() {

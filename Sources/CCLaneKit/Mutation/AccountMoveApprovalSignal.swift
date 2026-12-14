@@ -191,7 +191,7 @@ struct AccountMoveApprovalSignal: Sendable {
             switch check.verdict {
             case .broken:
                 sink.notices?.post(.accountMoveContractBroken(version: check.version))
-            case .intact, .holdAbsent, .unreadable:
+            case .intact, .holdAbsent, .unreadable, .undetermined:
                 break
             }
         }
