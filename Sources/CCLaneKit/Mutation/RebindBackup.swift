@@ -43,6 +43,34 @@ struct RebindBackup: Equatable, Sendable {
         CanonJSON.encodeToData(value, .pretty)
     }
 
+    /// 읽기 전용 판독의 결과. 없음과 읽지 못함을 접지 않는다.
+    enum Read: Equatable, Sendable {
+        case absent
+        case valid(RebindBackup)
+        /// 있으나 읽지 못했거나 형이 맞지 않는다.
+        case unreadable
+    }
+
+    /// 레인의 백업을 읽기만 한다. 쓰기 경로와 판정을 바꾸지 않는다.
+    static func read(in layout: VaultLayout, lane: LaneID) -> Read {
+        let url = file(in: layout, lane: lane)
+        guard FileManager.default.fileExists(atPath: url.path) else { return .absent }
+        guard let data = try? VaultFileIO.read(url), let backup = decode(data), backup.lane == lane else {
+            return .unreadable
+        }
+        return .valid(backup)
+    }
+
+    /// 이 백업의 재결속이 끝났는가 — 롤백이 복원을 적었거나, 풀 바인딩이 대상 계정과 이 재결속의 generation
+    /// 으로 착지했다. 어느 쪽도 아니면 재결속이나 그 복원이 진행 중이거나 중단된 것이라 레인 슬롯의 자격이
+    /// 어느 계정 것인지 정할 수 없다. 레인당 마지막 재결속 하나의 백업이 늘 남으므로, 백업이 있다는 것만으로는
+    /// 진행 중이라고 읽지 않는다.
+    func isSettled(binding: PoolFile.Binding?) -> Bool {
+        if restoredGeneration != nil { return true }
+        guard let binding else { return false }
+        return binding.slug == targetSlug.rawValue && binding.generation == generationAfter
+    }
+
     static func decode(_ data: Data) -> RebindBackup? {
         guard let tree = try? CanonJSON.parse(data),
               case .object(let root) = tree,

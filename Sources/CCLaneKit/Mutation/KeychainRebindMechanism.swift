@@ -21,6 +21,8 @@ enum RebindMechanismError: Error, Equatable, Sendable {
     case backupCorrupt(path: String)
     case cacheRemovalFailed(path: String)
     case verifyMismatch(String)
+    /// 레인의 CLI 갱신 잠금을 쥐지 못했다(이미 쥐어졌거나 만들 수 없음). 키체인·문서·풀 파일에 아무것도 쓰지 않았다.
+    case refreshLockUnavailable(lane: String)
 }
 
 /// 대화형 재바인딩의 기전. 조정자가 레인 락 안에서 부른다.
@@ -112,34 +114,41 @@ final class KeychainRebindMechanism: MutationMechanism {
         try requireBoundAccount(document, lane: lane, bound: current)
         let before = LaneGenerationWriter.laneGeneration(of: document)
         let after = before + 1
-        let liveBlob = try await read(liveSlot)
-        let liveObject = try credentialObject(liveBlob, slot: liveSlot)
 
-        // 1. 되돌릴 기록. 여기부터는 롤백이 이 기록을 본다.
-        let backup = RebindBackup(lane: lane, previousSlug: current, targetSlug: target,
-                                  generationBefore: before, generationAfter: after,
-                                  snapshot: AccountSnapshot.capture(from: document), restoredGeneration: nil)
-        try writeBackup(backup)
-        attempts.withLock { $0[lane] = true }
+        // 라이브 슬롯 판독부터 풀 바인딩 변경까지는 레인의 CLI 갱신 잠금 안이다. 그 사이 레인 CLI 나 사용량
+        // 수집기의 토큰 갱신이 라이브 슬롯을 되쓰면 capture-out 이 낡은 토큰을 파킹하고, 수집기는 바인딩이
+        // 바뀌기 전 계정으로 자격의 주인을 판정한다. 잠금을 얻지 못하면 아무것도 쓰지 않고 끝난다.
+        let rewritten = try await Self.withLaneRefreshLock(configDir: configDir, lane: lane) { () async throws -> JSONObject in
+            let liveBlob = try await read(liveSlot)
+            let liveObject = try credentialObject(liveBlob, slot: liveSlot)
 
-        // 2. capture-out.
-        try await write(liveBlob, to: parkingSlot(current, liveSlot))
-        try vault { () throws(VaultError) in try store.captureAndSave(from: document, slug: current) }
+            // 1. 되돌릴 기록. 여기부터는 롤백이 이 기록을 본다.
+            let backup = RebindBackup(lane: lane, previousSlug: current, targetSlug: target,
+                                      generationBefore: before, generationAfter: after,
+                                      snapshot: AccountSnapshot.capture(from: document), restoredGeneration: nil)
+            try writeBackup(backup)
+            attempts.withLock { $0[lane] = true }
 
-        // 3. inject.
-        let targetParking = parkingSlot(target, liveSlot)
-        let targetObject = try credentialObject(try await read(targetParking), slot: targetParking)
-        let injected = Self.injectingOAuth(from: targetObject, into: liveObject)
-        try await writeLive(CanonJSON.encodeToData(.object(injected), .compact), to: liveSlot, lane: lane,
-                            configDir: configDir)
+            // 2. capture-out.
+            try await write(liveBlob, to: parkingSlot(current, liveSlot))
+            _ = try vault { () throws(VaultError) in try store.captureAndSave(from: document, slug: current) }
 
-        // 4. 계정 키와 generation — 한 번의 쓰기.
-        let rewritten = LaneGenerationWriter.write(after, into: targetSnapshot.restore(into: document))
-        try LaneDocumentIO.write(rewritten, to: documentURL)
+            // 3. inject.
+            let targetParking = parkingSlot(target, liveSlot)
+            let targetObject = try credentialObject(try await read(targetParking), slot: targetParking)
+            let injected = Self.injectingOAuth(from: targetObject, into: liveObject)
+            try await writeLive(CanonJSON.encodeToData(.object(injected), .compact), to: liveSlot, lane: lane,
+                                configDir: configDir)
 
-        // 5. 바인딩과 캐시.
-        Self.bind(&pool, lane: lane, slug: target, generation: after)
-        try vault { () throws(VaultError) in try store.savePool(pool) }
+            // 4. 계정 키와 generation — 한 번의 쓰기.
+            let rewritten = LaneGenerationWriter.write(after, into: targetSnapshot.restore(into: document))
+            try LaneDocumentIO.write(rewritten, to: documentURL)
+
+            // 5. 바인딩.
+            Self.bind(&pool, lane: lane, slug: target, generation: after)
+            try vault { () throws(VaultError) in try store.savePool(pool) }
+            return rewritten
+        }
         try removeCaches(lane)
 
         attempts.withLock { $0[lane] = nil }
@@ -198,6 +207,17 @@ final class KeychainRebindMechanism: MutationMechanism {
             }
         }
 
+        // 라이브 슬롯 판독부터 풀 바인딩 복원과 백업 표시까지는 재결속과 같은 레인 갱신 잠금 안이다.
+        return try await Self.withLaneRefreshLock(configDir: configDir, lane: lane) { () async throws -> RollbackEffect in
+            try await restore(&backup, lane: lane, liveSlot: liveSlot, document: document, documentURL: documentURL,
+                              live: live, documentWasRewritten: documentWasRewritten, configDir: configDir)
+        }
+    }
+
+    /// 롤백의 쓰기 구간. 레인 갱신 잠금 안에서만 부른다.
+    private func restore(_ backup: inout RebindBackup, lane: LaneID, liveSlot: KeychainSlot, document: JSONObject,
+                         documentURL: URL, live: Int64, documentWasRewritten: Bool,
+                         configDir: String) async throws -> RollbackEffect {
         // 자격 증명 — inject 가 일어났을 때만 되돌린다. 문서가 다시 쓰였다면 inject 는 그 앞에서
         // 이미 끝났고, 아니라면 라이브 슬롯이 대상 계정의 토큰을 들고 있는지로 가른다.
         let liveObject = try credentialObject(try await read(liveSlot), slot: liveSlot)
@@ -301,6 +321,17 @@ final class KeychainRebindMechanism: MutationMechanism {
     }
 
     // MARK: - 내부
+
+    /// 레인 설정 디렉터리의 CLI 갱신 잠금 두 디렉터리를 쥔 채 `body` 를 한다. 쥐지 못하면 `body` 를 하지 않는다.
+    private static func withLaneRefreshLock<T>(configDir: String, lane: LaneID,
+                                               _ body: () async throws -> T) async throws -> T {
+        switch try await ConfigDirRefreshLock.withLock(configDir: configDir, { _ in try await body() }) {
+        case .success(let value):
+            return value
+        case .failure:
+            throw RebindMechanismError.refreshLockUnavailable(lane: lane.rawValue)
+        }
+    }
 
     private func liveSlot(_ lane: LaneID) throws(RebindMechanismError) -> KeychainSlot {
         guard let slot = liveSlots[lane] else { throw .noLiveSlot(lane: lane.rawValue) }
