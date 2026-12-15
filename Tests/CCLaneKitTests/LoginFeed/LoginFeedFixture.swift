@@ -288,7 +288,8 @@ final class LoginFeedTestPublishRequest: Sendable {
 }
 
 enum LoginFeedFixture {
-    static let policy = LoginJudgePolicy()!
+    /// profile 원격 확인을 허용하는 정책. 원격 경로를 기대하는 루프 시험이 이 정책의 판정기를 쓴다.
+    static let policy = LoginJudgePolicy(remoteCheckAllowed: { true })!
 
     /// 판정기 대역의 슬롯 하나에 살아 있는 자격을 싣는다.
     static func liveCredentials(_ names: [String], clock: LoginTestClock) -> LoginScriptedCredentials {
@@ -308,7 +309,8 @@ enum LoginFeedFixture {
         let remote = LoginScriptedRemote(clock: clock, answers: names.indices.map {
             (LoginFixtures.bearer($0), answers ?? [.confirmed])
         })
-        return LoginJudgeRig(clock: clock, credentials: liveCredentials(names, clock: clock), remote: remote)
+        return LoginJudgeRig(clock: clock, credentials: liveCredentials(names, clock: clock), remote: remote,
+                             policy: policy)
     }
 
     static func scratchDirectory(_ trash: FixtureTrash) throws -> URL {

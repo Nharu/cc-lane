@@ -19,6 +19,9 @@ package struct LoginJudgePolicy: Sendable {
     let maxRetryAfterHold: Duration
     let readSuspensionPeriod: Duration
     let wedgeReleaseAfter: Duration
+    /// profile 원격 확인 허용 판독. 원격 깊이 요청마다 한 번 부르고, 거짓이면 원격 호출 없이 로컬 판정
+    /// 경로(`remoteNotRequested`)로 답한다. 판독이 무엇을 읽는지는 정책을 만드는 쪽이 정한다.
+    let remoteCheckAllowed: @Sendable () -> Bool
 
     /// 원격 확인 주기의 권장값. 주기는 호출자가 정한다.
     package static let recommendedRemoteInterval: Duration = .seconds(30 * 60)
@@ -29,7 +32,8 @@ package struct LoginJudgePolicy: Sendable {
     static let clockAllowance: Duration = .seconds(60)
 
     /// 게이트 여유가 CC 의 리프레시 창·요청 한 번·시계 여유의 합보다 작으면 거부한다. 게이트를 송신
-    /// 직전에 다시 재므로 서버는 늦어도 그 여유 안쪽에서 요청을 본다.
+    /// 직전에 다시 재므로 서버는 늦어도 그 여유 안쪽에서 요청을 본다. 원격 확인 허용 판독의 기본은
+    /// 허용하지 않음이다.
     package init?(remoteMinRemainingLife: Duration = .seconds(15 * 60),
                   remoteTimeout: Duration = .seconds(10),
                   confirmDelay: Duration = .seconds(10),
@@ -38,7 +42,8 @@ package struct LoginJudgePolicy: Sendable {
                   minRemoteSpacing: Duration = .seconds(10 * 60),
                   maxRetryAfterHold: Duration = .seconds(6 * 3600),
                   readSuspensionPeriod: Duration = .seconds(24 * 3600),
-                  wedgeReleaseAfter: Duration = .seconds(30 * 60)) {
+                  wedgeReleaseAfter: Duration = .seconds(30 * 60),
+                  remoteCheckAllowed: @escaping @Sendable () -> Bool = { false }) {
         guard remoteMinRemainingLife >= Self.cliRefreshWindow + remoteTimeout + Self.clockAllowance else {
             return nil
         }
@@ -51,6 +56,7 @@ package struct LoginJudgePolicy: Sendable {
         self.maxRetryAfterHold = maxRetryAfterHold
         self.readSuspensionPeriod = readSuspensionPeriod
         self.wedgeReleaseAfter = wedgeReleaseAfter
+        self.remoteCheckAllowed = remoteCheckAllowed
     }
 }
 
@@ -261,7 +267,8 @@ package struct LoginJudge: Sendable {
         if let suspension = previous?.readSuspension, suspension.slot == service, now < suspension.until {
             return .presence(.readSuspended)
         }
-        guard request.depth == .remote else { return .credential(.remoteNotRequested) }
+        // 원격 확인이 허용되지 않았으면 원격 깊이 요청도 요청하지 않은 것과 같은 로컬 판정으로 답한다.
+        guard request.depth == .remote, policy.remoteCheckAllowed() else { return .credential(.remoteNotRequested) }
         if let heldUntil = previous?.remoteHeldUntil, now < heldUntil {
             return .credential(.remoteHeld)
         }

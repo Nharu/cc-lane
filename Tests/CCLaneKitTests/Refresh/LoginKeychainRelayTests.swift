@@ -283,7 +283,7 @@ private final class LoginMeteredReader: LoginCredentialReading {
         let remote = LoginScriptedRemote(clock: clock, answers: answers)
         let rig = LoginJudgeRig(clock: clock, credentials: credentials, remote: remote,
                                 relay: LoginKeychainRelay(reader: metered),
-                                policy: LoginJudgePolicy(maxConcurrentRemote: 4)!)
+                                policy: LoginJudgePolicy(maxConcurrentRemote: 4, remoteCheckAllowed: { true })!)
 
         let result = await rig.judge.judge(names.map { loginRequest($0) })
         #expect(result.count == 8)

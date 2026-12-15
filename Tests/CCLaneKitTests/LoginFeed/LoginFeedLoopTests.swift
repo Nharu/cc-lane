@@ -301,6 +301,45 @@ import Testing
         #expect(Array(harness.recorder.events.suffix(3)) == [.publish, .runLine(0), .exit(0)])
     }
 
+    // MARK: - profile 원격 확인이 꺼진 판정기
+
+    /// 루프는 일정대로 원격 깊이를 요청하고, 허용하지 않는 판정기는 원격 호출 없이 로컬 판정으로 답한다.
+    /// 원격 일괄 표지는 그 기한에 한 번만 쓰이고, 다음 기한 전에는 원격 깊이를 되풀이하지 않는다.
+    @Test(.offPool) func disallowedJudgeKeepsTheRemoteScheduleWithoutProbing() async throws {
+        let clocks = clocks()
+        let expiry = clocks.wall.milliseconds + 6 * 3600 * 1000
+        let credentials = LoginScriptedCredentials(exists: [F.service("a"): Array(repeating: .present, count: 16)],
+                                                   reads: [F.service("a"): [F.live(0, expiresAt: expiry)]])
+        let remote = LoginScriptedRemote(clock: clocks.wall, answers: [(F.bearer(0), [.confirmed])])
+        let allowanceReads = OSAllocatedUnfairLock(initialState: 0)
+        let allowed: @Sendable () -> Bool = {
+            allowanceReads.withLock { $0 += 1 }
+            return false
+        }
+        let policy = try #require(LoginJudgePolicy(remoteCheckAllowed: allowed))
+        let rig = LoginJudgeRig(clock: clocks.wall, credentials: credentials, remote: remote, policy: policy)
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], inner: rig.judge, clocks: clocks,
+                                           ledger: try dueLedger())
+        await harness.begin()
+        #expect(depths(harness) == [.remote])
+        let first = harness.judge.results.first?.first
+        #expect(first?.verdict == .ok(.localCredential(.remoteNotRequested, horizonPassed: false)))
+        let marker = try harness.ledger().remoteBatch
+        let startedAt = try #require(marker.startedAt)
+        #expect(marker.finishedAt != nil)
+
+        // 최소 간격(600초) 안의 틱들.
+        for _ in 0..<9 {
+            await harness.tick()
+            await harness.drain()
+        }
+        #expect(depths(harness).count == 10)
+        #expect(depths(harness).dropFirst().allSatisfy { $0 == .presence })
+        #expect(try harness.ledger().remoteBatch.startedAt == startedAt)
+        #expect(allowanceReads.withLock { $0 } == 1)
+        #expect(await remote.calls.isEmpty)
+    }
+
     // MARK: - previous 연속성
 
     @Test func previousIsTheLastCarryEvenAfterAnUnobservedVerdict() async throws {
