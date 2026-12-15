@@ -517,6 +517,111 @@ import Testing
         #expect(Array(harness.recorder.events.suffix(2)) == [.publish, .runLine(0)])
     }
 
+    // MARK: - 사용량 수집
+
+    /// 수집 대역이 회차 `count` 개를 받을 때까지 기다린다.
+    private func waitForRounds(_ collection: LoginFeedTestCollection, _ count: Int) async {
+        for _ in 0..<4000 {
+            if collection.rounds.count >= count { return }
+            await OffPool.pause(.milliseconds(5))
+        }
+        Issue.record("수집 회차가 시작되지 않았다")
+    }
+
+    /// 회차가 상한을 넘겨 붙들려도 발행 틱은 회차를 기다리지 않아 감시견이 수명을 끝내지 않는다. 회차 상한은
+    /// 감시견보다 짧고, 앞 회차가 돌아오지 않았으면 새 회차를 열지 않는다.
+    @Test(.offPool) func heldCollectionRoundBlocksNeitherTicksNorTheWatchdog() async throws {
+        #expect(LoginFeedSchedule.collectionRoundLimit < LoginFeedSchedule.watchdog)
+        let collection = LoginFeedTestCollection()
+        let harness = try LoginFeedHarness(trash: trash, names: ["a", "b"], clocks: clocks(),
+                                           collection: collection)
+        await harness.start()
+        #expect(collection.opened == 1)
+        #expect(collection.rounds.isEmpty, "손으로 미는 수명은 회차를 스스로 열지 않는다")
+        collection.hold()
+        harness.loop.collectNow()
+        await waitForRounds(collection, 1)
+        #expect(collection.rounds == [["a", "b"]])
+
+        let published = harness.recorder.publishCount
+        for _ in 0..<4 {
+            await harness.tick()
+            await harness.drain()
+            harness.loop.checkWatchdog()
+        }
+        #expect(harness.recorder.publishCount >= published + 4)
+        #expect(harness.recorder.exits.isEmpty)
+
+        harness.loop.collectNow()
+        #expect(await harness.loop.isCollecting())
+        #expect(collection.rounds.count == 1)
+
+        collection.release()
+        await harness.loop.collectionSettled()
+        harness.loop.collectNow()
+        await harness.loop.collectionSettled()
+        #expect(collection.rounds.count == 2)
+    }
+
+    /// 수집 작업에 넘기는 남은 수명은 연속 시계로 잰 수명 상한까지의 시간이고 상한을 넘기면 0 이다.
+    @Test(.offPool) func collectionSeesTheRemainingLifetime() async throws {
+        let collection = LoginFeedTestCollection()
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(), collection: collection)
+        await harness.start()
+        #expect(collection.lifetimeRemaining == LoginFeedSchedule.lifetime)
+        harness.clocks.advance(wall: 0, continuous: 3500, uptime: 0)
+        let remaining = try #require(collection.lifetimeRemaining)
+        #expect(remaining == .seconds(100))
+        #expect(remaining < LoginFeedSchedule.collectionRoundLimit)
+        harness.clocks.advance(wall: 0, continuous: 200, uptime: 0)
+        #expect(collection.lifetimeRemaining == .zero)
+    }
+
+    /// 계획된 수명 종료 뒤에는 새 회차를 열지 않는다.
+    @Test(.offPool) func collectionEndsWithThePlannedLifetime() async throws {
+        let collection = LoginFeedTestCollection()
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(), ledger: try dueLedger(),
+                                           collection: collection)
+        await harness.start()
+        harness.loop.collectNow()
+        await waitForRounds(collection, 1)
+        await harness.loop.collectionSettled()
+        harness.clocks.advance(1)
+        while harness.recorder.exits.isEmpty, harness.judge.batches.count < 200 {
+            await harness.tick()
+            await harness.drain()
+        }
+        #expect(harness.recorder.exits == [0])
+        harness.loop.collectNow()
+        await harness.loop.collectionSettled()
+        #expect(collection.rounds.count == 1)
+    }
+
+    /// 감시견이 끝낸 수명도 새 회차를 열지 않는다.
+    @Test(.offPool) func collectionStopsWhenTheWatchdogFires() async throws {
+        let collection = LoginFeedTestCollection()
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(), collection: collection)
+        await harness.start()
+        harness.clocks.advance(wall: 0, continuous: 0, uptime: 181)
+        harness.loop.checkWatchdog()
+        #expect(harness.recorder.exits == [1])
+        harness.loop.collectNow()
+        await harness.loop.collectionSettled()
+        #expect(collection.rounds.isEmpty)
+    }
+
+    /// 조립이 수집 작업을 싣지 않았거나 확정 실패한 수명은 회차를 열지 않는다.
+    @Test(.offPool) func failedAssemblyOpensNoCollection() async throws {
+        let collection = LoginFeedTestCollection()
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(),
+                                           steps: [.failed(.keychainPathOutsideHome)], collection: collection)
+        await harness.start()
+        harness.loop.collectNow()
+        await harness.loop.collectionSettled()
+        #expect(collection.opened == 0)
+        #expect(collection.rounds.isEmpty)
+    }
+
     // MARK: - 스레드 예산
 
     /// 막힌 조립과 막힌 키체인 읽기가 있어도 루프는 시도를 하나씩만 들고 있는다 — 틱이 거듭돼도 조립

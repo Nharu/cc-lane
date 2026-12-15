@@ -11,21 +11,15 @@ package struct UsageEnvironment: Sendable, Equatable {
     package let inventory: InventoryEnvironment
     /// `${XDG_STATE_HOME:-$HOME/.local/state}/cc-lane/usage.json`.
     package let usageFile: URL
-    /// 서드파티 사용량 트래커의 preference plist. 읽기만 한다.
-    package let trackerPlist: URL
 
-    package init(inventory: InventoryEnvironment, usageFile: URL, trackerPlist: URL) {
+    package init(inventory: InventoryEnvironment, usageFile: URL) {
         self.inventory = inventory
         self.usageFile = usageFile
-        self.trackerPlist = trackerPlist
     }
 
     /// 조립 지점이 읽은 환경 값으로 경로를 계산한다.
-    ///
-    /// `trackerPlist` 는 기본 경로를 덮어쓰는 값이며 비었으면 미설정으로 본다. 상대 경로는 거부한다 —
-    /// 작업 디렉터리에 따라 다른 plist 를 읽는 발행기는 어느 트래커를 관측했는지 말할 수 없다.
-    package static func resolve(home: String?, xdgConfigHome: String?, xdgStateHome: String?,
-                                trackerPlist: String? = nil) throws(UsageEnvironmentError) -> UsageEnvironment {
+    package static func resolve(home: String?, xdgConfigHome: String?,
+                                xdgStateHome: String?) throws(UsageEnvironmentError) -> UsageEnvironment {
         let inventory: InventoryEnvironment
         do {
             inventory = try InventoryEnvironment.resolve(home: home, xdgConfigHome: xdgConfigHome,
@@ -39,19 +33,11 @@ package struct UsageEnvironment: Sendable, Equatable {
         } else {
             stateRoot = inventory.home + "/.local/state"
         }
-        let tracker: String
-        if let trackerPlist, !trackerPlist.isEmpty {
-            guard trackerPlist.hasPrefix("/") else { throw .trackerPlistNotAbsolute(trackerPlist) }
-            tracker = trackerPlist
-        } else {
-            tracker = inventory.home + "/" + defaultTrackerPlistRelativePath
-        }
         return UsageEnvironment(
             inventory: inventory,
             usageFile: URL(fileURLWithPath: stateRoot, isDirectory: true)
                 .appendingPathComponent("cc-lane", isDirectory: true)
-                .appendingPathComponent(usageFileName),
-            trackerPlist: URL(fileURLWithPath: tracker, isDirectory: false))
+                .appendingPathComponent(usageFileName))
     }
 
     /// 사용량 파일이 사는 디렉터리.
@@ -133,12 +119,9 @@ package struct UsageEnvironment: Sendable, Equatable {
     package static let usageCollectionInstallFileName = "usage-collection-install.json"
     static let routeObserveDirectoryName = "observe"
     static let routeObserveFileName = "route.jsonl"
-    /// 홈 아래 트래커 plist 의 기본 자리. `fleet.sh` 의 `TRACKER_PLIST` 기본값과 같은 철자다.
-    package static let defaultTrackerPlistRelativePath = "Library/Preferences/HamedElfayome.Claude-Usage.plist"
 }
 
 /// 사용량 경로 주입의 실패.
 package enum UsageEnvironmentError: Error, Equatable, Sendable {
     case inventory(InventoryEnvironmentError)
-    case trackerPlistNotAbsolute(String)
 }

@@ -132,11 +132,14 @@ import Foundation
         #expect(plistBytes(fixture) == nil)
     }
 
-    @Test func trackerDefectExitIsFour() throws {
+    /// 잡 실행의 종료 4 는 다른 0 아닌 종료와 같다 — 등록은 남고 확인 실패로 거부된다.
+    @Test func runExitFourIsAnUnconfirmedRegistration() throws {
         let fixture = try fixture()
         let report = fixture.registrar(launchctl: FakeLaunchctl(onBootstrap: fixture.standardRun(exit: 4))).register()
-        #expect(report.exit == .trackerDefect, "\(report)")
-        #expect(report.err.isEmpty)
+        #expect(report.exit == .refused, "\(report)")
+        #expect(report.err.first == Self.retained)
+        #expect(report.err.contains("잡의 실행이 exit=4 로 끝남"))
+        #expect(writtenSpec(fixture) != nil)
     }
 
     @Test func refusedRunExitIsOneWithRegistrationKept() throws {
@@ -489,7 +492,7 @@ import Foundation
         let fixture = try fixture()
         let launchctl = FakeLaunchctl(onBootstrap: fixture.standardRun())
         let outcome = fixture.registrar(launchctl: launchctl).ensure()
-        #expect(outcome == .registered(trackerDefect: false))
+        #expect(outcome == .registered)
         #expect(launchctl.calls.contains(["bootstrap", gui(fixture), fixture.plistURL.path]))
         #expect(writtenSpec(fixture)?.programPath == RunnerFixture.programPath)
     }
@@ -502,7 +505,7 @@ import Foundation
             try StoreIO.ensureDirectory(at: try fixture.log().directory)
             let launchctl = FakeLaunchctl(serviceLoaded: true, onBootstrap: fixture.standardRun())
             let outcome = fixture.registrar(launchctl: launchctl, token: RunnerFixture.tokenC).ensure()
-            #expect(outcome == .registered(trackerDefect: false), "\(existing)")
+            #expect(outcome == .registered, "\(existing)")
             #expect(launchctl.calls.contains(["bootout", service(fixture)]), "\(existing)")
             #expect(launchctl.calls.contains(["bootstrap", gui(fixture), fixture.plistURL.path]), "\(existing)")
             #expect(writtenSpec(fixture)?.programPath == RunnerFixture.programPath, "\(existing)")

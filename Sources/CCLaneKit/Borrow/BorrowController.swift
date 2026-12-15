@@ -24,9 +24,9 @@ protocol BorrowPoolSource: Sendable {
     func read() -> PoolFile?
 }
 
-/// 트래커 plist 의 살아 있는 행.
-protocol BorrowTrackerSource: Sendable {
-    func rows(now: Int64) -> [TrackerRow]
+/// 수집 상태 파일의 계정별 마지막 성공 관측. 읽지 못하면 빈 목록이다.
+protocol BorrowCollectionSource: Sendable {
+    func observations() -> [BorrowHomeObservation]
 }
 
 /// 기증자 디렉터리의 생존 판정.
@@ -123,7 +123,7 @@ struct BorrowControllerWiring: Sendable {
     let flag: any BorrowSwitchSource
     let records: any BorrowRecordStoring
     let pool: any BorrowPoolSource
-    let tracker: any BorrowTrackerSource
+    let collection: any BorrowCollectionSource
     let census: any BorrowCensusSource
     let leases: any BorrowLeaseSource
     let homeOrg: any BorrowHomeOrgSource
@@ -391,7 +391,7 @@ package actor BorrowController {
         var donorFiveHour: BorrowWindowReading?
         if let usage, let donor = record?.donor, let row = usage.row(id: donor.id) {
             donorFiveHour = BorrowPolicy.reading(row.fiveHour, now: now,
-                                                 horizon: BorrowPolicy.freshHorizon(usage, now: now))
+                                                 fresh: BorrowPolicy.freshHorizon(usage, now: now) != nil)
         }
         var publishOverdue = false
         if let record, record.phase == .returning(.publish), let horizon = Self.publishHorizon(usage) {
@@ -600,11 +600,11 @@ package actor BorrowController {
     private func knownCCWindows(_ ccRow: BorrowUsageRow?,
                                 reading: Reading) -> [BorrowWindowKind: BorrowKnownWindow] {
         guard let usage = reading.usage, let ccRow,
-              let horizon = BorrowPolicy.freshHorizon(usage, now: reading.now)
+              BorrowPolicy.freshHorizon(usage, now: reading.now) != nil
         else { return [:] }
         var windows: [BorrowWindowKind: BorrowKnownWindow] = [:]
         for kind in BorrowWindowKind.allCases {
-            if let window = BorrowPolicy.known(ccRow.window(kind), now: reading.now, horizon: horizon) {
+            if let window = BorrowPolicy.known(ccRow.window(kind), now: reading.now) {
                 windows[kind] = window
             }
         }
@@ -693,7 +693,7 @@ package actor BorrowController {
         let alarm = observeWatched((key: "donor:" + record.nonce + ":" + donor.id, row: donorRow,
                                     confirm: BorrowPolicyConfig.donorAlarmConfirm), reading: reading)
         let homeOrg = homeOrgHash(record, wiring: wiring)
-        let live = BorrowPolicy.homeLive(rows: wiring.tracker.rows(now: reading.now), homeOrg: homeOrg,
+        let live = BorrowPolicy.homeLive(observations: wiring.collection.observations(), homeOrg: homeOrg,
                                          now: reading.now)
         let conditions = BorrowPolicy.returnConditions(record: record, live: live, now: reading.now)
         // 표를 판정할 수 없으면 대기로 인한 강제는 서지 않는다.

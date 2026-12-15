@@ -3,7 +3,7 @@ import Foundation
 
 /// 사용량 발행 소스는 키체인·판정기·프로세스 환경·자식 프로세스를 이름으로 부르지 않는다.
 ///
-/// 발행은 `.claude.json`, 트래커 plist, 사람이 쓴 리셋권 기록만 읽는다. 판정은 비동기이고 발행 경로 밖에서 돌아야 하므로
+/// 발행은 `.claude.json`, 수집 상태 파일, 사람이 쓴 리셋권 기록만 읽는다. 판정은 비동기이고 발행 경로 밖에서 돌아야 하므로
 /// 판정 결과는 스냅숏 값으로만 들어오고, 환경은 조립 지점이 읽어 주입한다. 이름이 소스에 나타나는 순간
 /// 그 경계가 깨진 것이다.
 ///
@@ -47,7 +47,7 @@ import Foundation
 
     /// 스캔이 반드시 읽어야 하는 파일. 하나라도 없으면 스캔 배선이 끊긴 것이다.
     private static let requiredUsageFiles: Set<String> = [
-        "UsageLogin.swift", "UsagePublisher.swift", "TrackerIngest.swift", "BoundedFileRead.swift",
+        "UsageLogin.swift", "UsagePublisher.swift", "BoundedFileRead.swift",
         "UsageHistory.swift", "WeeklyResetRecorder.swift", "RouteObserveLog.swift", "ObservationReport.swift",
         "WeeklyResetBackfill.swift",
     ]
@@ -118,6 +118,30 @@ import Foundation
             #expect(!Self.offenses(file).isEmpty, "\(word)")
         }
         #expect(Self.offenses(SourceFile(name: "probe", text: "LoginJudgment LoginJudged")).isEmpty)
+    }
+
+    // MARK: - 트래커 판독 없음
+
+    /// 트래커 plist 를 읽는 경로가 제품 소스 어디에도 남지 않는다. 낱말은 조각으로 조립한다.
+    private static let trackerNames = [
+        "Tracker" + "Ingest", "tracker" + "Plist", "tracker" + "Defect", "tracker" + "_defect", "Hamed" + "Elfayome",
+        "profiles" + "_v3", "978" + "_307_200", "978" + "307200",
+    ]
+
+    @Test func productSourcesCarryNoTrackerReading() throws {
+        var found: [String] = []
+        for directory in ["Sources/CCLaneKit", "Sources/cc-lane", "Sources/CCLaneApp"] {
+            let base = Self.root.appendingPathComponent(directory, isDirectory: true)
+            let enumerator = try #require(FileManager.default.enumerator(atPath: base.path))
+            while let relative = enumerator.nextObject() as? String {
+                guard relative.hasSuffix(".swift") else { continue }
+                let text = try String(contentsOf: base.appendingPathComponent(relative), encoding: .utf8)
+                found += Self.trackerNames.filter { text.contains($0) }.map { "[\(directory)/\(relative) 의 \($0)]" }
+            }
+        }
+        #expect(found.isEmpty, "트래커 판독이 남았다: \(found.joined(separator: ", "))")
+        let usage = Self.root.appendingPathComponent(Self.usageDirectory, isDirectory: true)
+        #expect(!FileManager.default.fileExists(atPath: usage.appendingPathComponent("Tracker" + "Ingest.swift").path))
     }
 
     // MARK: - 같은 스냅숏 함수

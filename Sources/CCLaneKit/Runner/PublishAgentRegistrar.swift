@@ -1,11 +1,10 @@
 import Foundation
 
-/// `publish-agent` 동사의 종료 코드. CLI 의 기존 어휘와 LF 의 트래커 결함 4 를 그대로 쓴다.
+/// `publish-agent` 동사의 종료 코드. CLI 의 기존 어휘를 그대로 쓴다.
 package enum PublishAgentExit: Int32, Equatable, Sendable {
     case success = 0
     case refused = 1
     case drifted = 3
-    case trackerDefect = 4
 }
 
 /// 한 동사의 결과. 출력은 값으로만 돌려주고 콘솔에 쓰는 것은 호출자다.
@@ -25,8 +24,8 @@ package struct PublishAgentReport: Equatable, Sendable {
 package enum PublishAgentEnsureOutcome: Equatable, Sendable {
     /// 구성이 맞아 아무것도 하지 않았다.
     case current
-    /// 등록 순서가 종료 0(`false`) 또는 4(`true`) 로 끝났다.
-    case registered(trackerDefect: Bool)
+    /// 등록 순서가 종료 0 으로 끝났다.
+    case registered
     /// 잡은 올라갔으나 첫 실행 줄이나 봉투 확인이 실패했다. 다음 발행 틱에 스스로 회복할 수 있다.
     case registeredUnconfirmed(reason: String, lines: [String])
     /// 다른 등록이 등록 잠금을 쥐고 있어 이번에는 확인하지 않았다.
@@ -198,8 +197,7 @@ package struct PublishAgentRegistrar {
     /// 등록 보고를 `ensure()` 의 결과로 옮긴다.
     private static func outcome(_ report: PublishAgentReport) -> PublishAgentEnsureOutcome {
         switch report.exit {
-        case .success: return .registered(trackerDefect: false)
-        case .trackerDefect: return .registered(trackerDefect: true)
+        case .success: return .registered
         case .refused, .drifted:
             let reason = failureReason(report.err)
             if report.err.first == retained {
@@ -369,11 +367,8 @@ package struct PublishAgentRegistrar {
         if failures.isEmpty && exitCode == 0 {
             return PublishAgentReport(exit: .success, out: out + ["결과: 등록됨"])
         }
-        if failures.isEmpty && exitCode == PublishAgentExit.trackerDefect.rawValue {
-            return PublishAgentReport(exit: .trackerDefect, out: out + ["결과: 등록됨, 트래커 결함 (exit=4)"])
-        }
         var reasons = failures
-        if exitCode != 0 && exitCode != PublishAgentExit.trackerDefect.rawValue {
+        if exitCode != 0 {
             reasons.insert("잡의 실행이 exit=\(exitCode) 로 끝남", at: 0)
         }
         return PublishAgentReport(exit: .refused, out: out + ["결과: 등록됐으나 확인 실패"],

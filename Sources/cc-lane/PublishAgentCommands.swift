@@ -98,17 +98,16 @@ enum PublishAgentCommands {
     private static func publishRun(_ inputs: PublishAgentInputs) -> ExitCode {
         let home = inputs.home, xdgConfigHome = inputs.xdgConfigHome, xdgStateHome = inputs.xdgStateHome
         let token = inputs.token
-        let resolve = { @Sendable (trackerPlist: String?) throws(UsageEnvironmentError) -> UsageEnvironment in
-            try UsageEnvironment.resolve(home: home, xdgConfigHome: xdgConfigHome, xdgStateHome: xdgStateHome,
-                                         trackerPlist: trackerPlist)
+        let resolve = { @Sendable () throws(UsageEnvironmentError) -> UsageEnvironment in
+            try UsageEnvironment.resolve(home: home, xdgConfigHome: xdgConfigHome, xdgStateHome: xdgStateHome)
         }
 
         let environment: UsageEnvironment
         do throws(UsageEnvironmentError) {
-            environment = try resolve(nil)
+            environment = try resolve()
         } catch {
             Console.err("cc-lane: publish-agent run: 로그 준비 실패 stage=resolve — \(UsageCommands.render(error))")
-            let code = UsageCommands.publish(trackerPlist: nil, login: { _, _ in .judged([]) }, environment: resolve)
+            let code = UsageCommands.publish(login: { _, _ in .judged([]) }, environment: resolve)
             Console.out(PublishAgentLog.format(at: Date(), exit: code.rawValue, token: token))
             return code
         }
@@ -129,11 +128,12 @@ enum PublishAgentCommands {
             accountHome: URL(fileURLWithPath: environment.inventory.home, isDirectory: true))
         let lifetime = LoginFeed.start(
             environment: environment,
-            assemble: LoginJudgeAssembly.closure(home: home, environmentUser: inputs.user, configFile: configFile),
+            assemble: LoginJudgeAssembly.closure(home: home, environmentUser: inputs.user, configFile: configFile,
+                                                 environment: environment),
             o7: inputs.o7,
             userEnvironmentSet: inputs.user != nil,
             publish: { source in
-                UsageCommands.publish(trackerPlist: nil, login: { _, _ in source }, environment: resolve).rawValue
+                UsageCommands.publish(login: { _, _ in source }, environment: resolve).rawValue
             },
             runLine: { code in Console.out(PublishAgentLog.format(at: Date(), exit: code, token: token)) },
             log: { line in Console.out(line) },

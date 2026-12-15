@@ -11,12 +11,11 @@ enum UsageCommands {
     static let publishIntervalSeconds: Int64 = PublishSchedule.intervalSeconds
 
     static func run(_ arguments: [String],
-                    environment: (_ trackerPlist: String?) throws(UsageEnvironmentError) -> UsageEnvironment) -> ExitCode {
+                    environment: () throws(UsageEnvironmentError) -> UsageEnvironment) -> ExitCode {
         guard let verb = arguments.first else {
             Console.err(AccountCommands.usage)
             return .usage
         }
-        let trackerPlist: String?
         do throws(UsageError) {
             switch verb {
             case "help", "-h", "--help":
@@ -24,7 +23,7 @@ enum UsageCommands {
                 Console.out(AccountCommands.usage)
                 return .success
             case "publish":
-                trackerPlist = try parsePublish(Array(arguments.dropFirst()))
+                try CommandLineParsing.parse(Array(arguments.dropFirst()), valued: [], flags: []).none()
             case "w7-report":
                 try CommandLineParsing.parse(Array(arguments.dropFirst()), valued: [], flags: []).none()
                 return observe(environment: environment) { $0.w7Report() }
@@ -50,8 +49,7 @@ enum UsageCommands {
             Console.err(AccountCommands.usage)
             return .usage
         }
-        return publish(trackerPlist: trackerPlist,
-                       login: { resolved, now in LoginFeed.snapshot(environment: resolved, now: now) },
+        return publish(login: { resolved, now in LoginFeed.snapshot(environment: resolved, now: now) },
                        environment: environment)
     }
 
@@ -60,13 +58,11 @@ enum UsageCommands {
     ///
     /// `login` 은 해석된 환경과 발행 시각으로 계정마다의 판정 출처를 낸다. 두 호출자 모두 상주 발행의 같은
     /// 스냅숏 함수에서 나온 판정 모드를 넘긴다 — 수동 발행은 원장을 읽고, 상주 루프는 그 틱의 스냅숏을 넘긴다.
-    static func publish(trackerPlist: String?,
-                        login: (_ environment: UsageEnvironment, _ now: Date) -> UsageLoginSource,
-                        environment: (_ trackerPlist: String?) throws(UsageEnvironmentError) -> UsageEnvironment)
-        -> ExitCode {
+    static func publish(login: (_ environment: UsageEnvironment, _ now: Date) -> UsageLoginSource,
+                        environment: () throws(UsageEnvironmentError) -> UsageEnvironment) -> ExitCode {
         let resolved: UsageEnvironment
         do throws(UsageEnvironmentError) {
-            resolved = try environment(trackerPlist)
+            resolved = try environment()
         } catch {
             Console.err("cc-lane: 환경 오류: \(render(error))")
             return .refused
@@ -80,8 +76,8 @@ enum UsageCommands {
             for line in render(error) { Console.err(line) }
             return .refused
         }
-        Console.out("usage.json 발행: tracker=\(report.trackerStatus) accounts=\(report.accountCount) "
-                    + "observed=\(report.observedAccountCount)")
+        Console.out("usage.json 발행: collection=\(report.collectionOkCount)/\(report.accountCount) "
+                    + "accounts=\(report.accountCount) observed=\(report.observedAccountCount)")
         // 이력·대조 행의 실패는 종료 코드를 바꾸지 않는다 — usage.json 은 멀쩡히 발행됐다.
         for warning in report.sideWarnings {
             Console.err("cc-lane: 경고: \(warning)")
@@ -91,22 +87,7 @@ enum UsageCommands {
             Console.err("cc-lane: 경고: 리셋권 기록 판독 실패(\(resolved.resetPassFile.path)) — "
                         + "모든 계정의 reset_passes 를 null 로 발행했다")
         }
-        if report.trackerStatus == "parse-error" {
-            Console.err("cc-lane: 경고: 트래커 판독 결함(parse-error) — 모든 창을 unknown 으로 발행했다")
-            return .trackerDefect
-        }
         return .success
-    }
-
-    /// `publish` 의 인자. 위치 인자는 없고, `--tracker-plist` 는 비어 있지 않은 절대 경로여야 한다.
-    static func parsePublish(_ rest: [String]) throws(UsageError) -> String? {
-        let parsed = try CommandLineParsing.parse(rest, valued: ["--tracker-plist"], flags: [])
-        try parsed.none()
-        guard let trackerPlist = parsed.values["--tracker-plist"] else { return nil }
-        guard trackerPlist.hasPrefix("/") else {
-            throw UsageError(message: "--tracker-plist 는 절대 경로여야 한다")
-        }
-        return trackerPlist
     }
 
     /// `pass-trace` 의 인자. 위치 인자로 리셋권 id 를 하나까지 받는다.
@@ -119,7 +100,7 @@ enum UsageCommands {
     }
 
     /// 대조 명령 한 번. 환경을 해석해 코어를 부르고 줄을 낸다. 읽기만 한다.
-    static func observe(environment: (_ trackerPlist: String?) throws(UsageEnvironmentError) -> UsageEnvironment,
+    static func observe(environment: () throws(UsageEnvironmentError) -> UsageEnvironment,
                         _ body: (ObservationReportCore) -> ObservationReport) -> ExitCode {
         report(environment: environment) {
             body(ObservationReportCore(environment: $0, timeZone: .current, ccCmds: ccCmds($0)))
@@ -132,11 +113,11 @@ enum UsageCommands {
     }
 
     /// 환경을 해석해 코어를 부르고 보고의 줄과 종료 코드를 낸다. 환경 해석이 실패하면 환경 오류 줄과 거부다.
-    static func report(environment: (_ trackerPlist: String?) throws(UsageEnvironmentError) -> UsageEnvironment,
+    static func report(environment: () throws(UsageEnvironmentError) -> UsageEnvironment,
                        _ body: (UsageEnvironment) -> ObservationReport) -> ExitCode {
         let resolved: UsageEnvironment
         do throws(UsageEnvironmentError) {
-            resolved = try environment(nil)
+            resolved = try environment()
         } catch {
             Console.err("cc-lane: 환경 오류: \(render(error))")
             return .refused
@@ -153,8 +134,6 @@ enum UsageCommands {
         switch error {
         case .inventory(let inventory):
             return AccountCommands.render(inventory)
-        case .trackerPlistNotAbsolute:
-            return "--tracker-plist 는 절대 경로여야 한다"
         }
     }
 

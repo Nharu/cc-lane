@@ -37,6 +37,9 @@ enum UsageSlotOwner: Sendable, Equatable {
     case other
     /// 기록으로 정할 수 없다.
     case unknown
+    /// 그 계정의 자격이 대여 기록의 레인 슬롯(`configDir`)에 든다 — 비공유 차용으로 기증자 자기 슬롯을 비운
+    /// 동안이다. 사용량 요청만 하고 갱신·되쓰기는 하지 않는다. 레인 슬롯의 되쓰기는 대여 장치 몫이다.
+    case donorLane(configDir: String)
 }
 
 /// 풀 파일 판독.
@@ -54,32 +57,64 @@ struct UsageSlotRecords: Sendable {
 
     /// 자격의 주인 판정 표.
     /// - 대여 기록을 읽지 못하면 어느 슬롯에 다른 계정의 자격이 드는지 가를 수 없어 모두 확인 불가다.
-    /// - 레인에 걸리지 않은 계정은 그 계정 것이다. 비공유 차용으로 비운 기증자 슬롯의 `credential-missing` 은
-    ///   의도다.
+    /// - 대여 기록이 `borrowed` 단계(`shared` 제외)이고 공유 차용이 아니면, 기록의 기증자 계정은 자기 슬롯이
+    ///   비어 있고 자격이 기록의 레인 슬롯에 든다. 기록의 기증자 디렉터리가 계정의 것과 다르거나 그 레인의
+    ///   재결속 기록이 주인을 정하지 못하면 확인 불가다.
+    /// - 레인에 걸리지 않은 계정은 그 계정 것이다.
     /// - 레인에 걸린 계정은 풀 파일을 읽지 못하거나, 그 레인의 재결속 백업을 읽지 못하거나 백업의 재결속이
     ///   끝나지 않았으면 확인 불가, 바인딩의 slug 가 다른 계정이면 다른 계정 것이다. 대여 레인이면 대여 단계로
     ///   가른다.
     func owner(of account: InventoryAccount, laneConfigRoots: [String: URL]) -> UsageSlotOwner {
         if case .corrupt = borrow { return .unknown }
+        if let donor = donorLaneOwner(of: account, laneConfigRoots: laneConfigRoots) { return donor }
         guard let link = UsageLaneLink.link(configDir: account.configDir, borrowRecord: borrow,
                                             laneConfigRoots: laneConfigRoots) else { return .own }
         if let lane = link.lane {
-            let binding: PoolFile.Binding?
-            switch pool {
-            case .absent: binding = nil
-            case .unreadable: return .unknown
-            case .file(let file): binding = file.bindings.first { $0.lane == lane.rawValue }
+            switch rebindRead(lane) {
+            case .unconfirmed: return .unknown
+            case .settled(let binding):
+                if let binding, binding.slug != account.id { return .other }
             }
-            switch backups[lane] ?? .absent {
-            case .absent: break
-            case .unreadable: return .unknown
-            case .valid(let backup):
-                guard backup.isSettled(binding: binding) else { return .unknown }
-            }
-            if let binding, binding.slug != account.id { return .other }
         }
         guard link.borrowLane, case .valid(let record) = borrow else { return .own }
         return Self.owner(during: record.phase)
+    }
+
+    /// 비공유 차용의 기증자 판정. 그 계정이 비공유 `borrowed` 기록의 기증자가 아니면 nil 이다.
+    private func donorLaneOwner(of account: InventoryAccount, laneConfigRoots: [String: URL]) -> UsageSlotOwner? {
+        guard case .valid(let record) = borrow, case .borrowed(let step) = record.phase, step != .shared,
+              !record.share, let donor = record.donor, donor.id == account.id
+        else { return nil }
+        guard donor.configDir == account.configDir else { return .unknown }
+        if let lane = UsageLaneLink.link(configDir: record.laneConfigDir, borrowRecord: borrow,
+                                         laneConfigRoots: laneConfigRoots)?.lane,
+           case .unconfirmed = rebindRead(lane) {
+            return .unknown
+        }
+        return .donorLane(configDir: record.laneConfigDir)
+    }
+
+    private enum RebindRead {
+        /// 풀 파일이나 재결속 백업을 읽지 못했거나 백업의 재결속이 끝나지 않았다.
+        case unconfirmed
+        /// 재결속이 끝난 레인의 바인딩. 바인딩이 없으면 nil.
+        case settled(PoolFile.Binding?)
+    }
+
+    private func rebindRead(_ lane: LaneID) -> RebindRead {
+        let binding: PoolFile.Binding?
+        switch pool {
+        case .absent: binding = nil
+        case .unreadable: return .unconfirmed
+        case .file(let file): binding = file.bindings.first { $0.lane == lane.rawValue }
+        }
+        switch backups[lane] ?? .absent {
+        case .absent: break
+        case .unreadable: return .unconfirmed
+        case .valid(let backup):
+            guard backup.isSettled(binding: binding) else { return .unconfirmed }
+        }
+        return .settled(binding)
     }
 
     /// 대여 레인 슬롯의 주인. 기증자 자격을 넣기 전과 레인 자격을 되돌린 뒤는 그 계정 것, 넣거나 되돌리는
@@ -242,8 +277,13 @@ struct UsageCollectionAttempt: Sendable {
         }
         // 슬롯의 자격이 이 계정 것임을 확인하지 못하면 키체인을 읽지 않고 보류 블롭도 되쓰지 않으며 사용량도 묻지
         // 않는다 — 대여 중인 슬롯의 살아 있는 토큰은 기증자의 것이라, 그 사용량을 이 계정의 성공 관측으로 기록하게
-        // 된다. 보류 블롭은 그대로 둔다.
-        guard conditions.owner() == .own else {
+        // 된다. 보류 블롭은 그대로 둔다. 비공유 차용의 기증자는 레인 슬롯에서 사용량만 받는다.
+        switch conditions.owner() {
+        case .own:
+            break
+        case .donorLane(let laneConfigDir):
+            return await donorLaneAttempt(laneConfigDir: laneConfigDir, conditions: conditions)
+        case .other, .unknown:
             return .failure(.credentialUnreadable, retryAfterSeconds: nil, cause: .ownershipUnconfirmed)
         }
         guard let slot = BorrowAssembly.slot(configDir: account.configDir, account: keychainAccount) else {
@@ -305,6 +345,44 @@ struct UsageCollectionAttempt: Sendable {
         }
     }
 
+    /// 비공유 차용의 기증자 시도. 대여 기록의 레인 슬롯에 든 기증자 자격으로 사용량만 받는다 — 갱신도 되쓰기도
+    /// 자격 파일 신호도 없고 보류 블롭은 건드리지 않는다. 토큰이 만료됐거나 만료가 가까우면 요청하지 않는다.
+    /// 요청 직전에 기록을 다시 읽어 같은 레인의 기증자 판정이 서지 않으면(단계가 바뀜·공유 차용·기증자가 바뀜·
+    /// 기록 판독 불가) 요청하지 않는다.
+    private func donorLaneAttempt(laneConfigDir: String, conditions: Conditions) async -> UsageAttemptReport.Result {
+        guard let slot = BorrowAssembly.slot(configDir: laneConfigDir, account: keychainAccount) else {
+            return .failure(.credentialUnreadable, retryAfterSeconds: nil, cause: .credentialRead)
+        }
+        let bearer: LoginBearerToken
+        switch await reader.read(slot) {
+        case .entryMissing:
+            return .failure(.credentialMissing, retryAfterSeconds: nil, cause: .credentialRead)
+        case .failed:
+            return .failure(.credentialUnreadable, retryAfterSeconds: nil, cause: .credentialRead)
+        case .blob(let blob):
+            switch LoginCredentialProjection.project(blob) {
+            case .dead:
+                return .failure(.tokenExpired, retryAfterSeconds: nil, cause: .other)
+            case .unrecognized:
+                return .failure(.credentialUnreadable, retryAfterSeconds: nil, cause: .credentialRead)
+            case .live(let live):
+                guard !OAuthTokenRefresher.needsRefresh(expiresAt: live.expiresAt, at: now()) else {
+                    return .failure(.tokenExpired, retryAfterSeconds: nil, cause: .other)
+                }
+                bearer = live.bearer
+            }
+        }
+        guard conditions.owner() == .donorLane(configDir: laneConfigDir) else {
+            return .failure(.credentialUnreadable, retryAfterSeconds: nil, cause: .ownershipUnconfirmed)
+        }
+        switch await client.fetch(bearer) {
+        case .success(let observation):
+            return .success(observation)
+        case .failure(let reason, let retryAfter):
+            return .failure(reason, retryAfterSeconds: retryAfter, cause: .other)
+        }
+    }
+
     private enum Settled {
         case bearer(LoginBearerToken)
         case failure(UsageAttemptReport.Result)
@@ -331,13 +409,57 @@ struct UsageCollectionAttempt: Sendable {
     }
 }
 
+/// 첫 설치의 갱신 중지. 설치 기록 파일이 없으면 회차를 열기 전에 갱신 중지 표지를 만들고 그다음 기록을 남긴다.
+/// 기록이 있으면 표지를 건드리지 않는다 — 사람이 지운 표지는 재설치나 수집 상태 파일의 삭제·손상에도 다시 생기지
+/// 않는다. 표지를 만들지 못하면 기록을 남기지 않아 다음 회차가 다시 시도한다.
+struct UsageCollectionInstall: Sendable {
+    static let schema = "cc-lane-usage-collection-install v1"
+
+    let record: URL
+    let marker: URL
+    let now: @Sendable () -> Date
+
+    /// 회차 전에 부른다. 표지가 있어야 하는데 만들지 못했으면 참이고, 그 회차는 갱신과 되쓰기 없이 사용량만 받는다.
+    func prepare() -> Bool {
+        let files = FileManager.default
+        guard !files.fileExists(atPath: record.path) else { return false }
+        if !files.fileExists(atPath: marker.path) {
+            do {
+                try StoreIO.ensureDirectory(at: marker.deletingLastPathComponent())
+                try StoreIO.writeAtomic(Data(), to: marker)
+            } catch {
+                return true
+            }
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        if let data = try? encoder.encode(Record(schema: Self.schema,
+                                                 installedAtEpoch: OAuthUsageClient.epochSeconds(now()))) {
+            try? StoreIO.writeAtomic(data, to: record)
+        }
+        return false
+    }
+
+    private struct Record: Codable {
+        let schema: String
+        let installedAtEpoch: Int64
+
+        enum CodingKeys: String, CodingKey {
+            case schema
+            case installedAtEpoch = "installed_at_epoch"
+        }
+    }
+}
+
 /// 조립된 사용량 수집기. 실행 타깃은 수집 주기마다 회차를 열기만 한다.
 package struct UsageCollection: Sendable {
     let collector: UsageCollector
+    let install: UsageCollectionInstall
 
-    /// 수집 회차 한 번. 결과는 수집 상태 파일에 남는다.
+    /// 수집 회차 한 번. 첫 설치의 갱신 중지를 먼저 확인한다. 결과는 수집 상태 파일에 남는다.
     package func runRound(accounts: [InventoryAccount]) async {
-        _ = await collector.runRound(accounts: accounts)
+        let markerMissing = install.prepare()
+        _ = await collector.runRound(accounts: accounts, refreshForcedOff: markerMissing)
     }
 
     /// keychain 저장소와 ACL 점검기는 로그인 판정기 입구가 만들어 넘긴다. 전송·갱신기·사용량 클라이언트·자격의
@@ -363,10 +485,13 @@ package struct UsageCollection: Sendable {
         let marker = usage.usageRefreshDisabledFile
         let configuration = UsageCollector.Configuration(
             stateFile: usage.usageCollectionFile, loginLedgerFile: LoginFeedLedger.file(in: usage.usageDirectory))
-        return UsageCollection(collector: UsageCollector(
-            configuration: configuration, attempt: attempt,
-            refreshDisabled: { FileManager.default.fileExists(atPath: marker.path) },
-            owner: { owners.owner(of: $0) }, lifetimeRemaining: lifetimeRemaining))
+        return UsageCollection(
+            collector: UsageCollector(
+                configuration: configuration, attempt: attempt,
+                refreshDisabled: { FileManager.default.fileExists(atPath: marker.path) },
+                owner: { owners.owner(of: $0) }, lifetimeRemaining: lifetimeRemaining),
+            install: UsageCollectionInstall(record: usage.usageCollectionInstallFile, marker: marker,
+                                            now: { Date() }))
     }
 }
 
@@ -414,8 +539,9 @@ actor UsageCollector {
     /// 보류 중인 블롭이 있는 계정 id.
     var pendingAccounts: [String] { pending.keys.sorted() }
 
-    /// 회차 한 번. 표지 파일과 대여·재결속 기록은 회차마다 다시 읽는다.
-    func runRound(accounts: [InventoryAccount]) async -> UsageCollectionRound {
+    /// 회차 한 번. 표지 파일과 대여·재결속 기록은 회차마다 다시 읽는다. `refreshForcedOff` 면 표지가 없어도
+    /// 갱신과 되쓰기를 하지 않는다 — 첫 설치에서 표지를 만들지 못한 회차다.
+    func runRound(accounts: [InventoryAccount], refreshForcedOff: Bool = false) async -> UsageCollectionRound {
         let started = now()
         let roundLimit = configuration.roundLimit
         let deadline = started.addingTimeInterval(TimeInterval(roundLimit.components.seconds))
@@ -432,7 +558,7 @@ actor UsageCollector {
             pending[$0.id] == nil && (state.accounts[$0.id]?.nextAttemptAtEpoch ?? 0) <= startedEpoch
         }
         let ledger = LoginFeedLedger.load(from: configuration.loginLedgerFile, loadedAt: started).contents
-        let disabled = refreshDisabled()
+        let disabled = refreshForcedOff || refreshDisabled()
         let owner = self.owner
         let lifetimeRemaining = self.lifetimeRemaining
         let requestAllowed: @Sendable () -> Bool = {

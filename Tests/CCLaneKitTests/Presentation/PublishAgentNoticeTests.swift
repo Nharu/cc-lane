@@ -21,10 +21,10 @@ private struct SilentAuthorizer: NotificationAuthorizing {
         let outcome = try #require(PublishAgentNotice.check(bundleURL: Self.app) {
             fixture.registrar(launchctl: launchctl)
         })
-        #expect(outcome == .registered(trackerDefect: false))
+        #expect(outcome == .registered)
         #expect(PublishAgentNotice.problemLine(outcome) == nil)
         #expect(PublishAgentNotice.auditEvent(outcome) == "publish_agent_registered")
-        #expect(PublishAgentNotice.auditFields(outcome) == ["tracker_defect": .bool(false)])
+        #expect(PublishAgentNotice.auditFields(outcome).isEmpty)
     }
 
     @Test func homeMismatchShowsTheFailureLine() throws {
@@ -79,7 +79,7 @@ private struct SilentAuthorizer: NotificationAuthorizing {
         let lines = ["등록은 유지됨", "사유"]
         let cases: [(PublishAgentEnsureOutcome, String?, String?)] = [
             (.current, nil, nil),
-            (.registered(trackerDefect: true), nil, "publish_agent_registered"),
+            (.registered, nil, "publish_agent_registered"),
             (.registeredUnconfirmed(reason: "사유", lines: lines), nil, "publish_agent_register_unconfirmed"),
             (.skipped, nil, "publish_agent_register_skipped"),
             (.failed(reason: "사유", lines: lines), "발행 에이전트를 등록하지 못했습니다 \u{2014} 사유",
@@ -91,7 +91,7 @@ private struct SilentAuthorizer: NotificationAuthorizing {
         }
         #expect(PublishAgentNotice.auditFields(.failed(reason: "사유", lines: lines))
                 == ["reason": .string("사유"), "lines": .array(lines.map { .string($0) })])
-        #expect(PublishAgentNotice.auditFields(.registered(trackerDefect: true)) == ["tracker_defect": .bool(true)])
+        #expect(PublishAgentNotice.auditFields(.registered).isEmpty)
         #expect(PublishAgentNotice.auditFields(.skipped).isEmpty)
     }
 

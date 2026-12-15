@@ -4,8 +4,8 @@ import Foundation
 @testable import CCLaneKit
 
 /// 리셋권 공개의 계약 고정 입력. 라우터 쪽 레포에도 사본이 있고, 두 레포의 시험이 각자 SHA-256 리터럴을
-/// 고정한다. 바이트는 이 발행기가 동반 입력(`reset-passes.record.json`)과 트래커 행에서 낸
-/// 정규 예쁜 형식이다.
+/// 고정한다. 바이트는 이 발행기가 동반 입력(`reset-passes.record.json`)과 수집 상태 파일에서 낸
+/// 정규 예쁜 형식에서 계정마다의 `collection` 객체를 뺀 것이다 — 라우터는 그 칸을 읽지 않고 건너뛴다.
 @Suite struct ResetPassContractTests {
     private let trash = FixtureTrash()
 
@@ -14,9 +14,9 @@ import Foundation
         .deletingLastPathComponent()
         .appendingPathComponent("Fixtures/UsageContract", isDirectory: true)
 
-    /// 고정 입력 파일 바이트의 SHA-256. 계정마다 `five_hour_limit` 를 실은 바이트의 해시다. 라우터 쪽 사본과
-    /// 그 시험의 리터럴은 라우터가 그 키를 읽게 바뀔 때 이 바이트로 함께 맞춘다 — 그때까지 두 레포의 값이 다르다.
-    static let contractSHA256 = "cf1241826575fe3ac7d6620dcadfa72335d3f8733470b02f8ce3b91919a46457"
+    /// 고정 입력 파일 바이트의 SHA-256. 창 출처가 `oauth-usage` 인 바이트의 해시이고, 라우터 쪽 사본과 그
+    /// 시험의 리터럴과 같은 값이다.
+    static let contractSHA256 = "49e00ea5cfa94659e50fd92dd560571fa6ed582712174de4af99e66f7a54d14d"
 
     /// 고정 입력이 싣는 조직 해시 자리 값. 실제 해시는 합성 조직 uuid 에서 나오므로 비교 전에 바꾼다.
     private static let orgHashPlaceholders = [
@@ -65,6 +65,10 @@ import Foundation
                                                  with: "\"org_hash\": \"\(placeholder)\"")
             }
         }
+        // 다섯 계정 모두 `collection` 객체를 싣고, 계약 고정 입력은 그 칸 없이 비교한다.
+        #expect(text.components(separatedBy: "\"collection\": {").count == 6)
+        text = text.replacingOccurrences(of: #"\n *"collection": \{[^{}]*\},"#, with: "",
+                                         options: .regularExpression)
         #expect(text == String(decoding: try Self.fixture("usage-reset-passes.json"), as: UTF8.self))
     }
 }

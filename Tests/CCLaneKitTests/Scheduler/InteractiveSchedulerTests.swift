@@ -40,7 +40,7 @@ import Foundation
 
         static func window(_ utilization: Double, now: Double) -> WindowFacts {
             .observed(WindowObservation(utilization: utilization, resetsAtEpoch: now + 3600,
-                                        observedAtEpoch: now - 30, source: "tracker"))
+                                        observedAtEpoch: now - 30, source: "oauth-usage"))
         }
 
         func gather(now: Double, wakeEpoch: Double) -> GatheredFacts {

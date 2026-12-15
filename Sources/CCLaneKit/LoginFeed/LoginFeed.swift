@@ -3,7 +3,8 @@ import Foundation
 // 상주 판정 발행의 입구 둘.
 //
 // `start` 는 수명 잠금을 얻고 원장을 적재해 루프를 띄운다. 조립·발행·실행 줄·로그·종료는 모두 호출자가
-// 넘긴다 — 이 모듈은 판정기를 만드는 쪽을 이름으로 부르지 않는다. `snapshot` 은 수동 발행이 같은 null
+// 넘긴다 — 이 모듈은 판정기와 사용량 수집기를 만드는 쪽을 이름으로 부르지 않는다. 수집 작업은 조립이 판정기와
+// 함께 실어 오고, 수집 회차의 계정은 발행기와 같은 인벤토리에서 읽는다. `snapshot` 은 수동 발행이 같은 null
 // 규칙으로 원장을 읽는 입구이고 원장에 쓰지 않는다.
 
 package enum LoginFeed {
@@ -75,7 +76,8 @@ package enum LoginFeed {
             write: write,
             ledgerFile: LoginFeedLedger.file(in: directory),
             assemble: assemble,
-            publishRequest: { PublishRequest.token(directory: directory) })
+            publishRequest: { PublishRequest.token(directory: directory) },
+            collectionAccounts: { try? publisher.inventoryAccounts() })
         let loop = LoginFeedLoop(wiring: wiring, policy: policy, o7Fallback: o7 == .fallback,
                                  userEnvironmentSet: userEnvironmentSet, pacing: pacing)
         loop.start()

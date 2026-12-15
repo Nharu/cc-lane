@@ -286,6 +286,78 @@ import Testing
         #expect(rig.signals.all.isEmpty)
     }
 
+    /// 첫 설치에서 표지를 만들지 못한 회차는 표지가 없어도 갱신하지 않고 사용량만 받는다.
+    @Test func roundWithRefreshForcedOffSkipsTheRefreshButFetchesUsage() async throws {
+        let rig = try Rig(blobs: ["a": Self.expiredBlob(1), "b": Self.freshBlob(2)])
+        let round = await rig.collector.runRound(accounts: [Self.account("a"), Self.account("b")],
+                                                 refreshForcedOff: true)
+        #expect(round.state.accounts["a"]?.lastReason == .tokenExpired)
+        #expect(round.state.accounts["b"]?.lastReason == nil)
+        #expect(await rig.tokenRequests() == 0)
+        #expect(await rig.usageRequests() == 1)
+        #expect(await rig.keychain.peek(F.slot("a")) == Self.expiredBlob(1))
+    }
+
+    // MARK: - 첫 설치의 갱신 중지
+
+    private static func install(_ directory: URL, markerDirectory: URL? = nil) -> UsageCollectionInstall {
+        UsageCollectionInstall(
+            record: directory.appendingPathComponent("usage-collection-install.json"),
+            marker: (markerDirectory ?? directory).appendingPathComponent("usage-refresh.disabled"),
+            now: { Date(timeIntervalSince1970: TimeInterval(start)) })
+    }
+
+    private static func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+
+    @Test func firstInstallCreatesTheMarkerThenTheRecord() throws {
+        let directory = try CollectScratch.make()
+        defer { CollectScratch.remove(directory) }
+        let install = Self.install(directory)
+        #expect(install.prepare() == false)
+        #expect(Self.exists(install.marker))
+        let record = try JSONSerialization.jsonObject(with: Data(contentsOf: install.record)) as? [String: Any]
+        #expect(record?["schema"] as? String == UsageCollectionInstall.schema)
+        #expect(record?["installed_at_epoch"] as? Int64 == Self.start)
+    }
+
+    /// 사람이 지운 표지는 설치 기록이 있는 한 다시 생기지 않는다 — 수집 상태 파일이 없거나 깨져도 같다.
+    @Test func recordedInstallNeverRecreatesARemovedMarker() throws {
+        let directory = try CollectScratch.make()
+        defer { CollectScratch.remove(directory) }
+        let install = Self.install(directory)
+        _ = install.prepare()
+        try FileManager.default.removeItem(at: install.marker)
+        let stateFile = directory.appendingPathComponent(UsageCollectionStore.fileName)
+        #expect(install.prepare() == false)
+        #expect(!Self.exists(install.marker))
+        try Data("{".utf8).write(to: stateFile)
+        #expect(install.prepare() == false)
+        #expect(!Self.exists(install.marker))
+    }
+
+    /// 기록이 있으면 남아 있는 표지도 그대로 둔다.
+    @Test func recordedInstallLeavesAPresentMarkerAlone() throws {
+        let directory = try CollectScratch.make()
+        defer { CollectScratch.remove(directory) }
+        let install = Self.install(directory)
+        _ = install.prepare()
+        try Data("kept".utf8).write(to: install.marker)
+        #expect(install.prepare() == false)
+        #expect(try Data(contentsOf: install.marker) == Data("kept".utf8))
+    }
+
+    /// 표지를 만들지 못하면 기록을 남기지 않고, 그 회차는 갱신을 끈다. 다음 회차가 다시 시도한다.
+    @Test func uncreatableMarkerLeavesNoRecordAndForcesRefreshOff() throws {
+        let directory = try CollectScratch.make()
+        defer { CollectScratch.remove(directory) }
+        let blocker = directory.appendingPathComponent("blocker")
+        try Data().write(to: blocker)
+        let install = Self.install(directory, markerDirectory: blocker)
+        #expect(install.prepare() == true)
+        #expect(!Self.exists(install.record))
+        #expect(install.prepare() == true)
+    }
+
     /// 남은 수명이 회차 상한보다 짧으면 새 갱신 요청을 시작하지 않는다. 사용량 요청은 그대로 한다.
     @Test func shortLifetimeStartsNoNewRefreshRequest() async throws {
         let rig = try Rig(blobs: ["a": Self.expiredBlob(1), "b": Self.freshBlob(2)])
@@ -636,11 +708,12 @@ import Testing
 
     // MARK: - 자격의 주인
 
-    static func borrowRecord(phase: BorrowPhase, lane: String, donor: String? = nil) -> BorrowRecord {
+    static func borrowRecord(phase: BorrowPhase, lane: String, donor: String? = nil,
+                             share: Bool = false) -> BorrowRecord {
         BorrowRecord(phase: phase, laneConfigDir: lane,
                      donor: donor.map { BorrowRecordDonor(id: "donor", configDir: $0, group: []) },
                      triggerWindow: nil, homeWindows: .unknown, home: nil, sinceEpoch: 0, nonce: "n",
-                     writtenAtEpoch: 0, notBeforeEpoch: nil, attempt: 0)
+                     writtenAtEpoch: 0, notBeforeEpoch: nil, attempt: 0, share: share)
     }
 
     static func backup(target: String, after: Int64, restored: Int64? = nil) throws -> RebindBackup {
@@ -687,12 +760,105 @@ import Testing
         #expect(records.owner(of: Self.laneAccount("a", "/lanes/cc"), laneConfigRoots: Self.laneRoots) == .unknown)
     }
 
-    /// 레인에 걸리지 않은 계정은 그 계정 것이다 — 비공유 차용으로 비운 기증자 슬롯도 그렇다.
+    /// 레인에 걸리지 않은 계정은 대여 기록의 기증자가 아니면 차용 중에도 그 계정 것이다.
     @Test func accountOffTheLanesOwnsItsSlot() {
         let borrowing = BorrowRecordRead.valid(Self.borrowRecord(phase: .borrowed(.steady), lane: "/lanes/cc",
-                                                                 donor: "/acct/x"))
+                                                                 donor: "/acct/donor"))
         let records = UsageSlotRecords(borrow: borrowing, pool: .unreadable, backups: [.cc: .unreadable])
         #expect(records.owner(of: Self.laneAccount("x", "/acct/x"), laneConfigRoots: Self.laneRoots) == .own)
+    }
+
+    /// 비공유 차용 동안 기증자 자격은 대여 기록의 레인 슬롯에 든다 — 기증자는 그 레인 슬롯으로, 레인에 걸린 홈
+    /// 계정은 다른 계정 것으로 판정한다.
+    @Test func nonShareBorrowAttributesTheLaneSlotToTheDonor() throws {
+        let home = Self.laneAccount("a", "/lanes/cc")
+        let donor = Self.laneAccount("donor", "/acct/donor")
+        let bound = UsagePoolRead.file(PoolFile(bindings: [PoolFile.Binding(lane: "cc", slug: "a", generation: 4)]))
+        func owner(_ account: InventoryAccount, _ phase: BorrowPhase, share: Bool = false,
+                   donorDir: String = "/acct/donor", pool: UsagePoolRead? = nil,
+                   backup: RebindBackup.Read = .absent) -> UsageSlotOwner {
+            let record = Self.borrowRecord(phase: phase, lane: "/lanes/cc", donor: donorDir, share: share)
+            return UsageSlotRecords(borrow: .valid(record), pool: pool ?? bound, backups: [.cc: backup])
+                .owner(of: account, laneConfigRoots: Self.laneRoots)
+        }
+        for step in [BorrowPhase.Borrowed.settle, .steady, .convert] {
+            #expect(owner(donor, .borrowed(step)) == .donorLane(configDir: "/lanes/cc"), "\(step)")
+            #expect(owner(home, .borrowed(step)) == .other, "\(step)")
+        }
+        // 공유 차용은 기증자 슬롯을 비우지 않는다.
+        #expect(owner(donor, .borrowed(.steady), share: true) == .own)
+        #expect(owner(donor, .borrowed(.shared), share: true) == .own)
+        #expect(owner(donor, .borrowed(.shared)) == .own)
+        // 넣기 전과 되돌리는 동안의 기증자는 레인에 걸리지 않은 계정이다.
+        for phase in BorrowPhase.allPhases {
+            if case .borrowed = phase { continue }
+            #expect(owner(donor, phase) == .own, "\(phase)")
+        }
+        // 기증자 디렉터리가 어긋나거나 레인의 재결속이 주인을 정하지 못하면 확인 불가다.
+        #expect(owner(donor, .borrowed(.steady), donorDir: "/acct/elsewhere") == .unknown)
+        #expect(owner(donor, .borrowed(.steady), pool: .unreadable) == .unknown)
+        #expect(owner(donor, .borrowed(.steady), backup: .unreadable) == .unknown)
+        #expect(owner(donor, .borrowed(.steady), backup: .valid(try Self.backup(target: "a", after: 5))) == .unknown)
+        #expect(owner(donor, .borrowed(.steady), backup: .valid(try Self.backup(target: "a", after: 4)))
+                == .donorLane(configDir: "/lanes/cc"))
+    }
+
+    // MARK: - 기증자 레인 시도
+
+    static let laneSlotOwner = UsageSlotOwner.donorLane(configDir: F.directory("lane"))
+
+    /// 비공유 차용의 기증자는 레인 슬롯의 살아 있는 토큰으로 사용량만 받는다 — 갱신 요청·되쓰기·자격 파일 신호가
+    /// 없고, 비어 있는 자기 슬롯은 읽지 않으며, 관측은 기증자 id 의 성공으로 실린다.
+    @Test func donorOnTheLaneSlotFetchesUsageOnly() async throws {
+        let rig = try Rig(blobs: ["lane": Self.freshBlob(1)], replies: [Self.usageReply(30, 40)],
+                          owner: { $0.id == "donor" ? Self.laneSlotOwner : .own })
+        let round = await rig.collector.runRound(accounts: [Self.account("donor")])
+        let entry = try #require(round.state.accounts["donor"])
+        #expect(entry.lastReason == nil)
+        #expect(entry.nextAttemptAtEpoch == Self.start + 300)
+        #expect(entry.lastSuccess == UsageCollectionSuccess(
+            fiveHour: UsageCollectionWindow(utilization: 0.3, resetsAtEpoch: nil),
+            sevenDay: UsageCollectionWindow(utilization: 0.4, resetsAtEpoch: nil), observedAtEpoch: Self.start))
+        let usage = await rig.transport.requests(to: OAuthUsageClient.endpoint)
+        #expect(usage.count == 1)
+        #expect(usage.first?.value(forHTTPHeaderField: "Authorization") == "Bearer " + F.accessCanary(1))
+        #expect(await rig.tokenRequests() == 0)
+        #expect(await rig.keychain.totalWriteAttempts == 0)
+        #expect(await rig.keychain.reads(of: F.slot("donor")) == 0)
+        #expect(await rig.lock.entries.isEmpty)
+        #expect(rig.signals.all.isEmpty)
+    }
+
+    /// 레인 슬롯의 토큰이 만료됐으면 갱신하지 않고 요청 없이 토큰 만료로 남긴다 — 레인 슬롯의 갱신은 대여 장치 몫이다.
+    @Test func expiredLaneSlotTokenIsNotRefreshedForTheDonor() async throws {
+        let rig = try Rig(blobs: ["lane": Self.expiredBlob(1)], replies: [Self.grantReply(), Self.usageReply()],
+                          owner: { $0.id == "donor" ? Self.laneSlotOwner : .own })
+        let round = await rig.collector.runRound(accounts: [Self.account("donor")])
+        #expect(round.state.accounts["donor"]?.lastReason == .tokenExpired)
+        #expect(await rig.tokenRequests() == 0)
+        #expect(await rig.usageRequests() == 0)
+        #expect(await rig.keychain.totalWriteAttempts == 0)
+        #expect(await rig.keychain.peek(F.slot("lane")) == Self.expiredBlob(1))
+        #expect(await rig.lock.entries.isEmpty)
+        #expect(rig.signals.all.isEmpty)
+    }
+
+    /// 요청 직전 다시 판정한 주인이 같은 레인의 기증자가 아니면(단계·공유·기증자가 바뀜, 기록 판독 불가) 사용량을
+    /// 묻지 않고 확인 불가로 남겨 고정 간격 뒤에 다시 본다.
+    @Test(arguments: [UsageSlotOwner.own, .other, .unknown, .donorLane(configDir: F.directory("elsewhere"))])
+    func donorLaneJudgmentChangedBeforeTheRequestSendsNothing(recheck: UsageSlotOwner) async throws {
+        let reads = CollectReadCount()
+        let rig = try Rig(blobs: ["lane": Self.freshBlob(1)],
+                          owner: Self.scripted(reads) { $0 == 1 ? Self.laneSlotOwner : recheck })
+        let round = await rig.collector.runRound(accounts: [Self.account("donor")])
+        let entry = try #require(round.state.accounts["donor"])
+        #expect(entry.lastReason == .credentialUnreadable)
+        #expect(entry.nextAttemptAtEpoch == Self.start + 300)
+        #expect(entry.lastSuccess == nil)
+        #expect(reads.count == 2)
+        #expect(await rig.usageRequests() == 0)
+        #expect(await rig.tokenRequests() == 0)
+        #expect(await rig.keychain.totalWriteAttempts == 0)
     }
 
     @Test func laneBindingDecidesTheLaneOwner() throws {

@@ -211,7 +211,6 @@ package struct LendingCommandCore: Sendable {
 
     static let exitSuccess: Int32 = 0
     static let exitRefused: Int32 = 1
-    static let exitTrackerDefect: Int32 = 4
     /// `status` 의 p 면제 경고.
     static let pWaivedWarning = "경고: 남은 주간 사람 사용분이 예약되어 있지 않다(p_waived)"
 
@@ -307,13 +306,13 @@ package struct LendingCommandCore: Sendable {
     }
 
     /// 덮어쓰기를 쓴 뒤의 즉시 발행. 발행이 거부되면 덮어쓰기는 되돌리지 않는다 — 상주 발행이 다음 주기에
-    /// 읽는다. 트래커 결함은 문서를 쓴 뒤의 종료이므로 결정을 출력하고 그 종료 코드를 낸다.
+    /// 읽는다.
     private func publishThenReport(_ report: LendingCommandReport, enrolledID: String?,
                                    publish: () -> Int32) -> LendingCommandReport {
         var report = report
         let code = publish()
         report.exitCode = code
-        guard code == Self.exitSuccess || code == Self.exitTrackerDefect else {
+        guard code == Self.exitSuccess else {
             report.err.append("cc-lane: 덮어쓰기는 남았고 결정은 갱신되지 않았다 — 상주 발행이 다음 주기에 읽는다")
             return report
         }

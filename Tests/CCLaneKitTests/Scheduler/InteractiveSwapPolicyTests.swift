@@ -27,7 +27,7 @@ import Foundation
                                                                sinceEpoch: InteractiveSwapPolicyTests.nowEpoch - 4000))
 
         static func window(_ utilization: Double, resetsIn: Double = 3600, observedAgo: Double = 30,
-                           source: String? = "tracker") -> WindowFacts {
+                           source: String? = "oauth-usage") -> WindowFacts {
             .observed(WindowObservation(utilization: utilization, resetsAtEpoch: InteractiveSwapPolicyTests.now + resetsIn,
                                         observedAtEpoch: InteractiveSwapPolicyTests.now - observedAgo, source: source))
         }

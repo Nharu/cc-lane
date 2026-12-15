@@ -2,9 +2,9 @@ import Testing
 import Foundation
 @testable import CCLaneKit
 
-/// 5시간 한도 판정기. 조직마다 고정 0 관측(5시간 사용률 0, 남은 시간 17990초 이상)이 이어지는 구간을 기억하고,
-/// 그 구간 안에서 같은 주간 회차의 주간 사용률이 200bp 이상 오르면 `unlimited`, 5시간 사용률이 양수거나 창이
-/// 흐르면 `limited` 다.
+/// 5시간 한도 판정기. 입력은 계정마다의 마지막 성공 관측이다. 5시간 창 객체에 리셋 시각이 있으면 `limited`,
+/// 5시간 창이 `null` 인 성공 관측이 이어지는 구간 안에서 같은 주간 회차의 주간 사용률이 200bp 이상 오르면
+/// `unlimited` 이고, 리셋 시각이 없는 5시간 객체는 근거가 아니다. 같은 관측 시각은 한 번만 센다.
 @Suite(.offPool) struct FiveHourLimitRecorderTests {
     private let trash = FixtureTrash()
 
@@ -23,30 +23,42 @@ import Foundation
         return FiveHourLimitRecorder(stateFile: root.appendingPathComponent("five-hour-limit-state.json"))
     }
 
-    /// 관측 시각 `observedAt` 의 창. 리셋은 관측 시각에서 `resetIn` 초 뒤이고, `nil` 이면 리셋이 없다.
-    private static func window(_ percent: Double, resetIn: Double?, observedAt: Double) -> UsageWindow? {
-        UsageWindow(percentRaw: percent, resetCocoa: resetIn.map { UsageFixture.cocoa(observedAt + $0) },
-                    lastUpdatedCocoa: UsageFixture.cocoa(observedAt))
+    /// 관측 시각 `start + offset` 의 5시간 창. 리셋은 관측에서 `resetIn` 초 뒤이고, `nil` 이면 리셋이 없다.
+    private static func fiveHour(_ percent: Double, resetIn: Double?, at offset: Double) -> UsageCollectionWindow {
+        UsageCollectionWindow(utilization: percent / 100, resetsAtEpoch: resetIn.map { Int64(start + offset + $0) })
     }
 
-    /// 관측 시각 `observedAt` 의 주간 창. 리셋은 절대 시각이다.
-    private static func weekly(_ percent: Double, observedAt: Double, reset: Double = weeklyReset) -> UsageWindow? {
-        UsageWindow(percentRaw: percent, resetCocoa: UsageFixture.cocoa(reset),
-                    lastUpdatedCocoa: UsageFixture.cocoa(observedAt))
+    /// 주간 창. 리셋은 절대 시각이고, `nil` 이면 리셋이 없다.
+    private static func weekly(_ percent: Double, reset: Double? = weeklyReset) -> UsageCollectionWindow {
+        UsageCollectionWindow(utilization: percent / 100, resetsAtEpoch: reset.map { Int64($0) })
     }
 
-    private static func account(_ id: String = "work", org: OrgHash? = orgA, fiveHour: UsageWindow?,
-                                sevenDay: UsageWindow?) -> UsageAccount {
-        UsageAccount(id: id, configDir: "/fixture/\(id)", orgHash: org, login: nil, status: nil,
-                     fiveHour: fiveHour, sevenDay: sevenDay, resetPasses: nil)
+    /// 관측 시각 `start + offset` 에 성공한 계정.
+    private static func account(_ id: String = "work", org: OrgHash? = orgA, at offset: Double,
+                                fiveHour: UsageCollectionWindow?, sevenDay: UsageCollectionWindow?) -> UsageAccount {
+        let observed = Int64(start + offset)
+        var row = UsageAccount(id: id, configDir: "/fixture/\(id)", orgHash: org, login: nil, status: nil,
+                               fiveHour: fiveHour.flatMap { UsageWindow($0, observedAtEpoch: observed) },
+                               sevenDay: sevenDay.flatMap { UsageWindow($0, observedAtEpoch: observed) },
+                               resetPasses: nil)
+        row.collection = UsageCollectionStatus(state: .ok, reason: nil, attemptedAtEpoch: observed,
+                                               succeededAtEpoch: observed)
+        return row
     }
 
-    /// 고정 0 관측 하나. 5시간 창은 사용률 0, 리셋 = 관측 + 18000초다.
-    private static func fixedZero(_ weeklyPercent: Double, at offset: Double, org: OrgHash? = orgA,
-                                  reset: Double = weeklyReset) -> UsageAccount {
-        let observed = start + offset
-        return account(org: org, fiveHour: window(0, resetIn: 18_000, observedAt: observed),
-                       sevenDay: weekly(weeklyPercent, observedAt: observed, reset: reset))
+    /// 5시간 창이 `null` 인 성공 관측 하나.
+    private static func nullFive(_ weeklyPercent: Double, at offset: Double, id: String = "work",
+                                 org: OrgHash? = orgA, reset: Double = weeklyReset) -> UsageAccount {
+        account(id, org: org, at: offset, fiveHour: nil, sevenDay: weekly(weeklyPercent, reset: reset))
+    }
+
+    /// 성공한 적이 없는 계정.
+    private static func neverSucceeded(_ id: String, org: OrgHash? = orgA) -> UsageAccount {
+        var row = UsageAccount(id: id, configDir: "/fixture/\(id)", orgHash: org, login: nil, status: nil,
+                               fiveHour: nil, sevenDay: nil, resetPasses: nil)
+        row.collection = UsageCollectionStatus(state: .failed, reason: .tokenExpired,
+                                               attemptedAtEpoch: Int64(start), succeededAtEpoch: nil)
+        return row
     }
 
     @discardableResult
@@ -63,182 +75,200 @@ import Foundation
         return state
     }
 
-    // MARK: - 판정
+    // MARK: - 근거
 
-    @Test func flatFixedZeroStaysUnknownAndKeepsTheRun() throws {
+    @Test func flatNullFiveHourStaysUnknownAndKeepsTheRun() throws {
         let recorder = try recorder()
-        observe(recorder, Self.fixedZero(45, at: 0), at: 0)
-        let outcome = observe(recorder, Self.fixedZero(45, at: 600), at: 600)
+        observe(recorder, Self.nullFive(45, at: 0), at: 0)
+        let outcome = observe(recorder, Self.nullFive(45, at: 600), at: 600)
         #expect(outcome.state(of: Self.orgA.value) == .unknown)
         #expect(outcome.warnings.isEmpty)
         let entry = try #require(try stored(recorder).orgs.first)
         #expect(entry.decidedAt == nil)
+        #expect(entry.lastObservedAt == Self.start + 600)
         #expect(entry.run == FiveHourLimitState.Run(startWeeklyUtilization: 0.45, weeklyResetAt: Self.weeklyReset,
                                                     startedAt: Self.start, lastZeroObservedAt: Self.start + 600))
     }
 
-    @Test func positiveFiveHourIsLimited() throws {
+    @Test func fiveHourWindowWithAResetIsLimitedWhateverItsUtilization() throws {
+        for percent in [0.0, 5] {
+            let recorder = try recorder()
+            let outcome = observe(recorder, Self.account(at: 0, fiveHour: Self.fiveHour(percent, resetIn: 18_000, at: 0),
+                                                         sevenDay: Self.weekly(45)), at: 0)
+            #expect(outcome.state(of: Self.orgA.value) == .limited)
+            let entry = try #require(try stored(recorder).orgs.first)
+            #expect(entry.decidedAt == Int64(Self.start))
+            #expect(entry.run == nil)
+        }
+    }
+
+    @Test func fiveHourWindowWithoutAResetIsNoEvidence() throws {
         let recorder = try recorder()
-        let observed = Self.start
-        let outcome = observe(recorder, Self.account(fiveHour: Self.window(0.5, resetIn: 18_000, observedAt: observed),
-                                                     sevenDay: Self.weekly(45, observedAt: observed)), at: 0)
-        #expect(outcome.state(of: Self.orgA.value) == .limited)
-        let entry = try #require(try stored(recorder).orgs.first)
-        #expect(entry.decidedAt == Int64(Self.start))
-        #expect(entry.run == nil)
+        observe(recorder, Self.nullFive(45, at: 0), at: 0)
+        let before = try #require(try stored(recorder).orgs.first)
+        let outcome = observe(recorder, Self.account(at: 600, fiveHour: Self.fiveHour(30, resetIn: nil, at: 600),
+                                                     sevenDay: Self.weekly(46)), at: 600)
+        #expect(outcome.state(of: Self.orgA.value) == .unknown)
+        let after = try #require(try stored(recorder).orgs.first)
+        #expect(after.run == before.run)
+        #expect(after.lastObservedAt == Self.start + 600)
+        // 구간은 끊기지 않았으므로 다음 `null` 관측이 같은 구간을 잇는다.
+        #expect(observe(recorder, Self.nullFive(47, at: 1200), at: 1200).state(of: Self.orgA.value) == .unlimited)
     }
 
     @Test func riseOf200BasisPointsInsideTheRunIsUnlimited() throws {
         let recorder = try recorder()
-        observe(recorder, Self.fixedZero(45, at: 0), at: 0)
-        observe(recorder, Self.fixedZero(46, at: 600), at: 600)
-        let outcome = observe(recorder, Self.fixedZero(47, at: 1200), at: 1200)
+        observe(recorder, Self.nullFive(45, at: 0), at: 0)
+        observe(recorder, Self.nullFive(46, at: 600), at: 600)
+        let outcome = observe(recorder, Self.nullFive(47, at: 1200), at: 1200)
         #expect(outcome.state(of: Self.orgA.value) == .unlimited)
         #expect(try stored(recorder).orgs.first?.decidedAt == Int64(Self.start + 1200))
     }
 
     @Test func riseOf199BasisPointsGivesNoVerdict() throws {
         let recorder = try recorder()
-        observe(recorder, Self.fixedZero(45, at: 0), at: 0)
-        let outcome = observe(recorder, Self.fixedZero(46.99, at: 600), at: 600)
+        observe(recorder, Self.nullFive(45, at: 0), at: 0)
+        let outcome = observe(recorder, Self.nullFive(46.99, at: 600), at: 600)
         #expect(outcome.state(of: Self.orgA.value) == .unknown)
-    }
-
-    @Test func flowingZeroWindowIsLimitedAndTheBoundaryIsNot() throws {
-        let flowing = try recorder()
-        let observed = Self.start
-        let outcome = observe(flowing, Self.account(fiveHour: Self.window(0, resetIn: 17_989, observedAt: observed),
-                                                    sevenDay: Self.weekly(45, observedAt: observed)), at: 0)
-        #expect(outcome.state(of: Self.orgA.value) == .limited)
-
-        let boundary = try recorder()
-        let kept = observe(boundary, Self.account(fiveHour: Self.window(0, resetIn: 17_990, observedAt: observed),
-                                                  sevenDay: Self.weekly(45, observedAt: observed)), at: 0)
-        #expect(kept.state(of: Self.orgA.value) == .unknown)
-        #expect(try stored(boundary).orgs.first?.run != nil)
     }
 
     @Test func limitedTurnsUnlimitedOnlyThroughANewRun() throws {
         let recorder = try recorder()
-        let observed = Self.start
-        observe(recorder, Self.account(fiveHour: Self.window(3, resetIn: 9_000, observedAt: observed),
-                                       sevenDay: Self.weekly(44, observedAt: observed)), at: 0)
-        observe(recorder, Self.fixedZero(45, at: 600), at: 600)
-        let outcome = observe(recorder, Self.fixedZero(47, at: 1200), at: 1200)
+        observe(recorder, Self.account(at: 0, fiveHour: Self.fiveHour(3, resetIn: 9_000, at: 0),
+                                       sevenDay: Self.weekly(44)), at: 0)
+        observe(recorder, Self.nullFive(45, at: 600), at: 600)
+        let outcome = observe(recorder, Self.nullFive(47, at: 1200), at: 1200)
         #expect(outcome.state(of: Self.orgA.value) == .unlimited)
     }
 
-    @Test func positiveOrFlowingObservationTurnsUnlimitedBackToLimited() throws {
-        for (percent, resetIn) in [(0.5, 18_000.0), (0, 17_000)] {
-            let recorder = try recorder()
-            observe(recorder, Self.fixedZero(45, at: 0), at: 0)
-            #expect(observe(recorder, Self.fixedZero(47, at: 600), at: 600).state(of: Self.orgA.value) == .unlimited)
-            let observed = Self.start + 1200
-            let outcome = observe(recorder, Self.account(fiveHour: Self.window(percent, resetIn: resetIn,
-                                                                               observedAt: observed),
-                                                         sevenDay: Self.weekly(48, observedAt: observed)), at: 1200)
-            #expect(outcome.state(of: Self.orgA.value) == .limited)
-            let entry = try #require(try stored(recorder).orgs.first)
-            #expect(entry.decidedAt == Int64(observed))
-            #expect(entry.run == nil)
-        }
+    @Test func fiveHourWindowWithAResetTurnsUnlimitedBackToLimited() throws {
+        let recorder = try recorder()
+        observe(recorder, Self.nullFive(45, at: 0), at: 0)
+        #expect(observe(recorder, Self.nullFive(47, at: 600), at: 600).state(of: Self.orgA.value) == .unlimited)
+        let outcome = observe(recorder, Self.account(at: 1200, fiveHour: Self.fiveHour(0, resetIn: 17_000, at: 1200),
+                                                     sevenDay: Self.weekly(48)), at: 1200)
+        #expect(outcome.state(of: Self.orgA.value) == .limited)
+        let entry = try #require(try stored(recorder).orgs.first)
+        #expect(entry.decidedAt == Int64(Self.start + 1200))
+        #expect(entry.run == nil)
     }
 
     // MARK: - 구간 재기준
 
     @Test func weeklyResetMovingPastToleranceStartsANewRun() throws {
         let recorder = try recorder()
-        observe(recorder, Self.fixedZero(45, at: 0), at: 0)
+        observe(recorder, Self.nullFive(45, at: 0), at: 0)
         let moved = Self.weeklyReset + 121
-        let outcome = observe(recorder, Self.fixedZero(47, at: 600, reset: moved), at: 600)
+        let outcome = observe(recorder, Self.nullFive(47, at: 600, reset: moved), at: 600)
         #expect(outcome.state(of: Self.orgA.value) == .unknown)
         let run = try #require(try stored(recorder).orgs.first?.run)
         #expect(run.startWeeklyUtilization == 0.47)
         #expect(run.weeklyResetAt == moved)
-        #expect(observe(recorder, Self.fixedZero(49, at: 1200, reset: moved), at: 1200)
+        #expect(observe(recorder, Self.nullFive(49, at: 1200, reset: moved), at: 1200)
             .state(of: Self.orgA.value) == .unlimited)
     }
 
     @Test func weeklyResetInsideToleranceKeepsTheRun() throws {
         let recorder = try recorder()
-        observe(recorder, Self.fixedZero(45, at: 0), at: 0)
-        let outcome = observe(recorder, Self.fixedZero(47, at: 600, reset: Self.weeklyReset + 120), at: 600)
+        observe(recorder, Self.nullFive(45, at: 0), at: 0)
+        let outcome = observe(recorder, Self.nullFive(47, at: 600, reset: Self.weeklyReset + 120), at: 600)
         #expect(outcome.state(of: Self.orgA.value) == .unlimited)
     }
 
     @Test func weeklyDecreaseStartsANewRun() throws {
         let recorder = try recorder()
-        observe(recorder, Self.fixedZero(45, at: 0), at: 0)
-        observe(recorder, Self.fixedZero(44, at: 600), at: 600)
-        #expect(observe(recorder, Self.fixedZero(45.99, at: 1200), at: 1200).state(of: Self.orgA.value) == .unknown)
-        #expect(observe(recorder, Self.fixedZero(46, at: 1800), at: 1800).state(of: Self.orgA.value) == .unlimited)
+        observe(recorder, Self.nullFive(45, at: 0), at: 0)
+        observe(recorder, Self.nullFive(44, at: 600), at: 600)
+        #expect(observe(recorder, Self.nullFive(45.99, at: 1200), at: 1200).state(of: Self.orgA.value) == .unknown)
+        #expect(observe(recorder, Self.nullFive(46, at: 1800), at: 1800).state(of: Self.orgA.value) == .unlimited)
     }
 
     @Test func gapOverContinuityStartsANewRun() throws {
         let gapped = try recorder()
-        observe(gapped, Self.fixedZero(45, at: 0), at: 0)
-        let outcome = observe(gapped, Self.fixedZero(47, at: 1801), at: 1801)
+        observe(gapped, Self.nullFive(45, at: 0), at: 0)
+        let outcome = observe(gapped, Self.nullFive(47, at: 1801), at: 1801)
         #expect(outcome.state(of: Self.orgA.value) == .unknown)
         #expect(try stored(gapped).orgs.first?.run?.startedAt == Self.start + 1801)
 
         let joined = try recorder()
-        observe(joined, Self.fixedZero(45, at: 0), at: 0)
-        #expect(observe(joined, Self.fixedZero(47, at: 1800), at: 1800).state(of: Self.orgA.value) == .unlimited)
+        observe(joined, Self.nullFive(45, at: 0), at: 0)
+        #expect(observe(joined, Self.nullFive(47, at: 1800), at: 1800).state(of: Self.orgA.value) == .unlimited)
     }
 
-    @Test func missingFiveHourWindowKeepsTheStateAndClearsTheRun() throws {
+    @Test func nullFiveHourWithoutAWeeklyResetKeepsTheStateAndClearsTheRun() throws {
+        for sevenDay in [nil, Self.weekly(48, reset: nil)] {
+            let recorder = try recorder()
+            observe(recorder, Self.nullFive(45, at: 0), at: 0)
+            observe(recorder, Self.nullFive(47, at: 600), at: 600)
+            let outcome = observe(recorder, Self.account(at: 1200, fiveHour: nil, sevenDay: sevenDay), at: 1200)
+            #expect(outcome.state(of: Self.orgA.value) == .unlimited)
+            let entry = try #require(try stored(recorder).orgs.first)
+            #expect(entry.run == nil)
+            #expect(entry.decidedAt == Int64(Self.start + 600))
+        }
+    }
+
+    // MARK: - 같은 관측과 조직 병합
+
+    @Test func aRepublishedObservationIsCountedOnce() throws {
         let recorder = try recorder()
-        observe(recorder, Self.fixedZero(45, at: 0), at: 0)
-        observe(recorder, Self.fixedZero(47, at: 600), at: 600)
-        let outcome = observe(recorder, Self.account(fiveHour: nil, sevenDay: Self.weekly(48, observedAt: Self.start + 1200)),
-                              at: 1200)
-        #expect(outcome.state(of: Self.orgA.value) == .unlimited)
+        let carried = Self.nullFive(45, at: 0)
+        observe(recorder, carried, at: 0)
+        let past = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: past], ofItemAtPath: recorder.stateFile.path)
+        // 수집이 실패한 계정은 마지막 성공을 원래 관측 시각으로 다시 싣는다 — 새 관측이 아니다.
+        observe(recorder, carried, at: 600)
+        observe(recorder, carried, at: 1200)
+        let attributes = try FileManager.default.attributesOfItem(atPath: recorder.stateFile.path)
+        #expect(attributes[.modificationDate] as? Date == past)
         let entry = try #require(try stored(recorder).orgs.first)
-        #expect(entry.run == nil)
-        #expect(entry.decidedAt == Int64(Self.start + 600))
+        #expect(entry.run?.lastZeroObservedAt == Self.start)
+        #expect(entry.lastObservedAt == Self.start)
     }
 
-    @Test func zeroWindowWithoutResetOrWeeklyClearsTheRun() throws {
-        let noReset = try recorder()
-        observe(noReset, Self.fixedZero(45, at: 0), at: 0)
-        let observed = Self.start + 600
-        observe(noReset, Self.account(fiveHour: Self.window(0, resetIn: nil, observedAt: observed),
-                                      sevenDay: Self.weekly(47, observedAt: observed)), at: 600)
-        let first = try #require(try stored(noReset).orgs.first)
-        #expect(first.state == .unknown)
-        #expect(first.run == nil)
-
-        let noWeekly = try recorder()
-        observe(noWeekly, Self.fixedZero(45, at: 0), at: 0)
-        observe(noWeekly, Self.account(fiveHour: Self.window(0, resetIn: 18_000, observedAt: observed), sevenDay: nil),
-                at: 600)
-        let second = try #require(try stored(noWeekly).orgs.first)
-        #expect(second.state == .unknown)
-        #expect(second.run == nil)
-    }
-
-    // MARK: - 조직과 계정
-
-    @Test func anOrgIsJudgedOnceByItsFirstAccount() throws {
+    @Test func anOrgsObservationsAreMergedInObservedTimeOrder() throws {
+        // 문서 순서는 늦은 관측이 먼저다. 문서 순서로 세면 늦은 47% 가 구간을 열고 이른 45% 가 감소로 새 구간을
+        // 열어 판정이 서지 않는다.
         let recorder = try recorder()
-        let observed = Self.start
-        let busy = Self.account("busy", fiveHour: Self.window(20, resetIn: 9_000, observedAt: observed),
-                                sevenDay: Self.weekly(45, observedAt: observed))
-        let outcome = observe(recorder, Self.fixedZero(45, at: 0), busy,
-                              Self.account("other", org: Self.orgB, fiveHour: Self.window(5, resetIn: 9_000,
-                                                                                          observedAt: observed),
-                                           sevenDay: Self.weekly(30, observedAt: observed)), at: 0)
+        let outcome = observe(recorder, Self.nullFive(47, at: 600, id: "late"), Self.nullFive(45, at: 0, id: "early"),
+                              at: 600)
+        #expect(outcome.state(of: Self.orgA.value) == .unlimited)
+        #expect(try stored(recorder).orgs.first?.lastObservedAt == Self.start + 600)
+    }
+
+    @Test func observationsAtTheSameTimeCountTheFirstInDocumentOrder() throws {
+        let recorder = try recorder()
+        observe(recorder, Self.nullFive(45, at: 0), at: 0)
+        let outcome = observe(recorder, Self.nullFive(45.5, at: 600, id: "first"),
+                              Self.nullFive(47, at: 600, id: "second"), at: 600)
+        #expect(outcome.state(of: Self.orgA.value) == .unknown)
+        #expect(try stored(recorder).orgs.first?.run?.startWeeklyUtilization == 0.45)
+    }
+
+    @Test func anObservationOlderThanTheCountedOneIsSkipped() throws {
+        let recorder = try recorder()
+        observe(recorder, Self.nullFive(45, at: 600, id: "fresh"), at: 600)
+        let outcome = observe(recorder, Self.nullFive(45, at: 600, id: "fresh"),
+                              Self.account("older", at: 300, fiveHour: Self.fiveHour(5, resetIn: 9_000, at: 300),
+                                           sevenDay: Self.weekly(44)), at: 900)
+        #expect(outcome.state(of: Self.orgA.value) == .unknown)
+        #expect(try stored(recorder).orgs.first?.run != nil)
+    }
+
+    @Test func orgsAreJudgedApartInFirstSeenOrder() throws {
+        let recorder = try recorder()
+        let outcome = observe(recorder, Self.nullFive(45, at: 0),
+                              Self.account("other", org: Self.orgB, at: 0, fiveHour: Self.fiveHour(5, resetIn: 9_000, at: 0),
+                                           sevenDay: Self.weekly(30)), at: 0)
         #expect(outcome.state(of: Self.orgA.value) == .unknown)
         #expect(outcome.state(of: Self.orgB.value) == .limited)
         #expect(try stored(recorder).orgs.map(\.orgHash) == [Self.orgA.value, Self.orgB.value])
     }
 
-    @Test func rowsWithoutWindowsOrOrgAreIgnoredAndNoFileIsCreated() throws {
+    @Test func accountsWithoutASuccessOrAnOrgAreIgnoredAndNoFileIsCreated() throws {
         let recorder = try recorder()
-        let observed = Self.start
-        let outcome = observe(recorder, Self.account(fiveHour: nil, sevenDay: nil),
-                              Self.account("orgless", org: nil, fiveHour: Self.window(5, resetIn: 9_000,
-                                                                                      observedAt: observed),
+        let outcome = observe(recorder, Self.neverSucceeded("failing"),
+                              Self.account("orgless", org: nil, at: 0, fiveHour: Self.fiveHour(5, resetIn: 9_000, at: 0),
                                            sevenDay: nil), at: 0)
         #expect(outcome.states.isEmpty)
         #expect(outcome.warnings.isEmpty)
@@ -246,12 +276,11 @@ import Foundation
         #expect(!FileManager.default.fileExists(atPath: recorder.stateFile.path))
     }
 
-    @Test func aWindowlessRowDoesNotTakeTheOrgsTurn() throws {
+    @Test func aFailingAccountDoesNotTakeTheOrgsTurn() throws {
         let recorder = try recorder()
-        let observed = Self.start
-        let positive = Self.account("busy", fiveHour: Self.window(5, resetIn: 9_000, observedAt: observed),
-                                    sevenDay: Self.weekly(45, observedAt: observed))
-        let outcome = observe(recorder, Self.account("stale", fiveHour: nil, sevenDay: nil), positive, at: 0)
+        let limited = Self.account("busy", at: 0, fiveHour: Self.fiveHour(5, resetIn: 9_000, at: 0),
+                                   sevenDay: Self.weekly(45))
+        let outcome = observe(recorder, Self.neverSucceeded("failing"), limited, at: 0)
         #expect(outcome.state(of: Self.orgA.value) == .limited)
     }
 
@@ -261,50 +290,41 @@ import Foundation
         let recorder = try recorder()
         let garbage = Data("{\"schema\": \"cc-lane-five-hour-limit-state v1\", \"orgs\": [1]}\n".utf8)
         try garbage.write(to: recorder.stateFile)
-        let observed = Self.start
-        let outcome = observe(recorder, Self.account(fiveHour: Self.window(5, resetIn: 9_000, observedAt: observed),
-                                                     sevenDay: Self.weekly(45, observedAt: observed)), at: 0)
+        let outcome = observe(recorder, Self.account(at: 0, fiveHour: Self.fiveHour(5, resetIn: 9_000, at: 0),
+                                                     sevenDay: Self.weekly(45)), at: 0)
         #expect(outcome.states.isEmpty)
         #expect(outcome.state(of: Self.orgA.value) == .unknown)
         #expect(outcome.warnings.count == 1)
         #expect(outcome.warnings.allSatisfy { !$0.contains(Self.orgA.value) })
         #expect(try Data(contentsOf: recorder.corruptFile) == garbage)
         #expect(try stored(recorder).orgs.map(\.state) == [.limited])
-        #expect(observe(recorder, Self.fixedZero(45, at: 600), at: 600).state(of: Self.orgA.value) == .limited)
+        #expect(observe(recorder, Self.nullFive(45, at: 600), at: 600).state(of: Self.orgA.value) == .limited)
     }
 
     @Test func fileIsWrittenOwnerOnlyAndRoundTripsByteForByte() throws {
         let recorder = try recorder()
-        observe(recorder, Self.fixedZero(45.5, at: 0.25), at: 0)
+        observe(recorder, Self.nullFive(45.5, at: 1), at: 1)
         let bytes = try Data(contentsOf: recorder.stateFile)
         let document = try #require(FiveHourLimitStateDocument(try CanonJSON.parse(bytes)))
         #expect(document.bytes == bytes)
-        #expect(document.orgs.first?.run?.startedAt == Self.start + 0.25)
+        #expect(document.orgs.first?.run?.startedAt == Self.start + 1)
+        #expect(document.orgs.first?.lastObservedAt == Self.start + 1)
         let attributes = try FileManager.default.attributesOfItem(atPath: recorder.stateFile.path)
         #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
-    }
-
-    @Test func unchangedMemoryIsNotRewritten() throws {
-        let recorder = try recorder()
-        let observed = Self.start
-        let positive = Self.account(fiveHour: Self.window(5, resetIn: 9_000, observedAt: observed),
-                                    sevenDay: Self.weekly(45, observedAt: observed))
-        observe(recorder, positive, at: 0)
-        let past = Date(timeIntervalSince1970: 1_700_000_000)
-        try FileManager.default.setAttributes([.modificationDate: past], ofItemAtPath: recorder.stateFile.path)
-        observe(recorder, positive, at: 600)
-        let attributes = try FileManager.default.attributesOfItem(atPath: recorder.stateFile.path)
-        #expect(attributes[.modificationDate] as? Date == past)
     }
 
     @Test func documentWithUnknownKeysIsReadAndWrongTypesAreNot() throws {
         let good = """
             {"schema": "cc-lane-five-hour-limit-state v1", "extra": 1, "orgs": [{"org_hash": "abc", \
-            "state": "unlimited", "decided_at": 1800000000, "run": null, "note": "x"}]}
+            "state": "unlimited", "decided_at": 1800000000, "run": null, "note": "x"}, {"org_hash": "def", \
+            "state": "limited", "decided_at": null, "run": null, "last_observed_at": 1800000600}]}
             """
         let parsed = try #require(FiveHourLimitStateDocument(try CanonJSON.parse(Data(good.utf8))))
-        #expect(parsed.orgs == [FiveHourLimitState.Entry(orgHash: "abc", state: .unlimited, decidedAt: 1_800_000_000,
-                                                         run: nil)])
+        #expect(parsed.orgs == [
+            FiveHourLimitState.Entry(orgHash: "abc", state: .unlimited, decidedAt: 1_800_000_000, run: nil),
+            FiveHourLimitState.Entry(orgHash: "def", state: .limited, decidedAt: nil, run: nil,
+                                     lastObservedAt: 1_800_000_600),
+        ])
         for bad in [
             "{\"schema\": \"cc-lane-five-hour-limit-state v2\", \"orgs\": []}",
             "{\"schema\": \"cc-lane-five-hour-limit-state v1\", \"orgs\": [{\"org_hash\": \"abc\", \"state\": \"maybe\", "
@@ -313,6 +333,8 @@ import Foundation
                 + "\"decided_at\": 1.5, \"run\": null}]}",
             "{\"schema\": \"cc-lane-five-hour-limit-state v1\", \"orgs\": [{\"org_hash\": \"abc\", \"state\": \"limited\", "
                 + "\"decided_at\": null, \"run\": {\"started_at\": 1}}]}",
+            "{\"schema\": \"cc-lane-five-hour-limit-state v1\", \"orgs\": [{\"org_hash\": \"abc\", \"state\": \"limited\", "
+                + "\"decided_at\": null, \"run\": null, \"last_observed_at\": \"1800000600\"}]}",
         ] {
             #expect(FiveHourLimitStateDocument(try CanonJSON.parse(Data(bad.utf8))) == nil)
         }

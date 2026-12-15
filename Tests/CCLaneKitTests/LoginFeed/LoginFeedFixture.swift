@@ -209,6 +209,59 @@ final class LoginFeedTestJudge: LoginFeedJudging {
     }
 }
 
+/// 수집 작업 대역. 연 회차의 계정과 넘겨받은 남은 수명 클로저를 적고, 붙들면 놓을 때까지 회차가 돌아오지 않는다.
+final class LoginFeedTestCollection: Sendable {
+    private struct State {
+        var opened = 0
+        var rounds: [[String]] = []
+        var holding = false
+        var gate = LoginHangGate()
+        var lifetimeRemaining: (@Sendable () -> Duration?)?
+    }
+
+    private let state = OSAllocatedUnfairLock(uncheckedState: State())
+
+    var collection: LoginFeedCollection {
+        LoginFeedCollection { [self] remaining in
+            state.withLock {
+                $0.opened += 1
+                $0.lifetimeRemaining = remaining
+            }
+            return { [self] accounts in await round(accounts) }
+        }
+    }
+
+    private func round(_ accounts: [InventoryAccount]) async {
+        let (holding, gate) = state.withLock { s -> (Bool, LoginHangGate) in
+            s.rounds.append(accounts.map(\.id))
+            return (s.holding, s.gate)
+        }
+        if holding { await gate.wait() }
+    }
+
+    func hold() {
+        state.withLock {
+            $0.holding = true
+            $0.gate = LoginHangGate()
+        }
+    }
+
+    func release() {
+        let gate = state.withLock { s -> LoginHangGate in
+            s.holding = false
+            return s.gate
+        }
+        gate.open()
+    }
+
+    /// 루프가 수집 작업을 연 횟수.
+    var opened: Int { state.withLock { $0.opened } }
+    /// 연 회차마다 받은 계정 id.
+    var rounds: [[String]] { state.withLock { $0.rounds } }
+    /// 루프가 넘긴 남은 수명. 수집 작업을 열기 전이면 nil.
+    var lifetimeRemaining: Duration? { state.withLock { $0.lifetimeRemaining }?() }
+}
+
 /// 조립 클로저. 각본을 앞에서부터 소비하고 마지막 원소를 되풀이한다.
 final class LoginFeedAssembler: Sendable {
     enum Step: Sendable {
@@ -222,14 +275,17 @@ final class LoginFeedAssembler: Sendable {
     struct AssemblyThrew: Error {}
 
     private let judge: any LoginFeedJudging
+    private let collection: LoginFeedCollection?
     private let recorder: LoginFeedRecorder
     private let script: OSAllocatedUnfairLock<[Step]>
     private let attempts = OSAllocatedUnfairLock(initialState: 0)
     private let hangGate = DispatchSemaphore(value: 0)
 
-    init(_ steps: [Step], judge: any LoginFeedJudging, recorder: LoginFeedRecorder) {
+    init(_ steps: [Step], judge: any LoginFeedJudging, collection: LoginFeedCollection? = nil,
+         recorder: LoginFeedRecorder) {
         script = OSAllocatedUnfairLock(uncheckedState: steps)
         self.judge = judge
+        self.collection = collection
         self.recorder = recorder
     }
 
@@ -249,14 +305,14 @@ final class LoginFeedAssembler: Sendable {
         }
         switch step {
         case .assembled:
-            return .assembled(judge)
+            return .assembled(judge, collection: collection)
         case .failed(let reason):
             return .failed(reason)
         case .throwing:
             throw AssemblyThrew()
         case .hang:
             hangGate.wait()
-            return .assembled(judge)
+            return .assembled(judge, collection: collection)
         }
     }
 }
@@ -336,6 +392,8 @@ struct LoginFeedHarness {
 
     var ledgerFile: URL { LoginFeedLedger.file(in: directory) }
 
+    /// `collection` 이 있으면 조립이 그 수집 작업을 판정기와 함께 싣는다. 수집 회차의 계정은 인벤토리 대역의
+    /// 계정이다.
     init(trash: FixtureTrash,
          names: [String],
          inner: (any LoginFeedJudging)? = nil,
@@ -344,7 +402,8 @@ struct LoginFeedHarness {
          policy: LoginJudgePolicy? = LoginFeedFixture.policy,
          o7Fallback: Bool = false,
          ledger: Data? = nil,
-         directory: URL? = nil) throws {
+         directory: URL? = nil,
+         collection: LoginFeedTestCollection? = nil) throws {
         let directory = try directory ?? LoginFeedFixture.scratchDirectory(trash)
         if let ledger { try LoginFeedLedger.durableWrite(ledger, LoginFeedLedger.file(in: directory)) }
         self.directory = directory
@@ -359,7 +418,8 @@ struct LoginFeedHarness {
         self.publishRequest = publishRequest
         let judge = LoginFeedTestJudge(inner ?? LoginFeedFixture.rig(names, clock: clocks.wall).judge)
         self.judge = judge
-        let assembler = LoginFeedAssembler(steps, judge: judge, recorder: recorder)
+        let assembler = LoginFeedAssembler(steps, judge: judge, collection: collection?.collection,
+                                           recorder: recorder)
         self.assembler = assembler
         // 시험이 기다리지 않은 배치가 트래시 해제 뒤에 원장을 쓰면 막고 보고한다. 루프는 이 던짐을
         // 쓰기 실패로 받는다.
@@ -377,7 +437,10 @@ struct LoginFeedHarness {
             },
             ledgerFile: LoginFeedLedger.file(in: directory),
             assemble: { try assembler.assemble() },
-            publishRequest: { publishRequest.token })
+            publishRequest: { publishRequest.token },
+            collectionAccounts: {
+                inventory.subjects?.map { BorrowPolicyFixture.account($0.id, configDir: $0.configDir) }
+            })
         loop = LoginFeedLoop(wiring: wiring, policy: policy, o7Fallback: o7Fallback, userEnvironmentSet: true,
                              pacing: .manual)
     }

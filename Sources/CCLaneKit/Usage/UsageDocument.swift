@@ -16,12 +16,12 @@ struct UsageWindow: Equatable, Sendable {
     let resetsAtNumber: JSONValue?
     let observedAtNumber: JSONValue
 
-    /// 트래커 행의 원시 값에서. 생산자가 분율이나 관측 시각을 받아들이지 않으면 창이 없다(발행
-    /// `null`). 리셋이 없거나 생산자가 받아들이지 않으면 `resets_at_epoch` 만 `null` 이다.
-    init?(percentRaw: Double?, resetCocoa: Double?, lastUpdatedCocoa: Double?) {
-        guard let percentRaw, let lastUpdatedCocoa else { return nil }
-        let utilization = percentRaw / 100
-        let observed = lastUpdatedCocoa + TrackerIngest.cocoaEpochOffset
+    /// 수집 상태 파일의 창 하나와 그 성공 관측의 시각에서. 생산자가 분율을 받아들이지 않으면 창이 없다
+    /// (발행 `null`). 리셋이 없으면 `resets_at_epoch` 만 `null` 이다. 관측 시각은 응답을 받은 시각
+    /// 그대로다 — 실패한 계정도 마지막 성공을 원래 시각으로 실어 판독기의 TTL 이 나이를 잰다.
+    init?(_ window: UsageCollectionWindow, observedAtEpoch: Int64) {
+        let utilization = window.utilization
+        let observed = Double(observedAtEpoch)
         guard let utilizationNumber = UsageDocument.number(utilization),
               let observedAtNumber = UsageDocument.number(observed)
         else { return nil }
@@ -29,19 +29,18 @@ struct UsageWindow: Equatable, Sendable {
         self.utilizationNumber = utilizationNumber
         self.observedAtEpoch = observed
         self.observedAtNumber = observedAtNumber
-        let reset = resetCocoa.map { $0 + TrackerIngest.cocoaEpochOffset }
-        if let reset, let resetsAtNumber = UsageDocument.number(reset) {
+        if let reset = window.resetsAtEpoch.map(Double.init), let resetsAtNumber = UsageDocument.number(reset) {
             self.resetsAtEpoch = reset
             self.resetsAtNumber = resetsAtNumber
         } else {
             self.resetsAtEpoch = nil
             self.resetsAtNumber = nil
         }
-        source = Self.trackerSource
+        source = Self.oauthUsageSource
     }
 
-    /// 트래커 출처 토큰. 판독기가 이 출처에 1800초 TTL 을 건다.
-    static let trackerSource = "tracker"
+    /// 사용량 주소 직접 호출의 출처 토큰. 판독기가 이 출처에 1800초 TTL 을 건다.
+    static let oauthUsageSource = "oauth-usage"
 
     /// `utilization ≥ 1.0` 이면 리셋 시각까지 소진이다.
     var isExhausted: Bool { utilization >= 1 }
@@ -55,7 +54,7 @@ struct UsageAccount: Equatable, Sendable {
     let orgHash: OrgHash?
     /// 판정할 수 없으면 `nil` 이고 JSON `null` 로 실린다.
     let login: LoginToken?
-    /// 마지막 사용량 프레임이 실어 보낸 상태 토큰의 자리. 트래커에는 그런 프레임이 없어 비어 있다.
+    /// 마지막 사용량 프레임이 실어 보낸 상태 토큰의 자리. 사용량 주소 응답에는 그런 프레임이 없어 비어 있다.
     let status: String?
     let fiveHour: UsageWindow?
     let sevenDay: UsageWindow?
@@ -65,6 +64,8 @@ struct UsageAccount: Equatable, Sendable {
     var lending: LendingDecision? = nil
     /// 5시간 한도의 유효 상태. 모든 계정이 싣는다. 발행기가 잠금 안에서 판정과 인벤토리 지정으로 단다.
     var fiveHourLimit: FiveHourLimit = .unknownAuto
+    /// 그 계정의 사용량 수집 상태. 수집 상태 파일에 항목이 없으면 `pending` 이다.
+    var collection: UsageCollectionStatus = .pending
 
     /// 소진된 창 가운데 리셋 시각을 아는 것의 가장 늦은 리셋. 그런 창이 없으면 `nil`. 5시간 한도가 없는
     /// 계정은 주간 창만 본다 — 그 계정의 5시간 창은 소진되어도 쓰는 것을 막지 않는다.
@@ -78,6 +79,54 @@ struct UsageAccount: Equatable, Sendable {
 
     /// 발행된 창을 하나 이상 가졌는가.
     var isObserved: Bool { fiveHour != nil || sevenDay != nil }
+}
+
+/// 계정의 사용량 수집 상태. 발행본의 `collection` 객체다.
+///
+/// 마지막 시도가 실패했으면 `failed` 와 그 사유, 성공했으면 `ok`, 아직 시도한 적이 없으면 `pending` 이다.
+/// `succeeded_at_epoch` 는 마지막 성공 관측의 시각이고, 실패가 이어져도 그 값은 그대로 남는다.
+struct UsageCollectionStatus: Equatable, Sendable {
+    enum State: String, Equatable, Sendable {
+        case ok
+        case failed
+        case pending
+    }
+
+    let state: State
+    let reason: UsageCollectionReason?
+    let attemptedAtEpoch: Int64?
+    let succeededAtEpoch: Int64?
+
+    static let pending = UsageCollectionStatus(state: .pending, reason: nil, attemptedAtEpoch: nil,
+                                               succeededAtEpoch: nil)
+
+    /// 수집 상태 파일의 항목에서. 항목이 없으면 `pending` 이다.
+    init(_ entry: UsageCollectionEntry?) {
+        guard let entry, let attempted = entry.lastAttemptAtEpoch else {
+            self = .init(state: .pending, reason: nil, attemptedAtEpoch: nil,
+                         succeededAtEpoch: entry?.lastSuccess?.observedAtEpoch)
+            return
+        }
+        self.init(state: entry.lastReason == nil ? .ok : .failed, reason: entry.lastReason,
+                  attemptedAtEpoch: attempted, succeededAtEpoch: entry.lastSuccess?.observedAtEpoch)
+    }
+
+    init(state: State, reason: UsageCollectionReason?, attemptedAtEpoch: Int64?, succeededAtEpoch: Int64?) {
+        self.state = state
+        self.reason = reason
+        self.attemptedAtEpoch = attemptedAtEpoch
+        self.succeededAtEpoch = succeededAtEpoch
+    }
+
+    /// 키 순서는 `state`, `reason`, `attempted_at_epoch`, `succeeded_at_epoch`.
+    var value: JSONValue {
+        var object = JSONObject()
+        object.set("state", .mint(state.rawValue))
+        object.set("reason", reason.map { .mint($0.rawValue) } ?? .null)
+        object.set("attempted_at_epoch", attemptedAtEpoch.map { .mint($0) } ?? .null)
+        object.set("succeeded_at_epoch", succeededAtEpoch.map { .mint($0) } ?? .null)
+        return .object(object)
+    }
 }
 
 /// 계정의 5시간 한도 유효 상태와 그 출처. 발행본의 `five_hour_limit` 객체다.
@@ -108,7 +157,7 @@ struct FiveHourLimit: Equatable, Sendable {
 /// 키 순서는 이 타입이 고정한다. 봉투는 `schema`·`written_at_epoch`·`publish_interval_s` 다음에
 /// `accounts` 이고, 판독기의 파일 신선도 규칙이 앞의 둘을 잰다. 시각 키는 언제나 `_epoch` 접미 철자다.
 /// 계정 키는 `id`·`config_dir`·`org_hash`·`login`·`status`·`exhausted_until_epoch`·`windows`·
-/// `five_hour_limit`·`reset_passes` 순서이고, 대여에 등록된 행만 `reset_passes` 다음에 `lending` 을 더 싣는다.
+/// `collection`·`five_hour_limit`·`reset_passes` 순서이고, 대여에 등록된 행만 `reset_passes` 다음에 `lending` 을 더 싣는다.
 struct UsageDocument: Equatable, Sendable {
     let writtenAtEpoch: Int64
     let publishIntervalSeconds: Int64
@@ -144,6 +193,7 @@ struct UsageDocument: Equatable, Sendable {
         windows.set("five_hour", window(account.fiveHour))
         windows.set("seven_day", window(account.sevenDay))
         object.set("windows", .object(windows))
+        object.set("collection", account.collection.value)
         object.set("five_hour_limit", account.fiveHourLimit.value)
         object.set("reset_passes", account.resetPasses.map(resetPasses) ?? .null)
         if let lending = account.lending { object.set("lending", lending.value) }

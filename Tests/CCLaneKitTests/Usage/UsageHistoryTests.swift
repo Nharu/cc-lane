@@ -15,7 +15,7 @@ import Foundation
         let work = try fixture.account("work", org: UsageFixture.orgA)
         let spare = try fixture.account("spare", org: nil)
         try fixture.writeInventory([("work", work), ("spare", spare)])
-        try fixture.writeTracker("[\(UsageFixture.profile(org: UsageFixture.orgA))]")
+        try fixture.writeCollection([UsageFixture.ok("work")])
         return fixture
     }
 
@@ -79,7 +79,7 @@ import Foundation
     @Test func changedValueRepublishIsKeptPerAccount() throws {
         let fixture = try standard()
         try fixture.publisher().publishOnce(now: at(0))
-        try fixture.writeTracker("[\(UsageFixture.profile(org: UsageFixture.orgA, weekly: "50"))]")
+        try fixture.writeCollection([UsageFixture.ok("work", weekly: 50)])
         try fixture.publisher().publishOnce(now: at(1))
         let lines = try todaysLines(fixture)
         #expect(lines.filter { $0.account == "work" }.map(\.at) == [1_800_000_000, 1_800_000_001])

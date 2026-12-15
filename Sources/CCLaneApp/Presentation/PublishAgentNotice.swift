@@ -60,10 +60,8 @@ enum PublishAgentNotice {
     /// 감사 상세.
     static func auditFields(_ outcome: PublishAgentEnsureOutcome) -> [String: AuditValue] {
         switch outcome {
-        case .current, .skipped:
+        case .current, .skipped, .registered:
             return [:]
-        case .registered(let trackerDefect):
-            return ["tracker_defect": .bool(trackerDefect)]
         case .registeredUnconfirmed(let reason, let lines), .failed(let reason, let lines):
             return ["reason": .string(reason), "lines": .array(lines.map { .string($0) })]
         }

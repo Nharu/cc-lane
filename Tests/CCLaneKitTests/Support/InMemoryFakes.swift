@@ -790,15 +790,17 @@ enum BorrowPolicyFixture {
         return try! JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])
     }
 
-    /// 홈 조직의 트래커 행. 퍼센트는 0–100, 시각은 유닉스 epoch 로 받아 트래커 시각으로 옮긴다.
-    static func trackerRow(org: String, session: Double?, weekly: Double?, updated: Int64,
-                           sessionReset: Int64? = nil, weeklyReset: Int64? = nil) -> TrackerRow {
-        let offset = TrackerIngest.cocoaEpochOffset
-        return TrackerRow(orgHash: OrgHash(organizationUUID: org), weeklyPercentRaw: weekly,
-                          sessionPercentRaw: session,
-                          weeklyResetCocoa: weeklyReset.map { Double($0) - offset },
-                          sessionResetCocoa: sessionReset.map { Double($0) - offset },
-                          lastUpdatedCocoa: Double(updated) - offset)
+    /// 홈 조직 계정의 마지막 성공 수집 관측. 퍼센트는 0–100 으로 받아 분율로 옮기고, 없는 퍼센트는 응답이
+    /// 보고하지 않은 창이다.
+    static func homeObservation(org: String, session: Double?, weekly: Double?, observed: Int64,
+                                sessionReset: Int64? = nil, weeklyReset: Int64? = nil) -> BorrowHomeObservation {
+        func window(_ percent: Double?, _ reset: Int64?) -> UsageCollectionWindow? {
+            percent.map { UsageCollectionWindow(utilization: $0 / 100, resetsAtEpoch: reset) }
+        }
+        return BorrowHomeObservation(orgHash: OrgHash(organizationUUID: org).value,
+                                     success: UsageCollectionSuccess(fiveHour: window(session, sessionReset),
+                                                                     sevenDay: window(weekly, weeklyReset),
+                                                                     observedAtEpoch: observed))
     }
 }
 
@@ -818,7 +820,7 @@ final class BorrowControllerRig: @unchecked Sendable {
     private var inventoryValue: [InventoryAccount]? = [BorrowPolicyFixture.ccAccount]
     private var enabledValue = true
     private var poolValue: PoolFile? = PoolFile()
-    private var trackerValue: [TrackerRow] = []
+    private var collectionValue: [BorrowHomeObservation] = []
     private var censusValue: [String: DirLiveness] = [:]
     private var refusedValue: Set<String> = []
     private var grantsValue: [String: (writtenAt: Int64, configDir: String?)] = [:]
@@ -857,7 +859,7 @@ final class BorrowControllerRig: @unchecked Sendable {
     func setInventory(_ accounts: [InventoryAccount]?) { with { inventoryValue = accounts } }
     func setEnabled(_ enabled: Bool) { with { enabledValue = enabled } }
     func setPool(_ pool: PoolFile?) { with { poolValue = pool } }
-    func setTracker(_ rows: [TrackerRow]) { with { trackerValue = rows } }
+    func setCollection(_ observations: [BorrowHomeObservation]) { with { collectionValue = observations } }
     func setCensus(_ configDir: String, _ liveness: DirLiveness) { with { censusValue[configDir] = liveness } }
     /// 그 계정을 겨냥한 살아 있는 대기 예약을 둔다 — 그 계정의 그룹은 어느 단에서도 받지 않는다.
     func refuseAdmit(_ id: String) { with { _ = refusedValue.insert(id) } }
@@ -922,7 +924,7 @@ final class BorrowControllerRig: @unchecked Sendable {
     /// 이 가짜 한 벌로 배선. 잠금 탐침을 바꾸면 그것을 쓴다.
     func wiring(lock probe: (any BorrowLockProbing)? = nil) -> BorrowControllerWiring {
         BorrowControllerWiring(usage: Usage(rig: self), inventory: Inventory(rig: self), flag: Flag(rig: self),
-                               records: records, pool: Pool(rig: self), tracker: Tracker(rig: self),
+                               records: records, pool: Pool(rig: self), collection: Collection(rig: self),
                                census: Census(rig: self), leases: Leases(rig: self), homeOrg: HomeOrg(rig: self),
                                lock: probe ?? Lock(rig: self), submitter: Submitter(rig: self), audit: audit,
                                clock: { [clock] in clock.now }, haltHolds: HaltHolds(rig: self),
@@ -949,9 +951,9 @@ final class BorrowControllerRig: @unchecked Sendable {
         let rig: BorrowControllerRig
         func read() -> PoolFile? { rig.with { rig.poolValue } }
     }
-    private struct Tracker: BorrowTrackerSource {
+    private struct Collection: BorrowCollectionSource {
         let rig: BorrowControllerRig
-        func rows(now: Int64) -> [TrackerRow] { rig.with { rig.trackerValue } }
+        func observations() -> [BorrowHomeObservation] { rig.with { rig.collectionValue } }
     }
     private struct Census: BorrowCensusSource {
         let rig: BorrowControllerRig

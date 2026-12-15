@@ -148,12 +148,20 @@ struct BorrowVaultPool: BorrowPoolSource {
     func read() -> PoolFile? { try? AccountSnapshotStore(layout: layout).loadPool() }
 }
 
-struct BorrowTrackerFile: BorrowTrackerSource {
-    let plist: URL
+/// 수집 상태 파일(`usage-collection.json`)의 마지막 성공 관측. 인벤토리 계정과 id·축자 `config_dir` 가 모두
+/// 맞는 항목만 쓰고, 조직 해시는 그 계정 디렉터리의 신원에서 읽는다. 인벤토리를 읽지 못하면 빈 목록이다.
+struct BorrowCollectionFile: BorrowCollectionSource {
+    let file: URL
+    let inventory: any BorrowInventorySource
 
-    func rows(now: Int64) -> [TrackerRow] {
-        let reading = TrackerIngest(plist: plist).read(nowSeconds: now)
-        return reading.status == .ok ? reading.rows : []
+    func observations() -> [BorrowHomeObservation] {
+        guard let accounts = inventory.accounts() else { return [] }
+        let entries = UsageCollectionStore.load(from: file).reconciled(with: accounts).accounts
+        return accounts.compactMap { account in
+            guard let success = entries[account.id]?.lastSuccess else { return nil }
+            return BorrowHomeObservation(orgHash: AccountIdentity.read(configDir: account.configDir).orgHash?.value,
+                                         success: success)
+        }
     }
 }
 
@@ -284,7 +292,7 @@ extension BorrowController {
         return BorrowController(wiring: BorrowControllerWiring(
             usage: core.borrowUsage, inventory: core.borrowInventory, flag: BorrowSwitch(file: policyConfigFile),
             records: core.borrowRecords, pool: BorrowVaultPool(layout: core.env.vault),
-            tracker: BorrowTrackerFile(plist: core.usage.trackerPlist),
+            collection: BorrowCollectionFile(file: core.usage.usageCollectionFile, inventory: core.borrowInventory),
             census: census,
             leases: BorrowRouterLeases(table: core.leaseTable), homeOrg: core.homeOrg, lock: core.lockProbe,
             submitter: GateReportingSubmitter(coordinator: core.coordinator, gate: gate), audit: audit,

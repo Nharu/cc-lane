@@ -89,6 +89,15 @@ import Testing
         #expect(BorrowPolicy.known(F.window(nil, observed: Double(now)), now: now, horizon: 180) == nil)
     }
 
+    /// 차용이 쓰는 창 앎은 관측 나이를 `oauth-usage` 출처 TTL(1800초)로 잰다. 수집기가 계정마다 300–360초
+    /// 간격으로 관측하므로, 관측 사이의 창(나이 181–360초)도 안다.
+    @Test(arguments: [(Int64(240), true), (360, true), (1800, true), (1801, false)])
+    func windowKnowledgeUsesTheSourceTTL(age: Int64, known: Bool) {
+        let now = Self.now
+        #expect(BorrowPolicyConfig.windowAgeSeconds == 1800)
+        #expect((BorrowPolicy.known(F.window(0.5, observed: Double(now - age)), now: now) != nil) == known)
+    }
+
     // MARK: - T4 단발
 
     @Test func knownSaturatedWindowTriggersOnce() {
@@ -100,7 +109,7 @@ import Testing
 
     @Test func staleSaturatedObservationDoesNotTrigger() {
         var history = BorrowTriggerHistory()
-        let outcome = Self.feed(&history, Self.cc(writtenAt: Self.now, utilization: 1.0, observed: Double(Self.now - 176)),
+        let outcome = Self.feed(&history, Self.cc(writtenAt: Self.now, utilization: 1.0, observed: Double(Self.now - 1796)),
                                 at: Self.now + 5)
         #expect(!outcome.isTriggered)
     }
@@ -167,6 +176,23 @@ import Testing
         Self.feed(&history, Self.cc(writtenAt: t - 60, utilization: 0.95, observed: Double(t - 70)))
         // 같은 관측이 다음 발행에 다시 실렸다.
         #expect(!Self.feed(&history, Self.cc(writtenAt: t, utilization: 0.95, observed: Double(t - 70))).isTriggered)
+    }
+
+    /// 수집기의 관측 간격(300–360초)으로 새 관측이 오는 발행열. 관측 사이 발행마다 같은 관측이 다시 실리고(나이
+    /// 181초 이상 포함), 새 관측이 실린 첫 발행이 직전 발행의 표본과 두 발행 확인을 이룬다.
+    @Test(arguments: [Int64(300), 360])
+    func confirmationAcrossCollectionInterval(interval: Int64) {
+        var history = BorrowTriggerHistory()
+        let t = Self.now
+        let first = Double(t - interval - 10)
+        var publish = t - interval
+        while publish < t {
+            #expect(!Self.feed(&history, Self.cc(writtenAt: publish, utilization: 0.95, observed: first)).isTriggered)
+            publish += 60
+        }
+        #expect(history.held?.windows[.fiveHour]?.observedAtEpoch == first)
+        let outcome = Self.feed(&history, Self.cc(writtenAt: t, utilization: 0.95, observed: Double(t - 10)))
+        #expect(outcome.confirmed == [.fiveHour: Self.reset])
     }
 
     @Test(arguments: [(Int64(180), true), (181, false)])
@@ -245,6 +271,32 @@ import Testing
         let donorRow = BorrowPolicy.watchedRow(snapshot, record: Self.record(.borrowed(.steady)), laneConfigDir: "/acct/cc")
         #expect(!alarm.observe(snapshot, row: donorRow, now: t + 5,
                                confirm: BorrowPolicyConfig.donorAlarmConfirm).isTriggered)
+    }
+
+    /// 비공유 차용 동안 수집기가 레인 슬롯으로 받은 기증자 관측은 기증자 id 의 수집 상태에 실린다. 그 상태로 만든
+    /// 발행본에서 `borrowed` 단계의 지켜보는 행은 기증자 행이고, 수집 간격만큼 지난 관측도 창을 안다.
+    @Test func donorRowFromThePublishedCollectionIsWatchedAndKnown() throws {
+        let t = Self.now
+        let observed = t - 300
+        let accounts = [F.ccAccount, F.account("u1")]
+        var collection = UsageCollectionState()
+        collection.accounts["u1"] = UsageCollectionEntry(
+            configDir: "/acct/u1",
+            lastSuccess: UsageCollectionSuccess(
+                fiveHour: UsageCollectionWindow(utilization: 0.3, resetsAtEpoch: t + 3600),
+                sevenDay: UsageCollectionWindow(utilization: 0.4, resetsAtEpoch: t + 86_400),
+                observedAtEpoch: observed),
+            lastAttemptAtEpoch: observed, nextAttemptAtEpoch: observed + 300)
+        let document = UsagePublisher.document(accounts: accounts, collection: collection, resetPasses: nil,
+                                               nowSeconds: t, publishIntervalSeconds: 60, login: .claudeJSON)
+        let snapshot = try #require(BorrowUsageSnapshot.decode(document.bytes))
+        #expect(BorrowPolicy.freshHorizon(snapshot, now: t + 5) != nil)
+
+        let row = try #require(BorrowPolicy.watchedRow(snapshot, record: Self.record(.borrowed(.steady)),
+                                                       laneConfigDir: "/acct/cc"))
+        #expect(row.id == "u1")
+        #expect(BorrowPolicy.known(row.fiveHour, now: t + 5)?.utilization == 0.3)
+        #expect(BorrowPolicy.known(row.sevenDay, now: t + 5)?.utilization == 0.4)
     }
 
     // MARK: - 역할별 확인 문턱
@@ -340,13 +392,20 @@ import Testing
     @Test func unknownWindowExcludes() {
         let inventory = ["a", "b", "c", "d"].map { F.account($0) }
         let rows = [
-            Self.usageRow("a", org: "oa", five: 0.1, seven: 0.1, fiveObserved: F.now - 181),
+            Self.usageRow("a", org: "oa", five: 0.1, seven: 0.1, fiveObserved: F.now - 1801),
             Self.usageRow("b", org: "ob", five: 0.1, seven: 0.1, sevenResets: Double(F.now)),
             Self.usageRow("c", org: "oc", five: 0.1, seven: nil),
         ]
         let screen = Self.screen(rows, inventory: inventory)
         #expect(screen.ranked.isEmpty)
         #expect(screen.tokens == ["a": .windowUnknown, "b": .windowUnknown, "c": .windowUnknown, "d": .windowUnknown])
+    }
+
+    /// 신선한 파일에서 관측 나이가 수집 간격 안(200–300초)인 창은 후보 선별이 안다.
+    @Test(arguments: [Int64(200), 240, 300])
+    func collectionIntervalAgeKeepsTheCandidate(age: Int64) {
+        let rows = [Self.usageRow("a", org: "oa", five: 0.1, seven: 0.1, fiveObserved: F.now - age)]
+        #expect(Self.ranked(rows, inventory: [F.account("a")]) == ["a"])
     }
 
     /// 신선하지 않은 파일에서는 모든 계정이 창을 모른다 — 다른 검사보다 먼저다.
@@ -704,8 +763,9 @@ import Testing
         }
     }
 
-    /// 기록된 트리거 창의 리셋을 모르면 수동 갈래와 같이 두 실시간 창으로 판단한다 — 체류는 그대로 요구한다.
-    @Test func unknownTriggerResetNeedsBothLiveWindowsBelow() {
+    /// 기록된 트리거 창의 리셋을 모르면 따질 리셋이 없어 리셋 조건은 서고, 홈 하한은 창마다 실시간 창 또는 기록한
+    /// 홈 창으로 본다 — 체류는 그대로 요구한다.
+    @Test func unknownTriggerResetChecksTheHomeFloorPerWindow() {
         let t = F.now
         let unknownReset = Self.record(.borrowed(.steady), home: Self.homeWindows(five: 9500, fiveResets: nil,
                                                                                     seven: 3000, sevenResets: nil),
@@ -713,8 +773,10 @@ import Testing
         let met = BorrowPolicy.returnConditions(record: unknownReset, live: BorrowHomeLive(fiveHour: 0.2, sevenDay: 0.5),
                                                 now: t)
         #expect(met.resetPassed && met.isMet)
-        #expect(!BorrowPolicy.returnConditions(record: unknownReset, live: BorrowHomeLive(fiveHour: 0.2, sevenDay: nil),
-                                               now: t).isMet)
+        // 주간 실시간 창을 모르면 기록한 주간 0.3 이 하한 미만이라 선다.
+        #expect(BorrowPolicy.returnConditions(record: unknownReset, live: BorrowHomeLive(fiveHour: 0.2, sevenDay: nil),
+                                              now: t).isMet)
+        // 5시간 실시간 창을 모르면 기록한 5시간 0.95 는 하한 이상이고 리셋도 모른다.
         #expect(!BorrowPolicy.returnConditions(record: unknownReset, live: .unknown, now: t).isMet)
         #expect(!BorrowPolicy.returnConditions(record: unknownReset, live: BorrowHomeLive(fiveHour: 0.75, sevenDay: 0.5),
                                                now: t).isMet)
@@ -726,14 +788,38 @@ import Testing
     }
 
     @Test(arguments: [BorrowTriggerWindow.manual, .rejected])
-    func manualAndRejectedNeedBothLiveWindowsBelow(trigger: BorrowTriggerWindow) {
+    func manualAndRejectedCheckTheHomeFloorPerWindow(trigger: BorrowTriggerWindow) {
         let t = F.now
         let record = Self.record(.borrowed(.steady), trigger: trigger,
                                  home: Self.homeWindows(five: 100, fiveResets: t - 10, seven: 100, sevenResets: t - 10))
         #expect(BorrowPolicy.returnConditions(record: record, live: BorrowHomeLive(fiveHour: 0.1, sevenDay: 0.1), now: t).isMet)
-        #expect(!BorrowPolicy.returnConditions(record: record, live: BorrowHomeLive(fiveHour: 0.1, sevenDay: nil), now: t).isMet)
-        #expect(!BorrowPolicy.returnConditions(record: record, live: .unknown, now: t).isMet)
+        #expect(BorrowPolicy.returnConditions(record: record, live: BorrowHomeLive(fiveHour: 0.1, sevenDay: nil), now: t).isMet)
+        #expect(BorrowPolicy.returnConditions(record: record, live: .unknown, now: t).isMet)
         #expect(!BorrowPolicy.returnConditions(record: record, live: BorrowHomeLive(fiveHour: 0.1, sevenDay: 0.9), now: t).isMet)
+    }
+
+    /// 차용 홈 생존 — 홈 실시간 창을 모를 때, 따질 리셋이 없는 차용(트리거 창 `manual`·`rejected`·없음·리셋
+    /// 미상)도 기록한 홈 창이 하한 미만이거나 그 리셋이 지났으면 홈 하한이 서고, 둘 다 아니면 서지 않는다.
+    @Test(arguments: [BorrowTriggerWindow.manual, .rejected, nil, .fiveHour])
+    func homeFloorFromTheRecordedWindowsWhenLiveIsUnknown(trigger: BorrowTriggerWindow?) {
+        let t = F.now
+        func homeBelow(five: Int64, fiveResets: Int64?, seven: Int64, sevenResets: Int64?) -> Bool {
+            // 트리거가 `fiveHour` 인 경우는 기록된 트리거 창의 리셋을 모르는 차용이다.
+            let home = Self.homeWindows(five: five, fiveResets: trigger == .fiveHour ? nil : fiveResets,
+                                        seven: seven, sevenResets: sevenResets)
+            let conditions = BorrowPolicy.returnConditions(
+                record: Self.record(.borrowed(.steady), trigger: trigger, home: home), live: .unknown, now: t)
+            #expect(conditions.resetPassed)
+            return conditions.homeBelow
+        }
+        #expect(homeBelow(five: 6900, fiveResets: t + 600, seven: 8900, sevenResets: t + 600))
+        #expect(!homeBelow(five: 7000, fiveResets: t + 600, seven: 8900, sevenResets: t + 600))
+        #expect(!homeBelow(five: 6900, fiveResets: t + 600, seven: 9000, sevenResets: t + 600))
+        #expect(homeBelow(five: 6900, fiveResets: t + 600, seven: 9500, sevenResets: t - 1))
+        #expect(!homeBelow(five: 6900, fiveResets: t + 600, seven: 9500, sevenResets: nil))
+        if trigger != .fiveHour {
+            #expect(homeBelow(five: 9500, fiveResets: t - 1, seven: 8900, sevenResets: t + 600))
+        }
     }
 
     /// 반환 하한은 5시간 0.7, 주간 0.9 그대로다.
@@ -750,26 +836,47 @@ import Testing
         #expect(!met(0.1, 0.90))
     }
 
-    private static func trackerRow(org: String, ageSeconds: Int64, session: Double?, weekly: Double?) -> TrackerRow {
-        let offset = TrackerIngest.cocoaEpochOffset
-        return TrackerRow(orgHash: OrgHash(organizationUUID: org), weeklyPercentRaw: weekly, sessionPercentRaw: session,
-                          weeklyResetCocoa: reset - offset, sessionResetCocoa: reset - offset,
-                          lastUpdatedCocoa: Double(F.now - ageSeconds) - offset)
+    private static func observation(org: String, ageSeconds: Int64, session: Double?, weekly: Double?,
+                                    sessionReset: Int64? = F.now + 3600,
+                                    weeklyReset: Int64? = F.now + 3600) -> BorrowHomeObservation {
+        F.homeObservation(org: org, session: session, weekly: weekly, observed: F.now - ageSeconds,
+                          sessionReset: sessionReset, weeklyReset: weeklyReset)
     }
 
     @Test(arguments: [(Int64(1800), true), (1801, false)])
-    func homeLiveRowAgeBoundary(age: Int64, alive: Bool) {
+    func homeLiveObservationAgeBoundary(age: Int64, alive: Bool) {
         let homeOrg = OrgHash(organizationUUID: "home-uuid").value
-        let live = BorrowPolicy.homeLive(rows: [Self.trackerRow(org: "home-uuid", ageSeconds: age, session: 20, weekly: 40)],
-                                         homeOrg: homeOrg, now: F.now)
+        let live = BorrowPolicy.homeLive(
+            observations: [Self.observation(org: "home-uuid", ageSeconds: age, session: 20, weekly: 40)],
+            homeOrg: homeOrg, now: F.now)
         #expect((live == BorrowHomeLive(fiveHour: 0.2, sevenDay: 0.4)) == alive)
         #expect((live == .unknown) == !alive)
     }
 
     @Test func homeLiveIgnoresOtherOrganisationsAndUnknownHome() {
-        let rows = [Self.trackerRow(org: "other", ageSeconds: 10, session: 1, weekly: 1)]
-        #expect(BorrowPolicy.homeLive(rows: rows, homeOrg: OrgHash(organizationUUID: "home-uuid").value, now: F.now) == .unknown)
-        #expect(BorrowPolicy.homeLive(rows: rows, homeOrg: nil, now: F.now) == .unknown)
+        let observations = [Self.observation(org: "other", ageSeconds: 10, session: 1, weekly: 1)]
+        #expect(BorrowPolicy.homeLive(observations: observations,
+                                      homeOrg: OrgHash(organizationUUID: "home-uuid").value, now: F.now) == .unknown)
+        #expect(BorrowPolicy.homeLive(observations: observations, homeOrg: nil, now: F.now) == .unknown)
+    }
+
+    @Test func homeLiveTakesTheLatestObservationOfTheHomeOrganisation() {
+        let homeOrg = OrgHash(organizationUUID: "home-uuid").value
+        let observations = [Self.observation(org: "home-uuid", ageSeconds: 600, session: 10, weekly: 10),
+                            Self.observation(org: "home-uuid", ageSeconds: 60, session: 30, weekly: 50),
+                            Self.observation(org: "home-uuid", ageSeconds: 300, session: 20, weekly: 20)]
+        #expect(BorrowPolicy.homeLive(observations: observations, homeOrg: homeOrg, now: F.now)
+                == BorrowHomeLive(fiveHour: 0.3, sevenDay: 0.5))
+    }
+
+    @Test func homeLiveDropsAPassedResetAndAnUnreportedWindow() {
+        let homeOrg = OrgHash(organizationUUID: "home-uuid").value
+        let passed = Self.observation(org: "home-uuid", ageSeconds: 60, session: 30, weekly: 50, sessionReset: F.now)
+        #expect(BorrowPolicy.homeLive(observations: [passed], homeOrg: homeOrg, now: F.now)
+                == BorrowHomeLive(fiveHour: nil, sevenDay: 0.5))
+        let unreported = Self.observation(org: "home-uuid", ageSeconds: 60, session: nil, weekly: 50)
+        #expect(BorrowPolicy.homeLive(observations: [unreported], homeOrg: homeOrg, now: F.now)
+                == BorrowHomeLive(fiveHour: nil, sevenDay: 0.5))
     }
 
     @Test func recordBranchWhenLiveUnknown() {
@@ -895,7 +1002,7 @@ import Testing
         let t = F.now
         let snapshot = F.snapshot(writtenAt: t, [
             F.row("cc", org: "home", five: F.window(0.9512, observed: Double(t - 5), resets: Double(t + 100) + 0.7),
-                  seven: F.window(0.5, observed: Double(t - 500))),
+                  seven: F.window(0.5, observed: Double(t - 1801))),
         ])
         // 체인이면 표지의 앞 기록 값을 그대로 싣는다 — 정책은 받은 값을 바꾸지 않는다.
         let donor = BorrowPolicy.donor(F.account("u3"), triggerWindow: .manual, snapshot: snapshot,
@@ -1026,11 +1133,11 @@ import Testing
         let t = F.now
         let unlimited = Self.row("cc", five: 1.0, seven: 0.2, unlimited: true)
         let limited = Self.row("cc", five: 1.0, seven: 0.2, unlimited: false)
-        let sample = BorrowPolicy.sample(unlimited, writtenAt: t, now: t, horizon: 180)
+        let sample = BorrowPolicy.sample(unlimited, writtenAt: t, now: t)
         #expect(sample?.windows[.fiveHour] == nil)
         #expect(sample?.windows[.sevenDay] != nil)
         #expect(BorrowPolicy.sample(Self.row("cc", five: 1.0, seven: nil, unlimited: true),
-                                    writtenAt: t, now: t, horizon: 180) == nil)
+                                    writtenAt: t, now: t) == nil)
 
         for (row, triggered) in [(unlimited, false), (limited, true)] {
             var history = BorrowTriggerHistory()
@@ -1094,9 +1201,10 @@ import Testing
                                                live: BorrowHomeLive(fiveHour: 0.1, sevenDay: 0.9), now: t).isMet)
     }
 
-    /// 따질 리셋이 없으면(수동·거부·리셋 모름) 한도 없음 기록은 주간 실시간 창만 요구한다.
+    /// 따질 리셋이 없으면(수동·거부·리셋 모름) 한도 없음 기록은 주간 축만 본다 — 주간 실시간 창을 모르면 기록한
+    /// 주간 창으로 본다.
     @Test(arguments: [BorrowTriggerWindow.manual, .rejected])
-    func withoutAResetOnlyTheWeeklyLiveWindowIsNeeded(trigger: BorrowTriggerWindow) {
+    func withoutAResetOnlyTheWeeklyAxisIsChecked(trigger: BorrowTriggerWindow) {
         let t = F.now
         let home = Self.home(fiveResets: nil, sevenResets: nil)
         let unlimited = Self.record(trigger: trigger, home: home, unlimited: true)
@@ -1104,7 +1212,9 @@ import Testing
                                               now: t).isMet)
         #expect(BorrowPolicy.returnConditions(record: unlimited, live: BorrowHomeLive(fiveHour: 0.99, sevenDay: 0.5),
                                               now: t).isMet)
-        #expect(!BorrowPolicy.returnConditions(record: unlimited, live: BorrowHomeLive(fiveHour: 0.1, sevenDay: nil),
+        #expect(BorrowPolicy.returnConditions(record: unlimited, live: BorrowHomeLive(fiveHour: 0.1, sevenDay: nil),
+                                              now: t).isMet)
+        #expect(!BorrowPolicy.returnConditions(record: unlimited, live: BorrowHomeLive(fiveHour: 0.1, sevenDay: 0.95),
                                                now: t).isMet)
         let limited = Self.record(trigger: trigger, home: home, unlimited: false)
         #expect(!BorrowPolicy.returnConditions(record: limited, live: BorrowHomeLive(fiveHour: nil, sevenDay: 0.5),

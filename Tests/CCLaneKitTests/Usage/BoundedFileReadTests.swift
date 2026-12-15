@@ -76,10 +76,9 @@ import Foundation
 
     // MARK: - 파일
 
-    @Test func fileOfExactlyTheTrackerLimitIsContentsAndOneMoreByteIsOversize() throws {
+    @Test func fileOfExactlyTheLimitIsContentsAndOneMoreByteIsOversize() throws {
         let root = try directory()
-        let limit = BoundedFileRead.trackerPlistLimit
-        #expect(limit == 4 * 1024 * 1024)
+        let limit = 4 * 1024 * 1024
         let atLimit = root.appendingPathComponent("at-limit")
         try Data(repeating: 0x62, count: limit).write(to: atLimit)
         guard case .contents(let data) = BoundedFileRead.read(atLimit, limit: limit) else {
