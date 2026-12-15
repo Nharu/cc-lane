@@ -38,9 +38,15 @@ struct LaneCredentialsUtimesTouch: LaneCredentialsTouching {
 
 /// 수정 시각 갱신과 그 감사 기록을 묶는다. 던지지 않는다 — 갱신이 실패해도 키체인 교체는 그대로 두고
 /// 실패만 기록한다. 행위자는 조립 지점이 고정한다.
-struct LaneCredentialsSignal: Sendable {
+package struct LaneCredentialsSignal: Sendable {
     /// 감사 이벤트 이름.
     static let event = "lane_credentials_touch"
+
+    /// 운영 구현으로 수정 시각을 올리고 주어진 감사 로그에 남기는 신호. 실행 타깃의 조립 지점이 행위자를 정해
+    /// 만든다.
+    package static func recording(audit: any AuditLogWriting, actor: AuditActor) -> LaneCredentialsSignal {
+        LaneCredentialsSignal(touching: LaneCredentialsUtimesTouch(), audit: audit, actor: actor)
+    }
 
     /// 아무것도 하지 않는다. 기전의 기본값이다.
     static let disabled = LaneCredentialsSignal(sink: nil)
@@ -68,8 +74,25 @@ struct LaneCredentialsSignal: Sendable {
         sink.audit.append(event: Self.event, actor: sink.actor, fields: Self.fields(lane: lane, result: result))
     }
 
+    /// 설정 디렉터리 하나의 자격을 같은 계정의 새 토큰으로 되써 넣은 직후에 부른다(사용량 수집의 토큰 갱신).
+    /// 계정이 바뀌지 않으므로 레인 대신 계정 id 를 기록에 싣는다. 토큰, 파일 내용, 경로는 싣지 않는다.
+    func send(configDir: String, accountID: String) {
+        guard let sink else { return }
+        let result = sink.touching.touch(forConfigDir: configDir)
+        sink.audit.append(event: Self.event, actor: sink.actor, fields: Self.fields(accountID: accountID, result: result))
+    }
+
     static func fields(lane: LaneID, result: LaneCredentialsTouchResult) -> [String: AuditValue] {
-        var fields: [String: AuditValue] = ["lane": .string(lane.rawValue)]
+        outcomeFields(["lane": .string(lane.rawValue)], result: result)
+    }
+
+    static func fields(accountID: String, result: LaneCredentialsTouchResult) -> [String: AuditValue] {
+        outcomeFields(["account": .string(accountID)], result: result)
+    }
+
+    private static func outcomeFields(_ subject: [String: AuditValue],
+                                      result: LaneCredentialsTouchResult) -> [String: AuditValue] {
+        var fields = subject
         switch result {
         case .touched:
             fields["outcome"] = .string("touched")

@@ -1,0 +1,845 @@
+import Foundation
+import Testing
+@testable import CCLaneKit
+
+/// 수집 회차. 키체인은 인메모리 대역, 전송 계층은 각본 대역, 시계는 주입 시계다. 상태 파일과 원장은 임시
+/// 디렉터리에만 쓴다.
+@Suite(.offPool) struct UsageCollectorTests {
+    private typealias F = LoginFixtures
+
+    static let start: Int64 = 1_800_000_000
+    static let roundLimitSeconds = LoginFeedSchedule.collectionRoundLimit.components.seconds
+
+    static func usageReply(_ five: Double = 10, _ week: Double = 20) -> OAuthHTTPReply {
+        .response(status: 200, retryAfter: nil,
+                  body: Data("{\"five_hour\":{\"utilization\":\(five),\"resets_at\":null},\"seven_day\":{\"utilization\":\(week),\"resets_at\":null}}".utf8))
+    }
+
+    static func account(_ name: String) -> InventoryAccount {
+        BorrowPolicyFixture.account(name, configDir: F.directory(name))
+    }
+
+    static func freshBlob(_ index: Int) -> Data {
+        F.liveBlob(access: F.accessCanary(index), refresh: F.refreshCanary(index), expiresAt: (start + 3600) * 1000)
+    }
+
+    static func expiredBlob(_ index: Int) -> Data {
+        F.liveBlob(access: F.accessCanary(index), refresh: F.refreshCanary(index), expiresAt: start * 1000 - 1)
+    }
+
+    /// 갱신기의 단조 시계와 마감은 시험이 쥔다 — 시계는 시험이 움직이지 않으면 흐르지 않고, 마감은 시험이 당기지
+    /// 않으면 울리지 않으므로 어떤 단언도 벽시계에 기대지 않는다.
+    final class Rig: @unchecked Sendable {
+        let directory: URL
+        let clock = TestEpochClock(UsageCollectorTests.start)
+        let keychain: ScriptedBorrowKeychain
+        let transport: ScriptedHTTPTransport
+        let lock: CollectTestLock
+        let monotonic: CollectMonotonic
+        let arming: LoginTestDeadlineArming
+        let collector: UsageCollector
+        /// 자격 파일 신호를 받은 계정 id.
+        let signals = CollectSignals()
+        /// 에이전트 수명 마감까지 남은 시간. nil 이면 수명이 없다.
+        let lifetime = CollectLifetime()
+        private let recorder = LineRecorder()
+
+        /// `owner` 는 계정마다 그 슬롯 자격의 주인을 답한다. 부를 때마다 다시 불린다.
+        init(blobs: [String: Data], replies: [OAuthHTTPReply] = [UsageCollectorTests.usageReply()],
+             routes: [String: [OAuthHTTPReply]] = [:], hold: Duration? = nil, concurrency: Int = 4,
+             refreshDisabled: Bool = false,
+             owner: @escaping @Sendable (InventoryAccount) -> UsageSlotOwner = { _ in .own },
+             lockRefusal: ConfigDirRefreshLock.Refusal? = nil) throws {
+            directory = try CollectScratch.make()
+            var seed: [KeychainSlot: Data] = [:]
+            for (name, blob) in blobs { seed[F.slot(name)] = blob }
+            keychain = ScriptedBorrowKeychain(seed: seed)
+            let transport = ScriptedHTTPTransport(replies: replies, routes: routes, hold: hold)
+            self.transport = transport
+            let lock = CollectTestLock(refusal: lockRefusal)
+            self.lock = lock
+            let monotonic = CollectMonotonic()
+            self.monotonic = monotonic
+            let arming = LoginTestDeadlineArming()
+            self.arming = arming
+            let access = CollectFixedAccess(verdict: .readable)
+            let reader = LoginKeychainReader(store: keychain, access: access)
+            let clock = self.clock
+            let now: @Sendable () -> Date = { Date(timeIntervalSince1970: TimeInterval(clock.now)) }
+            let refresher = OAuthTokenRefresher(reader: reader, store: keychain, access: access,
+                                                transport: transport, lock: lock, now: now,
+                                                monotonic: { monotonic.now }, deadlineArming: arming)
+            let client = OAuthUsageClient(transport: transport, now: now)
+            var configuration = UsageCollector.Configuration(
+                stateFile: directory.appendingPathComponent(UsageCollectionStore.fileName),
+                loginLedgerFile: LoginFeedLedger.file(in: directory))
+            configuration.concurrency = concurrency
+            let recorder = self.recorder
+            let signals = self.signals
+            let attempt = UsageCollectionAttempt(keychainAccount: F.userName, reader: reader, refresher: refresher,
+                                                 client: client, credentialsSignal: { signals.append($0.id) },
+                                                 log: { line in recorder.record(line) }, now: now)
+            let lifetime = self.lifetime
+            collector = UsageCollector(configuration: configuration, attempt: attempt,
+                                       refreshDisabled: { refreshDisabled }, owner: owner,
+                                       lifetimeRemaining: { lifetime.value })
+        }
+
+        deinit { CollectScratch.remove(directory) }
+
+        func onLine(_ hook: @escaping @Sendable (String) -> Void) { recorder.onLine(hook) }
+
+        var lines: [String] { recorder.lines }
+
+        var stateFile: URL { directory.appendingPathComponent(UsageCollectionStore.fileName) }
+
+        func writeLedger(_ entries: [String: LoginFeedEntry]) throws {
+            let data = try LoginFeedLedger.encode(LoginFeedLedgerContents(entries: entries))
+            try data.write(to: LoginFeedLedger.file(in: directory))
+        }
+
+        func tokenRequests() async -> Int {
+            await transport.requests(to: OAuthTokenRefresher.endpoint).count
+        }
+
+        func usageRequests() async -> Int {
+            await transport.requests(to: OAuthUsageClient.endpoint).count
+        }
+    }
+
+    /// 차례마다 주인 답을 정하는 판정. `answer` 는 1부터 센 호출 번호를 받는다.
+    static func scripted(_ reads: CollectReadCount,
+                         _ answer: @escaping @Sendable (Int) -> UsageSlotOwner) -> @Sendable (InventoryAccount) -> UsageSlotOwner {
+        { _ in answer(reads.next()) }
+    }
+
+    // MARK: - 다음 시도 시각
+
+    @Test func scheduleFollowsTheCauseTable() {
+        typealias S = UsageCollectionSchedule
+        let success = UsageAttemptReport.Result.success(OAuthUsageObservation(fiveHour: nil, sevenDay: nil,
+                                                                             observedAtEpoch: 0))
+        #expect(S.delay(success, failures: 0) == 300)
+        #expect(S.delay(.failure(.rateLimited, retryAfterSeconds: 120, cause: .other), failures: 1) == 120)
+        #expect(S.delay(.failure(.rateLimited, retryAfterSeconds: nil, cause: .other), failures: 1) == 600)
+        #expect(S.delay(.failure(.rateLimited, retryAfterSeconds: 9000, cause: .other), failures: 1) == 3600)
+        #expect(S.delay(.failure(.rateLimited, retryAfterSeconds: 0, cause: .other), failures: 1) == 1)
+        #expect(S.delay(.failure(.credentialMissing, retryAfterSeconds: nil, cause: .credentialRead), failures: 3) == 1800)
+        #expect(S.delay(.failure(.credentialUnreadable, retryAfterSeconds: nil, cause: .credentialRead), failures: 1) == 1800)
+        // 주인 미확인과 잠금 보유는 연속 실패 수와 상관없이 고정이다.
+        for failures in [1, 5] {
+            #expect(S.delay(.failure(.credentialUnreadable, retryAfterSeconds: nil, cause: .ownershipUnconfirmed),
+                            failures: failures) == 300)
+            #expect(S.delay(.failure(.tokenExpired, retryAfterSeconds: nil, cause: .ownershipUnconfirmed),
+                            failures: failures) == 300)
+            #expect(S.delay(.failure(.tokenExpired, retryAfterSeconds: nil, cause: .lockAlreadyHeld),
+                            failures: failures) == 300)
+        }
+        let backoff = (1...6).map { S.delay(.failure(.networkError, retryAfterSeconds: nil, cause: .other), failures: $0) }
+        #expect(backoff == [300, 600, 1200, 1800, 1800, 1800])
+        let refreshBackoff = (1...5).map {
+            S.delay(.failure(.refreshFailed, retryAfterSeconds: nil, cause: .other), failures: $0)
+        }
+        #expect(refreshBackoff == [300, 600, 1200, 1800, 1800])
+    }
+
+    @Test func roundLimitIsTheWatchdogLessOneTick() throws {
+        #expect(LoginFeedSchedule.collectionRoundLimit == LoginFeedSchedule.watchdog - LoginFeedSchedule.tick)
+        #expect(LoginFeedSchedule.collectionPeriod == LoginFeedSchedule.tick)
+        let directory = try CollectScratch.make()
+        defer { CollectScratch.remove(directory) }
+        let configuration = UsageCollector.Configuration(stateFile: directory.appendingPathComponent("state.json"),
+                                                         loginLedgerFile: LoginFeedLedger.file(in: directory))
+        #expect(configuration.roundLimit == LoginFeedSchedule.collectionRoundLimit)
+    }
+
+    // MARK: - 회차
+
+    @Test func successfulRoundWritesTheStateWithoutTokens() async throws {
+        let rig = try Rig(blobs: ["a": Self.freshBlob(1)])
+        let round = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(round.attempted == ["a"])
+        #expect(round.deferred.isEmpty)
+        #expect(!round.writeFailed)
+        let entry = try #require(UsageCollectionStore.load(from: rig.stateFile).accounts["a"])
+        #expect(entry.configDir == F.directory("a"))
+        #expect(entry.lastReason == nil)
+        #expect(entry.consecutiveFailures == 0)
+        #expect(entry.lastAttemptAtEpoch == Self.start)
+        #expect(entry.nextAttemptAtEpoch == Self.start + 300)
+        #expect(entry.lastSuccess == UsageCollectionSuccess(
+            fiveHour: UsageCollectionWindow(utilization: 0.1, resetsAtEpoch: nil),
+            sevenDay: UsageCollectionWindow(utilization: 0.2, resetsAtEpoch: nil), observedAtEpoch: Self.start))
+        #expect(rig.lines == ["attempt a"])
+        #expect(rig.signals.all.isEmpty)
+        let bytes = String(decoding: try Data(contentsOf: rig.stateFile), as: UTF8.self)
+        #expect(!loginContainsCanary(bytes, [F.accessCanary(1), F.refreshCanary(1)]))
+    }
+
+    @Test func accountsThatAreNotDueAreSkipped() async throws {
+        let rig = try Rig(blobs: ["a": Self.freshBlob(1)])
+        _ = await rig.collector.runRound(accounts: [Self.account("a")])
+        rig.clock.advance(299)
+        let early = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(early.attempted.isEmpty)
+        rig.clock.advance(1)
+        let due = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(due.attempted == ["a"])
+        #expect(await rig.usageRequests() == 2)
+    }
+
+    @Test func oneFailureDoesNotBlockTheOthers() async throws {
+        let failing = OAuthHTTPReply.response(status: 500, retryAfter: nil, body: Data())
+        let rig = try Rig(blobs: ["a": Self.freshBlob(1), "b": Self.freshBlob(2)],
+                          routes: ["Bearer " + F.accessCanary(1): [failing]])
+        let round = await rig.collector.runRound(accounts: [Self.account("a"), Self.account("b")])
+        #expect(round.attempted == ["a", "b"])
+        #expect(round.state.accounts["a"]?.lastReason == .httpError)
+        #expect(round.state.accounts["a"]?.nextAttemptAtEpoch == Self.start + 300)
+        #expect(round.state.accounts["b"]?.lastReason == nil)
+        #expect(round.state.accounts["b"]?.lastSuccess != nil)
+        #expect(Set(rig.lines) == ["attempt a", "attempt b", "failed http-error a"])
+    }
+
+    @Test func failuresKeepTheLastSuccessAndBackOff() async throws {
+        let failing = OAuthHTTPReply.response(status: 500, retryAfter: nil, body: Data())
+        let rig = try Rig(blobs: ["a": Self.freshBlob(1)], replies: [Self.usageReply(), failing])
+        _ = await rig.collector.runRound(accounts: [Self.account("a")])
+        rig.clock.advance(300)
+        let second = await rig.collector.runRound(accounts: [Self.account("a")])
+        let entry = try #require(second.state.accounts["a"])
+        #expect(entry.lastReason == .httpError)
+        #expect(entry.consecutiveFailures == 1)
+        #expect(entry.lastSuccess?.observedAtEpoch == Self.start)
+        rig.clock.advance(300)
+        let third = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(third.state.accounts["a"]?.consecutiveFailures == 2)
+        #expect(third.state.accounts["a"]?.nextAttemptAtEpoch == Self.start + 600 + 600)
+    }
+
+    @Test func rateLimitFollowsRetryAfter() async throws {
+        let limited = OAuthHTTPReply.response(status: 429, retryAfter: "90", body: Data())
+        let rig = try Rig(blobs: ["a": Self.freshBlob(1)], replies: [limited])
+        let round = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(round.state.accounts["a"]?.lastReason == .rateLimited)
+        #expect(round.state.accounts["a"]?.nextAttemptAtEpoch == Self.start + 90)
+        #expect(rig.lines == ["attempt a", "failed rate-limited a"])
+    }
+
+    @Test func missingAndUnreadableCredentialsWaitLonger() async throws {
+        let rig = try Rig(blobs: ["b": Data("{\"claudeAiOauth\":7}".utf8)])
+        let round = await rig.collector.runRound(accounts: [Self.account("a"), Self.account("b")])
+        #expect(round.state.accounts["a"]?.lastReason == .credentialMissing)
+        #expect(round.state.accounts["a"]?.nextAttemptAtEpoch == Self.start + 1800)
+        #expect(round.state.accounts["b"]?.lastReason == .credentialUnreadable)
+        #expect(round.state.accounts["b"]?.nextAttemptAtEpoch == Self.start + 1800)
+        #expect(await rig.usageRequests() == 0)
+    }
+
+    @Test func readSuspensionSkipsTheKeychain() async throws {
+        let rig = try Rig(blobs: ["a": Self.freshBlob(1)])
+        let record = LoginCarryRecord(token: "unknown", revokedGeneration: nil, revokedByRemote: false,
+                                      readSuspensionUntil: (Self.start + 600) * 1000, readFailingSince: nil,
+                                      remoteHeldUntil: nil, lastRemoteAttemptAt: nil, configDir: F.directory("a"))
+        try rig.writeLedger(["a": LoginFeedEntry(record: record, configDir: F.directory("a"), observedAt: 0)])
+        let round = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(round.state.accounts["a"]?.lastReason == .credentialUnreadable)
+        #expect(round.state.accounts["a"]?.nextAttemptAtEpoch == Self.start + 1800)
+        #expect(await rig.keychain.reads(of: F.slot("a")) == 0)
+        #expect(await rig.usageRequests() == 0)
+    }
+
+    @Test func expiredSuspensionReadsAgain() async throws {
+        let rig = try Rig(blobs: ["a": Self.freshBlob(1)])
+        let record = LoginCarryRecord(token: "unknown", revokedGeneration: nil, revokedByRemote: false,
+                                      readSuspensionUntil: Self.start * 1000 - 1, readFailingSince: nil,
+                                      remoteHeldUntil: nil, lastRemoteAttemptAt: nil, configDir: F.directory("a"))
+        try rig.writeLedger(["a": LoginFeedEntry(record: record, configDir: F.directory("a"), observedAt: 0)])
+        let round = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(round.state.accounts["a"]?.lastReason == nil)
+    }
+
+    // MARK: - 토큰 갱신
+
+    static func grantReply() -> OAuthHTTPReply {
+        .response(status: 200, retryAfter: nil, body: Data(
+            "{\"access_token\":\"\(F.accessCanary(9))\",\"refresh_token\":\"\(F.refreshCanary(9))\",\"expires_in\":3600}".utf8))
+    }
+
+    @Test func expiredTokenIsRefreshedThenUsed() async throws {
+        let rig = try Rig(blobs: ["a": Self.expiredBlob(1)], replies: [Self.grantReply(), Self.usageReply()])
+        let round = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(round.state.accounts["a"]?.lastReason == nil)
+        #expect(await rig.tokenRequests() == 1)
+        let usage = await rig.transport.requests(to: OAuthUsageClient.endpoint)
+        #expect(usage.first?.value(forHTTPHeaderField: "Authorization") == "Bearer " + F.accessCanary(9))
+        #expect(rig.lines == ["attempt a", "refresh ok a"])
+        #expect(rig.signals.all == ["a"])
+    }
+
+    @Test func refreshMarkerStopsRefreshing() async throws {
+        let rig = try Rig(blobs: ["a": Self.expiredBlob(1)], replies: [Self.grantReply()], refreshDisabled: true)
+        let round = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(round.state.accounts["a"]?.lastReason == .tokenExpired)
+        #expect(await rig.tokenRequests() == 0)
+        #expect(await rig.keychain.peek(F.slot("a")) == Self.expiredBlob(1))
+        #expect(rig.signals.all.isEmpty)
+    }
+
+    /// 남은 수명이 회차 상한보다 짧으면 새 갱신 요청을 시작하지 않는다. 사용량 요청은 그대로 한다.
+    @Test func shortLifetimeStartsNoNewRefreshRequest() async throws {
+        let rig = try Rig(blobs: ["a": Self.expiredBlob(1), "b": Self.freshBlob(2)])
+        rig.lifetime.set(LoginFeedSchedule.collectionRoundLimit - .seconds(1))
+        let round = await rig.collector.runRound(accounts: [Self.account("a"), Self.account("b")])
+        #expect(round.state.accounts["a"]?.lastReason == .tokenExpired)
+        #expect(round.state.accounts["b"]?.lastReason == nil)
+        #expect(await rig.tokenRequests() == 0)
+        #expect(await rig.keychain.peek(F.slot("a")) == Self.expiredBlob(1))
+    }
+
+    @Test func lifetimeAtTheRoundLimitStillRefreshes() async throws {
+        let rig = try Rig(blobs: ["a": Self.expiredBlob(1)], replies: [Self.grantReply(), Self.usageReply()])
+        rig.lifetime.set(LoginFeedSchedule.collectionRoundLimit)
+        let round = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(round.state.accounts["a"]?.lastReason == nil)
+        #expect(await rig.tokenRequests() == 1)
+    }
+
+    /// 수명 마감이 가까워도 이미 받은 grant 의 되쓰기는 마친다.
+    @Test func shortLifetimeStillWritesAHeldGrant() async throws {
+        let rig = try Rig(blobs: ["a": Self.expiredBlob(1)], replies: [Self.grantReply(), Self.usageReply()])
+        for attempt in 1...3 { await rig.keychain.failWrite(attempt: attempt) }
+        _ = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(await rig.collector.pendingAccounts == ["a"])
+
+        rig.lifetime.set(.seconds(1))
+        rig.clock.advance(60)
+        let second = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(second.state.accounts["a"]?.lastReason == nil)
+        #expect(await rig.collector.pendingAccounts.isEmpty)
+        #expect(await rig.tokenRequests() == 1)
+        #expect(rig.signals.all == ["a"])
+    }
+
+    @Test(arguments: [UsageSlotOwner.other, .unknown])
+    func unconfirmedSlotIsNotReadOrRefreshed(owner: UsageSlotOwner) async throws {
+        let rig = try Rig(blobs: ["a": Self.expiredBlob(1), "b": Self.expiredBlob(2)],
+                          replies: [Self.grantReply(), Self.usageReply()],
+                          owner: { $0.id == "a" ? owner : .own })
+        let round = await rig.collector.runRound(accounts: [Self.account("a"), Self.account("b")])
+        #expect(round.state.accounts["a"]?.lastReason == .credentialUnreadable)
+        #expect(round.state.accounts["a"]?.nextAttemptAtEpoch == Self.start + 300)
+        #expect(round.state.accounts["b"]?.lastReason == nil)
+        #expect(await rig.keychain.peek(F.slot("a")) == Self.expiredBlob(1))
+        #expect(await rig.keychain.reads(of: F.slot("a")) == 0)
+        #expect(await rig.lock.entries == [F.directory("b")])
+        #expect(await rig.usageRequests() == 1)
+        #expect(rig.signals.all == ["b"])
+    }
+
+    /// 슬롯에 살아 있는 자격이 들었어도 주인을 확인하지 못하면 사용량을 묻지 않는다 — 대여 중이면 그 자격은
+    /// 기증자의 것이다. 마지막 성공 관측은 그대로 남고, 다음 시도는 고정 간격 뒤다.
+    @Test(arguments: [UsageSlotOwner.other, .unknown])
+    func unconfirmedOwnerSendsNoUsageRequestForALiveToken(owner: UsageSlotOwner) async throws {
+        let reads = CollectReadCount()
+        // 첫 회차는 판독 전과 사용량 요청 직전의 두 판정이 제 슬롯이다.
+        let rig = try Rig(blobs: ["a": Self.freshBlob(1)], owner: Self.scripted(reads) { $0 <= 2 ? .own : owner })
+        let first = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(first.state.accounts["a"]?.lastSuccess?.observedAtEpoch == Self.start)
+        let keychainReads = await rig.keychain.reads(of: F.slot("a"))
+
+        for round in 1...2 {
+            rig.clock.advance(300)
+            let next = await rig.collector.runRound(accounts: [Self.account("a")])
+            let entry = try #require(next.state.accounts["a"])
+            #expect(entry.lastReason == .credentialUnreadable)
+            #expect(entry.lastSuccess?.observedAtEpoch == Self.start)
+            #expect(entry.nextAttemptAtEpoch == Self.start + 300 * Int64(round) + 300)
+        }
+        #expect(await rig.usageRequests() == 1)
+        #expect(await rig.tokenRequests() == 0)
+        #expect(await rig.keychain.reads(of: F.slot("a")) == keychainReads)
+        #expect(await rig.keychain.totalWriteAttempts == 0)
+    }
+
+    /// 보류 블롭을 둔 계정의 슬롯이 남의 것이 되면 되쓰지 않고 보류를 지킨다.
+    @Test func heldBlobIsKeptWhileTheSlotIsForeign() async throws {
+        let reads = CollectReadCount()
+        // 첫 회차는 판독 전·갱신 잠금 안·되쓰기 직전의 세 판정이 제 슬롯이다.
+        let rig = try Rig(blobs: ["a": Self.expiredBlob(1)], replies: [Self.grantReply(), Self.usageReply()],
+                          owner: Self.scripted(reads) { $0 <= 3 ? .own : .other })
+        for attempt in 1...3 { await rig.keychain.failWrite(attempt: attempt) }
+        _ = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(await rig.collector.pendingAccounts == ["a"])
+        #expect(reads.count == 3)
+        let writes = await rig.keychain.totalWriteAttempts
+
+        rig.clock.advance(60)
+        let second = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(second.attempted == ["a"])
+        #expect(second.state.accounts["a"]?.lastReason == .credentialUnreadable)
+        #expect(await rig.collector.pendingAccounts == ["a"])
+        #expect(await rig.keychain.totalWriteAttempts == writes)
+        #expect(await rig.keychain.peek(F.slot("a")) == Self.expiredBlob(1))
+        #expect(await rig.tokenRequests() == 1)
+        #expect(await rig.usageRequests() == 0)
+        #expect(rig.signals.all.isEmpty)
+    }
+
+    /// 회차 시작 때는 제 슬롯이었으나 갱신 잠금 안에서 다시 판정하니 대여가 시작돼 있었다 — 요청도 되쓰기도 없다.
+    @Test func borrowThatStartsDuringTheRoundStopsTheRefreshInsideTheLock() async throws {
+        let reads = CollectReadCount()
+        let rig = try Rig(blobs: ["a": Self.expiredBlob(1)], replies: [Self.grantReply()],
+                          owner: Self.scripted(reads) { $0 == 1 ? .own : .other })
+        let round = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(round.state.accounts["a"]?.lastReason == .tokenExpired)
+        #expect(round.state.accounts["a"]?.nextAttemptAtEpoch == Self.start + 300)
+        #expect(await rig.tokenRequests() == 0)
+        #expect(await rig.keychain.totalWriteAttempts == 0)
+        #expect(await rig.lock.entries == [F.directory("a")])
+        #expect(reads.count == 2)
+    }
+
+    /// 요청을 보낸 뒤 되쓰기 직전에 주인을 잃으면 받은 grant 를 보류로 들고, 주인이 돌아온 회차에 요청 없이 되쓴다.
+    @Test func ownerLostBeforeWritebackKeepsTheGrant() async throws {
+        let reads = CollectReadCount()
+        let rig = try Rig(blobs: ["a": Self.expiredBlob(1)], replies: [Self.grantReply(), Self.usageReply()],
+                          owner: Self.scripted(reads) { $0 == 3 ? .other : .own })
+        let first = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(first.state.accounts["a"]?.lastReason == .tokenExpired)
+        #expect(await rig.collector.pendingAccounts == ["a"])
+        #expect(await rig.keychain.totalWriteAttempts == 0)
+        #expect(await rig.keychain.peek(F.slot("a")) == Self.expiredBlob(1))
+        #expect(rig.signals.all.isEmpty)
+
+        rig.clock.advance(60)
+        let second = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(second.state.accounts["a"]?.lastReason == nil)
+        #expect(await rig.collector.pendingAccounts.isEmpty)
+        #expect(await rig.tokenRequests() == 1)
+        #expect(rig.signals.all == ["a"])
+        let stored = try #require(await rig.keychain.peek(F.slot("a")))
+        guard case .credential(let credential) = LoginRefreshCredential.read(stored) else {
+            Issue.record("되써 넣은 자격을 읽지 못했다")
+            return
+        }
+        #expect(credential.refresh.revealedRefreshToken == F.refreshCanary(9))
+    }
+
+    /// 회차 시작 때는 제 슬롯이었으나 살아 있는 토큰을 읽은 뒤 대여가 시작돼 있었다 — 읽은 토큰은 기증자의 것일 수
+    /// 있으므로 사용량을 묻지 않고, 마지막 성공 관측을 지킨다.
+    @Test func borrowThatStartsAfterTheKeychainReadSendsNoUsageRequest() async throws {
+        let reads = CollectReadCount()
+        // 첫 회차의 두 판정과 둘째 회차의 판독 전 판정이 제 슬롯이고, 둘째 회차의 사용량 요청 직전부터 남의 슬롯이다.
+        let rig = try Rig(blobs: ["a": Self.freshBlob(1)], owner: Self.scripted(reads) { $0 <= 3 ? .own : .other })
+        let first = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(first.state.accounts["a"]?.lastSuccess?.observedAtEpoch == Self.start)
+        #expect(reads.count == 2)
+
+        rig.clock.advance(300)
+        let second = await rig.collector.runRound(accounts: [Self.account("a")])
+        let entry = try #require(second.state.accounts["a"])
+        #expect(entry.lastReason == .credentialUnreadable)
+        #expect(entry.lastSuccess?.observedAtEpoch == Self.start)
+        #expect(entry.nextAttemptAtEpoch == Self.start + 300 + 300)
+        #expect(reads.count == 4)
+        #expect(await rig.usageRequests() == 1)
+        #expect(await rig.tokenRequests() == 0)
+        #expect(await rig.keychain.totalWriteAttempts == 0)
+    }
+
+    /// 갱신을 마치고 잠금을 놓은 뒤 대여가 시작됐다 — 되써 넣은 토큰은 이 계정 것이지만 슬롯은 이미 기증자 자격일 수
+    /// 있으므로 사용량을 묻지 않는다.
+    @Test func borrowThatStartsAfterTheRefreshSendsNoUsageRequest() async throws {
+        let reads = CollectReadCount()
+        let rig = try Rig(blobs: ["a": Self.expiredBlob(1)], replies: [Self.grantReply(), Self.usageReply()],
+                          owner: Self.scripted(reads) { $0 <= 3 ? .own : .other })
+        let round = await rig.collector.runRound(accounts: [Self.account("a")])
+        let entry = try #require(round.state.accounts["a"])
+        #expect(entry.lastReason == .credentialUnreadable)
+        #expect(entry.lastSuccess == nil)
+        #expect(reads.count == 4)
+        #expect(await rig.tokenRequests() == 1)
+        #expect(await rig.usageRequests() == 0)
+        #expect(await rig.collector.pendingAccounts.isEmpty)
+        #expect(rig.signals.all == ["a"])
+    }
+
+    @Test func unwrittenRefreshIsHeldAndWrittenNextRoundWithoutARequest() async throws {
+        let rig = try Rig(blobs: ["a": Self.expiredBlob(1)], replies: [Self.grantReply(), Self.usageReply()])
+        for attempt in 1...3 { await rig.keychain.failWrite(attempt: attempt) }
+        let first = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(first.state.accounts["a"]?.lastReason == .refreshWriteFailed)
+        #expect(await rig.collector.pendingAccounts == ["a"])
+        #expect(rig.signals.all.isEmpty)
+        let bytes = String(decoding: try Data(contentsOf: rig.stateFile), as: UTF8.self)
+        #expect(!loginContainsCanary(bytes, [F.accessCanary(9), F.refreshCanary(9)]))
+        #expect(first.state.accounts["a"].map { $0.nextAttemptAtEpoch > Self.start + 60 } == true)
+
+        // 다음 시도 시각(첫 백오프 300초)보다 이른 바로 다음 회차다.
+        rig.clock.advance(60)
+        let second = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(second.attempted == ["a"])
+        #expect(second.state.accounts["a"]?.lastReason == nil)
+        #expect(await rig.collector.pendingAccounts.isEmpty)
+        #expect(await rig.tokenRequests() == 1)
+        #expect(rig.signals.all == ["a"])
+        let stored = try #require(await rig.keychain.peek(F.slot("a")))
+        guard case .credential(let credential) = LoginRefreshCredential.read(stored) else {
+            Issue.record("되써 넣은 자격을 읽지 못했다")
+            return
+        }
+        #expect(credential.refresh.revealedRefreshToken == F.refreshCanary(9))
+        #expect(rig.lines == ["attempt a", "failed refresh-write-failed a", "attempt a", "refresh ok a"])
+        for line in rig.lines {
+            #expect(!loginContainsCanary(line, [F.accessCanary(1), F.refreshCanary(1), F.accessCanary(9),
+                                                F.refreshCanary(9)]))
+        }
+    }
+
+    /// 판독 유예 중인 계정은 보류 블롭이 있어도 회차마다 골라지되 키체인을 읽지 않고 보류를 지킨다. 유예가 끝난
+    /// 첫 회차에 요청 없이 되쓴다.
+    @Test func heldBlobWaitsOutAReadSuspensionAndIsWrittenRightAfter() async throws {
+        let rig = try Rig(blobs: ["a": Self.expiredBlob(1)], replies: [Self.grantReply(), Self.usageReply()])
+        for attempt in 1...3 { await rig.keychain.failWrite(attempt: attempt) }
+        _ = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(await rig.collector.pendingAccounts == ["a"])
+        let record = LoginCarryRecord(token: "unknown", revokedGeneration: nil, revokedByRemote: false,
+                                      readSuspensionUntil: (Self.start + 600) * 1000, readFailingSince: nil,
+                                      remoteHeldUntil: nil, lastRemoteAttemptAt: nil, configDir: F.directory("a"))
+        try rig.writeLedger(["a": LoginFeedEntry(record: record, configDir: F.directory("a"), observedAt: 0)])
+        let reads = await rig.keychain.reads(of: F.slot("a"))
+
+        rig.clock.advance(60)
+        let suspended = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(suspended.attempted == ["a"])
+        #expect(suspended.state.accounts["a"]?.lastReason == .credentialUnreadable)
+        #expect(await rig.keychain.reads(of: F.slot("a")) == reads)
+        #expect(await rig.collector.pendingAccounts == ["a"])
+
+        rig.clock.advance(600)
+        let resumed = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(resumed.attempted == ["a"])
+        #expect(resumed.state.accounts["a"]?.lastReason == nil)
+        #expect(await rig.collector.pendingAccounts.isEmpty)
+        #expect(await rig.tokenRequests() == 1)
+        let stored = try #require(await rig.keychain.peek(F.slot("a")))
+        guard case .credential(let credential) = LoginRefreshCredential.read(stored) else {
+            Issue.record("되써 넣은 자격을 읽지 못했다")
+            return
+        }
+        #expect(credential.refresh.revealedRefreshToken == F.refreshCanary(9))
+    }
+
+    /// 다른 프로세스가 갱신 잠금을 쥐고 있으면 토큰 만료로 남기고 연속 실패 수와 상관없이 고정 간격 뒤에 다시 본다.
+    @Test func heldRefreshLockRetriesAtAFixedInterval() async throws {
+        let rig = try Rig(blobs: ["a": Self.expiredBlob(1)], replies: [Self.grantReply()], lockRefusal: .alreadyHeld)
+        var expected = Self.start
+        for _ in 1...3 {
+            let round = await rig.collector.runRound(accounts: [Self.account("a")])
+            expected += 300
+            #expect(round.state.accounts["a"]?.lastReason == .tokenExpired)
+            #expect(round.state.accounts["a"]?.nextAttemptAtEpoch == expected)
+            rig.clock.advance(300)
+        }
+        #expect(await rig.tokenRequests() == 0)
+    }
+
+    /// 잠금을 만들지 못하면 갱신 실패로 남기고 연속 실패마다 간격을 두 배로 늘린다.
+    @Test func uncreatableRefreshLockBacksOff() async throws {
+        let rig = try Rig(blobs: ["a": Self.expiredBlob(1)], replies: [Self.grantReply()], lockRefusal: .cannotCreate)
+        let first = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(first.state.accounts["a"]?.lastReason == .refreshFailed)
+        #expect(first.state.accounts["a"]?.nextAttemptAtEpoch == Self.start + 300)
+        rig.clock.advance(300)
+        let second = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(second.state.accounts["a"]?.nextAttemptAtEpoch == Self.start + 300 + 600)
+        #expect(await rig.tokenRequests() == 0)
+    }
+
+    /// 보류 블롭을 둔 계정은 회차 상한이 뒤로 미루지 않도록 큐 앞에 선다.
+    @Test func heldAccountGoesAheadOfTheQueue() async throws {
+        let rig = try Rig(blobs: ["a": Self.freshBlob(1), "b": Self.expiredBlob(2), "c": Self.freshBlob(3)],
+                          replies: [Self.grantReply(), Self.usageReply()], concurrency: 1)
+        for attempt in 1...3 { await rig.keychain.failWrite(attempt: attempt) }
+        _ = await rig.collector.runRound(accounts: [Self.account("b")])
+        #expect(await rig.collector.pendingAccounts == ["b"])
+
+        let clock = rig.clock
+        let past = Self.roundLimitSeconds + 1
+        rig.onLine { line in if line == "attempt b" { clock.advance(past) } }
+        rig.clock.advance(60)
+        let round = await rig.collector.runRound(accounts: [Self.account("a"), Self.account("b"), Self.account("c")])
+        #expect(round.attempted == ["b"])
+        #expect(round.deferred == ["a", "c"])
+        #expect(round.state.accounts["b"]?.lastReason == nil)
+        #expect(await rig.collector.pendingAccounts.isEmpty)
+        #expect(await rig.tokenRequests() == 1)
+    }
+
+    // MARK: - 상한
+
+    @Test func roundLimitDefersAccountsNotYetStarted() async throws {
+        let rig = try Rig(blobs: ["a": Self.freshBlob(1), "b": Self.freshBlob(2), "c": Self.freshBlob(3)],
+                          concurrency: 1)
+        let clock = rig.clock
+        let past = Self.roundLimitSeconds + 1
+        rig.onLine { line in if line == "attempt a" { clock.advance(past) } }
+        let round = await rig.collector.runRound(accounts: [Self.account("a"), Self.account("b"), Self.account("c")])
+        #expect(round.attempted == ["a"])
+        #expect(round.deferred == ["b", "c"])
+        #expect(round.state.accounts["b"]?.nextAttemptAtEpoch == 0)
+        #expect(round.state.accounts["b"]?.lastAttemptAtEpoch == nil)
+        let next = await rig.collector.runRound(accounts: [Self.account("a"), Self.account("b"), Self.account("c")])
+        #expect(next.attempted == ["b", "c"])
+    }
+
+    @Test func accountsJustInsideTheRoundLimitStillStart() async throws {
+        let rig = try Rig(blobs: ["a": Self.freshBlob(1), "b": Self.freshBlob(2)], concurrency: 1)
+        let clock = rig.clock
+        let inside = Self.roundLimitSeconds - 1
+        rig.onLine { line in if line == "attempt a" { clock.advance(inside) } }
+        let round = await rig.collector.runRound(accounts: [Self.account("a"), Self.account("b")])
+        #expect(round.attempted == ["a", "b"])
+        #expect(round.deferred.isEmpty)
+    }
+
+    @Test func atMostFourAccountsRunAtOnce() async throws {
+        let names = ["a", "b", "c", "d", "e", "f"]
+        var blobs: [String: Data] = [:]
+        for (index, name) in names.enumerated() { blobs[name] = Self.freshBlob(index + 1) }
+        let rig = try Rig(blobs: blobs, hold: .milliseconds(50))
+        let round = await rig.collector.runRound(accounts: names.map(Self.account))
+        #expect(round.attempted == names)
+        #expect(await rig.transport.maxInFlight == 4)
+    }
+
+    // MARK: - 로그 수준
+
+    /// 수집기 로그 줄은 `notice` 수준으로 남는다 — `log show` 는 기본으로 info·debug 줄을 보이지 않아 그보다 낮은
+    /// 수준이면 로그 집계가 0 을 센다. 시험은 주입한 로그 클로저로 문구만 보므로 수준은 소스를 읽어 확인한다.
+    @Test func collectorLogsAtNoticeLevel() throws {
+        let directory = packageRootDirectory().appendingPathComponent("Sources/CCLaneKit/Collect", isDirectory: true)
+        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            .filter { $0.hasSuffix(".swift") }.sorted()
+        #expect(!names.isEmpty)
+        var sink = ""
+        for name in names {
+            let text = try String(contentsOf: directory.appendingPathComponent(name), encoding: .utf8)
+            for below in [".info(", ".debug(", ".trace("] {
+                #expect(!text.contains(below), "\(name) 에 notice 보다 낮은 수준의 로거 호출 \(below) 가 있다")
+            }
+            if name == "UsageCollector.swift" { sink = text }
+        }
+        #expect(sink.contains("logger.notice(\"\\(line, privacy: .public)\")"))
+    }
+
+    // MARK: - 자격의 주인
+
+    static func borrowRecord(phase: BorrowPhase, lane: String, donor: String? = nil) -> BorrowRecord {
+        BorrowRecord(phase: phase, laneConfigDir: lane,
+                     donor: donor.map { BorrowRecordDonor(id: "donor", configDir: $0, group: []) },
+                     triggerWindow: nil, homeWindows: .unknown, home: nil, sinceEpoch: 0, nonce: "n",
+                     writtenAtEpoch: 0, notBeforeEpoch: nil, attempt: 0)
+    }
+
+    static func backup(target: String, after: Int64, restored: Int64? = nil) throws -> RebindBackup {
+        RebindBackup(lane: .cc, previousSlug: try #require(AccountSlug("p")), targetSlug: try #require(AccountSlug(target)),
+                     generationBefore: after - 1, generationAfter: after, snapshot: AccountSnapshot(),
+                     restoredGeneration: restored)
+    }
+
+    static let laneRoots = ["cc": URL(fileURLWithPath: "/lanes/cc"), "cci": URL(fileURLWithPath: "/lanes/cci")]
+
+    static func laneAccount(_ id: String, _ dir: String) -> InventoryAccount {
+        BorrowPolicyFixture.account(id, configDir: dir)
+    }
+
+    @Test func laneLinkMatchesTheLaneRootsAndTheBorrowLane() {
+        let borrowing = BorrowRecordRead.valid(Self.borrowRecord(phase: .borrowed(.steady), lane: "/lanes/cci"))
+        #expect(UsageLaneLink.link(configDir: "/acct/x", borrowRecord: borrowing, laneConfigRoots: Self.laneRoots) == nil)
+        #expect(UsageLaneLink.link(configDir: "/lanes/cc", borrowRecord: borrowing, laneConfigRoots: Self.laneRoots)
+                == UsageLaneLink(lane: .cc, borrowLane: false))
+        #expect(UsageLaneLink.link(configDir: "/lanes/cci", borrowRecord: borrowing, laneConfigRoots: Self.laneRoots)
+                == UsageLaneLink(lane: .cci, borrowLane: true))
+        #expect(UsageLaneLink.link(configDir: "/lanes/cci", borrowRecord: borrowing, laneConfigRoots: [:])
+                == UsageLaneLink(lane: nil, borrowLane: true))
+        #expect(UsageLaneLink.link(configDir: "/lanes/cci", borrowRecord: .absent, laneConfigRoots: [:]) == nil)
+    }
+
+    /// 대여 레인 슬롯의 주인은 대여 단계로 정한다. 모든 단계를 빠짐없이 가른다.
+    @Test func borrowPhaseDecidesTheBorrowLaneOwner() {
+        let own: Set<BorrowPhase> = [.none, .intent(.admit), .intent(.park), .returning(.settle), .returning(.publish)]
+        let unknown: Set<BorrowPhase> = [.intent(.inject), .returning(.writeback), .returning(.reinject)]
+        for phase in BorrowPhase.allPhases {
+            let expected: UsageSlotOwner = own.contains(phase) ? .own : unknown.contains(phase) ? .unknown : .other
+            #expect(UsageSlotRecords.owner(during: phase) == expected, "\(phase)")
+        }
+        #expect(UsageSlotRecords.owner(during: .intent(.empty)) == .other)
+        for borrowed in BorrowPhase.Borrowed.allCases {
+            #expect(UsageSlotRecords.owner(during: .borrowed(borrowed)) == .other)
+        }
+    }
+
+    @Test func corruptBorrowRecordLeavesEverySlotUnknown() {
+        let records = UsageSlotRecords(borrow: .corrupt, pool: .absent, backups: [:])
+        #expect(records.owner(of: Self.laneAccount("x", "/acct/x"), laneConfigRoots: Self.laneRoots) == .unknown)
+        #expect(records.owner(of: Self.laneAccount("a", "/lanes/cc"), laneConfigRoots: Self.laneRoots) == .unknown)
+    }
+
+    /// 레인에 걸리지 않은 계정은 그 계정 것이다 — 비공유 차용으로 비운 기증자 슬롯도 그렇다.
+    @Test func accountOffTheLanesOwnsItsSlot() {
+        let borrowing = BorrowRecordRead.valid(Self.borrowRecord(phase: .borrowed(.steady), lane: "/lanes/cc",
+                                                                 donor: "/acct/x"))
+        let records = UsageSlotRecords(borrow: borrowing, pool: .unreadable, backups: [.cc: .unreadable])
+        #expect(records.owner(of: Self.laneAccount("x", "/acct/x"), laneConfigRoots: Self.laneRoots) == .own)
+    }
+
+    @Test func laneBindingDecidesTheLaneOwner() throws {
+        let account = Self.laneAccount("a", "/lanes/cc")
+        func owner(_ pool: UsagePoolRead, _ backup: RebindBackup.Read = .absent) -> UsageSlotOwner {
+            UsageSlotRecords(borrow: .absent, pool: pool, backups: [.cc: backup])
+                .owner(of: account, laneConfigRoots: Self.laneRoots)
+        }
+        let boundToA = PoolFile(bindings: [PoolFile.Binding(lane: "cc", slug: "a", generation: 4)])
+        let boundToB = PoolFile(bindings: [PoolFile.Binding(lane: "cc", slug: "b", generation: 4)])
+        #expect(owner(.absent) == .own)
+        #expect(owner(.file(PoolFile())) == .own)
+        #expect(owner(.file(boundToA)) == .own)
+        #expect(owner(.file(boundToB)) == .other)
+        #expect(owner(.unreadable) == .unknown)
+        #expect(owner(.file(boundToA), .unreadable) == .unknown)
+
+        // 레인당 마지막 재결속의 백업은 늘 남는다. 끝난 재결속의 백업은 바인딩을 따르고, 끝나지 않은 것만 확인 불가다.
+        #expect(owner(.file(boundToA), .valid(try Self.backup(target: "a", after: 4))) == .own)
+        #expect(owner(.file(boundToB), .valid(try Self.backup(target: "b", after: 4))) == .other)
+        #expect(owner(.file(boundToA), .valid(try Self.backup(target: "b", after: 9, restored: 10))) == .own)
+        #expect(owner(.file(boundToA), .valid(try Self.backup(target: "a", after: 5))) == .unknown)
+        #expect(owner(.file(boundToA), .valid(try Self.backup(target: "b", after: 4))) == .unknown)
+        #expect(owner(.absent, .valid(try Self.backup(target: "a", after: 4))) == .unknown)
+    }
+
+    @Test func borrowLaneFollowsThePhaseAfterTheBinding() {
+        let account = Self.laneAccount("a", "/lanes/cc")
+        let pool = UsagePoolRead.file(PoolFile(bindings: [PoolFile.Binding(lane: "cc", slug: "a", generation: 1)]))
+        for phase in BorrowPhase.allPhases {
+            let records = UsageSlotRecords(borrow: .valid(Self.borrowRecord(phase: phase, lane: "/lanes/cc")),
+                                           pool: pool, backups: [:])
+            #expect(records.owner(of: account, laneConfigRoots: Self.laneRoots)
+                    == UsageSlotRecords.owner(during: phase), "\(phase)")
+        }
+        // 바인딩이 이미 다른 계정이면 단계와 상관없이 다른 계정 것이다.
+        let other = UsageSlotRecords(borrow: .valid(Self.borrowRecord(phase: .none, lane: "/lanes/cc")),
+                                     pool: .file(PoolFile(bindings: [PoolFile.Binding(lane: "cc", slug: "b",
+                                                                                      generation: 1)])),
+                                     backups: [:])
+        #expect(other.owner(of: account, laneConfigRoots: Self.laneRoots) == .other)
+    }
+
+    /// 프로덕션 판독은 판정마다 풀 파일·재결속 백업·대여 기록을 다시 읽는다.
+    @Test func productionReaderRereadsTheFiles() throws {
+        let directory = try CollectScratch.make()
+        defer { CollectScratch.remove(directory) }
+        let env = EngineEnv(vaultRoot: directory.appendingPathComponent("vault", isDirectory: true),
+                            runStateRoot: directory, laneConfigRoots: [:])
+        try VaultBootstrap.ensure(env.vault)
+        let store = InMemoryBorrowRecordStore()
+        let reader = UsageSlotOwnerReader(borrowRecord: store, layout: env.vault, laneConfigRoots: Self.laneRoots)
+        let lane = Self.laneAccount("a", "/lanes/cc")
+        let free = Self.laneAccount("x", "/acct/x")
+        #expect(reader.owner(of: lane) == .own)
+
+        try Data("{".utf8).write(to: env.vault.poolFile)
+        #expect(reader.owner(of: lane) == .unknown)
+        #expect(reader.owner(of: free) == .own)
+
+        try PoolFile(bindings: [PoolFile.Binding(lane: "cc", slug: "b", generation: 2)]).encoded()
+            .write(to: env.vault.poolFile)
+        #expect(reader.owner(of: lane) == .other)
+
+        try PoolFile(bindings: [PoolFile.Binding(lane: "cc", slug: "a", generation: 2)]).encoded()
+            .write(to: env.vault.poolFile)
+        #expect(reader.owner(of: lane) == .own)
+        let backupFile = RebindBackup.file(in: env.vault, lane: .cc)
+        try Data("{".utf8).write(to: backupFile)
+        #expect(reader.owner(of: lane) == .unknown)
+        try Self.backup(target: "a", after: 2).encoded().write(to: backupFile)
+        #expect(reader.owner(of: lane) == .own)
+        try Self.backup(target: "a", after: 3).encoded().write(to: backupFile)
+        #expect(reader.owner(of: lane) == .unknown)
+        try FileManager.default.removeItem(at: backupFile)
+
+        store.set(.corrupt)
+        #expect(reader.owner(of: free) == .unknown)
+        store.set(.valid(Self.borrowRecord(phase: .borrowed(.steady), lane: "/lanes/cc")))
+        #expect(reader.owner(of: lane) == .other)
+        #expect(reader.owner(of: free) == .own)
+    }
+}
+
+/// 수집기 로그 줄을 받아 두는 기록기. 줄이 올 때마다 걸어 둔 훅을 부른다.
+final class LineRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [String] = []
+    private var hook: (@Sendable (String) -> Void)?
+
+    func record(_ line: String) {
+        lock.lock()
+        recorded.append(line)
+        let current = hook
+        lock.unlock()
+        current?(line)
+    }
+
+    func onLine(_ hook: @escaping @Sendable (String) -> Void) {
+        lock.lock()
+        self.hook = hook
+        lock.unlock()
+    }
+
+    var lines: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recorded
+    }
+}
+
+/// 주인 판정이 불린 횟수.
+final class CollectReadCount: @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls = 0
+
+    /// 이번 호출이 몇 번째인지(1부터).
+    func next() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        calls += 1
+        return calls
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return calls
+    }
+}
+
+/// 자격 파일 신호를 받은 계정 id.
+final class CollectSignals: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ids: [String] = []
+
+    func append(_ id: String) { lock.lock(); ids.append(id); lock.unlock() }
+
+    var all: [String] { lock.lock(); defer { lock.unlock() }; return ids }
+}
+
+/// 시험이 정하는 남은 수명.
+final class CollectLifetime: @unchecked Sendable {
+    private let lock = NSLock()
+    private var remaining: Duration?
+
+    func set(_ value: Duration?) { lock.lock(); remaining = value; lock.unlock() }
+
+    var value: Duration? { lock.lock(); defer { lock.unlock() }; return remaining }
+}

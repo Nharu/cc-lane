@@ -146,6 +146,39 @@ final class RecordingCredentialsTouch: LaneCredentialsTouching, @unchecked Senda
         }
     }
 
+    /// 사용량 수집의 토큰 되쓰기 신호는 레인 대신 계정 id 를 싣는다. 받은 설정 디렉터리 하나만 건드린다.
+    @Test func configDirSignalCarriesTheAccountInsteadOfALane() {
+        let cases: [(LaneCredentialsTouchResult, [String: AuditValue])] = [
+            (.touched, ["account": .string("a"), "outcome": .string("touched"), "live_session_signal": .bool(true)]),
+            (.absent, ["account": .string("a"), "outcome": .string("absent"), "live_session_signal": .bool(false)]),
+            (.failed(errno: EACCES), ["account": .string("a"), "outcome": .string("failed"),
+                                      "live_session_signal": .bool(false), "errno": .int(Int(EACCES))]),
+        ]
+        for (result, fields) in cases {
+            let audit = InMemoryAuditLog()
+            let touching = RecordingCredentialsTouch(result)
+            LaneCredentialsSignal(touching: touching, audit: audit, actor: .scheduler)
+                .send(configDir: "/fixture/acct-a", accountID: "a")
+
+            #expect(touching.touchedDirectories == ["/fixture/acct-a"])
+            #expect(audit.recorded() == [AuditEvent(event: "lane_credentials_touch", actor: .scheduler, fields: fields)],
+                    "\(result)")
+        }
+    }
+
+    @Test func configDirSignalTouchesTheRealFile() throws {
+        let dir = try directory()
+        let file = try Self.plant(in: dir, mode: 0o600)
+        let audit = InMemoryAuditLog()
+        LaneCredentialsSignal(touching: LaneCredentialsUtimesTouch(), audit: audit, actor: .scheduler)
+            .send(configDir: dir.path, accountID: "a")
+        #expect(try Self.modified(file) != Self.past)
+        #expect(try Data(contentsOf: file) == Self.content)
+        let event = try #require(audit.recorded().first)
+        #expect(Set(event.fields.keys) == ["account", "outcome", "live_session_signal"])
+        LaneCredentialsSignal.disabled.send(configDir: dir.path, accountID: "a")
+    }
+
     /// 행위자는 조립 지점이 정한 값 그대로다.
     @Test(arguments: [AuditActor.scheduler, .cli])
     func actorIsTheOneTheAssemblyFixed(actor: AuditActor) {

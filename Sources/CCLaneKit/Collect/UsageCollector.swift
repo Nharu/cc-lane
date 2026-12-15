@@ -1,0 +1,509 @@
+import Foundation
+import os
+
+// 수집 회차. 다음 시도 시각이 된 계정과 되쓰지 못한 갱신 블롭을 메모리에 둔 계정을 골라 자격을 읽고(필요하면
+// 갱신하거나 보류 블롭을 되쓰고) 사용량을 받아 수집 상태 파일에 쓴다. 한 회차의 시간 상한은 감시견에서 발행
+// 틱 하나를 뺀 값이고, 상한에 닿으면 아직 시작하지 않은 계정은 다음 회차로 넘긴다. 이미 받은 갱신 응답의
+// 블롭은 버리지 않는다. 동시에 도는 계정은 넷까지다.
+//
+// 계정 작업은 구조적 자식 태스크라 호출자의 태스크 실행기 선호를 물려받는다. 회차를 여는 쪽은 협력 풀을
+// 거치지 않도록 선호를 주고 부른다.
+
+/// 계정과 레인의 대응. 자격 파일 신호·자격의 주인 판정·대여 단계 경합 처리가 모두 이 대응만 읽는다.
+struct UsageLaneLink: Sendable, Equatable {
+    /// 풀 바인딩과 재결속 백업을 찾을 레인. 계정의 설정 디렉터리가 레인 설정 디렉터리 표에 없으면 nil.
+    let lane: LaneID?
+    /// 계정의 설정 디렉터리가 대여 기록의 레인 디렉터리다.
+    let borrowLane: Bool
+
+    /// 인벤토리 계정의 설정 디렉터리를 레인 설정 디렉터리 표와 대여 기록의 레인 디렉터리에 맞춘다(축자).
+    /// 어느 쪽에도 맞지 않으면 레인에 걸리지 않은 계정이라 nil 이다.
+    static func link(configDir: String, borrowRecord: BorrowRecordRead,
+                     laneConfigRoots: [String: URL]) -> UsageLaneLink? {
+        let lane = laneConfigRoots.filter { $0.value.path == configDir }.keys.sorted().first
+            .flatMap(LaneID.init(rawValue:))
+        var borrowLane = false
+        if case .valid(let record) = borrowRecord { borrowLane = record.laneConfigDir == configDir }
+        guard lane != nil || borrowLane else { return nil }
+        return UsageLaneLink(lane: lane, borrowLane: borrowLane)
+    }
+}
+
+/// 계정의 키체인 슬롯에 든 자격의 주인.
+enum UsageSlotOwner: Sendable, Equatable {
+    /// 그 계정 것이다. 사용량 요청·갱신·되쓰기를 한다.
+    case own
+    /// 다른 계정 것이다.
+    case other
+    /// 기록으로 정할 수 없다.
+    case unknown
+}
+
+/// 풀 파일 판독.
+enum UsagePoolRead: Sendable {
+    case absent
+    case unreadable
+    case file(PoolFile)
+}
+
+/// 자격의 주인 판정이 읽는 기록. 대여·재결속 기록을 읽기만 한다.
+struct UsageSlotRecords: Sendable {
+    var borrow: BorrowRecordRead
+    var pool: UsagePoolRead
+    var backups: [LaneID: RebindBackup.Read]
+
+    /// 자격의 주인 판정 표.
+    /// - 대여 기록을 읽지 못하면 어느 슬롯에 다른 계정의 자격이 드는지 가를 수 없어 모두 확인 불가다.
+    /// - 레인에 걸리지 않은 계정은 그 계정 것이다. 비공유 차용으로 비운 기증자 슬롯의 `credential-missing` 은
+    ///   의도다.
+    /// - 레인에 걸린 계정은 풀 파일을 읽지 못하거나, 그 레인의 재결속 백업을 읽지 못하거나 백업의 재결속이
+    ///   끝나지 않았으면 확인 불가, 바인딩의 slug 가 다른 계정이면 다른 계정 것이다. 대여 레인이면 대여 단계로
+    ///   가른다.
+    func owner(of account: InventoryAccount, laneConfigRoots: [String: URL]) -> UsageSlotOwner {
+        if case .corrupt = borrow { return .unknown }
+        guard let link = UsageLaneLink.link(configDir: account.configDir, borrowRecord: borrow,
+                                            laneConfigRoots: laneConfigRoots) else { return .own }
+        if let lane = link.lane {
+            let binding: PoolFile.Binding?
+            switch pool {
+            case .absent: binding = nil
+            case .unreadable: return .unknown
+            case .file(let file): binding = file.bindings.first { $0.lane == lane.rawValue }
+            }
+            switch backups[lane] ?? .absent {
+            case .absent: break
+            case .unreadable: return .unknown
+            case .valid(let backup):
+                guard backup.isSettled(binding: binding) else { return .unknown }
+            }
+            if let binding, binding.slug != account.id { return .other }
+        }
+        guard link.borrowLane, case .valid(let record) = borrow else { return .own }
+        return Self.owner(during: record.phase)
+    }
+
+    /// 대여 레인 슬롯의 주인. 기증자 자격을 넣기 전과 레인 자격을 되돌린 뒤는 그 계정 것, 넣거나 되돌리는
+    /// 중은 확인 불가, 기증자 자격이 든 동안은 다른 계정 것이다.
+    static func owner(during phase: BorrowPhase) -> UsageSlotOwner {
+        switch phase {
+        case .none, .intent(.admit), .intent(.park), .returning(.settle), .returning(.publish):
+            return .own
+        case .intent(.inject), .returning(.writeback), .returning(.reinject):
+            return .unknown
+        case .intent(.empty), .borrowed:
+            return .other
+        }
+    }
+}
+
+/// 프로덕션 판독. 판정할 때마다 기록을 다시 읽는다.
+struct UsageSlotOwnerReader: Sendable {
+    let borrowRecord: any BorrowRecordStoring
+    let layout: VaultLayout
+    let laneConfigRoots: [String: URL]
+
+    func records() -> UsageSlotRecords {
+        let poolFile = layout.poolFile
+        let pool: UsagePoolRead
+        if !FileManager.default.fileExists(atPath: poolFile.path) {
+            pool = .absent
+        } else if case .contents(let data) = BoundedFileRead.read(poolFile, limit: BorrowExclusion.poolReadLimit),
+                  let file = try? PoolFile.decode(data) {
+            pool = .file(file)
+        } else {
+            pool = .unreadable
+        }
+        var backups: [LaneID: RebindBackup.Read] = [:]
+        for lane in LaneID.all { backups[lane] = RebindBackup.read(in: layout, lane: lane) }
+        return UsageSlotRecords(borrow: borrowRecord.read(), pool: pool, backups: backups)
+    }
+
+    func owner(of account: InventoryAccount) -> UsageSlotOwner {
+        records().owner(of: account, laneConfigRoots: laneConfigRoots)
+    }
+}
+
+/// 실패한 단계. 다음 시도 시각을 정한다 — 닫힌 사유 하나가 여러 원인을 덮는다.
+enum UsageFailureCause: Sendable, Equatable {
+    /// 키체인 판독 실패·판독 유예.
+    case credentialRead
+    /// 대여·재결속 때문에 자격의 주인을 확인하지 못함.
+    case ownershipUnconfirmed
+    /// 갱신 잠금이 이미 쥐어져 있음.
+    case lockAlreadyHeld
+    /// 그 밖의 실패.
+    case other
+}
+
+/// 계정 시도 하나의 끝.
+struct UsageAttemptReport: Sendable {
+    enum Result: Sendable, Equatable {
+        case success(OAuthUsageObservation)
+        case failure(UsageCollectionReason, retryAfterSeconds: Int64?, cause: UsageFailureCause)
+    }
+
+    enum PendingChange: Sendable {
+        case keep
+        case clear
+        case set(LoginRefreshBlob)
+    }
+
+    let accountID: String
+    let attemptedAtEpoch: Int64
+    let result: Result
+    let pending: PendingChange
+}
+
+/// 다음 시도까지의 간격(초). 실패는 원인별 표를 따른다.
+enum UsageCollectionSchedule {
+    static let successSeconds: Int64 = 300
+    static let credentialFailureSeconds: Int64 = 1800
+    static let ownershipSeconds: Int64 = 300
+    static let lockHeldSeconds: Int64 = 300
+    static let rateLimitDefaultSeconds: Int64 = 600
+    static let rateLimitCapSeconds: Int64 = 3600
+    static let backoffBaseSeconds: Int64 = 300
+    static let backoffCapSeconds: Int64 = 1800
+
+    /// `failures` 는 이번 실패를 센 연속 실패 수다.
+    static func delay(_ result: UsageAttemptReport.Result, failures: Int) -> Int64 {
+        switch result {
+        case .success:
+            return successSeconds
+        case .failure(_, _, .credentialRead):
+            return credentialFailureSeconds
+        case .failure(_, _, .ownershipUnconfirmed):
+            return ownershipSeconds
+        case .failure(_, _, .lockAlreadyHeld):
+            return lockHeldSeconds
+        case .failure(.rateLimited, let retryAfter, .other):
+            return min(max(retryAfter ?? rateLimitDefaultSeconds, 1), rateLimitCapSeconds)
+        case .failure(_, _, .other):
+            let doublings = min(max(failures - 1, 0), 3)
+            return min(backoffBaseSeconds << Int64(doublings), backoffCapSeconds)
+        }
+    }
+}
+
+/// 로그 줄. 고정 문구와 계정 id·사유만 싣는다.
+enum UsageCollectionLog {
+    static let subsystem = "cc-lane.usage-collect"
+    private static let logger = Logger(subsystem: subsystem, category: "collector")
+
+    static func attempt(_ id: String) -> String { "attempt \(id)" }
+    static func refreshed(_ id: String) -> String { "refresh ok \(id)" }
+    static func failed(_ reason: UsageCollectionReason, _ id: String) -> String { "failed \(reason.rawValue) \(id)" }
+
+    /// 프로덕션 기록. `log show` 에서 가려지지 않게 공개로 남긴다 — 줄에는 토큰이 없다. 수준은 `notice` 다 —
+    /// `log show` 는 기본으로 info·debug 줄을 보이지 않고 unified logging 은 info 줄을 기본으로 디스크에 남기지
+    /// 않아, 그보다 낮은 수준이면 갱신 위험을 재는 로그 집계가 늘 0 을 센다.
+    static let system: @Sendable (String) -> Void = { line in
+        logger.notice("\(line, privacy: .public)")
+    }
+}
+
+/// 계정 시도 하나. 상태를 들지 않으므로 여러 계정에서 함께 돈다.
+struct UsageCollectionAttempt: Sendable {
+    let keychainAccount: String
+    let reader: any LoginCredentialReading
+    let refresher: OAuthTokenRefresher
+    let client: OAuthUsageClient
+    /// 되쓰기를 마친 계정의 설정 디렉터리에 자격 파일 신호를 한 번 보낸다.
+    let credentialsSignal: @Sendable (InventoryAccount) -> Void
+    let log: @Sendable (String) -> Void
+    let now: @Sendable () -> Date
+
+    /// 회차가 정한 조건.
+    struct Conditions: Sendable {
+        /// 판독 유예가 끝나는 시각(ms). 지금보다 미래면 판독하지 않는다.
+        var readSuspendedUntil: Int64?
+        var refreshDisabled: Bool
+        /// 새 갱신 요청을 시작해도 되는가. 에이전트 수명 마감까지 남은 시간이 회차 상한보다 짧으면 거짓이다.
+        var requestAllowed: @Sendable () -> Bool
+        /// 그 슬롯 자격의 주인. 부를 때마다 대여·재결속 기록을 다시 읽는다.
+        var owner: @Sendable () -> UsageSlotOwner
+    }
+
+    func run(_ account: InventoryAccount, pending: LoginRefreshBlob?, conditions: Conditions) async
+        -> UsageAttemptReport {
+        let attemptedAt = OAuthUsageClient.epochSeconds(now())
+        log(UsageCollectionLog.attempt(account.id))
+        var change = UsageAttemptReport.PendingChange.keep
+        let result = await attempt(account, pending: pending, conditions: conditions, change: &change)
+        if case .failure(let reason, _, _) = result { log(UsageCollectionLog.failed(reason, account.id)) }
+        return UsageAttemptReport(accountID: account.id, attemptedAtEpoch: attemptedAt, result: result,
+                                  pending: change)
+    }
+
+    private func attempt(_ account: InventoryAccount, pending: LoginRefreshBlob?, conditions: Conditions,
+                         change: inout UsageAttemptReport.PendingChange) async -> UsageAttemptReport.Result {
+        if let until = conditions.readSuspendedUntil, until > OAuthTokenRefresher.milliseconds(now()) {
+            return .failure(.credentialUnreadable, retryAfterSeconds: nil, cause: .credentialRead)
+        }
+        // 슬롯의 자격이 이 계정 것임을 확인하지 못하면 키체인을 읽지 않고 보류 블롭도 되쓰지 않으며 사용량도 묻지
+        // 않는다 — 대여 중인 슬롯의 살아 있는 토큰은 기증자의 것이라, 그 사용량을 이 계정의 성공 관측으로 기록하게
+        // 된다. 보류 블롭은 그대로 둔다.
+        guard conditions.owner() == .own else {
+            return .failure(.credentialUnreadable, retryAfterSeconds: nil, cause: .ownershipUnconfirmed)
+        }
+        guard let slot = BorrowAssembly.slot(configDir: account.configDir, account: keychainAccount) else {
+            return .failure(.credentialUnreadable, retryAfterSeconds: nil, cause: .credentialRead)
+        }
+        let mayRefresh = !conditions.refreshDisabled
+
+        let bearer: LoginBearerToken
+        if let pending {
+            guard mayRefresh else { return .failure(.tokenExpired, retryAfterSeconds: nil, cause: .other) }
+            let outcome = await refresher.writePending(pending, slot: slot, configDir: account.configDir,
+                                                       owner: conditions.owner)
+            switch settle(outcome, account: account, change: &change) {
+            case .bearer(let token): bearer = token
+            case .failure(let result): return result
+            }
+        } else {
+            switch await reader.read(slot) {
+            case .entryMissing:
+                return .failure(.credentialMissing, retryAfterSeconds: nil, cause: .credentialRead)
+            case .failed:
+                return .failure(.credentialUnreadable, retryAfterSeconds: nil, cause: .credentialRead)
+            case .blob(let blob):
+                switch LoginCredentialProjection.project(blob) {
+                case .dead:
+                    return .failure(.tokenExpired, retryAfterSeconds: nil, cause: .other)
+                case .unrecognized:
+                    return .failure(.credentialUnreadable, retryAfterSeconds: nil, cause: .credentialRead)
+                case .live(let live):
+                    if !OAuthTokenRefresher.needsRefresh(expiresAt: live.expiresAt, at: now()) {
+                        bearer = live.bearer
+                    } else {
+                        guard mayRefresh else {
+                            return .failure(.tokenExpired, retryAfterSeconds: nil, cause: .other)
+                        }
+                        let outcome = await refresher.refresh(slot: slot, configDir: account.configDir,
+                                                              owner: conditions.owner,
+                                                              requestAllowed: conditions.requestAllowed)
+                        switch settle(outcome, account: account, change: &change) {
+                        case .bearer(let token): bearer = token
+                        case .failure(let result): return result
+                        }
+                    }
+                }
+            }
+        }
+
+        // 회차 시작의 확인은 그 뒤에 시작된 대여를 잡지 못한다. 대여는 레인 슬롯에 기증자 자격을 넣기 전에 진행
+        // 중 단계의 기록을 먼저 쓰므로, 자격을 읽은 뒤 이 판정이 서면 읽은 자격은 이 계정 것이다. 서지 않으면
+        // 사용량을 묻지 않는다. 보류 블롭은 지금까지 정한 대로 둔다.
+        guard conditions.owner() == .own else {
+            return .failure(.credentialUnreadable, retryAfterSeconds: nil, cause: .ownershipUnconfirmed)
+        }
+        switch await client.fetch(bearer) {
+        case .success(let observation):
+            return .success(observation)
+        case .failure(let reason, let retryAfter):
+            return .failure(reason, retryAfterSeconds: retryAfter, cause: .other)
+        }
+    }
+
+    private enum Settled {
+        case bearer(LoginBearerToken)
+        case failure(UsageAttemptReport.Result)
+    }
+
+    private func settle(_ outcome: OAuthRefreshOutcome, account: InventoryAccount,
+                        change: inout UsageAttemptReport.PendingChange) -> Settled {
+        switch outcome {
+        case .refreshed(let token):
+            change = .clear
+            log(UsageCollectionLog.refreshed(account.id))
+            credentialsSignal(account)
+            return .bearer(token)
+        case .alreadyFresh(let token):
+            change = .clear
+            return .bearer(token)
+        case .failed(let reason, let cause, let pending):
+            // 보류 블롭이 없는 실패는 들고 있던 보류도 버린다 — 되쓰기 직전 슬롯을 다른 쓰기 주체가 바꿔 그 블롭을
+            // 더는 쓰면 안 되는 경우다. 잠금을 쥐지 못했거나 주인을 확인하지 못한 보류 되쓰기는 블롭을 그대로
+            // 돌려준다.
+            change = pending.map { .set($0) } ?? .clear
+            return .failure(.failure(reason, retryAfterSeconds: nil, cause: cause))
+        }
+    }
+}
+
+/// 조립된 사용량 수집기. 실행 타깃은 수집 주기마다 회차를 열기만 한다.
+package struct UsageCollection: Sendable {
+    let collector: UsageCollector
+
+    /// 수집 회차 한 번. 결과는 수집 상태 파일에 남는다.
+    package func runRound(accounts: [InventoryAccount]) async {
+        _ = await collector.runRound(accounts: accounts)
+    }
+
+    /// keychain 저장소와 ACL 점검기는 로그인 판정기 입구가 만들어 넘긴다. 전송·갱신기·사용량 클라이언트·자격의
+    /// 주인 판독·갱신 중지 표지 확인을 여기서 묶는다. 대여 기록은 사용량 디렉터리의 것을, 풀 파일과 재결속
+    /// 백업은 엔진 vault 의 것을 판정마다 다시 읽는다.
+    static func assemble(store: any KeychainStore, access: any LoginCredentialAccessChecking, keychainAccount: String,
+                         usage: UsageEnvironment, engine: EngineEnv, credentialsSignal: LaneCredentialsSignal,
+                         lifetimeRemaining: @escaping @Sendable () -> Duration?) -> UsageCollection {
+        let reader = LoginKeychainReader(store: store, access: access)
+        let transport = OAuthURLSessionTransport()
+        let attempt = UsageCollectionAttempt(
+            keychainAccount: keychainAccount, reader: reader,
+            refresher: OAuthTokenRefresher(reader: reader, store: store, access: access, transport: transport),
+            client: OAuthUsageClient(transport: transport),
+            credentialsSignal: { account in
+                credentialsSignal.send(configDir: account.configDir, accountID: account.id)
+            },
+            log: UsageCollectionLog.system,
+            now: { Date() })
+        let owners = UsageSlotOwnerReader(
+            borrowRecord: BorrowRecordFile(url: usage.usageDirectory.appendingPathComponent("borrow.json")),
+            layout: engine.vault, laneConfigRoots: engine.laneConfigRoots)
+        let marker = usage.usageRefreshDisabledFile
+        let configuration = UsageCollector.Configuration(
+            stateFile: usage.usageCollectionFile, loginLedgerFile: LoginFeedLedger.file(in: usage.usageDirectory))
+        return UsageCollection(collector: UsageCollector(
+            configuration: configuration, attempt: attempt,
+            refreshDisabled: { FileManager.default.fileExists(atPath: marker.path) },
+            owner: { owners.owner(of: $0) }, lifetimeRemaining: lifetimeRemaining))
+    }
+}
+
+/// 회차 한 번의 결과.
+struct UsageCollectionRound: Sendable {
+    let state: UsageCollectionState
+    /// 이번 회차에 시도한 계정 id.
+    let attempted: [String]
+    /// 시도할 때가 됐으나 회차 상한에 닿아 다음 회차로 넘긴 계정 id.
+    let deferred: [String]
+    /// 수집 상태 파일을 쓰지 못했다.
+    let writeFailed: Bool
+}
+
+/// 수집기. 되쓰지 못한 갱신 블롭을 프로세스 메모리에만 든다.
+actor UsageCollector {
+    struct Configuration: Sendable {
+        let stateFile: URL
+        /// 로그인 판정 원장(`login-carry.json`). 판독 유예를 읽기만 한다.
+        let loginLedgerFile: URL
+        var roundLimit: Duration = LoginFeedSchedule.collectionRoundLimit
+        var concurrency = 4
+    }
+
+    private let configuration: Configuration
+    private let attempt: UsageCollectionAttempt
+    private let refreshDisabled: @Sendable () -> Bool
+    private let owner: @Sendable (InventoryAccount) -> UsageSlotOwner
+    /// 에이전트 수명 마감까지 남은 시간. 수명이 없으면 nil.
+    private let lifetimeRemaining: @Sendable () -> Duration?
+    private let now: @Sendable () -> Date
+    private var pending: [String: LoginRefreshBlob] = [:]
+
+    init(configuration: Configuration, attempt: UsageCollectionAttempt, refreshDisabled: @escaping @Sendable () -> Bool,
+         owner: @escaping @Sendable (InventoryAccount) -> UsageSlotOwner,
+         lifetimeRemaining: @escaping @Sendable () -> Duration? = { nil }) {
+        self.configuration = configuration
+        self.attempt = attempt
+        self.refreshDisabled = refreshDisabled
+        self.owner = owner
+        self.lifetimeRemaining = lifetimeRemaining
+        self.now = attempt.now
+    }
+
+    /// 보류 중인 블롭이 있는 계정 id.
+    var pendingAccounts: [String] { pending.keys.sorted() }
+
+    /// 회차 한 번. 표지 파일과 대여·재결속 기록은 회차마다 다시 읽는다.
+    func runRound(accounts: [InventoryAccount]) async -> UsageCollectionRound {
+        let started = now()
+        let roundLimit = configuration.roundLimit
+        let deadline = started.addingTimeInterval(TimeInterval(roundLimit.components.seconds))
+        let startedEpoch = OAuthUsageClient.epochSeconds(started)
+
+        var state = UsageCollectionStore.load(from: configuration.stateFile).reconciled(with: accounts)
+        for account in accounts where state.accounts[account.id] == nil {
+            state.accounts[account.id] = UsageCollectionEntry(configDir: account.configDir)
+        }
+        // 메모리에 되쓰지 못한 블롭을 둔 계정은 다음 시도 시각과 상관없이 고르고, 회차 상한이 뒤로 미루지 않게
+        // 큐 앞에 둔다 — 그동안 키체인에는 서버가 이미 회전시킨 리프레시 토큰이 남아 있다.
+        let held = accounts.filter { pending[$0.id] != nil }
+        let due = held + accounts.filter {
+            pending[$0.id] == nil && (state.accounts[$0.id]?.nextAttemptAtEpoch ?? 0) <= startedEpoch
+        }
+        let ledger = LoginFeedLedger.load(from: configuration.loginLedgerFile, loadedAt: started).contents
+        let disabled = refreshDisabled()
+        let owner = self.owner
+        let lifetimeRemaining = self.lifetimeRemaining
+        let requestAllowed: @Sendable () -> Bool = {
+            guard let remaining = lifetimeRemaining() else { return true }
+            return remaining >= roundLimit
+        }
+
+        let tasks = due.map { account in
+            (account, pending[account.id], UsageCollectionAttempt.Conditions(
+                readSuspendedUntil: Self.readSuspension(ledger, account), refreshDisabled: disabled,
+                requestAllowed: requestAllowed, owner: { owner(account) }))
+        }
+        let attempt = self.attempt
+        let now = self.now
+        let limit = max(configuration.concurrency, 1)
+        let (reports, deferred) = await withTaskGroup(of: UsageAttemptReport.self,
+                                                      returning: ([UsageAttemptReport], [String]).self) { group in
+            var queue = tasks[...]
+            var running = 0
+            var reports: [UsageAttemptReport] = []
+            while running < limit, now() < deadline, let next = queue.popFirst() {
+                group.addTask { await attempt.run(next.0, pending: next.1, conditions: next.2) }
+                running += 1
+            }
+            while let report = await group.next() {
+                reports.append(report)
+                if now() < deadline, let next = queue.popFirst() {
+                    group.addTask { await attempt.run(next.0, pending: next.1, conditions: next.2) }
+                }
+            }
+            return (reports, queue.map(\.0.id))
+        }
+
+        for report in reports {
+            apply(report, to: &state)
+        }
+        var writeFailed = false
+        do {
+            try UsageCollectionStore.write(state, to: configuration.stateFile)
+        } catch {
+            writeFailed = true
+        }
+        return UsageCollectionRound(state: state, attempted: reports.map(\.accountID).sorted(), deferred: deferred,
+                                    writeFailed: writeFailed)
+    }
+
+    private func apply(_ report: UsageAttemptReport, to state: inout UsageCollectionState) {
+        switch report.pending {
+        case .keep: break
+        case .clear: pending[report.accountID] = nil
+        case .set(let blob): pending[report.accountID] = blob
+        }
+        guard var entry = state.accounts[report.accountID] else { return }
+        entry.lastAttemptAtEpoch = report.attemptedAtEpoch
+        switch report.result {
+        case .success(let observation):
+            entry.lastSuccess = UsageCollectionSuccess(observation)
+            entry.lastReason = nil
+            entry.consecutiveFailures = 0
+        case .failure(let reason, _, _):
+            entry.lastReason = reason
+            entry.consecutiveFailures += 1
+        }
+        entry.nextAttemptAtEpoch = report.attemptedAtEpoch
+            + UsageCollectionSchedule.delay(report.result, failures: entry.consecutiveFailures)
+        state.accounts[report.accountID] = entry
+    }
+
+    /// 그 계정의 판독 유예 시각. 원장 항목의 `config_dir` 이 인벤토리와 같을 때만 믿는다.
+    private static func readSuspension(_ ledger: LoginFeedLedgerContents, _ account: InventoryAccount) -> Int64? {
+        guard let entry = ledger.entries[account.id], entry.configDir == account.configDir else { return nil }
+        return entry.record.readSuspensionUntil
+    }
+}
