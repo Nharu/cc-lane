@@ -5,8 +5,12 @@ package enum BorrowPolicyConfig {
     /// 컨트롤러 주기(초). 발행 주기의 절반이라, 60–61초로 흔들리는 발행과 맥놀이를 일으키지 않는다.
     package static let tickPeriodSeconds: Int64 = PublishSchedule.intervalSeconds / 2
 
-    /// 파일 신선도와 창 앎의 지평은 파일이 적은 발행 주기의 이 배수다.
+    /// 파일 신선도의 지평은 파일이 적은 발행 주기의 이 배수다.
     static let horizonIntervals: Int64 = 3
+
+    /// 창 앎의 관측 나이 상한(초). 판독기가 발행된 창의 출처(`oauth-usage`)에 주는 TTL 이다. 수집기는 계정마다
+    /// 300초 남짓 간격으로 관측하므로, 발행 주기의 배수로 재면 창이 관측과 관측 사이마다 모름이 된다.
+    static let windowAgeSeconds = Int64(UsageRules.sourceTTL[UsageWindow.oauthUsageSource] ?? 0)
 
     /// 차용 중 홈 실시간 창의 생존 한계(초). 판독기가 `oauth-usage` 출처 창을 살아 있다고 보는 TTL 과 같은 값이다.
     static let homeLiveSeconds: Double = 1800
@@ -74,7 +78,7 @@ struct BorrowThreshold: Sendable, Equatable {
     }
 }
 
-/// 지평 안에서 아는 창. 세 값이 모두 있다.
+/// 관측 나이 상한 안에서 아는 창. 세 값이 모두 있다.
 struct BorrowKnownWindow: Sendable, Equatable {
     let utilization: Double
     let observedAtEpoch: Double
@@ -155,7 +159,7 @@ struct BorrowTriggerHistory: Sendable, Equatable {
         processedWrittenAt = writtenAt
         processedOutcome = .none
 
-        guard let row, let sample = BorrowPolicy.sample(row, writtenAt: writtenAt, now: now, horizon: horizon) else {
+        guard let row, let sample = BorrowPolicy.sample(row, writtenAt: writtenAt, now: now) else {
             return .none
         }
         if let previous = held, previous.orgHash != sample.orgHash { held = nil }
@@ -308,7 +312,13 @@ enum BorrowPolicy {
         return horizon
     }
 
-    /// 사용률이 있고, 관측이 지평 안이고, 리셋이 아직 오지 않은 창만 안다. 리셋이 지난 창은 0 이
+    /// 사용률이 있고, 관측이 창 앎의 나이 상한(`windowAgeSeconds`) 안이고, 리셋이 아직 오지 않은 창만 안다.
+    /// 파일이 신선한지는 호출자가 `freshHorizon` 으로 먼저 본다.
+    static func known(_ window: BorrowUsageWindow?, now: Int64) -> BorrowKnownWindow? {
+        known(window, now: now, horizon: BorrowPolicyConfig.windowAgeSeconds)
+    }
+
+    /// 사용률이 있고, 관측이 `horizon` 초 안이고, 리셋이 아직 오지 않은 창만 안다. 리셋이 지난 창은 0 이
     /// 아니라 모름이다.
     static func known(_ window: BorrowUsageWindow?, now: Int64, horizon: Int64) -> BorrowKnownWindow? {
         guard let window, let utilization = window.utilization, let observed = window.observedAtEpoch,
@@ -320,11 +330,11 @@ enum BorrowPolicy {
 
     /// 아는 창이 하나라도 있으면 표본이다. 5시간 한도 없는 행은 5시간 창을 표본에 넣지 않는다 — 그 행의
     /// 홈 확인과 기증자 경보는 주간 창만 본다.
-    static func sample(_ row: BorrowUsageRow, writtenAt: Int64, now: Int64, horizon: Int64) -> BorrowSample? {
+    static func sample(_ row: BorrowUsageRow, writtenAt: Int64, now: Int64) -> BorrowSample? {
         var windows: [BorrowWindowKind: BorrowKnownWindow] = [:]
         for kind in BorrowWindowKind.allCases {
             if kind == .fiveHour && row.fiveHourUnlimited { continue }
-            if let window = known(row.window(kind), now: now, horizon: horizon) { windows[kind] = window }
+            if let window = known(row.window(kind), now: now) { windows[kind] = window }
         }
         guard !windows.isEmpty else { return nil }
         return BorrowSample(writtenAtEpoch: writtenAt, orgHash: row.orgHash, windows: windows)
@@ -418,16 +428,16 @@ enum BorrowPolicy {
     /// 후보를 순위대로 거르고, 걸린 계정마다 처음 걸린 검사의 토큰을 단다. 잠금 아래 판정(`admit`)과
     /// 센서스는 비싸므로 여기서 하지 않는다 — `firstPassing` 이 이 순서대로 하나씩 평가한다.
     ///
-    /// 검사 순서: 무인 켜짐, 예약 아님, 제외 id 아님, 두 창을 지평 안에서 앎, 5시간 하한 미만, 주간 하한
+    /// 검사 순서: 무인 켜짐, 예약 아님, 제외 id 아님, 두 창을 관측 나이 상한 안에서 앎, 5시간 하한 미만, 주간 하한
     /// 미만, 제외 그룹 아님. 파일이 신선하지 않으면 모든 계정이 창을 모른다.
     /// 순위는 `min(1 − u5, 1 − u7)` 이 큰 순, 같으면 id 순이다.
     ///
-    /// 5시간 한도 없는 행은 주간 창만 지평 안에서 알면 되고(5시간 창이 없어도 후보에 남는다), 5시간 하한을
+    /// 5시간 한도 없는 행은 주간 창만 관측 나이 상한 안에서 알면 되고(5시간 창이 없어도 후보에 남는다), 5시간 하한을
     /// 검사하지 않으며, 순위는 `1 − u7` 이다. 한도 여부를 모르는 행은 두 창을 모두 알아야 한다.
     static func screenCandidates(inventory: [InventoryAccount], snapshot: BorrowUsageSnapshot, now: Int64,
                                  excludedGroups: BorrowExcludedGroups, excludedIDs: Set<String>) -> BorrowCandidateScreen {
         var tokens: [String: BorrowCandidateToken] = [:]
-        guard let horizon = freshHorizon(snapshot, now: now) else {
+        guard freshHorizon(snapshot, now: now) != nil else {
             for account in inventory where tokens[account.id] == nil { tokens[account.id] = .windowUnknown }
             return BorrowCandidateScreen(ranked: [], tokens: tokens)
         }
@@ -441,9 +451,9 @@ enum BorrowPolicy {
             } else if excludedIDs.contains(account.id) {
                 token = .refusedDwell
             } else if let row = snapshot.row(id: account.id),
-                      let seven = known(row.sevenDay, now: now, horizon: horizon),
-                      row.fiveHourUnlimited || known(row.fiveHour, now: now, horizon: horizon) != nil {
-                let five = row.fiveHourUnlimited ? nil : known(row.fiveHour, now: now, horizon: horizon)
+                      let seven = known(row.sevenDay, now: now),
+                      row.fiveHourUnlimited || known(row.fiveHour, now: now) != nil {
+                let five = row.fiveHourUnlimited ? nil : known(row.fiveHour, now: now)
                 if let five, five.utilization >= BorrowPolicyConfig.candidateFloor.fiveHour {
                     token = .fiveHourFloor
                 } else if seven.utilization >= BorrowPolicyConfig.candidateFloor.sevenDay {
@@ -750,9 +760,9 @@ enum BorrowPolicy {
         }
     }
 
-    /// 판독의 창을 기록의 창 하나로. 모르는 창은 `.unknown` 이다.
-    static func reading(_ window: BorrowUsageWindow?, now: Int64, horizon: Int64?) -> BorrowWindowReading {
-        guard let horizon, let known = known(window, now: now, horizon: horizon) else { return .unknown }
+    /// 판독의 창을 기록의 창 하나로. 파일이 신선하지 않거나(`fresh` 가 거짓) 모르는 창은 `.unknown` 이다.
+    static func reading(_ window: BorrowUsageWindow?, now: Int64, fresh: Bool) -> BorrowWindowReading {
+        guard fresh, let known = known(window, now: now) else { return .unknown }
         return BorrowWindowReading(utilizationBP: Int64((known.utilization * 10_000).rounded()),
                                    resetsAtEpoch: Int64(known.resetsAtEpoch.rounded(.down)))
     }
@@ -764,10 +774,10 @@ enum BorrowPolicy {
     static func donor(_ account: InventoryAccount, triggerWindow: BorrowTriggerWindow, snapshot: BorrowUsageSnapshot,
                       laneConfigDir: String?, now: Int64, toleratingGrantsWrittenBy bound: Int64? = nil,
                       toleratedGrantHolders holders: [BorrowGroupMember] = [], share: Bool = false) -> BorrowDonor {
-        let horizon = freshHorizon(snapshot, now: now)
+        let fresh = freshHorizon(snapshot, now: now) != nil
         let cc = snapshot.ccRow(laneConfigDir: laneConfigDir)
-        let home = BorrowHomeWindows(fiveHour: reading(cc?.fiveHour, now: now, horizon: horizon),
-                                     sevenDay: reading(cc?.sevenDay, now: now, horizon: horizon))
+        let home = BorrowHomeWindows(fiveHour: reading(cc?.fiveHour, now: now, fresh: fresh),
+                                     sevenDay: reading(cc?.sevenDay, now: now, fresh: fresh))
         return BorrowDonor(id: account.id, configDir: account.configDir, triggerWindow: triggerWindow,
                            homeWindows: home, toleratedGrantsWrittenBy: bound, toleratedGrantHolders: holders,
                            share: share, homeFiveHourUnlimited: cc?.fiveHourUnlimited ?? false)

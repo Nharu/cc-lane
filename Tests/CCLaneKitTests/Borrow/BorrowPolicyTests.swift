@@ -89,6 +89,15 @@ import Testing
         #expect(BorrowPolicy.known(F.window(nil, observed: Double(now)), now: now, horizon: 180) == nil)
     }
 
+    /// 차용이 쓰는 창 앎은 관측 나이를 `oauth-usage` 출처 TTL(1800초)로 잰다. 수집기가 계정마다 300–360초
+    /// 간격으로 관측하므로, 관측 사이의 창(나이 181–360초)도 안다.
+    @Test(arguments: [(Int64(240), true), (360, true), (1800, true), (1801, false)])
+    func windowKnowledgeUsesTheSourceTTL(age: Int64, known: Bool) {
+        let now = Self.now
+        #expect(BorrowPolicyConfig.windowAgeSeconds == 1800)
+        #expect((BorrowPolicy.known(F.window(0.5, observed: Double(now - age)), now: now) != nil) == known)
+    }
+
     // MARK: - T4 단발
 
     @Test func knownSaturatedWindowTriggersOnce() {
@@ -100,7 +109,7 @@ import Testing
 
     @Test func staleSaturatedObservationDoesNotTrigger() {
         var history = BorrowTriggerHistory()
-        let outcome = Self.feed(&history, Self.cc(writtenAt: Self.now, utilization: 1.0, observed: Double(Self.now - 176)),
+        let outcome = Self.feed(&history, Self.cc(writtenAt: Self.now, utilization: 1.0, observed: Double(Self.now - 1796)),
                                 at: Self.now + 5)
         #expect(!outcome.isTriggered)
     }
@@ -167,6 +176,23 @@ import Testing
         Self.feed(&history, Self.cc(writtenAt: t - 60, utilization: 0.95, observed: Double(t - 70)))
         // 같은 관측이 다음 발행에 다시 실렸다.
         #expect(!Self.feed(&history, Self.cc(writtenAt: t, utilization: 0.95, observed: Double(t - 70))).isTriggered)
+    }
+
+    /// 수집기의 관측 간격(300–360초)으로 새 관측이 오는 발행열. 관측 사이 발행마다 같은 관측이 다시 실리고(나이
+    /// 181초 이상 포함), 새 관측이 실린 첫 발행이 직전 발행의 표본과 두 발행 확인을 이룬다.
+    @Test(arguments: [Int64(300), 360])
+    func confirmationAcrossCollectionInterval(interval: Int64) {
+        var history = BorrowTriggerHistory()
+        let t = Self.now
+        let first = Double(t - interval - 10)
+        var publish = t - interval
+        while publish < t {
+            #expect(!Self.feed(&history, Self.cc(writtenAt: publish, utilization: 0.95, observed: first)).isTriggered)
+            publish += 60
+        }
+        #expect(history.held?.windows[.fiveHour]?.observedAtEpoch == first)
+        let outcome = Self.feed(&history, Self.cc(writtenAt: t, utilization: 0.95, observed: Double(t - 10)))
+        #expect(outcome.confirmed == [.fiveHour: Self.reset])
     }
 
     @Test(arguments: [(Int64(180), true), (181, false)])
@@ -340,13 +366,20 @@ import Testing
     @Test func unknownWindowExcludes() {
         let inventory = ["a", "b", "c", "d"].map { F.account($0) }
         let rows = [
-            Self.usageRow("a", org: "oa", five: 0.1, seven: 0.1, fiveObserved: F.now - 181),
+            Self.usageRow("a", org: "oa", five: 0.1, seven: 0.1, fiveObserved: F.now - 1801),
             Self.usageRow("b", org: "ob", five: 0.1, seven: 0.1, sevenResets: Double(F.now)),
             Self.usageRow("c", org: "oc", five: 0.1, seven: nil),
         ]
         let screen = Self.screen(rows, inventory: inventory)
         #expect(screen.ranked.isEmpty)
         #expect(screen.tokens == ["a": .windowUnknown, "b": .windowUnknown, "c": .windowUnknown, "d": .windowUnknown])
+    }
+
+    /// 신선한 파일에서 관측 나이가 수집 간격 안(200–300초)인 창은 후보 선별이 안다.
+    @Test(arguments: [Int64(200), 240, 300])
+    func collectionIntervalAgeKeepsTheCandidate(age: Int64) {
+        let rows = [Self.usageRow("a", org: "oa", five: 0.1, seven: 0.1, fiveObserved: F.now - age)]
+        #expect(Self.ranked(rows, inventory: [F.account("a")]) == ["a"])
     }
 
     /// 신선하지 않은 파일에서는 모든 계정이 창을 모른다 — 다른 검사보다 먼저다.
@@ -916,7 +949,7 @@ import Testing
         let t = F.now
         let snapshot = F.snapshot(writtenAt: t, [
             F.row("cc", org: "home", five: F.window(0.9512, observed: Double(t - 5), resets: Double(t + 100) + 0.7),
-                  seven: F.window(0.5, observed: Double(t - 500))),
+                  seven: F.window(0.5, observed: Double(t - 1801))),
         ])
         // 체인이면 표지의 앞 기록 값을 그대로 싣는다 — 정책은 받은 값을 바꾸지 않는다.
         let donor = BorrowPolicy.donor(F.account("u3"), triggerWindow: .manual, snapshot: snapshot,
@@ -1047,11 +1080,11 @@ import Testing
         let t = F.now
         let unlimited = Self.row("cc", five: 1.0, seven: 0.2, unlimited: true)
         let limited = Self.row("cc", five: 1.0, seven: 0.2, unlimited: false)
-        let sample = BorrowPolicy.sample(unlimited, writtenAt: t, now: t, horizon: 180)
+        let sample = BorrowPolicy.sample(unlimited, writtenAt: t, now: t)
         #expect(sample?.windows[.fiveHour] == nil)
         #expect(sample?.windows[.sevenDay] != nil)
         #expect(BorrowPolicy.sample(Self.row("cc", five: 1.0, seven: nil, unlimited: true),
-                                    writtenAt: t, now: t, horizon: 180) == nil)
+                                    writtenAt: t, now: t) == nil)
 
         for (row, triggered) in [(unlimited, false), (limited, true)] {
             var history = BorrowTriggerHistory()

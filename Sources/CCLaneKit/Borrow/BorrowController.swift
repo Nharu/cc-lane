@@ -391,7 +391,7 @@ package actor BorrowController {
         var donorFiveHour: BorrowWindowReading?
         if let usage, let donor = record?.donor, let row = usage.row(id: donor.id) {
             donorFiveHour = BorrowPolicy.reading(row.fiveHour, now: now,
-                                                 horizon: BorrowPolicy.freshHorizon(usage, now: now))
+                                                 fresh: BorrowPolicy.freshHorizon(usage, now: now) != nil)
         }
         var publishOverdue = false
         if let record, record.phase == .returning(.publish), let horizon = Self.publishHorizon(usage) {
@@ -600,11 +600,11 @@ package actor BorrowController {
     private func knownCCWindows(_ ccRow: BorrowUsageRow?,
                                 reading: Reading) -> [BorrowWindowKind: BorrowKnownWindow] {
         guard let usage = reading.usage, let ccRow,
-              let horizon = BorrowPolicy.freshHorizon(usage, now: reading.now)
+              BorrowPolicy.freshHorizon(usage, now: reading.now) != nil
         else { return [:] }
         var windows: [BorrowWindowKind: BorrowKnownWindow] = [:]
         for kind in BorrowWindowKind.allCases {
-            if let window = BorrowPolicy.known(ccRow.window(kind), now: reading.now, horizon: horizon) {
+            if let window = BorrowPolicy.known(ccRow.window(kind), now: reading.now) {
                 windows[kind] = window
             }
         }
