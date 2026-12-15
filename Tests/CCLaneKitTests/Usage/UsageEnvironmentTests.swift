@@ -44,6 +44,22 @@ import Foundation
         #expect(moved.weeklyResetMissesFile.path == "/x/state/cc-lane/weekly-reset-misses.jsonl")
     }
 
+    @Test func collectionPathsFollowStateRoot() throws {
+        let plain = try UsageEnvironment.resolve(home: Self.home, xdgConfigHome: nil, xdgStateHome: nil)
+        #expect(plain.usageCollectionFile.path == "/fixture/home/.local/state/cc-lane/usage-collection.json")
+        #expect(plain.usageRefreshDisabledFile.path == "/fixture/home/.local/state/cc-lane/usage-refresh.disabled")
+        #expect(plain.usageCollectionInstallFile.path
+                == "/fixture/home/.local/state/cc-lane/usage-collection-install.json")
+        let moved = try UsageEnvironment.resolve(home: Self.home, xdgConfigHome: nil, xdgStateHome: "/x/state")
+        #expect(moved.usageCollectionFile.path == "/x/state/cc-lane/usage-collection.json")
+        #expect(moved.usageRefreshDisabledFile.path == "/x/state/cc-lane/usage-refresh.disabled")
+        #expect(moved.usageCollectionInstallFile.path == "/x/state/cc-lane/usage-collection-install.json")
+        // 세 파일 모두 usage.json 옆이다.
+        for file in [moved.usageCollectionFile, moved.usageRefreshDisabledFile, moved.usageCollectionInstallFile] {
+            #expect(file.deletingLastPathComponent() == moved.usageDirectory)
+        }
+    }
+
     @Test func emptyXDGIsUnset() throws {
         let environment = try UsageEnvironment.resolve(home: Self.home, xdgConfigHome: "", xdgStateHome: "",
                                                        trackerPlist: "")
