@@ -44,15 +44,6 @@ import Foundation
         #expect(moved.weeklyResetMissesFile.path == "/x/state/cc-lane/weekly-reset-misses.jsonl")
     }
 
-    @Test func collectionPathsFollowStateRoot() throws {
-        let plain = try UsageEnvironment.resolve(home: Self.home, xdgConfigHome: nil, xdgStateHome: nil)
-        #expect(plain.usageCollectionFile.path == "/fixture/home/.local/state/cc-lane/usage-collection.json")
-        #expect(plain.usageRefreshDisabledFile.path == "/fixture/home/.local/state/cc-lane/usage-refresh.disabled")
-        let moved = try UsageEnvironment.resolve(home: Self.home, xdgConfigHome: nil, xdgStateHome: "/x/state")
-        #expect(moved.usageCollectionFile.path == "/x/state/cc-lane/usage-collection.json")
-        #expect(moved.usageRefreshDisabledFile.path == "/x/state/cc-lane/usage-refresh.disabled")
-    }
-
     @Test func emptyXDGIsUnset() throws {
         let environment = try UsageEnvironment.resolve(home: Self.home, xdgConfigHome: "", xdgStateHome: "",
                                                        trackerPlist: "")
