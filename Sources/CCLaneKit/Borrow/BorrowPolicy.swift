@@ -652,7 +652,8 @@ enum BorrowPolicy {
 
     /// 홈 실시간 창. 조직이 홈과 같은 계정들의 수집 상태 파일 마지막 성공 관측 가운데, 생존 한계 안에서 관측된
     /// 가장 최근 것을 쓴다. 홈 조직을 모르거나 그런 관측이 없으면 모른다. 리셋이 지난 창과 응답이 보고하지
-    /// 않은 창도 모른다.
+    /// 않은 창도 모른다. 차용 중에는 홈 계정의 레인 슬롯에 기증자 자격이 들어 홈 계정이 관측되지 않으므로,
+    /// 차용 전 마지막 성공에서 생존 한계가 지나면 모른다.
     static func homeLive(observations: [BorrowHomeObservation], homeOrg: String?, now: Int64) -> BorrowHomeLive {
         guard let homeOrg else { return .unknown }
         var best: UsageCollectionSuccess?
@@ -675,12 +676,11 @@ enum BorrowPolicy {
     ///
     /// 홈 하한은 창마다 본다. 실시간 창을 알면 그 값이 하한 미만이어야 하고, 모르면 기록된 그 창이
     /// 하한 미만이었거나 그 창의 리셋이 지났을 때 선다. 트리거 창이 `manual`·`rejected` 이거나 없거나,
-    /// 기록된 트리거 창의 리셋을 모르면 따질 리셋이 없으므로 리셋 조건은 선 것으로 보고, 두 실시간 창을
-    /// 모두 알고 둘 다 하한 미만이어야 한다.
+    /// 기록된 트리거 창의 리셋을 모르면 따질 리셋이 없으므로 리셋 조건은 선 것으로 보고, 홈 하한은 같은
+    /// 창별 규칙으로 본다 — 차용 중에는 홈 계정이 관측되지 않아 실시간 창을 모르는 때가 많다.
     ///
-    /// 홈이 5시간 한도 없음으로 기록된 차용은 홈 하한을 주간 창만으로 보고, 따질 리셋이 없을 때도 주간 실시간
-    /// 창만 요구한다. 트리거 창이 `fiveHour` 여도(체인 차용이 이전 기록의 트리거 창을 넘긴 경우) 리셋 조건은
-    /// 주간 창의 리셋이다.
+    /// 홈이 5시간 한도 없음으로 기록된 차용은 홈 하한을 주간 창만으로 본다. 트리거 창이 `fiveHour` 여도(체인
+    /// 차용이 이전 기록의 트리거 창을 넘긴 경우) 리셋 조건은 주간 창의 리셋이다.
     static func returnConditions(record: BorrowRecord, live: BorrowHomeLive, now: Int64) -> BorrowReturnConditions {
         let dwellMet = now - record.sinceEpoch >= BorrowPolicyConfig.dwellSeconds
         let axes: [BorrowWindowKind] = record.homeFiveHourUnlimited ? [.sevenDay] : BorrowWindowKind.allCases
@@ -692,13 +692,6 @@ enum BorrowPolicy {
         } else {
             kind = nil
         }
-        guard let kind, let resets = reading(record.homeWindows, kind).resetsAtEpoch else {
-            let below = axes.allSatisfy { kind in
-                live.utilization(kind).map { $0 < BorrowPolicyConfig.returnFloor.value(kind) } ?? false
-            }
-            return BorrowReturnConditions(resetPassed: true, homeBelow: below, dwellMet: dwellMet)
-        }
-        let resetPassed = resets <= now
         let homeBelow = axes.allSatisfy { kind in
             let floor = BorrowPolicyConfig.returnFloor.value(kind)
             if let utilization = live.utilization(kind) { return utilization < floor }
@@ -707,7 +700,10 @@ enum BorrowPolicy {
             if let resets = recorded.resetsAtEpoch, resets <= now { return true }
             return false
         }
-        return BorrowReturnConditions(resetPassed: resetPassed, homeBelow: homeBelow, dwellMet: dwellMet)
+        guard let kind, let resets = reading(record.homeWindows, kind).resetsAtEpoch else {
+            return BorrowReturnConditions(resetPassed: true, homeBelow: homeBelow, dwellMet: dwellMet)
+        }
+        return BorrowReturnConditions(resetPassed: resets <= now, homeBelow: homeBelow, dwellMet: dwellMet)
     }
 
     private static func reading(_ windows: BorrowHomeWindows, _ kind: BorrowWindowKind) -> BorrowWindowReading {

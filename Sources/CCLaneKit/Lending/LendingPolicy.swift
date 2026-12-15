@@ -23,8 +23,9 @@ enum LendingPolicyConfig {
     /// 무인 여유 이력: 닫힘이면 이 값 미만에서 열고, 열림이면 `headroomCloseAtBp` 이상에서 닫는다.
     static let headroomOpenBelowBp: Int64 = 3000
     static let headroomCloseAtBp: Int64 = 5000
-    /// cc 창 관측이 이보다 오래면 낡았다(초).
-    static let staleSeconds = 300.0
+    /// 창 관측 나이 상한(초) — 판독기가 `oauth-usage` 출처에 주는 TTL. 계정별 수집 간격이 300~360초라 그보다
+    /// 짧은 한도는 수집 주기마다 창을 낡음으로 깜박이게 한다.
+    static let staleSeconds = Double(BorrowPolicyConfig.windowAgeSeconds)
 }
 
 /// 결정이 보는 cc 창 하나.
@@ -348,14 +349,15 @@ enum LendingPolicy {
         return screen.ranked.contains { loggedIn.contains($0.id) }
     }
 
-    /// 무인 여유 H_u = 무인 허용이고 예약이 아니며 7일 창을 아는 계정들의 (10000 − u7) 합.
+    /// 무인 여유 H_u = 무인 허용이고 예약이 아니며 7일 창을 아는 계정들의 (10000 − u7) 합. 파일이 낡았으면 0
+    /// 이고, 창의 앎은 관측 나이를 출처 TTL 로 잰다.
     static func unattendedHeadroomBp(inventory: [InventoryAccount], snapshot: BorrowUsageSnapshot?,
                                      now: Int64) -> Int64 {
-        guard let snapshot, let horizon = BorrowPolicy.freshHorizon(snapshot, now: now) else { return 0 }
+        guard let snapshot, BorrowPolicy.freshHorizon(snapshot, now: now) != nil else { return 0 }
         var total: Int64 = 0
         for account in inventory where account.unattended == .enabled && !account.interactiveReserved {
             guard let row = snapshot.row(id: account.id),
-                  let seven = BorrowPolicy.known(row.sevenDay, now: now, horizon: horizon)
+                  let seven = BorrowPolicy.known(row.sevenDay, now: now)
             else { continue }
             total += max(0, LendingPolicyConfig.fullBp - basisPoints(seven.utilization))
         }

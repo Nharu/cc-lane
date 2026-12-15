@@ -221,6 +221,32 @@ import Testing
         #expect(LendingPolicy.unattendedHeadroomBp(inventory: inventory, snapshot: nil, now: F.now) == 0)
     }
 
+    /// 창 관측 나이는 출처 TTL(1800초)로 잰다. 계정별 수집 간격(300~360초)만큼 지난 창도 알려짐이다.
+    @Test func lendingWindowAgeFollowsTheSourceTTL() {
+        #expect(LendingPolicyConfig.staleSeconds == 1800)
+        let base = Self.v35()
+        func reason(age: Double) -> LendingReason? {
+            LendingPolicy.decide(Self.input(fiveHour: Self.window(0.1, resetsIn: 3600, observedAgo: age),
+                                            sevenDay: Self.window(Self.bp(4800), resetsIn: 66_600, observedAgo: age),
+                                            state: base.state)).reason
+        }
+        for age in [200.0, 240, 300, 301, 360, 1799, 1800] { #expect(reason(age: age) == nil) }
+        #expect(reason(age: 1801) == .windowStale)
+    }
+
+    @Test func unattendedHeadroomCountsWeeksWithinTheSourceTTL() {
+        let inventory = [F.account("u1"), F.account("u2")]
+        let snapshot = F.snapshot(writtenAt: F.now, [
+            F.row("u1", org: "o-u1", five: nil, seven: F.window(0.6, observed: Double(F.now - 240))),
+            F.row("u2", org: "o-u2", five: nil, seven: F.window(0.75, observed: Double(F.now - 1801))),
+        ])
+        #expect(LendingPolicy.unattendedHeadroomBp(inventory: inventory, snapshot: snapshot, now: F.now) == 4000)
+        let staleFile = F.snapshot(writtenAt: F.now - 181, [
+            F.row("u1", org: "o-u1", five: nil, seven: F.window(0.6, observed: Double(F.now - 240))),
+        ])
+        #expect(LendingPolicy.unattendedHeadroomBp(inventory: inventory, snapshot: staleFile, now: F.now) == 0)
+    }
+
     // MARK: 기증 후보와 체류
 
     private static func observed(_ utilization: Double) -> BorrowUsageWindow {
@@ -371,8 +397,8 @@ import Testing
         #expect(reason(sevenDay: nil) == .windowUnknown)
         #expect(reason(fiveHour: nil) == .windowUnknown)
         #expect(reason(sevenDay: Self.window(Self.bp(4000), resetsIn: nil)) == .windowUnknown)
-        #expect(reason(fiveHour: Self.window(0.1, resetsIn: 3600, observedAgo: 301)) == .windowStale)
-        #expect(reason(fiveHour: Self.window(0.1, resetsIn: 3600, observedAgo: 300)) == nil)
+        #expect(reason(fiveHour: Self.window(0.1, resetsIn: 3600, observedAgo: 1801)) == .windowStale)
+        #expect(reason(fiveHour: Self.window(0.1, resetsIn: 3600, observedAgo: 1800)) == nil)
         #expect(reason(ccOrg: "ffffffffffffffff") == .orgMismatch)
         #expect(reason(ccOrg: nil) == .orgMismatch)
     }
@@ -566,7 +592,7 @@ import Testing
             Self.input(fiveHour: fiveHour, sevenDay: sevenDay, state: base.state)
         }
         let high = Self.window(0.6, resetsIn: 3600)
-        let stale = Self.window(0.1, resetsIn: 3600, observedAgo: 301)
+        let stale = Self.window(0.1, resetsIn: 3600, observedAgo: 1801)
         #expect(LendingPolicy.decide(Self.unlimited(input(fiveHour: nil))).reason == nil)
         #expect(LendingPolicy.decide(Self.unlimited(input(fiveHour: high))).state == .open)
         #expect(LendingPolicy.decide(Self.unlimited(input(fiveHour: stale))).reason == nil)
@@ -575,7 +601,7 @@ import Testing
         #expect(LendingPolicy.decide(input(fiveHour: high)).reason == .fiveHourCap)
         #expect(LendingPolicy.decide(input(fiveHour: stale)).reason == .windowStale)
 
-        let staleSeven = Self.window(Self.bp(4800), resetsIn: 66_600, observedAgo: 301)
+        let staleSeven = Self.window(Self.bp(4800), resetsIn: 66_600, observedAgo: 1801)
         #expect(LendingPolicy.decide(Self.unlimited(input(fiveHour: nil, sevenDay: staleSeven))).reason == .windowStale)
         #expect(LendingPolicy.decide(Self.unlimited(input(fiveHour: nil, sevenDay: nil))).reason == .windowUnknown)
     }
