@@ -331,13 +331,57 @@ struct UsageCollectionAttempt: Sendable {
     }
 }
 
+/// 첫 설치의 갱신 중지. 설치 기록 파일이 없으면 회차를 열기 전에 갱신 중지 표지를 만들고 그다음 기록을 남긴다.
+/// 기록이 있으면 표지를 건드리지 않는다 — 사람이 지운 표지는 재설치나 수집 상태 파일의 삭제·손상에도 다시 생기지
+/// 않는다. 표지를 만들지 못하면 기록을 남기지 않아 다음 회차가 다시 시도한다.
+struct UsageCollectionInstall: Sendable {
+    static let schema = "cc-lane-usage-collection-install v1"
+
+    let record: URL
+    let marker: URL
+    let now: @Sendable () -> Date
+
+    /// 회차 전에 부른다. 표지가 있어야 하는데 만들지 못했으면 참이고, 그 회차는 갱신과 되쓰기 없이 사용량만 받는다.
+    func prepare() -> Bool {
+        let files = FileManager.default
+        guard !files.fileExists(atPath: record.path) else { return false }
+        if !files.fileExists(atPath: marker.path) {
+            do {
+                try StoreIO.ensureDirectory(at: marker.deletingLastPathComponent())
+                try StoreIO.writeAtomic(Data(), to: marker)
+            } catch {
+                return true
+            }
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        if let data = try? encoder.encode(Record(schema: Self.schema,
+                                                 installedAtEpoch: OAuthUsageClient.epochSeconds(now()))) {
+            try? StoreIO.writeAtomic(data, to: record)
+        }
+        return false
+    }
+
+    private struct Record: Codable {
+        let schema: String
+        let installedAtEpoch: Int64
+
+        enum CodingKeys: String, CodingKey {
+            case schema
+            case installedAtEpoch = "installed_at_epoch"
+        }
+    }
+}
+
 /// 조립된 사용량 수집기. 실행 타깃은 수집 주기마다 회차를 열기만 한다.
 package struct UsageCollection: Sendable {
     let collector: UsageCollector
+    let install: UsageCollectionInstall
 
-    /// 수집 회차 한 번. 결과는 수집 상태 파일에 남는다.
+    /// 수집 회차 한 번. 첫 설치의 갱신 중지를 먼저 확인한다. 결과는 수집 상태 파일에 남는다.
     package func runRound(accounts: [InventoryAccount]) async {
-        _ = await collector.runRound(accounts: accounts)
+        let markerMissing = install.prepare()
+        _ = await collector.runRound(accounts: accounts, refreshForcedOff: markerMissing)
     }
 
     /// keychain 저장소와 ACL 점검기는 로그인 판정기 입구가 만들어 넘긴다. 전송·갱신기·사용량 클라이언트·자격의
@@ -363,10 +407,13 @@ package struct UsageCollection: Sendable {
         let marker = usage.usageRefreshDisabledFile
         let configuration = UsageCollector.Configuration(
             stateFile: usage.usageCollectionFile, loginLedgerFile: LoginFeedLedger.file(in: usage.usageDirectory))
-        return UsageCollection(collector: UsageCollector(
-            configuration: configuration, attempt: attempt,
-            refreshDisabled: { FileManager.default.fileExists(atPath: marker.path) },
-            owner: { owners.owner(of: $0) }, lifetimeRemaining: lifetimeRemaining))
+        return UsageCollection(
+            collector: UsageCollector(
+                configuration: configuration, attempt: attempt,
+                refreshDisabled: { FileManager.default.fileExists(atPath: marker.path) },
+                owner: { owners.owner(of: $0) }, lifetimeRemaining: lifetimeRemaining),
+            install: UsageCollectionInstall(record: usage.usageCollectionInstallFile, marker: marker,
+                                            now: { Date() }))
     }
 }
 
@@ -414,8 +461,9 @@ actor UsageCollector {
     /// 보류 중인 블롭이 있는 계정 id.
     var pendingAccounts: [String] { pending.keys.sorted() }
 
-    /// 회차 한 번. 표지 파일과 대여·재결속 기록은 회차마다 다시 읽는다.
-    func runRound(accounts: [InventoryAccount]) async -> UsageCollectionRound {
+    /// 회차 한 번. 표지 파일과 대여·재결속 기록은 회차마다 다시 읽는다. `refreshForcedOff` 면 표지가 없어도
+    /// 갱신과 되쓰기를 하지 않는다 — 첫 설치에서 표지를 만들지 못한 회차다.
+    func runRound(accounts: [InventoryAccount], refreshForcedOff: Bool = false) async -> UsageCollectionRound {
         let started = now()
         let roundLimit = configuration.roundLimit
         let deadline = started.addingTimeInterval(TimeInterval(roundLimit.components.seconds))
@@ -432,7 +480,7 @@ actor UsageCollector {
             pending[$0.id] == nil && (state.accounts[$0.id]?.nextAttemptAtEpoch ?? 0) <= startedEpoch
         }
         let ledger = LoginFeedLedger.load(from: configuration.loginLedgerFile, loadedAt: started).contents
-        let disabled = refreshDisabled()
+        let disabled = refreshForcedOff || refreshDisabled()
         let owner = self.owner
         let lifetimeRemaining = self.lifetimeRemaining
         let requestAllowed: @Sendable () -> Bool = {

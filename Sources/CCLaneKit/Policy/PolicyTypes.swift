@@ -138,7 +138,7 @@ enum UsageFileFacts: Sendable, Equatable {
 enum UsageRules {
     static let schema = "cc-lane-usage v1"
     /// 출처별 창 TTL(초). 여기 없는 출처는 모름이다.
-    static let sourceTTL: [String: Double] = ["tracker": 1800]
+    static let sourceTTL: [String: Double] = ["oauth-usage": 1800]
     /// 파일 신선도 배수.
     static let staleMultiplier: Double = 3
     /// 이만큼 넘게 미래로 찍힌 시각은 모름이다.

@@ -130,8 +130,7 @@ import Foundation
         let inventory = InventoryEnvironment(home: home.path,
                                              inventoryFile: fixture.root.appendingPathComponent("accounts.json"),
                                              leasesDirectory: fixture.root.appendingPathComponent("leases", isDirectory: true))
-        let usage = UsageEnvironment(inventory: inventory, usageFile: fixture.root.appendingPathComponent("usage.json"),
-                                     trackerPlist: fixture.root.appendingPathComponent("tracker.plist"))
+        let usage = UsageEnvironment(inventory: inventory, usageFile: fixture.root.appendingPathComponent("usage.json"))
         let daemonDir = fixture.root.appendingPathComponent("daemon", isDirectory: true)
         try fm.createDirectory(at: daemonDir, withIntermediateDirectories: true)
         return try InteractiveLaneRuntime(

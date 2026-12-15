@@ -17,13 +17,16 @@ struct RunnerFixture {
     static let programPath = "/opt/cc-lane-fixture/libexec/cc-lane"
     static let prescription = "fixture: XDG_STATE_HOME 처방"
 
-    /// 계정 하나가 로그인했고 트래커 행이 있는 홈 — 발행기가 정상 봉투를 쓴다.
+    /// 계정 하나가 로그인했고 성공 수집 항목이 있는 홈 — 발행기가 정상 봉투를 쓴다.
     init(trash: FixtureTrash) throws {
         usage = try UsageFixture(trash: trash)
         let work = try usage.account("work", org: UsageFixture.orgA)
         try usage.writeInventory([("work", work)])
-        try usage.writeTracker("[\(UsageFixture.profile(org: UsageFixture.orgA))]")
+        try usage.writeCollection(Self.collection)
     }
+
+    /// 픽스처 홈의 수집 상태. 다른 상태 루트로 발행할 때도 같은 항목을 그 루트에 둔다.
+    static let collection = [UsageFixture.ok("work")]
 
     var home: String { usage.inventory.home }
     var launchAgents: URL { URL(fileURLWithPath: home).appendingPathComponent("Library/LaunchAgents", isDirectory: true) }
@@ -39,12 +42,11 @@ struct RunnerFixture {
         try UsageEnvironment.resolve(home: home, xdgConfigHome: nil, xdgStateHome: xdgStateHome)
     }
 
-    /// 주어진 환경의 사용량 파일 자리에 픽스처 트래커로 발행한다.
+    /// 주어진 환경의 사용량 파일 자리에 픽스처 수집 상태로 발행한다.
     func publish(into environment: UsageEnvironment, at date: Date = RunnerFixture.now,
                  interval: Int64 = RunnerFixture.interval) throws {
-        let target = UsageEnvironment(inventory: environment.inventory, usageFile: environment.usageFile,
-                                      trackerPlist: usage.trackerPlist)
-        try UsagePublisher(environment: target, publishIntervalSeconds: interval).publishOnce(now: date)
+        try usage.writeCollection(Self.collection, to: environment.usageCollectionFile)
+        try UsagePublisher(environment: environment, publishIntervalSeconds: interval).publishOnce(now: date)
     }
 
     /// 로그에 원문 줄을 덧붙인다(디렉터리가 없으면 만든다).

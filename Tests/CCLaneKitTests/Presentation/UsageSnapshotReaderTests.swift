@@ -12,7 +12,7 @@ import Foundation
     private static func window(utilization: Any = 0.42,
                                resetsIn: Double? = 3600,
                                observedAgo: Double = 60,
-                               source: Any? = "tracker") -> [String: Any] {
+                               source: Any? = "oauth-usage") -> [String: Any] {
         var w: [String: Any] = [
             "utilization": utilization,
             "observed_at_epoch": nowEpoch - observedAgo,
@@ -129,7 +129,7 @@ import Foundation
         #expect(Self.decode(Self.fixture(interval: "60")).fileFailure == .envelopeMalformed)
     }
 
-    /// 창의 TTL 경계 — tracker 는 1800 초.
+    /// 창의 TTL 경계 — oauth-usage 는 1800 초.
     @Test func windowPastSourceTTLIsUnknown() {
         let fresh = Self.decode(Self.fixture(accounts: [Self.account("a", fiveHour: Self.window(observedAgo: 1800))]))
         #expect(fresh.usage(for: "a").fiveHour.knownUtilization == 0.42)
@@ -150,9 +150,15 @@ import Foundation
         #expect(!staleAndReset.usage(for: "a").fiveHour.isUnknown)
     }
 
+    /// TTL 표에 없는 출처는 모름이다. `tracker` 도 이제 TTL 없는 출처다 — 갓 관측한 창도 알려지지 않는다.
     @Test func sourceWithoutContractTTLIsUnknown() {
         let unknownSource = Self.decode(Self.fixture(accounts: [Self.account("a", fiveHour: Self.window(source: "poll"))]))
         #expect(unknownSource.usage(for: "a").fiveHour == .unknown(.sourceWithoutTTL))
+        let tracker = Self.decode(Self.fixture(accounts: [
+            Self.account("a", fiveHour: Self.window(observedAgo: 1, source: "tracker")),
+        ]))
+        #expect(tracker.usage(for: "a").fiveHour == .unknown(.sourceWithoutTTL))
+        #expect(tracker.usage(for: "a").sevenDay.knownUtilization == 0.1)
         let noSource = Self.decode(Self.fixture(accounts: [Self.account("a", fiveHour: Self.window(source: nil))]))
         #expect(noSource.usage(for: "a").fiveHour == .unknown(.sourceWithoutTTL))
     }
@@ -168,7 +174,7 @@ import Foundation
     @Test func malformedOrAbsentWindowsAreUnknown() {
         let snapshot = Self.decode(Self.fixture(accounts: [
             Self.account("a", fiveHour: nil, sevenDay: NSNull()),
-            Self.account("b", fiveHour: Self.window(utilization: true), sevenDay: ["source": "tracker"]),
+            Self.account("b", fiveHour: Self.window(utilization: true), sevenDay: ["source": "oauth-usage"]),
         ]))
         #expect(snapshot.usage(for: "a").fiveHour == .unknown(.windowAbsent))
         #expect(snapshot.usage(for: "a").sevenDay == .unknown(.windowAbsent))
@@ -257,6 +263,55 @@ import Foundation
             #expect(!usage(limit).fiveHourUnlimited, "\(String(describing: limit))")
         }
         #expect(!AccountUsage.unknown(id: "a", reason: .fileMissing).fiveHourUnlimited)
+    }
+
+    // MARK: 수집 결과
+
+    private static func usage(collection: Any?) -> AccountUsage {
+        var account = Self.account("a")
+        if let collection { account["collection"] = collection }
+        return Self.decode(Self.fixture(accounts: [account])).usage(for: "a")
+    }
+
+    /// `collection` 객체의 네 칸을 읽고, 창 판독은 흔들지 않는다.
+    @Test func collectionIsReadFieldByField() {
+        let failed = Self.usage(collection: [
+            "state": "failed", "reason": "rate-limited",
+            "attempted_at_epoch": Self.nowEpoch - 30, "succeeded_at_epoch": Self.nowEpoch - 900,
+        ])
+        #expect(failed.collection == CollectionReading(state: .failed, reason: "rate-limited",
+                                                       attemptedAtEpoch: Self.nowEpoch - 30,
+                                                       succeededAtEpoch: Self.nowEpoch - 900))
+        #expect(failed.fiveHour.knownUtilization == 0.42)
+
+        let ok = Self.usage(collection: [
+            "state": "ok", "reason": NSNull(),
+            "attempted_at_epoch": Self.nowEpoch - 60, "succeeded_at_epoch": Self.nowEpoch - 60,
+        ])
+        #expect(ok.collection == CollectionReading(state: .ok, reason: nil, attemptedAtEpoch: Self.nowEpoch - 60,
+                                                   succeededAtEpoch: Self.nowEpoch - 60))
+
+        let pending = Self.usage(collection: [
+            "state": "pending", "reason": NSNull(), "attempted_at_epoch": NSNull(), "succeeded_at_epoch": NSNull(),
+        ])
+        #expect(pending.collection == CollectionReading(state: .pending, reason: nil, attemptedAtEpoch: nil,
+                                                        succeededAtEpoch: nil))
+    }
+
+    /// 객체가 아니거나 `state` 가 값 밖이면 수집 결과가 없는 것이다. 칸의 형이 다르면 그 칸만 비운다.
+    @Test func malformedCollectionIsIgnored() {
+        let cases: [Any?] = [nil, NSNull(), "ok", 1, [["state": "ok"]], [:] as [String: Any],
+                             ["state": "OK"], ["state": "unknown"], ["state": true], ["state": NSNull()]]
+        for value in cases {
+            let usage = Self.usage(collection: value)
+            #expect(usage.collection == nil, "\(String(describing: value))")
+            #expect(usage.fiveHour.knownUtilization == 0.42, "\(String(describing: value))")
+        }
+        let wrongTypes = Self.usage(collection: [
+            "state": "failed", "reason": 7, "attempted_at_epoch": "1800000000", "succeeded_at_epoch": true,
+        ])
+        #expect(wrongTypes.collection == CollectionReading(state: .failed, reason: nil, attemptedAtEpoch: nil,
+                                                           succeededAtEpoch: nil))
     }
 
     @Test func accountAbsentFromFileIsUnknown() {

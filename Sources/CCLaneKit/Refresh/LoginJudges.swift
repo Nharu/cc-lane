@@ -49,6 +49,19 @@ package enum LoginJudges {
             usage: usage, engine: engine, credentialsSignal: credentialsSignal, lifetimeRemaining: lifetimeRemaining)
     }
 
+    /// 수집기가 읽는 엔진 환경. 차용 명령과 같은 자리 — 계정 홈의 cc 레인 디렉터리 아래 vault 와 두 레인의
+    /// 설정 디렉터리 — 를 가리키고, 실행 상태 자리는 사용량 디렉터리다. 수집기는 그 vault 의 풀 파일·재결속
+    /// 백업과 레인 설정 디렉터리 표만 읽는다.
+    package static func usageEngine(_ usage: UsageEnvironment) -> EngineEnv {
+        let accountHome = URL(fileURLWithPath: usage.inventory.home, isDirectory: true)
+        let ccLane = accountHome.appendingPathComponent(FeatureSwitch.laneDirectoryName, isDirectory: true)
+        return EngineEnv(vaultRoot: ccLane.appendingPathComponent("vault", isDirectory: true),
+                         runStateRoot: usage.usageDirectory,
+                         laneConfigRoots: [LaneID.cc.rawValue: ccLane,
+                                           LaneID.cci.rawValue: accountHome.appendingPathComponent(".claude-cci",
+                                                                                                  isDirectory: true)])
+    }
+
     /// 사용자 기본 keychain 의 파일 경로. CC 는 경로 없이 쓰므로 자격 항목이 여기에 있다. 풀지 못하면
     /// 판정기를 조립하지 말아야 한다 — 추측한 경로는 풀 전체를 신선한 logged_out 으로 만든다.
     package static func defaultKeychainPath() throws(KeychainError) -> String {

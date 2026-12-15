@@ -147,7 +147,7 @@ import Testing
         let clock = fx.clock
         let wiring = BorrowControllerWiring(
             usage: BorrowUsageFile(url: usageFile(fx)), inventory: base.inventory, flag: base.flag, records: fx.records,
-            pool: base.pool, tracker: base.tracker, census: base.census, leases: base.leases,
+            pool: base.pool, collection: base.collection, census: base.census, leases: base.leases,
             homeOrg: BorrowVaultHomeOrg(layout: fx.env.vault), lock: base.lock, submitter: submitter,
             audit: rig.audit, clock: { clock.now })
         return ReturnRig(controller: BorrowController(wiring: wiring), submitter: submitter, audit: rig.audit)
@@ -419,8 +419,7 @@ import Testing
         let inventory = InventoryEnvironment(home: fixture.root.path,
                                              inventoryFile: fixture.root.appendingPathComponent("accounts.json"),
                                              leasesDirectory: fixture.root.appendingPathComponent("leases", isDirectory: true))
-        let usage = UsageEnvironment(inventory: inventory, usageFile: fixture.root.appendingPathComponent("usage.json"),
-                                     trackerPlist: fixture.root.appendingPathComponent("tracker.plist"))
+        let usage = UsageEnvironment(inventory: inventory, usageFile: fixture.root.appendingPathComponent("usage.json"))
         let credentials = URL(fileURLWithPath: loginCredentialsPath(forConfigDir: fixture.laneDirectory(lane).path))
         let past = Date(timeIntervalSince1970: 1_000_000_000)
         try Data("{}".utf8).write(to: credentials)

@@ -43,13 +43,12 @@ struct CCLaneCLI {
                     xdgStateHome: environment["XDG_STATE_HOME"]))
             }
         case "usage":
-            code = UsageCommands.run(Array(arguments.dropFirst())) { trackerPlist throws(UsageEnvironmentError) in
+            code = UsageCommands.run(Array(arguments.dropFirst())) { () throws(UsageEnvironmentError) in
                 let environment = ProcessInfo.processInfo.environment
                 return try UsageEnvironment.resolve(
                     home: environment["HOME"],
                     xdgConfigHome: environment["XDG_CONFIG_HOME"],
-                    xdgStateHome: environment["XDG_STATE_HOME"],
-                    trackerPlist: trackerPlist)
+                    xdgStateHome: environment["XDG_STATE_HOME"])
             }
         case "reset-pass":
             code = ResetPassCommands.run(Array(arguments.dropFirst())) { () throws(UsageEnvironmentError) in

@@ -11,10 +11,6 @@ enum ExitCode: Int32 {
     /// `check` 에서 인벤토리는 유효하나 드리프트한 계정이 있다. 라우터가 그 계정만 빼고 가므로 밤을
     /// 멈추지 않는 부류라 1 과 가른다.
     case drifted = 3
-    /// `usage publish` 에서 트래커 판독이 `parse-error` 다. 모든 창을 `null` 로 한 파일은 썼다 — 트래커는
-    /// 도는데 우리가 읽지 못하는 결함이라 사람이 들여다봐야 한다. 라우터 엔진이 쓰는 종료 코드 4 와는
-    /// 다른 뜻이다.
-    case trackerDefect = 4
     /// `lease acquire`·`run` 에서 지금은 줄 계정이 없다. 다시 해 볼 수 있다(`sysexits.h` 의 `EX_TEMPFAIL`).
     case tempFail = 75
     /// `run` 이 exec 전에 거부했거나 사용법이 틀렸다.
@@ -49,7 +45,7 @@ enum AccountCommands {
                                    [--interactive-lending auto|off] [--publish-only true|false]
                                    [--five-hour-limit auto|unlimited|limited]
           cc-lane account retire <id>
-          cc-lane usage publish [--tracker-plist <절대 경로>]
+          cc-lane usage publish
           cc-lane usage w7-report
           cc-lane usage pass-trace [<리셋권 id>]
           cc-lane usage backfill-resets [--dry-run]

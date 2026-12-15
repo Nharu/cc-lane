@@ -286,6 +286,78 @@ import Testing
         #expect(rig.signals.all.isEmpty)
     }
 
+    /// 첫 설치에서 표지를 만들지 못한 회차는 표지가 없어도 갱신하지 않고 사용량만 받는다.
+    @Test func roundWithRefreshForcedOffSkipsTheRefreshButFetchesUsage() async throws {
+        let rig = try Rig(blobs: ["a": Self.expiredBlob(1), "b": Self.freshBlob(2)])
+        let round = await rig.collector.runRound(accounts: [Self.account("a"), Self.account("b")],
+                                                 refreshForcedOff: true)
+        #expect(round.state.accounts["a"]?.lastReason == .tokenExpired)
+        #expect(round.state.accounts["b"]?.lastReason == nil)
+        #expect(await rig.tokenRequests() == 0)
+        #expect(await rig.usageRequests() == 1)
+        #expect(await rig.keychain.peek(F.slot("a")) == Self.expiredBlob(1))
+    }
+
+    // MARK: - 첫 설치의 갱신 중지
+
+    private static func install(_ directory: URL, markerDirectory: URL? = nil) -> UsageCollectionInstall {
+        UsageCollectionInstall(
+            record: directory.appendingPathComponent("usage-collection-install.json"),
+            marker: (markerDirectory ?? directory).appendingPathComponent("usage-refresh.disabled"),
+            now: { Date(timeIntervalSince1970: TimeInterval(start)) })
+    }
+
+    private static func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+
+    @Test func firstInstallCreatesTheMarkerThenTheRecord() throws {
+        let directory = try CollectScratch.make()
+        defer { CollectScratch.remove(directory) }
+        let install = Self.install(directory)
+        #expect(install.prepare() == false)
+        #expect(Self.exists(install.marker))
+        let record = try JSONSerialization.jsonObject(with: Data(contentsOf: install.record)) as? [String: Any]
+        #expect(record?["schema"] as? String == UsageCollectionInstall.schema)
+        #expect(record?["installed_at_epoch"] as? Int64 == Self.start)
+    }
+
+    /// 사람이 지운 표지는 설치 기록이 있는 한 다시 생기지 않는다 — 수집 상태 파일이 없거나 깨져도 같다.
+    @Test func recordedInstallNeverRecreatesARemovedMarker() throws {
+        let directory = try CollectScratch.make()
+        defer { CollectScratch.remove(directory) }
+        let install = Self.install(directory)
+        _ = install.prepare()
+        try FileManager.default.removeItem(at: install.marker)
+        let stateFile = directory.appendingPathComponent(UsageCollectionStore.fileName)
+        #expect(install.prepare() == false)
+        #expect(!Self.exists(install.marker))
+        try Data("{".utf8).write(to: stateFile)
+        #expect(install.prepare() == false)
+        #expect(!Self.exists(install.marker))
+    }
+
+    /// 기록이 있으면 남아 있는 표지도 그대로 둔다.
+    @Test func recordedInstallLeavesAPresentMarkerAlone() throws {
+        let directory = try CollectScratch.make()
+        defer { CollectScratch.remove(directory) }
+        let install = Self.install(directory)
+        _ = install.prepare()
+        try Data("kept".utf8).write(to: install.marker)
+        #expect(install.prepare() == false)
+        #expect(try Data(contentsOf: install.marker) == Data("kept".utf8))
+    }
+
+    /// 표지를 만들지 못하면 기록을 남기지 않고, 그 회차는 갱신을 끈다. 다음 회차가 다시 시도한다.
+    @Test func uncreatableMarkerLeavesNoRecordAndForcesRefreshOff() throws {
+        let directory = try CollectScratch.make()
+        defer { CollectScratch.remove(directory) }
+        let blocker = directory.appendingPathComponent("blocker")
+        try Data().write(to: blocker)
+        let install = Self.install(directory, markerDirectory: blocker)
+        #expect(install.prepare() == true)
+        #expect(!Self.exists(install.record))
+        #expect(install.prepare() == true)
+    }
+
     /// 남은 수명이 회차 상한보다 짧으면 새 갱신 요청을 시작하지 않는다. 사용량 요청은 그대로 한다.
     @Test func shortLifetimeStartsNoNewRefreshRequest() async throws {
         let rig = try Rig(blobs: ["a": Self.expiredBlob(1), "b": Self.freshBlob(2)])

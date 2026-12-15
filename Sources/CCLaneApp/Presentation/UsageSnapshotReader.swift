@@ -86,6 +86,23 @@ struct LendingReading: Equatable, Sendable {
     let tripUntilEpoch: Double?
 }
 
+/// 행의 `collection` 객체. 발행기가 사용량 주소 수집의 마지막 결과를 싣는 칸이다.
+///
+/// 표시 전용이다. 객체가 아니거나 `state` 가 `ok`·`failed`·`pending` 밖이면 객체 전체를 읽지 않고, 나머지 칸은
+/// 하나가 없거나 `null` 이거나 형이 다르면 그 칸만 `nil` 이다.
+struct CollectionReading: Equatable, Sendable {
+    enum State: String, Equatable, Sendable {
+        case ok
+        case failed
+        case pending
+    }
+
+    let state: State
+    let reason: String?
+    let attemptedAtEpoch: Double?
+    let succeededAtEpoch: Double?
+}
+
 /// 계정 하나의 사용량.
 struct AccountUsage: Equatable, Sendable {
     let id: String
@@ -99,6 +116,8 @@ struct AccountUsage: Equatable, Sendable {
     /// 5시간 한도가 없는 계정이다. 발행본의 `five_hour_limit.state` 가 정확히 `unlimited` 일 때만 참이고,
     /// `limited`·`unknown`·칸 없음·형이 다른 값은 모두 거짓이라 5시간 창을 지금처럼 보인다.
     var fiveHourUnlimited = false
+    /// 사용량 수집의 마지막 결과. 행에 없거나 읽을 수 없으면 `nil` 이다.
+    var collection: CollectionReading? = nil
 
     static func unknown(id: String, reason: UsageUnknownReason) -> AccountUsage {
         AccountUsage(id: id, fiveHour: .unknown(reason), sevenDay: .unknown(reason),
@@ -129,8 +148,8 @@ struct UsageSnapshot: Equatable, Sendable {
 
 struct UsageSnapshotReader: Sendable {
     static let schema = "cc-lane-usage v1"
-    /// 출처별 창 TTL(초). 계약이 정한 것은 `tracker` 하나뿐이고, 여기 없는 출처는 unknown 이다.
-    static let sourceTTL: [String: Double] = ["tracker": 1800]
+    /// 출처별 창 TTL(초). 계약이 정한 것은 `oauth-usage` 하나뿐이고, 여기 없는 출처는 unknown 이다.
+    static let sourceTTL: [String: Double] = ["oauth-usage": 1800]
     /// 파일 신선도 배수 — `publish_interval_s` 의 이 배수를 넘으면 낡았다.
     static let staleMultiplier: Double = 3
 
@@ -203,9 +222,22 @@ struct UsageSnapshotReader: Sendable {
                 exhaustedUntilEpoch: number(raw["exhausted_until_epoch"]),
                 status: raw["status"] as? String,
                 lending: lending(raw["lending"]),
-                fiveHourUnlimited: fiveHourUnlimited(raw["five_hour_limit"]))
+                fiveHourUnlimited: fiveHourUnlimited(raw["five_hour_limit"]),
+                collection: collection(raw["collection"]))
         }
         return UsageSnapshot(fileFailure: nil, accounts: accounts)
+    }
+
+    /// 행의 `collection` 객체. 객체가 아니거나 `state` 가 닫힌 목록 밖이면 수집 결과가 없는 것으로 읽는다.
+    static func collection(_ value: Any?) -> CollectionReading? {
+        guard let object = value as? [String: Any],
+              let raw = object["state"] as? String, let state = CollectionReading.State(rawValue: raw)
+        else { return nil }
+        return CollectionReading(
+            state: state,
+            reason: object["reason"] as? String,
+            attemptedAtEpoch: number(object["attempted_at_epoch"]),
+            succeededAtEpoch: number(object["succeeded_at_epoch"]))
     }
 
     /// 행의 `five_hour_limit` 객체. `state` 가 문자열 `unlimited` 일 때만 참이다 — 모르는 값을 한도 없음으로

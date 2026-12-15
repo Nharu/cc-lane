@@ -723,7 +723,7 @@ import Testing
                            accounts: accounts)
         rig.setUsage(Self.usage([("cc", Self.donorOrg, 0.3, 0.3), ("d1", Self.donorOrg, donorFive, 0.3),
                                  ("d2", "other-org", 0.1, 0.1)]))
-        rig.setTracker([F.trackerRow(org: Self.homeUUID, session: 20, weekly: 40, updated: F.now - 60)])
+        rig.setCollection([F.homeObservation(org: Self.homeUUID, session: 20, weekly: 40, observed: F.now - 60)])
         return rig
     }
 
@@ -952,7 +952,7 @@ import Testing
         let rig = Self.rig(.valid(Self.record(.borrowed(.steady), home: Self.pendingFive)), accounts: accounts)
         rig.setUsage(Self.usage([("cc", Self.donorOrg, 0.3, 0.3), ("d1", Self.donorOrg, 0.2, 0.3),
                                  ("d2", "o2", 0.2, 0.2), ("d3", "o3", 0.1, 0.1)]))
-        rig.setTracker([F.trackerRow(org: Self.homeUUID, session: 20, weekly: 40, updated: F.now - 60)])
+        rig.setCollection([F.homeObservation(org: Self.homeUUID, session: 20, weekly: 40, observed: F.now - 60)])
         rig.setWaits([BorrowLiveWait(account: "d1", configDir: nil)])
         rig.setHaltHolds([[Self.held("d3")]])
         rig.setOutcome(Self.returnStarted)
@@ -1501,7 +1501,7 @@ extension BorrowControllerTests {
         let w = rig.wiring()
         return BorrowController(wiring: BorrowControllerWiring(
             usage: w.usage, inventory: w.inventory, flag: w.flag, records: w.records, pool: w.pool,
-            tracker: w.tracker, census: w.census, leases: w.leases, homeOrg: w.homeOrg, lock: w.lock,
+            collection: w.collection, census: w.census, leases: w.leases, homeOrg: w.homeOrg, lock: w.lock,
             submitter: submitter, audit: w.audit, clock: w.clock))
     }
 
@@ -1634,8 +1634,7 @@ extension BorrowControllerTests {
         let inventory = InventoryEnvironment(home: home.path,
                                              inventoryFile: fixture.root.appendingPathComponent("accounts.json"),
                                              leasesDirectory: fixture.root.appendingPathComponent("leases", isDirectory: true))
-        let usage = UsageEnvironment(inventory: inventory, usageFile: fixture.root.appendingPathComponent("usage.json"),
-                                     trackerPlist: fixture.root.appendingPathComponent("tracker.plist"))
+        let usage = UsageEnvironment(inventory: inventory, usageFile: fixture.root.appendingPathComponent("usage.json"))
         return CoreInputs(env: env, usage: usage)
     }
 
@@ -1724,7 +1723,7 @@ extension BorrowControllerTests {
         let w = rig.wiring()
         let controller = BorrowController(wiring: BorrowControllerWiring(
             usage: w.usage, inventory: w.inventory, flag: w.flag, records: records, pool: w.pool,
-            tracker: w.tracker, census: w.census, leases: w.leases, homeOrg: w.homeOrg, lock: w.lock,
+            collection: w.collection, census: w.census, leases: w.leases, homeOrg: w.homeOrg, lock: w.lock,
             submitter: GateReportingSubmitter(coordinator: coordinator, gate: nil), audit: w.audit, clock: w.clock))
 
         await controller.tick(now: F.now)
@@ -1822,7 +1821,7 @@ extension BorrowControllerTests {
             record.share = true
             let rig = T.rig(.valid(record))
             rig.setUsage(T.usage([("cc", T.donorOrg, 0.3, 0.3), ("d1", T.donorOrg, 0.2, 0.3)]))
-            rig.setTracker([F.trackerRow(org: T.homeUUID, session: 20, weekly: 40, updated: F.now - 60)])
+            rig.setCollection([F.homeObservation(org: T.homeUUID, session: 20, weekly: 40, observed: F.now - 60)])
             if let donor { rig.setCensus("/acct/d1", donor) }
             return rig
         }
@@ -2127,7 +2126,7 @@ extension BorrowControllerTests {
         @Test func manualPinnedDonorChainsToUnpinnedCandidateBeforeDwell() async {
             let rig = T.steadyRig(home: T.pendingFive, since: F.now - 100, trigger: .manual)
             // 수동 차용의 반환 조건은 홈의 두 실시간 창을 보므로, 홈을 하한 위에 두어 반환이 아니라 체인으로 나가게 한다.
-            rig.setTracker([F.trackerRow(org: T.homeUUID, session: 95, weekly: 95, updated: F.now - 60)])
+            rig.setCollection([F.homeObservation(org: T.homeUUID, session: 95, weekly: 95, observed: F.now - 60)])
             rig.setVisualPins([[Self.pin("d1")]])
             rig.setOutcome(T.returnStarted)
             let controller = rig.controller()
@@ -2174,7 +2173,7 @@ extension BorrowControllerTests {
                                                     bootEpoch: { InventoryFixture.bootEpoch })
             return BorrowController(wiring: BorrowControllerWiring(
                 usage: w.usage, inventory: w.inventory, flag: w.flag, records: w.records, pool: w.pool,
-                tracker: w.tracker, census: w.census, leases: BorrowRouterLeases(table: table), homeOrg: w.homeOrg,
+                collection: w.collection, census: w.census, leases: BorrowRouterLeases(table: table), homeOrg: w.homeOrg,
                 lock: w.lock, submitter: w.submitter, audit: w.audit, clock: w.clock, haltHolds: w.haltHolds,
                 visualPins: w.visualPins, heartbeat: w.heartbeat))
         }

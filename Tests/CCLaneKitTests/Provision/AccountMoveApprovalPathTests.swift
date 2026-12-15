@@ -368,8 +368,7 @@ import Testing
         let inventory = InventoryEnvironment(home: fixture.root.path,
                                              inventoryFile: fixture.root.appendingPathComponent("accounts.json"),
                                              leasesDirectory: fixture.root.appendingPathComponent("leases", isDirectory: true))
-        let usage = UsageEnvironment(inventory: inventory, usageFile: fixture.root.appendingPathComponent("usage.json"),
-                                     trackerPlist: fixture.root.appendingPathComponent("tracker.plist"))
+        let usage = UsageEnvironment(inventory: inventory, usageFile: fixture.root.appendingPathComponent("usage.json"))
         return try InteractiveLaneCore(env: fixture.env, usage: usage, audit: audit, keychain: keychain)
     }
 

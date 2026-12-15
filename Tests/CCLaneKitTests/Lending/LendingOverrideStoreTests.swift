@@ -114,11 +114,11 @@ import Testing
 
     // MARK: 명령 코어
 
-    /// 대여 등록 인벤토리와 트래커를 쓰고 한 번 발행해 둔 임시 홈.
-    private func enrolled(ccWeeklyResetIn: Double = 86_400) throws -> UsageFixture {
+    /// 대여 등록 인벤토리와 수집 상태를 쓰고 한 번 발행해 둔 임시 홈.
+    private func enrolled(ccWeeklyResetIn: Int64 = 86_400) throws -> UsageFixture {
         let fixture = try UsageFixture(trash: trash)
         try fixture.writeLendingInventory()
-        try fixture.writeLendingTracker(ccWeeklyResetIn: ccWeeklyResetIn)
+        try fixture.writeLendingCollection(ccWeeklyResetIn: ccWeeklyResetIn)
         try fixture.publisher(sources: fixture.lendingSources()).publishOnce(now: UsageFixture.now)
         return fixture
     }
@@ -192,8 +192,8 @@ import Testing
         #expect(LendingOverrideStore(file: fixture.environment.lendingOverrideFile).read() == .close(setAtEpoch: Self.now))
     }
 
-    /// 트래커 결함(종료 4)은 문서를 쓴 뒤의 종료이므로 결정을 내고 그 코드를 돌려준다.
-    @Test func trackerDefectStillReportsTheDecision() throws {
+    /// 즉시 발행의 종료 4 도 다른 0 아닌 종료와 같다 — 문서가 쓰였더라도 결정을 내지 않고 그 코드를 돌려준다.
+    @Test func publishExitFourIsARefusedPublish() throws {
         let fixture = try enrolled()
         let refresh = publish(fixture)
         let report = LendingCommandCore(environment: fixture.environment).close(now: Self.now, publish: {
@@ -201,7 +201,8 @@ import Testing
             return 4
         })
         #expect(report.exitCode == 4)
-        #expect(report.out.last == "lending: state=closed reason=override-close account=cc")
+        #expect(report.out == ["lending 덮어쓰기: close"])
+        #expect(report.err == ["cc-lane: 덮어쓰기는 남았고 결정은 갱신되지 않았다 — 상주 발행이 다음 주기에 읽는다"])
     }
 
     @Test func statusShowsTheDecisionAndItsParts() throws {

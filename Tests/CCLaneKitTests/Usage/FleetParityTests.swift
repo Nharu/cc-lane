@@ -59,7 +59,7 @@ enum GoldenSeat: Sendable {
     case fleetNone
 }
 
-/// 조직 하나로 로그인한 계정의 발행 기대값. `row` 는 발행기가 조인할 행(1부터)이다.
+/// 조직 하나로 로그인한 계정의 발행 기대값. `row` 는 fleet 가 조인한 행(1부터)이다.
 struct GoldenAccount: Sendable {
     let org: String
     let row: Int
@@ -89,17 +89,6 @@ enum GoldenPlistValue: Sendable {
     case bool(Bool)
     case real(Double)
     case date(Double)
-
-    var value: Any {
-        switch self {
-        case .integer(let value): return value
-        case .dictionary(let value): return value
-        case .array(let value): return value
-        case .bool(let value): return value
-        case .real(let value): return value
-        case .date(let epoch): return Date(timeIntervalSince1970: epoch)
-        }
-    }
 }
 
 /// 페이로드를 plist 에 싣는 방식.
@@ -125,11 +114,11 @@ enum GoldenFormat: Sendable {
 }
 
 enum GoldenExpectation: Sendable {
-    /// fleet 와 발행기가 모두 `ok` 다. 행은 plist 순서의 살아 있는 행이다.
+    /// fleet 가 `ok` 로 읽은 입력. 행은 plist 순서의 살아 있는 행이다.
     case ok(rows: [GoldenRow], accounts: [GoldenAccount])
     case parseError
     case unavailable
-    /// fleet 는 `ok` 로 읽지만 발행기는 읽지 못하는 입력. 발행기는 `parse-error` 다.
+    /// fleet 는 `ok` 로 읽지만 옛 발행기 판독은 읽지 못하던 입력.
     case boundary(fleetRows: Int)
 }
 
@@ -149,11 +138,11 @@ struct FleetGoldenCase: Sendable {
 
 // MARK: - 시험
 
-/// 고치지 않은 fleet 트래커 판독의 골든 위에서 발행기의 판독과 발행값을 비교한다.
+/// fleet 가 계정마다 유도한 창 값을 수집 상태 파일의 성공 관측으로 옮겨 발행하고, 발행된 창과 소진 시각을 골든
+/// 비트와 비교한다.
 ///
-/// 직접 층은 `TrackerIngest.read(nowSeconds:)` 의 상태·살아 있는 행·원시 필드 비트를 골든과 비교하고, 파생층은
-/// 조직마다 로그인한 계정으로 발행한 창을 따로 유도한 비트와 비교한다. 숫자 기대값은 Swift 로 골든 토큰을 읽지
-/// 않는다 — 같은 함수끼리 비교하면 아무것도 확인하지 않기 때문이다.
+/// 수집 상태의 시각은 정수 초이므로 골든 시각은 정수 초로 내려 싣고, 시각 기대값도 같은 내림을 거친 비트다.
+/// 사용률은 골든 비트를 그대로 싣고 그대로 기대한다. 발행된 창의 출처는 `oauth-usage` 다.
 ///
 /// 사례마다 동기 파일 I/O 를 하므로 스위트 안의 순서만 직렬화한다. 사례 수백 개가 한꺼번에 돌면 협력 스레드를
 /// 모두 붙잡아 시간 예산을 재는 다른 스위트의 태스크가 늦게 깨어난다. 다른 스위트와의 동시 실행은 막지 않으므로,
@@ -178,56 +167,19 @@ struct FleetGoldenCase: Sendable {
     }
 
     @Test(arguments: Array(FleetGoldenCase.all.indices))
-    func trackerReadingMatchesTheGolden(_ index: Int) throws {
-        let golden = Self.cases[index]
-        let tag = "\(index + 1) \(golden.name)"
-        let fixture = try UsageFixture(trash: trash)
-        try write(golden, into: fixture, tag: tag)
-        if golden.unreadable { try setPermissions(0, fixture) }
-        defer { if golden.unreadable { try? setPermissions(0o600, fixture) } }
-
-        let reading = TrackerIngest(plist: fixture.trackerPlist).read(nowSeconds: golden.nowSeconds)
-        switch golden.expectation {
-        case .parseError, .boundary:
-            #expect(reading == .parseError, "\(tag)")
-        case .unavailable:
-            #expect(reading == .unavailable, "\(tag)")
-        case .ok(let rows, _):
-            #expect(reading.status == .ok, "\(tag)")
-            #expect(reading.rows.count == rows.count, "\(tag): 행 수")
-            for (number, (actual, expected)) in zip(reading.rows, rows).enumerated() {
-                let at = "\(tag) 행 \(number + 1)"
-                #expect(actual.orgHash == expected.org.expectedHash, "\(at) 조직")
-                expectBits(actual.weeklyPercentRaw, expected.weekly, "\(at) 주간 퍼센트")
-                expectBits(actual.sessionPercentRaw, expected.session, "\(at) 세션 퍼센트")
-                expectBits(actual.weeklyResetCocoa, expected.weeklyReset, "\(at) 주간 리셋")
-                expectBits(actual.sessionResetCocoa, expected.sessionReset, "\(at) 세션 리셋")
-                expectBits(actual.lastUpdatedCocoa, expected.lastUpdated, "\(at) 갱신 시각")
-            }
-        }
-    }
-
-    @Test(arguments: Array(FleetGoldenCase.all.indices))
     func publishedWindowsMatchTheDerivedBits(_ index: Int) throws {
         let golden = Self.cases[index]
-        guard case .ok(let rows, let accounts) = golden.expectation else { return }
+        guard case .ok(_, let accounts) = golden.expectation else { return }
         let tag = "\(index + 1) \(golden.name)"
-        try expectJoinRows(accounts, rows: rows, tag: tag)
 
         let fixture = try UsageFixture(trash: trash)
-        try write(golden, into: fixture, tag: tag)
-        var inventory: [(id: String, configDir: String)] = []
-        for (number, account) in accounts.enumerated() {
-            let id = "acct\(number + 1)"
-            inventory.append((id, try fixture.account(id, org: account.org)))
-        }
-        try fixture.writeInventory(inventory)
+        try writeInputs(accounts, into: fixture, tag: tag)
         let report = try fixture.publisher().publishOnce(
             now: Date(timeIntervalSince1970: Double(golden.nowSeconds)))
-        #expect(report.trackerStatus == "ok", "\(tag)")
         #expect(report.accountCount == accounts.count, "\(tag)")
         let observed = accounts.filter { !($0.fiveHour.isNull && $0.sevenDay.isNull) }.count
         #expect(report.observedAccountCount == observed, "\(tag): 관측 수")
+        #expect(report.collectionOkCount == observed, "\(tag): 수집 성공 수")
 
         let published = try publishedAccounts(fixture, tag: tag)
         #expect(published.count == accounts.count, "\(tag): 계정 수")
@@ -238,7 +190,8 @@ struct FleetGoldenCase: Sendable {
             }
             expectWindow(windows.get("five_hour"), expected.fiveHour, "\(at) five_hour")
             expectWindow(windows.get("seven_day"), expected.sevenDay, "\(at) seven_day")
-            expectNumber(object.get("exhausted_until_epoch"), expected.exhaustedUntil, "\(at) 소진 시각")
+            expectNumber(object.get("exhausted_until_epoch"), expected.exhaustedUntil.map(Self.wholeSecondBits),
+                         "\(at) 소진 시각")
         }
     }
 
@@ -249,13 +202,7 @@ struct FleetGoldenCase: Sendable {
             Issue.record("사례가 ok 가 아니다"); return
         }
         let fixture = try UsageFixture(trash: trash)
-        try write(golden, into: fixture, tag: golden.name)
-        var inventory: [(id: String, configDir: String)] = []
-        for (number, account) in accounts.enumerated() {
-            let id = "acct\(number + 1)"
-            inventory.append((id, try fixture.account(id, org: account.org)))
-        }
-        try fixture.writeInventory(inventory)
+        try writeInputs(accounts, into: fixture, tag: golden.name)
         let whole = Date(timeIntervalSince1970: Double(golden.nowSeconds))
         let first = try fixture.publisher().publishOnce(now: whole)
         let wholeBytes = try fixture.usageBytes()
@@ -269,81 +216,38 @@ struct FleetGoldenCase: Sendable {
 
     // MARK: - 픽스처
 
-    private func write(_ golden: FleetGoldenCase, into fixture: UsageFixture, tag: String) throws {
-        let format: PropertyListSerialization.PropertyListFormat = golden.format == .xml ? .xml : .binary
-        let modifiedAt = golden.modifiedAt ?? 0
-        let payload = golden.payload?.data
-        switch golden.container {
-        case .noFile:
-            return
-        case .data:
-            try fixture.writeTrackerValue(try #require(payload, "\(tag)"), format: format, modifiedAt: modifiedAt)
-        case .base64String:
-            let text = try #require(payload, "\(tag)").base64EncodedString()
-            try fixture.writeTrackerValue(text, format: format, modifiedAt: modifiedAt)
-        case .base64StringWrapped76:
-            let flat = try #require(payload, "\(tag)").base64EncodedString()
-            var wrapped = ""
-            var rest = Substring(flat)
-            while !rest.isEmpty {
-                wrapped += String(rest.prefix(76)) + "\n"
-                rest = rest.dropFirst(76)
-            }
-            try fixture.writeTrackerValue(wrapped, format: format, modifiedAt: modifiedAt)
-        case .string:
-            let text = String(decoding: try #require(payload, "\(tag)"), as: UTF8.self)
-            try fixture.writeTrackerValue(text, format: format, modifiedAt: modifiedAt)
-        case .plistValue(let value):
-            try fixture.writeTrackerValue(value.value, format: format, modifiedAt: modifiedAt)
-        case .rawFile(let bytes):
-            try fixture.writeTrackerFile(Data(bytes), modifiedAt: modifiedAt)
-        case .keyAbsent:
-            try fixture.writeTrackerValue(nil, format: format, modifiedAt: modifiedAt)
-        case .sized(let fileSize, let prefix, let suffix):
-            try writeSized(fileSize, prefix: prefix, suffix: suffix, into: fixture, modifiedAt: modifiedAt)
-            let size = try FileManager.default.attributesOfItem(atPath: fixture.trackerPlist.path)[.size] as? Int
-            #expect(size == fileSize, "\(tag): plist 크기")
-        }
+    /// 골든 시각 비트를 정수 초로 내린 값.
+    private static func wholeSeconds(_ bits: UInt64) -> Int64 {
+        Int64(Double(bitPattern: bits).rounded(.down))
     }
 
-    /// 패딩 길이를 고쳐 가며 plist 파일 크기를 목표에 맞춘다.
-    private func writeSized(_ target: Int, prefix: String, suffix: String, into fixture: UsageFixture,
-                            modifiedAt: Double) throws {
-        var padding = 1000
-        for _ in 0..<8 {
-            let payload = Data((prefix + String(repeating: "x", count: padding) + suffix).utf8)
-            try fixture.writeTrackerValue(payload, format: .binary, modifiedAt: modifiedAt)
-            let size = try #require(
-                try FileManager.default.attributesOfItem(atPath: fixture.trackerPlist.path)[.size] as? Int)
-            if size == target { return }
-            padding += target - size
-        }
+    /// 정수 초로 내린 골든 시각의 binary64 비트.
+    private static func wholeSecondBits(_ bits: UInt64) -> UInt64 {
+        Double(wholeSeconds(bits)).bitPattern
     }
 
-    private func setPermissions(_ mode: Int, _ fixture: UsageFixture) throws {
-        try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: fixture.trackerPlist.path)
+    /// 계정마다 로그인한 계정 디렉터리·인벤토리와, 창이 하나라도 있는 계정의 성공 수집 항목을 쓴다. 두 창의 관측
+    /// 시각은 한 관측이므로 같아야 한다.
+    private func writeInputs(_ accounts: [GoldenAccount], into fixture: UsageFixture, tag: String) throws {
+        var inventory: [(id: String, configDir: String)] = []
+        var collected: [UsageFixture.Collected] = []
+        for (number, account) in accounts.enumerated() {
+            let id = "acct\(number + 1)"
+            inventory.append((id, try fixture.account(id, org: account.org)))
+            let observations = [account.fiveHour.observedAt, account.sevenDay.observedAt].compactMap { $0 }
+            guard let observedAt = observations.first else { continue }
+            #expect(Set(observations).count == 1, "\(tag) 계정 \(number + 1): 두 창의 관측 시각")
+            let success = UsageCollectionSuccess(fiveHour: account.fiveHour.collected,
+                                                 sevenDay: account.sevenDay.collected,
+                                                 observedAtEpoch: Self.wholeSeconds(observedAt))
+            collected.append(UsageFixture.Collected(id: id, configDir: nil, success: success,
+                                                    attemptedAt: success.observedAtEpoch, reason: nil))
+        }
+        try fixture.writeInventory(inventory)
+        try fixture.writeCollection(collected)
     }
 
     // MARK: - 비교
-
-    private func expectBits(_ actual: Double?, _ expected: GoldenField, _ at: String) {
-        #expect(actual?.bitPattern == expected.bits,
-                "\(at): 기대 \(expected.label), 실제 \(actual.map { String($0) } ?? "nil")")
-    }
-
-    /// 조인 행은 같은 조직의 처음 살아 있는 행이고, 좌석 기록이 있으면 그 행도 같은 조직이다.
-    private func expectJoinRows(_ accounts: [GoldenAccount], rows: [GoldenRow], tag: String) throws {
-        for account in accounts {
-            let same = rows.indices.filter {
-                if case .string(let org) = rows[$0].org { return org == account.org }
-                return false
-            }
-            #expect(same.first.map { $0 + 1 } == account.row, "\(tag): 조인 행")
-            if case .fleet(let seat)? = account.seat {
-                #expect(same.contains(seat - 1), "\(tag): 좌석 행")
-            }
-        }
-    }
 
     private func publishedAccounts(_ fixture: UsageFixture, tag: String) throws -> [JSONObject] {
         guard case .object(let envelope) = try CanonJSON.parse(try #require(try fixture.usageBytes())),
@@ -361,12 +265,12 @@ struct FleetGoldenCase: Sendable {
             return
         case (.present(.object(let window)), .window(let utilization, let resetsAt, let observedAt)):
             expectNumber(window.get("utilization"), utilization, "\(at) utilization")
-            expectNumber(window.get("resets_at_epoch"), resetsAt, "\(at) resets_at_epoch")
-            expectNumber(window.get("observed_at_epoch"), observedAt, "\(at) observed_at_epoch")
+            expectNumber(window.get("resets_at_epoch"), resetsAt.map(Self.wholeSecondBits), "\(at) resets_at_epoch")
+            expectNumber(window.get("observed_at_epoch"), Self.wholeSecondBits(observedAt), "\(at) observed_at_epoch")
             guard case .present(.string(let source)) = window.get("source") else {
                 Issue.record("\(at): source 가 문자열이 아니다"); return
             }
-            #expect(source.value == "tracker", "\(at) source")
+            #expect(source.value == "oauth-usage", "\(at) source")
         default:
             Issue.record("\(at): 기대 \(expected), 실제 \(slot)")
         }
@@ -390,5 +294,17 @@ private extension GoldenWindow {
     var isNull: Bool {
         if case .windowNull = self { return true }
         return false
+    }
+
+    var observedAt: UInt64? {
+        if case .window(_, _, let observedAt) = self { return observedAt }
+        return nil
+    }
+
+    /// 수집 상태에 싣는 창. 사용률은 골든 비트 그대로, 리셋은 정수 초로 내린다.
+    var collected: UsageCollectionWindow? {
+        guard case .window(let utilization, let resetsAt, _) = self else { return nil }
+        return UsageCollectionWindow(utilization: Double(bitPattern: utilization),
+                                     resetsAtEpoch: resetsAt.map { Int64(Double(bitPattern: $0).rounded(.down)) })
     }
 }

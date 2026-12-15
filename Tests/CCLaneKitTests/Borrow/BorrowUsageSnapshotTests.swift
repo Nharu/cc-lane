@@ -14,9 +14,9 @@ import Testing
           {"id":"cc","config_dir":"/home/.claude-cc","org_hash":"aaaa","login":"ok","status":null,
            "exhausted_until_epoch":null,
            "windows":{"five_hour":{"utilization":0.42,"resets_at_epoch":1800003600.5,
-                                   "observed_at_epoch":1799999970,"source":"tracker"},
+                                   "observed_at_epoch":1799999970,"source":"oauth-usage"},
                       "seven_day":{"utilization":1.07,"resets_at_epoch":null,
-                                   "observed_at_epoch":1799999971.25,"source":"tracker"}}}]}
+                                   "observed_at_epoch":1799999971.25,"source":"oauth-usage"}}}]}
         """))
         #expect(snapshot.writtenAtEpoch == 1_800_000_000)
         #expect(snapshot.publishIntervalSeconds == 60)
@@ -35,7 +35,7 @@ import Testing
         let snapshot = try #require(Self.decode("""
         {"schema":"cc-lane-usage v1","written_at_epoch":5,"publish_interval_s":60,"accounts":[
           {"id":"u1","config_dir":"/acct/u1","org_hash":null,"windows":{"five_hour":null,"seven_day":null}},
-          {"id":"u2","config_dir":"/acct/u2","org_hash":"","windows":{"five_hour":{"source":"tracker"}}},
+          {"id":"u2","config_dir":"/acct/u2","org_hash":"","windows":{"five_hour":{"source":"oauth-usage"}}},
           {"id":"u3"}]}
         """))
         #expect(snapshot.rows.count == 3)

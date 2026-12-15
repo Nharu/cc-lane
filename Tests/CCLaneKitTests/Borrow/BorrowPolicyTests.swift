@@ -750,26 +750,47 @@ import Testing
         #expect(!met(0.1, 0.90))
     }
 
-    private static func trackerRow(org: String, ageSeconds: Int64, session: Double?, weekly: Double?) -> TrackerRow {
-        let offset = TrackerIngest.cocoaEpochOffset
-        return TrackerRow(orgHash: OrgHash(organizationUUID: org), weeklyPercentRaw: weekly, sessionPercentRaw: session,
-                          weeklyResetCocoa: reset - offset, sessionResetCocoa: reset - offset,
-                          lastUpdatedCocoa: Double(F.now - ageSeconds) - offset)
+    private static func observation(org: String, ageSeconds: Int64, session: Double?, weekly: Double?,
+                                    sessionReset: Int64? = F.now + 3600,
+                                    weeklyReset: Int64? = F.now + 3600) -> BorrowHomeObservation {
+        F.homeObservation(org: org, session: session, weekly: weekly, observed: F.now - ageSeconds,
+                          sessionReset: sessionReset, weeklyReset: weeklyReset)
     }
 
     @Test(arguments: [(Int64(1800), true), (1801, false)])
-    func homeLiveRowAgeBoundary(age: Int64, alive: Bool) {
+    func homeLiveObservationAgeBoundary(age: Int64, alive: Bool) {
         let homeOrg = OrgHash(organizationUUID: "home-uuid").value
-        let live = BorrowPolicy.homeLive(rows: [Self.trackerRow(org: "home-uuid", ageSeconds: age, session: 20, weekly: 40)],
-                                         homeOrg: homeOrg, now: F.now)
+        let live = BorrowPolicy.homeLive(
+            observations: [Self.observation(org: "home-uuid", ageSeconds: age, session: 20, weekly: 40)],
+            homeOrg: homeOrg, now: F.now)
         #expect((live == BorrowHomeLive(fiveHour: 0.2, sevenDay: 0.4)) == alive)
         #expect((live == .unknown) == !alive)
     }
 
     @Test func homeLiveIgnoresOtherOrganisationsAndUnknownHome() {
-        let rows = [Self.trackerRow(org: "other", ageSeconds: 10, session: 1, weekly: 1)]
-        #expect(BorrowPolicy.homeLive(rows: rows, homeOrg: OrgHash(organizationUUID: "home-uuid").value, now: F.now) == .unknown)
-        #expect(BorrowPolicy.homeLive(rows: rows, homeOrg: nil, now: F.now) == .unknown)
+        let observations = [Self.observation(org: "other", ageSeconds: 10, session: 1, weekly: 1)]
+        #expect(BorrowPolicy.homeLive(observations: observations,
+                                      homeOrg: OrgHash(organizationUUID: "home-uuid").value, now: F.now) == .unknown)
+        #expect(BorrowPolicy.homeLive(observations: observations, homeOrg: nil, now: F.now) == .unknown)
+    }
+
+    @Test func homeLiveTakesTheLatestObservationOfTheHomeOrganisation() {
+        let homeOrg = OrgHash(organizationUUID: "home-uuid").value
+        let observations = [Self.observation(org: "home-uuid", ageSeconds: 600, session: 10, weekly: 10),
+                            Self.observation(org: "home-uuid", ageSeconds: 60, session: 30, weekly: 50),
+                            Self.observation(org: "home-uuid", ageSeconds: 300, session: 20, weekly: 20)]
+        #expect(BorrowPolicy.homeLive(observations: observations, homeOrg: homeOrg, now: F.now)
+                == BorrowHomeLive(fiveHour: 0.3, sevenDay: 0.5))
+    }
+
+    @Test func homeLiveDropsAPassedResetAndAnUnreportedWindow() {
+        let homeOrg = OrgHash(organizationUUID: "home-uuid").value
+        let passed = Self.observation(org: "home-uuid", ageSeconds: 60, session: 30, weekly: 50, sessionReset: F.now)
+        #expect(BorrowPolicy.homeLive(observations: [passed], homeOrg: homeOrg, now: F.now)
+                == BorrowHomeLive(fiveHour: nil, sevenDay: 0.5))
+        let unreported = Self.observation(org: "home-uuid", ageSeconds: 60, session: nil, weekly: 50)
+        #expect(BorrowPolicy.homeLive(observations: [unreported], homeOrg: homeOrg, now: F.now)
+                == BorrowHomeLive(fiveHour: nil, sevenDay: 0.5))
     }
 
     @Test func recordBranchWhenLiveUnknown() {

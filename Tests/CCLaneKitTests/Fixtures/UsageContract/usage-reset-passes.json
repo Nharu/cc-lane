@@ -15,13 +15,13 @@
           "utilization": 0.125,
           "resets_at_epoch": 1800003600,
           "observed_at_epoch": 1799999940,
-          "source": "tracker"
+          "source": "oauth-usage"
         },
         "seven_day": {
           "utilization": 0.35,
           "resets_at_epoch": 1800086400,
           "observed_at_epoch": 1799999940,
-          "source": "tracker"
+          "source": "oauth-usage"
         }
       },
       "five_hour_limit": {
@@ -59,13 +59,13 @@
           "utilization": 0.4,
           "resets_at_epoch": 1800003600,
           "observed_at_epoch": 1799999940,
-          "source": "tracker"
+          "source": "oauth-usage"
         },
         "seven_day": {
           "utilization": 0.3,
           "resets_at_epoch": 1800007200,
           "observed_at_epoch": 1799999940,
-          "source": "tracker"
+          "source": "oauth-usage"
         }
       },
       "five_hour_limit": {
@@ -98,13 +98,13 @@
           "utilization": 0.1,
           "resets_at_epoch": 1800003600,
           "observed_at_epoch": 1799999940,
-          "source": "tracker"
+          "source": "oauth-usage"
         },
         "seven_day": {
           "utilization": 0.7,
           "resets_at_epoch": 1800345600,
           "observed_at_epoch": 1799999940,
-          "source": "tracker"
+          "source": "oauth-usage"
         }
       },
       "five_hour_limit": {
@@ -137,13 +137,13 @@
           "utilization": 0.2,
           "resets_at_epoch": 1800003600,
           "observed_at_epoch": 1799999940,
-          "source": "tracker"
+          "source": "oauth-usage"
         },
         "seven_day": {
           "utilization": 0.99,
           "resets_at_epoch": 1800432000,
           "observed_at_epoch": 1799999940,
-          "source": "tracker"
+          "source": "oauth-usage"
         }
       },
       "five_hour_limit": {

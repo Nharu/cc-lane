@@ -2,15 +2,16 @@ import Testing
 import Foundation
 @testable import CCLaneKit
 
-/// 사용량 발행기 시험의 임시 홈. 인벤토리·계정 디렉터리·사용량 파일·트래커 plist 가 전부 이 디렉터리
-/// 아래이므로 어떤 경로도 사용자의 실제 설정 디렉터리·키체인·인벤토리·트래커 plist 에 닿지 않는다.
+/// 사용량 발행기 시험의 임시 홈. 인벤토리·계정 디렉터리·사용량 파일·수집 상태 파일이 전부 이 디렉터리
+/// 아래이므로 어떤 경로도 사용자의 실제 설정 디렉터리·키체인·인벤토리·수집 상태 파일에 닿지 않는다.
 struct UsageFixture {
     let inventory: InventoryFixture
     let environment: UsageEnvironment
 
-    /// 고정 시계. 트래커 시각은 전부 이 값에서 상대로 잡는다.
+    /// 고정 시계. 수집 관측 시각은 전부 이 값에서 상대로 잡는다.
     static let now = Date(timeIntervalSince1970: 1_800_000_000)
     static var nowEpoch: Double { now.timeIntervalSince1970 }
+    static let nowSeconds: Int64 = 1_800_000_000
 
     /// 합성 조직 uuid 둘. 실제 조직이 아니다.
     static let orgA = "00000000-0000-4000-8000-000000000001"
@@ -20,12 +21,11 @@ struct UsageFixture {
 
     init(trash: FixtureTrash) throws {
         inventory = try InventoryFixture(trash: trash)
-        environment = try UsageEnvironment.resolve(home: inventory.home, xdgConfigHome: nil, xdgStateHome: nil,
-                                                   trackerPlist: inventory.home + "/tracker/usage.plist")
+        environment = try UsageEnvironment.resolve(home: inventory.home, xdgConfigHome: nil, xdgStateHome: nil)
     }
 
     var usageFile: URL { environment.usageFile }
-    var trackerPlist: URL { environment.trackerPlist }
+    var usageCollectionFile: URL { environment.usageCollectionFile }
 
     func publisher(interval: Int64 = 60) -> UsagePublisher {
         UsagePublisher(environment: environment, publishIntervalSeconds: interval)
@@ -51,61 +51,59 @@ struct UsageFixture {
         }))
     }
 
-    func writeTracker(_ profilesJSON: String, asBase64String: Bool = false, modifiedAgo: Double = 10) throws {
-        try writeTrackerFile(Self.plist(profilesJSON, asBase64String: asBase64String),
-                             modifiedAt: Self.nowEpoch - modifiedAgo)
-    }
-
-    /// `profiles_v3` 에 plist 값을 그대로 싣는 트래커. 값이 `nil` 이면 키를 싣지 않는다.
-    func writeTrackerValue(_ value: Any?, format: PropertyListSerialization.PropertyListFormat = .binary,
-                           modifiedAt: Double) throws {
-        var root: [String: Any] = ["other": 1]
-        if let value { root[TrackerIngest.profilesKey] = value }
-        try writeTrackerFile(PropertyListSerialization.data(fromPropertyList: root, format: format, options: 0),
-                             modifiedAt: modifiedAt)
-    }
-
-    /// 트래커 자리에 원시 파일 바이트를 쓰고 mtime 을 맞춘다. mtime 은 소수 초도 그대로 둔다.
-    func writeTrackerFile(_ bytes: Data, modifiedAt: Double) throws {
-        try FileManager.default.createDirectory(at: trackerPlist.deletingLastPathComponent(),
-                                                withIntermediateDirectories: true)
-        try bytes.write(to: trackerPlist)
-        try setTrackerModified(modifiedAt)
-    }
-
-    func setTrackerModified(_ epoch: Double) throws {
-        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: epoch)],
-                                              ofItemAtPath: trackerPlist.path)
-    }
-
     func usageBytes() throws -> Data? {
         try StoreIO.readData(at: usageFile)
     }
 
-    // MARK: - 트래커 픽스처
+    // MARK: - 수집 상태 픽스처
 
-    /// 트래커 plist. `profiles_v3` 는 JSON 바이트를 데이터로, 또는 그 base64 문자열로 싣는다.
-    static func plist(_ profilesJSON: String, asBase64String: Bool = false) throws -> Data {
-        let payload = Data(profilesJSON.utf8)
-        let value: Any = asBase64String ? payload.base64EncodedString() : payload
-        return try PropertyListSerialization.data(
-            fromPropertyList: ["profiles_v3": value, "otherKey": "untouched"], format: .binary, options: 0)
+    /// 수집 상태 파일 한 항목의 원료. `configDir` 이 없으면 ``account(_:org:)`` 가 만든 그 id 의 디렉터리다.
+    struct Collected {
+        let id: String
+        var configDir: String?
+        var success: UsageCollectionSuccess?
+        var attemptedAt: Int64?
+        var reason: UsageCollectionReason?
     }
 
-    /// 유닉스 epoch 를 트래커 시각(2001-01-01 기준 초)으로.
-    static func cocoa(_ epoch: Double) -> Double { epoch - 978_307_200 }
+    /// 마지막 성공 관측. 퍼센트는 0–100 으로 받아 분율로 옮기고, `nil` 이면 응답이 그 창을 보고하지 않은
+    /// 것이다(`null` 창). 리셋은 지금부터의 초이고 `nil` 이면 리셋 시각이 없는 창이며, 관측은 지금보다 앞선 초다.
+    static func success(weekly: Double? = 45, session: Double? = 12.5, weeklyResetIn: Int64? = 86_400,
+                        sessionResetIn: Int64? = 3600, observedAgo: Int64 = 60) -> UsageCollectionSuccess {
+        func window(_ percent: Double?, _ resetIn: Int64?) -> UsageCollectionWindow? {
+            percent.map { UsageCollectionWindow(utilization: $0 / 100, resetsAtEpoch: resetIn.map { nowSeconds + $0 }) }
+        }
+        return UsageCollectionSuccess(fiveHour: window(session, sessionResetIn), sevenDay: window(weekly, weeklyResetIn),
+                                      observedAtEpoch: nowSeconds - observedAgo)
+    }
 
-    /// 프로필 한 행의 JSON. 퍼센트는 **토큰 그대로** 싣는다 — 십진 변환의 정확성을 토큰 단위로 보기 위해서다.
-    static func profile(org: String? = orgA, name: String = "fixture", weekly: String = "45",
-                        session: String? = "12.5", weeklyResetIn: Double? = 86_400, sessionResetIn: Double? = 3600,
-                        updatedAgo: Double? = 60) -> String {
-        var usage = ["\"weeklyPercentage\": \(weekly)"]
-        if let session { usage.append("\"sessionPercentage\": \(session)") }
-        if let weeklyResetIn { usage.append("\"weeklyResetTime\": \(cocoaToken(nowEpoch + weeklyResetIn))") }
-        if let sessionResetIn { usage.append("\"sessionResetTime\": \(cocoaToken(nowEpoch + sessionResetIn))") }
-        if let updatedAgo { usage.append("\"lastUpdated\": \(cocoaToken(nowEpoch - updatedAgo))") }
-        let orgField = org.map { "\"organizationId\": \"\($0)\", " } ?? ""
-        return "{\"name\": \"\(name)\", \(orgField)\"claudeUsage\": {\(usage.joined(separator: ", "))}}"
+    /// 마지막 시도가 성공한 계정. 시도 시각은 관측 시각과 같다.
+    static func ok(_ id: String, configDir: String? = nil, weekly: Double? = 45, session: Double? = 12.5,
+                   weeklyResetIn: Int64? = 86_400, sessionResetIn: Int64? = 3600, observedAgo: Int64 = 60) -> Collected {
+        let observed = Self.success(weekly: weekly, session: session, weeklyResetIn: weeklyResetIn,
+                                    sessionResetIn: sessionResetIn, observedAgo: observedAgo)
+        return Collected(id: id, configDir: configDir, success: observed, attemptedAt: observed.observedAtEpoch,
+                         reason: nil)
+    }
+
+    /// 마지막 시도가 실패한 계정. 앞선 성공 관측이 있으면 그대로 남는다.
+    static func failed(_ id: String, reason: UsageCollectionReason, lastSuccess: UsageCollectionSuccess? = nil,
+                       attemptedAgo: Int64 = 30) -> Collected {
+        Collected(id: id, configDir: nil, success: lastSuccess, attemptedAt: nowSeconds - attemptedAgo, reason: reason)
+    }
+
+    /// 수집 상태 파일을 수집기와 같은 부호화로 쓴다. `file` 이 없으면 이 홈의 수집 상태 파일이다.
+    func writeCollection(_ rows: [Collected], to file: URL? = nil) throws {
+        var state = UsageCollectionState()
+        for row in rows {
+            state.accounts[row.id] = UsageCollectionEntry(configDir: row.configDir ?? inventory.prefix + row.id,
+                                                          lastSuccess: row.success, lastAttemptAtEpoch: row.attemptedAt,
+                                                          lastReason: row.reason)
+        }
+        let target = file ?? usageCollectionFile
+        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try UsageCollectionStore.write(state, to: target)
     }
 
     // MARK: - 리셋권 계약 고정 입력
@@ -119,22 +117,23 @@ struct UsageFixture {
         ("work", orgA), ("busy", orgB), ("late", orgC), ("full", orgD), ("spare", nil),
     ]
 
-    /// 계약 고정 입력의 창 값을 주는 트래커 행. 갱신은 전부 60초 전, 5시간 리셋은 전부 1시간 뒤다.
-    static let contractProfiles: [String] = [
-        profile(org: orgA, name: "work", weekly: "35", session: "12.5", weeklyResetIn: 86_400),
-        profile(org: orgB, name: "busy", weekly: "30", session: "40", weeklyResetIn: 7200),
-        profile(org: orgC, name: "late", weekly: "70", session: "10", weeklyResetIn: 345_600),
-        profile(org: orgD, name: "full", weekly: "99", session: "20", weeklyResetIn: 432_000),
+    /// 계약 고정 입력의 창 값을 주는 수집 항목. 관측은 전부 60초 전, 5시간 리셋은 전부 1시간 뒤다. `spare` 는
+    /// 수집 항목이 없다.
+    static let contractCollection: [Collected] = [
+        ok("work", weekly: 35, session: 12.5, weeklyResetIn: 86_400),
+        ok("busy", weekly: 30, session: 40, weeklyResetIn: 7200),
+        ok("late", weekly: 70, session: 10, weeklyResetIn: 345_600),
+        ok("full", weekly: 99, session: 20, weeklyResetIn: 432_000),
     ]
 
-    /// 계약 고정 입력의 계정 디렉터리·인벤토리·트래커를 쓴다. 리셋권 기록은 호출자가 둔다.
+    /// 계약 고정 입력의 계정 디렉터리·인벤토리·수집 상태를 쓴다. 리셋권 기록은 호출자가 둔다.
     func writeContractInputs() throws {
         var inventory: [(id: String, configDir: String)] = []
         for account in Self.contractAccounts {
             inventory.append((account.id, try self.account(account.id, org: account.org)))
         }
         try writeInventory(inventory)
-        try writeTracker("[" + Self.contractProfiles.joined(separator: ", ") + "]")
+        try writeCollection(Self.contractCollection)
     }
 
     // MARK: - 이력·대조 행·관측 로그
@@ -178,7 +177,7 @@ struct UsageFixture {
         let org = orgHash.map { "\"\($0)\"" } ?? "null"
         let window = weekly.map {
             "{\"utilization\": \($0), \"resets_at_epoch\": \(token(resetsAt)), "
-                + "\"observed_at_epoch\": \(token(observedAt)), \"source\": \"tracker\"}"
+                + "\"observed_at_epoch\": \(token(observedAt)), \"source\": \"oauth-usage\"}"
         } ?? "null"
         return "{\"id\": \"\(id)\", \"config_dir\": \"/fixture/\(id)\", \"org_hash\": \(org), "
             + "\"windows\": {\"five_hour\": null, \"seven_day\": \(window)}}"
@@ -217,13 +216,13 @@ struct UsageFixture {
         ]))
     }
 
-    /// cc 와 u1 의 트래커 행. 퍼센트는 토큰 그대로다.
-    func writeLendingTracker(ccWeekly: String = "45", ccSession: String = "12.5", ccWeeklyResetIn: Double = 86_400,
-                             u1Weekly: String = "30", u1Session: String = "10") throws {
-        let cc = Self.profile(org: Self.orgA, name: "cc", weekly: ccWeekly, session: ccSession,
-                              weeklyResetIn: ccWeeklyResetIn)
-        let u1 = Self.profile(org: Self.orgB, name: "u1", weekly: u1Weekly, session: u1Session)
-        try writeTracker("[\(cc), \(u1)]")
+    /// cc 와 u1 의 성공 수집 항목. 퍼센트는 0–100 이다.
+    func writeLendingCollection(ccWeekly: Double = 45, ccSession: Double = 12.5, ccWeeklyResetIn: Int64 = 86_400,
+                                u1Weekly: Double = 30, u1Session: Double = 10) throws {
+        try writeCollection([
+            Self.ok("cc", weekly: ccWeekly, session: ccSession, weeklyResetIn: ccWeeklyResetIn),
+            Self.ok("u1", weekly: u1Weekly, session: u1Session),
+        ])
     }
 
     /// 가짜 대여 원천. 차용 스위치는 켜졌고, 인터록은 임시 홈의 인벤토리를 제품 판독으로 읽고, 홈 조직은 조직
@@ -354,10 +353,5 @@ extension UsageFixture {
 
     private static func token(_ value: Double) -> String {
         value == value.rounded() ? String(Int64(value)) : String(value)
-    }
-
-    private static func cocoaToken(_ epoch: Double) -> String {
-        let value = cocoa(epoch)
-        return value == value.rounded() ? String(Int64(value)) : String(value)
     }
 }

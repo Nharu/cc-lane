@@ -17,10 +17,10 @@ package enum UsagePublishError: Error, Equatable, Sendable {
 
 /// 한 번 발행한 결과.
 package struct UsagePublishReport: Equatable, Sendable {
-    /// 트래커 판독 상태 토큰(`ok`·`unavailable`·`parse-error`).
-    package let trackerStatus: String
+    /// 수집 상태가 `ok` 인 계정 수.
+    package let collectionOkCount: Int
     package let accountCount: Int
-    /// 트래커 행이 조인돼 창이 채워진 계정 수.
+    /// 창이 하나 이상 채워진 계정 수.
     package let observedAccountCount: Int
     /// 리셋권 기록 판독 상태.
     package let resetPassStatus: ResetPassRecordStatus
@@ -39,11 +39,12 @@ package enum ResetPassRecordStatus: String, Equatable, Sendable {
 
 /// 사용량 파일(`usage.json`)의 유일한 기록자.
 ///
-/// 인벤토리의 계정마다 디렉터리의 신원(로그인 상태·조직 해시)을 읽고, 트래커의 살아 있는 행과 조직
-/// 해시로 조인해 두 창을 채운다 — `five_hour` 는 세션, `seven_day` 는 주간이다. 조인할 행이 없거나
-/// 트래커가 `ok` 가 아니면 두 창은 `null` 이고, 판독기는 그것을 `unknown` 으로 읽는다 — 결코 여유로
-/// 읽히지 않는다. 사용량 출처는 여전히 트래커 하나이고, 리셋권은 사람이 쓴 기록에서 온다. CLI
-/// 서브커맨드는 사용량·리셋 필드를 내놓지 않으므로 부르지 않는다.
+/// 인벤토리의 계정마다 디렉터리의 신원(로그인 상태·조직 해시)을 읽고, 수집 상태 파일
+/// (`usage-collection.json`)의 그 계정 마지막 성공 관측으로 두 창을 채운다(출처 `oauth-usage`). 수집이
+/// 실패한 계정도 마지막 성공을 원래 관측 시각 그대로 싣고, 성공한 적이 없거나 그 창을 보고하지 않았으면
+/// 창은 `null` 이며 판독기는 그것을 `unknown` 으로 읽는다 — 결코 여유로 읽히지 않는다. 계정마다 수집
+/// 상태(`collection`)도 싣는다. 발행은 수집 상태 파일을 잠금 밖에서 읽기만 하고 네트워크를 부르지 않는다.
+/// 리셋권은 사람이 쓴 기록에서 온다.
 ///
 /// 리셋권 기록은 잠금 없이 읽는다 — 기록자는 원자적 rename 으로만 바꾸므로 옛 문서나 새 문서만 보인다.
 /// 기록을 읽지 못해도 발행은 성공하고 모든 계정의 `reset_passes` 만 `null` 이 된다.
@@ -99,7 +100,7 @@ package struct UsagePublisher: Sendable {
         // 시각은 한 번만 초로 내린다. 생존 판정·mtime 나이·`written_at_epoch` 가 같은 정수 시계를 쓴다.
         let nowSeconds = Int64(now.timeIntervalSince1970.rounded(.down))
         let accounts = try inventoryAccounts()
-        let tracker = TrackerIngest(plist: environment.trackerPlist).read(nowSeconds: nowSeconds)
+        let collection = UsageCollectionStore.load(from: environment.usageCollectionFile)
         let resetPasses: ResetPassRecord?
         let resetPassStatus: ResetPassRecordStatus
         switch ResetPassStore(file: environment.resetPassFile).read() {
@@ -110,39 +111,39 @@ package struct UsagePublisher: Sendable {
         case .unreadable:
             (resetPasses, resetPassStatus) = (nil, .unreadable)
         }
-        let document = Self.document(accounts: accounts, tracker: tracker, resetPasses: resetPasses,
+        let document = Self.document(accounts: accounts, collection: collection, resetPasses: resetPasses,
                                      nowSeconds: nowSeconds, publishIntervalSeconds: publishIntervalSeconds,
                                      login: login)
         let warnings = try write(document, enrolled: accounts.first(where: \.isLendingEnrolled), inventory: accounts)
         return UsagePublishReport(
-            trackerStatus: tracker.status.rawValue,
+            collectionOkCount: document.accounts.filter { $0.collection.state == .ok }.count,
             accountCount: document.accounts.count,
             observedAccountCount: document.accounts.filter(\.isObserved).count,
             resetPassStatus: resetPassStatus,
             sideWarnings: warnings)
     }
 
-    /// 인벤토리 계정과 트래커 판독에서 문서로. 신원 판독 외에는 I/O 가 없다.
+    /// 인벤토리 계정과 수집 상태에서 문서로. 신원 판독 외에는 I/O 가 없다.
     ///
-    /// 계정은 같은 조직 해시를 가진 행 가운데 plist 순서로 처음 살아 있는 행과 조인한다. 리셋 시각으로
-    /// 거르지 않는다 — 리셋이 지난 행도 판독기가 `reset_elapsed` 로 읽을 수 있게 싣는다.
-    /// `resetPasses` 가 `nil` 이면 기록 판독 실패이고 모든 계정의 요약이 `nil` 이다.
-    static func document(accounts: [InventoryAccount], tracker: TrackerReading, resetPasses: ResetPassRecord?,
-                         nowSeconds: Int64, publishIntervalSeconds: Int64,
+    /// 계정은 id 와 축자 `config_dir` 가 모두 같은 수집 항목과만 잇는다 — `config_dir` 가 어긋난 항목은
+    /// 없는 것으로 읽어 `pending` 이다. 리셋 시각으로 거르지 않는다 — 리셋이 지난 창도 판독기가
+    /// `reset_elapsed` 로 읽을 수 있게 싣는다. `resetPasses` 가 `nil` 이면 기록 판독 실패이고 모든 계정의
+    /// 요약이 `nil` 이다.
+    static func document(accounts: [InventoryAccount], collection: UsageCollectionState,
+                         resetPasses: ResetPassRecord?, nowSeconds: Int64, publishIntervalSeconds: Int64,
                          login: UsageLoginSource) -> UsageDocument {
-        let rows = tracker.status == .ok ? tracker.rows : []
+        let entries = collection.reconciled(with: accounts).accounts
         let usage = accounts.map { account -> UsageAccount in
             let identity = AccountIdentity.read(configDir: account.configDir)
-            let row = identity.orgHash.flatMap { hash in rows.first { $0.orgHash == hash } }
-            let fiveHour = row.flatMap {
-                UsageWindow(percentRaw: $0.sessionPercentRaw, resetCocoa: $0.sessionResetCocoa,
-                            lastUpdatedCocoa: $0.lastUpdatedCocoa)
+            let entry = entries[account.id]
+            let success = entry?.lastSuccess
+            let fiveHour = success.flatMap { observed in
+                observed.fiveHour.flatMap { UsageWindow($0, observedAtEpoch: observed.observedAtEpoch) }
             }
-            let sevenDay = row.flatMap {
-                UsageWindow(percentRaw: $0.weeklyPercentRaw, resetCocoa: $0.weeklyResetCocoa,
-                            lastUpdatedCocoa: $0.lastUpdatedCocoa)
+            let sevenDay = success.flatMap { observed in
+                observed.sevenDay.flatMap { UsageWindow($0, observedAtEpoch: observed.observedAtEpoch) }
             }
-            return UsageAccount(
+            var row = UsageAccount(
                 id: account.id,
                 configDir: account.configDir,
                 orgHash: identity.orgHash,
@@ -155,6 +156,8 @@ package struct UsagePublisher: Sendable {
                                           fiveHourUtilization: fiveHour?.utilization,
                                           sevenDayUtilization: sevenDay?.utilization, now: nowSeconds)
                 })
+            row.collection = UsageCollectionStatus(entry)
+            return row
         }
         return UsageDocument(
             writtenAtEpoch: nowSeconds,

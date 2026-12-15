@@ -43,25 +43,26 @@ import Foundation
     private static let windows = """
         [
           {"id":"fresh","config_dir":"/acct/fresh","org_hash":"g1","login":"ok",
-           "windows":{"five_hour":{"utilization":0.42,"resets_at_epoch":\(now + 600),"observed_at_epoch":\(now - 60),"source":"tracker"},
-                      "seven_day":{"utilization":1.07,"observed_at_epoch":\(now - 1800),"source":"tracker"}}},
-          {"id":"stale","windows":{"five_hour":{"utilization":0.1,"observed_at_epoch":\(now - 1801),"source":"tracker"},
-                                   "seven_day":{"utilization":0.1,"resets_at_epoch":\(now - 1),"observed_at_epoch":\(now - 9000),"source":"tracker"}}},
+           "windows":{"five_hour":{"utilization":0.42,"resets_at_epoch":\(now + 600),"observed_at_epoch":\(now - 60),"source":"oauth-usage"},
+                      "seven_day":{"utilization":1.07,"observed_at_epoch":\(now - 1800),"source":"oauth-usage"}}},
+          {"id":"stale","windows":{"five_hour":{"utilization":0.1,"observed_at_epoch":\(now - 1801),"source":"oauth-usage"},
+                                   "seven_day":{"utilization":0.1,"resets_at_epoch":\(now - 1),"observed_at_epoch":\(now - 9000),"source":"oauth-usage"}}},
           {"id":"sources","windows":{"five_hour":{"utilization":0.1,"observed_at_epoch":\(now - 5),"source":"api"},
                                      "seven_day":{"utilization":0.1,"observed_at_epoch":\(now - 5)}}},
+          {"id":"legacy","windows":{"five_hour":{"utilization":0.1,"observed_at_epoch":\(now - 5),"source":"tracker"}}},
           {"id":"shapes","windows":{"five_hour":null,"seven_day":"0.5"}},
-          {"id":"numbers","windows":{"five_hour":{"utilization":true,"observed_at_epoch":\(now - 5),"source":"tracker"},
-                                     "seven_day":{"utilization":0.3,"observed_at_epoch":false,"source":"tracker"}}},
-          {"id":"missing-utilization","windows":{"five_hour":{"observed_at_epoch":\(now - 5),"source":"tracker"}}},
+          {"id":"numbers","windows":{"five_hour":{"utilization":true,"observed_at_epoch":\(now - 5),"source":"oauth-usage"},
+                                     "seven_day":{"utilization":0.3,"observed_at_epoch":false,"source":"oauth-usage"}}},
+          {"id":"missing-utilization","windows":{"five_hour":{"observed_at_epoch":\(now - 5),"source":"oauth-usage"}}},
           {"id":"no-windows"},
-          {"id":"","windows":{"five_hour":{"utilization":0.9,"observed_at_epoch":\(now - 5),"source":"tracker"}}},
+          {"id":"","windows":{"five_hour":{"utilization":0.9,"observed_at_epoch":\(now - 5),"source":"oauth-usage"}}},
           "not an object",
-          {"id":"dup","windows":{"five_hour":{"utilization":0.2,"observed_at_epoch":\(now - 5),"source":"tracker"}}},
-          {"id":"dup","windows":{"five_hour":{"utilization":0.8,"observed_at_epoch":\(now - 5),"source":"tracker"}}}
+          {"id":"dup","windows":{"five_hour":{"utilization":0.2,"observed_at_epoch":\(now - 5),"source":"oauth-usage"}}},
+          {"id":"dup","windows":{"five_hour":{"utilization":0.8,"observed_at_epoch":\(now - 5),"source":"oauth-usage"}}}
         ]
         """
 
-    private static let ids = ["fresh", "stale", "sources", "shapes", "numbers", "missing-utilization", "no-windows",
+    private static let ids = ["fresh", "stale", "sources", "legacy", "shapes", "numbers", "missing-utilization", "no-windows",
                               "dup", "", "absent"]
 
     private func assertParity(_ text: String, sourceLocation: SourceLocation = #_sourceLocation) {
@@ -116,6 +117,9 @@ import Foundation
                                  wakeEpoch: Self.wakeBeforeFile) == .resetElapsed)
         #expect(UsageRules.usage(facts.account(id: "dup"), .fiveHour, in: facts, now: Self.now,
                                  wakeEpoch: Self.wakeBeforeFile) == .known(utilization: 0.8, resetsAt: nil))
+        // `tracker` 는 이제 TTL 없는 출처다 — 갓 관측한 창도 모름이다.
+        #expect(Self.kit(UsageRules.usage(facts.account(id: "legacy"), .fiveHour, in: facts, now: Self.now,
+                                          wakeEpoch: Self.wakeBeforeFile)) == .unknown)
     }
 
     // MARK: - Kit 전용 규칙
@@ -134,7 +138,7 @@ import Foundation
         #expect(row?.orgHash == "g1")
         #expect(row?.login == "ok")
         #expect(row?.fiveHour == .observed(WindowObservation(utilization: 0.42, resetsAtEpoch: Self.now + 600,
-                                                             observedAtEpoch: Self.now - 60, source: "tracker")))
+                                                             observedAtEpoch: Self.now - 60, source: "oauth-usage")))
     }
 
     /// 시작은 깨어남이다. 깨어남 이후에 쓰인 파일이 아니면 모든 창이 모름이다.
@@ -156,10 +160,10 @@ import Foundation
 
     @Test func observationFromTheFutureIsUnknown() {
         let future = WindowFacts.observed(WindowObservation(utilization: 0.1, resetsAtEpoch: nil,
-                                                            observedAtEpoch: Self.now + 61, source: "tracker"))
+                                                            observedAtEpoch: Self.now + 61, source: "oauth-usage"))
         #expect(UsageRules.classify(future, now: Self.now) == .unknown(.observedInFuture))
         let edge = WindowFacts.observed(WindowObservation(utilization: 0.1, resetsAtEpoch: nil,
-                                                          observedAtEpoch: Self.now + 60, source: "tracker"))
+                                                          observedAtEpoch: Self.now + 60, source: "oauth-usage"))
         #expect(UsageRules.classify(edge, now: Self.now) == .known(utilization: 0.1, resetsAt: nil))
     }
 
@@ -168,8 +172,8 @@ import Foundation
     @Test func fiveHourUnlimitedReadsOnlyTheUnlimitedState() {
         let text = Self.file(accounts: """
             [
-              {"id":"fresh","windows":{"five_hour":{"utilization":0,"resets_at_epoch":\(Self.now + 18_000),"observed_at_epoch":\(Self.now - 5),"source":"tracker"},
-                                       "seven_day":{"utilization":0.3,"observed_at_epoch":\(Self.now - 5),"source":"tracker"}},
+              {"id":"fresh","windows":{"five_hour":{"utilization":0,"resets_at_epoch":\(Self.now + 18_000),"observed_at_epoch":\(Self.now - 5),"source":"oauth-usage"},
+                                       "seven_day":{"utilization":0.3,"observed_at_epoch":\(Self.now - 5),"source":"oauth-usage"}},
                "five_hour_limit":{"state":"unlimited","source":"manual"}},
               {"id":"stale","windows":{"five_hour":null},"five_hour_limit":{"state":"unlimited","source":"auto"}},
               {"id":"sources","five_hour_limit":{"state":"limited","source":"auto"}},

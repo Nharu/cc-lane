@@ -11,6 +11,10 @@ import os
 // 다시 시도하며, 돌아오지 않는 시도가 있는 동안은 새로 들어가지 않는다. 그동안에도 발행은 틱마다 돈다.
 //
 // 감시견은 자기 큐에서 잠자기를 빼는 시계로 발행 완료를 본다. 상태 큐가 막혀도 감시견은 돈다.
+//
+// 사용량 수집은 조립이 수집 작업을 실어 왔을 때만 돈다. 발행 틱과 따로 자기 직렬 큐에서 수집 주기마다 회차를
+// 하나 열고, 앞 회차가 돌아오지 않았으면 열지 않는다. 회차는 상태 큐와 감시견 큐 밖의 태스크에서 돌아 발행
+// 틱은 회차를 기다리지 않는다 — 발행기는 수집 상태 파일만 읽는다. 수명이 끝나면 새 회차를 열지 않는다.
 
 /// 판정 이음매. 프로덕션 준수자는 판정기다.
 package protocol LoginFeedJudging: Sendable {
@@ -19,9 +23,24 @@ package protocol LoginFeedJudging: Sendable {
 
 extension LoginJudge: LoginFeedJudging {}
 
+/// 사용량 수집 회차 하나. 넘긴 계정으로 회차를 끝까지 돌고 돌아온다. 결과는 수집 상태 파일에 남는다.
+package typealias LoginFeedCollectionRound = @Sendable ([InventoryAccount]) async -> Void
+
+/// 사용량 수집 작업을 여는 닫힌 클로저. 루프가 조립을 받은 뒤 한 번 부르며 수명 마감까지 남은 시간을 읽는
+/// 클로저를 넘긴다. 수집기를 만드는 쪽은 실행 타깃의 조립 자리이고 이 모듈은 그 이름을 부르지 않는다.
+package struct LoginFeedCollection: Sendable {
+    let open: @Sendable (_ lifetimeRemaining: @escaping @Sendable () -> Duration?) -> LoginFeedCollectionRound
+
+    package init(_ open: @escaping @Sendable (_ lifetimeRemaining: @escaping @Sendable () -> Duration?)
+                     -> LoginFeedCollectionRound) {
+        self.open = open
+    }
+}
+
 /// 조립의 결과. 던진 시도는 결과가 아니라 다음 틱의 재시도로 다룬다.
 package enum LoginFeedAssembly: Sendable {
-    case assembled(any LoginFeedJudging)
+    /// 판정기와, 있으면 사용량 수집 작업.
+    case assembled(any LoginFeedJudging, collection: LoginFeedCollection? = nil)
     /// 이 수명 동안 다시 시도하지 않는 실패.
     case failed(LoginFeedAssemblyFailure)
 }
@@ -48,6 +67,8 @@ struct LoginFeedWiring: Sendable {
     let assemble: @Sendable () throws -> LoginFeedAssembly
     /// 즉시 발행 요청의 지금 토큰. 요청이 없거나 읽을 수 없으면 nil.
     let publishRequest: @Sendable () -> String?
+    /// 수집 회차에 넘길 인벤토리 계정. 읽을 수 없으면 nil 이고 그때는 회차를 열지 않는다.
+    let collectionAccounts: @Sendable () -> [InventoryAccount]?
 }
 
 /// 폴과 감시견을 누가 미는가. 시험은 손으로 민다.
@@ -81,6 +102,7 @@ final class LoginFeedLoop: @unchecked Sendable {
     private let queue = DispatchQueue(label: "cc-lane.login-feed.state")
     private let assemblyQueue = DispatchQueue(label: "cc-lane.login-feed.assembly")
     private let watchdogQueue = DispatchQueue(label: "cc-lane.login-feed.watchdog")
+    private let collectionQueue = DispatchQueue(label: "cc-lane.login-feed.collection")
 
     private let wiring: LoginFeedWiring
     private let schedule: LoginFeedSchedule?
@@ -104,6 +126,11 @@ final class LoginFeedLoop: @unchecked Sendable {
     private var finished = false
     private var idleWaiters: [@Sendable () -> Void] = []
     private var assemblyWaiters: [@Sendable () -> Void] = []
+
+    // 아래는 수집 큐에서만 읽고 쓴다.
+    private var collectionRound: LoginFeedCollectionRound?
+    private var collecting = false
+    private var collectionWaiters: [@Sendable () -> Void] = []
 
     /// 원장을 적재하고 복원 보정을 건다. 감시견은 `start` 가 곧바로 시작한다.
     init(wiring: LoginFeedWiring, policy: LoginJudgePolicy?, o7Fallback: Bool, userEnvironmentSet: Bool,
@@ -291,13 +318,13 @@ final class LoginFeedLoop: @unchecked Sendable {
     }
 
     private enum Settlement {
-        case assembled(any LoginFeedJudging)
+        case assembled(any LoginFeedJudging, LoginFeedCollection?)
         case failed(LoginFeedAssemblyFailure?)
     }
 
     private func settleAssembly(_ outcome: LoginFeedAssembly) {
         switch outcome {
-        case .assembled(let judge): settleAssembly(.assembled(judge) as Settlement)
+        case .assembled(let judge, let collection): settleAssembly(.assembled(judge, collection) as Settlement)
         case .failed(let reason): settleAssembly(.failed(reason) as Settlement)
         }
     }
@@ -305,9 +332,10 @@ final class LoginFeedLoop: @unchecked Sendable {
     /// `failed(nil)` 은 O7 대체로 시도하지 않은 수명이다.
     private func settleAssembly(_ settlement: Settlement) {
         switch settlement {
-        case .assembled(let judge):
+        case .assembled(let judge, let collection):
             assembly = .assembled(judge)
             wiring.log("assembled=yes " + lifetimeTokens)
+            if let collection { startCollection(collection) }
         case .failed(let reason):
             assembly = .failed
             wiring.log("assembled=failed assembly_reason=" + (reason?.rawValue ?? "o7") + " " + lifetimeTokens)
@@ -324,6 +352,59 @@ final class LoginFeedLoop: @unchecked Sendable {
     private func releaseAssemblyWaiters() {
         let waiters = assemblyWaiters
         assemblyWaiters = []
+        for waiter in waiters { waiter() }
+    }
+
+    // MARK: - 사용량 수집
+
+    /// 수집 작업을 연다. 상태 큐에서 불리고, 수집 큐에서 작업을 열어 둔다. 남은 수명은 단조 시계로 잰
+    /// 수명 상한까지의 시간이고 상한을 넘기면 0 이다 — 수집기는 그 값이 회차 상한보다 짧으면 새 갱신 요청을
+    /// 시작하지 않는다.
+    private func startCollection(_ collection: LoginFeedCollection) {
+        let clocks = wiring.clocks
+        let started = started
+        let remaining: @Sendable () -> Duration? = {
+            max(LoginFeedSchedule.lifetime - (clocks.continuous() - started), .zero)
+        }
+        collectionQueue.async { [self] in
+            collectionRound = collection.open(remaining)
+            if pacing == .dispatch {
+                openCollectionRound()
+                scheduleCollection()
+            }
+        }
+    }
+
+    private func scheduleCollection() {
+        collectionQueue.asyncAfter(deadline: .now() + loginInterval(LoginFeedSchedule.collectionPeriod)) { [self] in
+            guard !termination.withLock({ $0.terminated }) else { return }
+            openCollectionRound()
+            scheduleCollection()
+        }
+    }
+
+    /// 수집 큐에서만 부른다. 앞 회차가 돌고 있거나 수명이 끝났거나 인벤토리를 읽지 못하면 열지 않는다.
+    private func openCollectionRound() {
+        guard let round = collectionRound, !collecting, !termination.withLock({ $0.terminated }),
+              let accounts = wiring.collectionAccounts() else { return }
+        collecting = true
+        let body: @Sendable () async -> Void = { [self] in
+            await round(accounts)
+            collectionQueue.async { self.collectionFinished() }
+        }
+        // 회차는 이 루프의 격리를 물려받을 일이 없어 실행기 선호를 준 태스크로 띄운다. 회차 안의 계정 작업은
+        // 구조적 자식이라 같은 선호를 물려받아, 시작과 재개가 협력 풀을 거치지 않는다.
+        if #available(macOS 15, *) {
+            Task(executorPreference: LoginFeedCollectionExecutor.shared) { await body() }
+        } else {
+            Task.detached { await body() }
+        }
+    }
+
+    private func collectionFinished() {
+        collecting = false
+        let waiters = collectionWaiters
+        collectionWaiters = []
         for waiter in waiters { waiter() }
     }
 
@@ -402,5 +483,43 @@ final class LoginFeedLoop: @unchecked Sendable {
         await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             queue.async { [self] in continuation.resume(returning: batch != nil) }
         }
+    }
+
+    /// 수집 회차 하나를 수집 큐에 넣는다.
+    func collectNow() {
+        collectionQueue.async { [self] in openCollectionRound() }
+    }
+
+    /// 진행 중인 수집 회차가 돌아올 때까지 기다린다.
+    func collectionSettled() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            collectionQueue.async { [self] in
+                if collecting {
+                    collectionWaiters.append { continuation.resume() }
+                } else {
+                    continuation.resume()
+                }
+            }
+        }
+    }
+
+    /// 수집 회차가 돌고 있는가.
+    func isCollecting() async -> Bool {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            collectionQueue.async { [self] in continuation.resume(returning: collecting) }
+        }
+    }
+}
+
+/// 받은 잡을 자기 큐에서 돌리는 태스크 실행기. 수집 회차의 계정 작업이 넷까지 함께 돌므로 동시 큐다.
+@available(macOS 15, *)
+private final class LoginFeedCollectionExecutor: TaskExecutor {
+    static let shared = LoginFeedCollectionExecutor()
+
+    private let queue = DispatchQueue(label: "cc-lane.login-feed.collection-round", attributes: .concurrent)
+
+    func enqueue(_ job: consuming ExecutorJob) {
+        let job = UnownedJob(job)
+        queue.async { job.runSynchronously(on: self.asUnownedTaskExecutor()) }
     }
 }

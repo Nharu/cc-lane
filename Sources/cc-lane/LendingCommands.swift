@@ -78,9 +78,8 @@ enum LendingCommands {
         let core = LendingCommandCore(environment: resolved)
         let now = Int64(Date().timeIntervalSince1970.rounded(.down))
         let publish = {
-            UsageCommands.publish(trackerPlist: nil,
-                                  login: { environment, now in LoginFeed.snapshot(environment: environment, now: now) },
-                                  environment: { _ throws(UsageEnvironmentError) in resolved }).rawValue
+            UsageCommands.publish(login: { environment, now in LoginFeed.snapshot(environment: environment, now: now) },
+                                  environment: { () throws(UsageEnvironmentError) in resolved }).rawValue
         }
         let report: LendingCommandReport
         switch parsed {

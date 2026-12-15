@@ -21,12 +21,9 @@ enum ChunkResult: Equatable {
 
 /// 상한까지만 읽는 판독기.
 ///
-/// 트래커 plist 는 다른 프로세스가 쓰는 파일이라 크기를 믿지 않는다. 전체를 메모리에 올리기 전에
-/// 상한+1 바이트에서 멈추므로, 커진 파일이 발행 한 번을 무한정 붙잡지 못한다.
+/// 다른 프로세스가 쓰는 파일은 크기를 믿지 않는다. 전체를 메모리에 올리기 전에 상한+1 바이트에서
+/// 멈추므로, 커진 파일이 읽기 한 번을 무한정 붙잡지 못한다.
 enum BoundedFileRead {
-    /// 트래커 plist 의 상한(4 MiB).
-    static let trackerPlistLimit = 4 * 1024 * 1024
-
     /// 파일을 상한까지만 읽는다. 열기 실패와 디렉터리 읽기 실패는 모두 `.unavailable` 이다.
     static func read(_ url: URL, limit: Int) -> BoundedRead {
         let fd = url.withUnsafeFileSystemRepresentation { path -> Int32 in

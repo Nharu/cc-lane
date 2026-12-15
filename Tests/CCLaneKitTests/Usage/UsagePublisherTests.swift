@@ -2,18 +2,18 @@ import Testing
 import Foundation
 @testable import CCLaneKit
 
-/// 사용량 발행기. 인벤토리·계정 디렉터리·트래커 plist·사용량 파일이 전부 임시 홈 아래에 있다.
+/// 사용량 발행기. 인벤토리·계정 디렉터리·수집 상태 파일·사용량 파일이 전부 임시 홈 아래에 있다.
 @Suite struct UsagePublisherTests {
     private let trash = FixtureTrash()
 
-    /// 계정 둘 — `work` 는 로그인했고 트래커 행이 있으며, `spare` 는 디렉터리만 있고 로그인 기록이 없다.
+    /// 계정 둘 — `work` 는 로그인했고 성공 수집 항목이 있으며, `spare` 는 디렉터리만 있고 로그인 기록도 수집
+    /// 항목도 없다.
     private func standard() throws -> UsageFixture {
         let fixture = try UsageFixture(trash: trash)
         let work = try fixture.account("work", org: UsageFixture.orgA)
         let spare = try fixture.account("spare", org: nil)
         try fixture.writeInventory([("work", work), ("spare", spare)])
-        try fixture.writeTracker("[\(UsageFixture.profile(org: UsageFixture.orgB, weekly: "90")), "
-                                 + "\(UsageFixture.profile(org: UsageFixture.orgA))]")
+        try fixture.writeCollection([UsageFixture.ok("work")])
         return fixture
     }
 
@@ -37,14 +37,20 @@ import Foundation
                   "utilization": 0.125,
                   "resets_at_epoch": 1800003600,
                   "observed_at_epoch": 1799999940,
-                  "source": "tracker"
+                  "source": "oauth-usage"
                 },
                 "seven_day": {
                   "utilization": 0.45,
                   "resets_at_epoch": 1800086400,
                   "observed_at_epoch": 1799999940,
-                  "source": "tracker"
+                  "source": "oauth-usage"
                 }
+              },
+              "collection": {
+                "state": "ok",
+                "reason": null,
+                "attempted_at_epoch": 1799999940,
+                "succeeded_at_epoch": 1799999940
               },
               "five_hour_limit": {
                 "state": "limited",
@@ -68,6 +74,12 @@ import Foundation
               "windows": {
                 "five_hour": null,
                 "seven_day": null
+              },
+              "collection": {
+                "state": "pending",
+                "reason": null,
+                "attempted_at_epoch": null,
+                "succeeded_at_epoch": null
               },
               "five_hour_limit": {
                 "state": "unknown",
@@ -97,7 +109,7 @@ import Foundation
         let fixture = try standard()
         let report = try fixture.publisher().publishOnce(now: UsageFixture.now)
         #expect(try text(fixture) == golden(fixture))
-        #expect(report == UsagePublishReport(trackerStatus: "ok", accountCount: 2, observedAccountCount: 1,
+        #expect(report == UsagePublishReport(collectionOkCount: 1, accountCount: 2, observedAccountCount: 1,
                                              resetPassStatus: .absent))
     }
 
@@ -129,9 +141,13 @@ import Foundation
               case .present(.object(let window)) = windows.get("five_hour")
         else { Issue.record("계정 모양이 다르다"); return }
         #expect(account.keys == ["id", "config_dir", "org_hash", "login", "status", "exhausted_until_epoch", "windows",
-                                 "five_hour_limit", "reset_passes"])
+                                 "collection", "five_hour_limit", "reset_passes"])
         #expect(windows.keys == ["five_hour", "seven_day"])
         #expect(window.keys == ["utilization", "resets_at_epoch", "observed_at_epoch", "source"])
+        guard case .present(.object(let collection)) = account.get("collection") else {
+            Issue.record("collection 모양이 다르다"); return
+        }
+        #expect(collection.keys == ["state", "reason", "attempted_at_epoch", "succeeded_at_epoch"])
         guard case .present(.object(let limit)) = account.get("five_hour_limit") else {
             Issue.record("five_hour_limit 모양이 다르다"); return
         }
@@ -159,7 +175,7 @@ import Foundation
         try Data("{\"schema\": \"cc-lane-reset-passes v1\", \"passes\": [".utf8)
             .write(to: fixture.environment.resetPassFile)
         let report = try fixture.publisher().publishOnce(now: UsageFixture.now)
-        #expect(report == UsagePublishReport(trackerStatus: "ok", accountCount: 2, observedAccountCount: 1,
+        #expect(report == UsagePublishReport(collectionOkCount: 1, accountCount: 2, observedAccountCount: 1,
                                              resetPassStatus: .unreadable))
         let expected = golden(fixture).replacingOccurrences(of: """
               "reset_passes": {
@@ -224,7 +240,8 @@ import Foundation
         try fixture.publisher().publishOnce(now: UsageFixture.now)
         #expect(try text(fixture) == golden(fixture))
         let entries = try FileManager.default.contentsOfDirectory(atPath: fixture.environment.usageDirectory.path)
-        #expect(entries.sorted() == [".usage.json.lock", "five-hour-limit-state.json", "usage-history", "usage.json"])
+        #expect(entries.sorted() == [".usage.json.lock", "five-hour-limit-state.json", "usage-collection.json",
+                                     "usage-history", "usage.json"])
         #expect(try fixture.inventory.permissions(fixture.usageFile.path) == 0o600)
     }
 
@@ -247,7 +264,7 @@ import Foundation
         let fixture = try UsageFixture(trash: trash)
         let work = try fixture.account("work", org: UsageFixture.orgA)
         try fixture.writeInventory([("work", work)])
-        try fixture.writeTracker("[\(UsageFixture.profile(weekly: "112.5", session: "100"))]")
+        try fixture.writeCollection([UsageFixture.ok("work", weekly: 112.5, session: 100)])
         try fixture.publisher().publishOnce(now: UsageFixture.now)
         let written = try text(fixture)
         #expect(written.contains("\"utilization\": 1.125,"))
@@ -260,33 +277,104 @@ import Foundation
         let fixture = try UsageFixture(trash: trash)
         let work = try fixture.account("work", org: UsageFixture.orgA)
         try fixture.writeInventory([("work", work)])
-        try fixture.writeTracker("[\(UsageFixture.profile(weekly: "40", session: "101"))]")
+        try fixture.writeCollection([UsageFixture.ok("work", weekly: 40, session: 101)])
         try fixture.publisher().publishOnce(now: UsageFixture.now)
         #expect(try text(fixture).contains("\"exhausted_until_epoch\": 1800003600,"))
     }
 
-    @Test func unavailableTrackerLeavesWindowsNull() throws {
+    /// 수집 상태 파일이 없으면 모든 계정이 `pending` 이고 창은 `null` 이다.
+    @Test func absentCollectionFileLeavesEveryAccountPendingWithNullWindows() throws {
         let fixture = try UsageFixture(trash: trash)
         let work = try fixture.account("work", org: UsageFixture.orgA)
-        try fixture.writeInventory([("work", work)])
+        let other = try fixture.account("other", org: UsageFixture.orgB)
+        try fixture.writeInventory([("work", work), ("other", other)])
         let report = try fixture.publisher().publishOnce(now: UsageFixture.now)
-        #expect(report.trackerStatus == "unavailable")
-        #expect(report.observedAccountCount == 0)
+        #expect(report == UsagePublishReport(collectionOkCount: 0, accountCount: 2, observedAccountCount: 0,
+                                             resetPassStatus: .absent))
         let written = try text(fixture)
-        #expect(written.contains("\"five_hour\": null,"))
-        #expect(written.contains("\"seven_day\": null"))
+        #expect(written.components(separatedBy: "\"five_hour\": null,").count == 3)
+        #expect(written.components(separatedBy: "\"seven_day\": null").count == 3)
+        #expect(written.components(separatedBy: "\"state\": \"pending\",").count == 3)
         #expect(written.contains("\"login\": \"ok\","))
     }
 
-    @Test func accountWithoutMatchingRowLeavesWindowsNull() throws {
+    /// 마지막 시도가 실패한 계정은 마지막 성공 관측을 원래 관측 시각 그대로 싣고, `collection` 은 실패와 그
+    /// 사유, 시도 시각과 성공 시각을 따로 싣는다.
+    @Test func failedAccountCarriesItsLastSuccessAtItsOriginalObservedTime() throws {
         let fixture = try UsageFixture(trash: trash)
-        let work = try fixture.account("work", org: UsageFixture.orgB)
+        let work = try fixture.account("work", org: UsageFixture.orgA)
         try fixture.writeInventory([("work", work)])
-        try fixture.writeTracker("[\(UsageFixture.profile(org: UsageFixture.orgA))]")
+        let last = UsageFixture.success(weekly: 20, session: 5, observedAgo: 900)
+        try fixture.writeCollection([UsageFixture.failed("work", reason: .rateLimited, lastSuccess: last)])
         let report = try fixture.publisher().publishOnce(now: UsageFixture.now)
-        #expect(report.trackerStatus == "ok")
+        #expect(report.collectionOkCount == 0)
+        #expect(report.observedAccountCount == 1)
+        let written = try text(fixture)
+        #expect(written.components(separatedBy: "\"observed_at_epoch\": 1799999100,").count == 3)
+        #expect(written.contains("\"utilization\": 0.2,"))
+        #expect(written.contains("""
+              "collection": {
+                "state": "failed",
+                "reason": "rate-limited",
+                "attempted_at_epoch": 1799999970,
+                "succeeded_at_epoch": 1799999100
+              },
+        """))
+    }
+
+    /// 성공한 적 없이 실패한 계정은 창이 `null` 이고 성공 시각도 `null` 이다.
+    @Test func failedAccountWithoutASuccessHasNullWindows() throws {
+        let fixture = try UsageFixture(trash: trash)
+        let work = try fixture.account("work", org: UsageFixture.orgA)
+        try fixture.writeInventory([("work", work)])
+        try fixture.writeCollection([UsageFixture.failed("work", reason: .tokenExpired)])
+        let report = try fixture.publisher().publishOnce(now: UsageFixture.now)
         #expect(report.observedAccountCount == 0)
-        #expect(try text(fixture).contains("\"seven_day\": null"))
+        let written = try text(fixture)
+        #expect(written.contains("\"five_hour\": null,"))
+        #expect(written.contains("""
+              "collection": {
+                "state": "failed",
+                "reason": "token-expired",
+                "attempted_at_epoch": 1799999970,
+                "succeeded_at_epoch": null
+              },
+        """))
+    }
+
+    /// 응답이 보고하지 않은 창(`null`)은 `null` 로 싣고, 리셋 시각이 없는 창은 리셋을 `null` 로 싣는다.
+    @Test func unreportedWindowIsNullAndAMissingResetIsNull() throws {
+        let fixture = try UsageFixture(trash: trash)
+        let work = try fixture.account("work", org: UsageFixture.orgA)
+        try fixture.writeInventory([("work", work)])
+        try fixture.writeCollection([UsageFixture.ok("work", weekly: 30, session: nil, weeklyResetIn: nil)])
+        try fixture.publisher().publishOnce(now: UsageFixture.now)
+        let written = try text(fixture)
+        #expect(written.contains("\"five_hour\": null,"))
+        #expect(written.contains("""
+                "seven_day": {
+                  "utilization": 0.3,
+                  "resets_at_epoch": null,
+                  "observed_at_epoch": 1799999940,
+                  "source": "oauth-usage"
+                }
+        """))
+    }
+
+    /// 수집 항목의 `config_dir` 이 인벤토리와 다르면 그 항목을 쓰지 않는다 — 계정은 `pending` 이고 창은 `null` 이다.
+    @Test func collectionEntryWithAnotherConfigDirIsNotUsed() throws {
+        let fixture = try UsageFixture(trash: trash)
+        let work = try fixture.account("work", org: UsageFixture.orgA)
+        try fixture.writeInventory([("work", work)])
+        var moved = UsageFixture.ok("work")
+        moved.configDir = work + "-old"
+        try fixture.writeCollection([moved, UsageFixture.ok("gone")])
+        let report = try fixture.publisher().publishOnce(now: UsageFixture.now)
+        #expect(report.collectionOkCount == 0)
+        #expect(report.observedAccountCount == 0)
+        let written = try text(fixture)
+        #expect(written.contains("\"seven_day\": null"))
+        #expect(written.contains("\"state\": \"pending\","))
     }
 
     @Test func loggedOutAccountHasNoOrgHash() throws {
@@ -305,7 +393,7 @@ import Foundation
         let fixture = try UsageFixture(trash: trash)
         let spaced = try fixture.account("Work Space", org: UsageFixture.orgA)
         try fixture.writeInventory([("work", spaced)])
-        try fixture.writeTracker("[\(UsageFixture.profile())]")
+        try fixture.writeCollection([UsageFixture.ok("work", configDir: spaced)])
         try fixture.publisher().publishOnce(now: UsageFixture.now)
         let written = try text(fixture)
         #expect(written.contains("\"config_dir\": \"\(fixture.inventory.prefix)Work Space\","))
@@ -317,9 +405,9 @@ import Foundation
     /// 인벤토리가 없으면 라우팅이 꺼진 정상 상태다 — 계정 없는 봉투를 쓴다.
     @Test func absentInventoryWritesEmptyEnvelope() throws {
         let fixture = try UsageFixture(trash: trash)
-        try fixture.writeTracker("[\(UsageFixture.profile())]")
+        try fixture.writeCollection([UsageFixture.ok("work")])
         let report = try fixture.publisher().publishOnce(now: UsageFixture.now)
-        #expect(report == UsagePublishReport(trackerStatus: "ok", accountCount: 0, observedAccountCount: 0,
+        #expect(report == UsagePublishReport(collectionOkCount: 0, accountCount: 0, observedAccountCount: 0,
                                              resetPassStatus: .absent))
         guard case .object(let envelope) = try CanonJSON.parse(try #require(try fixture.usageBytes())) else {
             Issue.record("봉투가 객체가 아니다"); return
@@ -393,7 +481,7 @@ import Foundation
                 InventoryFixture.account("work", work, unattended: "enabled", lending: lending),
                 InventoryFixture.account("spare", spare),
             ]))
-            try fixture.writeTracker("[\(UsageFixture.profile(org: UsageFixture.orgA))]")
+            try fixture.writeCollection([UsageFixture.ok("work")])
             #expect(!InventoryValidator.violations(of: try fixture.inventory.root(), prefix: fixture.inventory.prefix)
                 .isEmpty, "\(lending)")
 
@@ -413,16 +501,17 @@ import Foundation
 
     // MARK: - 조인
 
-    /// 같은 조직의 행이 여럿이면 plist 순서로 처음 살아 있는 행과 조인한다.
-    @Test func joinsTheFirstAliveRowOfTheSameOrganization() throws {
+    /// 같은 조직의 두 계정은 각자 자기 수집 항목의 창을 싣는다 — 조직으로 묶어 한 관측을 나눠 싣지 않는다.
+    @Test func accountsOfTheSameOrganizationCarryTheirOwnEntries() throws {
         let fixture = try UsageFixture(trash: trash)
         let work = try fixture.account("work", org: UsageFixture.orgA)
-        try fixture.writeInventory([("work", work)])
-        try fixture.writeTracker("[\(UsageFixture.profile(weekly: "10", updatedAgo: 7200)), "
-                                 + "\(UsageFixture.profile(weekly: "20")), "
-                                 + "\(UsageFixture.profile(weekly: "30"))]")
+        let twin = try fixture.account("twin", org: UsageFixture.orgA)
+        try fixture.writeInventory([("work", work), ("twin", twin)])
+        try fixture.writeCollection([UsageFixture.ok("work", weekly: 20), UsageFixture.ok("twin", weekly: 30)])
         try fixture.publisher().publishOnce(now: UsageFixture.now)
-        #expect(try text(fixture).contains("\"utilization\": 0.2,"))
+        let written = try text(fixture)
+        #expect(written.contains("\"utilization\": 0.2,"))
+        #expect(written.contains("\"utilization\": 0.3,"))
     }
 
     // MARK: - login
@@ -501,13 +590,15 @@ import Foundation
         let d = try fixture.account("d", org: orgD)
         let e = try fixture.account("e", org: nil)
         try fixture.writeInventory([("a", a), ("b", b), ("c", c), ("d", d), ("e", e)])
-        try fixture.writeTracker("["
-            + UsageFixture.profile(org: UsageFixture.orgA, weekly: "100", session: "120.5") + ", "
-            + UsageFixture.profile(org: UsageFixture.orgB, weekly: "101", session: "33.3", weeklyResetIn: nil) + ", "
-            + UsageFixture.profile(org: orgC, weekly: "99.99", session: nil) + ", "
-            + UsageFixture.profile(org: UsageFixture.orgA, weekly: "5") + "]")
+        try fixture.writeCollection([
+            UsageFixture.ok("a", weekly: 100, session: 120.5),
+            UsageFixture.ok("b", weekly: 101, session: 33.3, weeklyResetIn: nil),
+            UsageFixture.ok("c", weekly: 99.99, session: nil),
+            UsageFixture.failed("d", reason: .networkError),
+        ])
         let report = try fixture.publisher().publishOnce(now: UsageFixture.now)
         #expect(report.observedAccountCount == 3)
+        #expect(report.collectionOkCount == 3)
 
         let bytes = try #require(try fixture.usageBytes())
         guard case .object(let envelope) = try CanonJSON.parse(bytes),
@@ -549,18 +640,16 @@ import Foundation
         }
         // a 는 두 창 모두 소진이라 더 늦은 리셋(주간), b 는 주간 리셋이 없어 세션 창도 소진이 아니므로 null.
         #expect(written.contains("\"exhausted_until_epoch\": 1800086400,"))
-        #expect(!written.contains("\"utilization\": 0.05,"))
     }
 
     // MARK: - 신원 비노출
 
-    /// 합성 조직 uuid·이메일·행 이름이 발행 바이트에도, 보고와 오류 값에도 나오지 않는다.
+    /// 합성 조직 uuid·이메일이 발행 바이트에도, 보고와 오류 값에도 나오지 않는다.
     @Test func identityValuesReachNoOutput() throws {
         let fixture = try UsageFixture(trash: trash)
         let work = try fixture.account("work", org: UsageFixture.orgA)
         try fixture.writeInventory([("work", work)])
-        let rowName = "Synthetic Row Name 7f3a"
-        try fixture.writeTracker("[\(UsageFixture.profile(name: rowName))]")
+        try fixture.writeCollection([UsageFixture.ok("work")])
         let report = try fixture.publisher().publishOnce(now: UsageFixture.now)
         try fixture.writeInventory([("work", work + "/")])
         var failure: UsagePublishError?
@@ -572,7 +661,7 @@ import Foundation
         let outputs = [String(decoding: try #require(try fixture.usageBytes()), as: UTF8.self),
                        String(describing: report), String(describing: try #require(failure))]
         for output in outputs {
-            for secret in [UsageFixture.orgA, "fixture@example.invalid", rowName] {
+            for secret in [UsageFixture.orgA, "fixture@example.invalid"] {
                 #expect(!output.contains(secret))
             }
         }
@@ -615,12 +704,13 @@ extension UsagePublisherTests {
         private let trash = FixtureTrash()
         private static let now = Int64(UsageFixture.nowEpoch)
         private static let contractKeys = ["id", "config_dir", "org_hash", "login", "status",
-                                           "exhausted_until_epoch", "windows", "five_hour_limit", "reset_passes"]
+                                           "exhausted_until_epoch", "windows", "collection", "five_hour_limit",
+                                           "reset_passes"]
 
-        private func enrolled(ccWeekly: String = "45", ccSession: String = "12.5") throws -> UsageFixture {
+        private func enrolled(ccWeekly: Double = 45, ccSession: Double = 12.5) throws -> UsageFixture {
             let fixture = try UsageFixture(trash: trash)
             try fixture.writeLendingInventory()
-            try fixture.writeLendingTracker(ccWeekly: ccWeekly, ccSession: ccSession)
+            try fixture.writeLendingCollection(ccWeekly: ccWeekly, ccSession: ccSession)
             return fixture
         }
 
@@ -665,7 +755,7 @@ extension UsagePublisherTests {
 
         /// cc 창을 홈 트리거 문턱 이상으로 발행하면 그 시각을 상태에 남기고, 체류 근사 동안 기증 후보가 없다.
         @Test func dwellComesFromTheStateFileAndTheCcRow() throws {
-            let triggered = try enrolled(ccWeekly: "90")
+            let triggered = try enrolled(ccWeekly: 90)
             try publish(triggered)
             #expect(try reason(triggered) == "no-donor")
             guard case .present(let state) = triggered.lendingState() else {
@@ -719,7 +809,7 @@ extension UsagePublisherTests {
         /// 남는다. 하나는 대여 중 5시간 소진으로 트립와이어를 세우고, 다른 하나는 600초 뒤의 표본을 보탠다.
         @Test func overlappingPublishesKeepBothStateUpdates() async throws {
             for round in 0..<8 {
-                let fixture = try enrolled(ccSession: "100")
+                let fixture = try enrolled(ccSession: 100)
                 let lent = fixture.publisher(sources: fixture.lendingSources(lentLive: { _ in 1 }))
                 let idle = fixture.publisher(sources: fixture.lendingSources())
                 let later = UsageFixture.now.addingTimeInterval(600)
@@ -756,11 +846,11 @@ extension UsagePublisherTests {
 
         /// 대여에 등록된 cc 와 무인 u1. cc 의 `five_hour_limit` 수동 지정은 JSON 조각(`nil` 이면 키 없음)이고,
         /// 리셋 10시간 뒤의 강제 열기를 둬 표본 이력·지평·여유 조건을 건너뛴다 — 5시간 조건만 남는다.
-        private func forcedOpen(ccLimit: String?, ccSession: String) throws -> UsageFixture {
+        private func forcedOpen(ccLimit: String?, ccSession: Double) throws -> UsageFixture {
             let fixture = try UsageFixture(trash: trash)
             try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgA, ccLimit: ccLimit,
                                                     others: [("u1", UsageFixture.orgB, nil)])
-            try fixture.writeLendingTracker(ccSession: ccSession, ccWeeklyResetIn: 10 * 3600)
+            try fixture.writeLendingCollection(ccSession: ccSession, ccWeeklyResetIn: 10 * 3600)
             try LendingOverrideStore(file: fixture.environment.lendingOverrideFile)
                 .writeOpen(untilEpoch: Self.now + 3600, setAtEpoch: Self.now)
             return fixture
@@ -769,14 +859,14 @@ extension UsagePublisherTests {
         /// cc 행이 한도 없음으로 발행되면 u5 60% 여도 5시간 상한으로 닫히지 않는다. 한도 있는 cc 행은 지금처럼
         /// 상한으로 닫힌다.
         @Test func unlimitedCcRowIsNotClosedByTheFiveHourCap() throws {
-            let unlimited = try forcedOpen(ccLimit: "\"unlimited\"", ccSession: "60")
+            let unlimited = try forcedOpen(ccLimit: "\"unlimited\"", ccSession: 60)
             try publish(unlimited)
             #expect(try unlimited.publishedFiveHourLimit("cc")?.state == "unlimited")
             let lending = try #require(try unlimited.publishedLending("cc"))
             #expect(LendingCommandCore.token(lending.get("state")) == "open")
             #expect(LendingCommandCore.token(lending.get("reason")) == "-")
 
-            let limited = try forcedOpen(ccLimit: "\"limited\"", ccSession: "60")
+            let limited = try forcedOpen(ccLimit: "\"limited\"", ccSession: 60)
             try publish(limited)
             #expect(try reason(limited) == "five-hour-cap")
         }
@@ -784,7 +874,7 @@ extension UsagePublisherTests {
         /// cc 행에 수동 `unlimited` 를 적은 채 대화형 교체가 바인딩을 5시간 한도가 있는 예약 계정 r1 로 옮기면,
         /// 발행된 cc 행은 r1 행의 `limited` 를 싣고 u5 60% 에서 대여는 5시간 상한으로 닫힌다.
         @Test func swappedInLimitedReservedAccountKeepsTheFiveHourCap() throws {
-            let fixture = try forcedOpen(ccLimit: "\"unlimited\"", ccSession: "60")
+            let fixture = try forcedOpen(ccLimit: "\"unlimited\"", ccSession: 60)
             try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgA, ccLimit: "\"unlimited\"", others: [
                 ("u1", UsageFixture.orgB, nil), ("r1", UsageFixture.orgA, "\"limited\""),
             ])
@@ -798,7 +888,7 @@ extension UsagePublisherTests {
         /// 대여 중 cc 의 5시간이 소진돼도 한도 없는 cc 행이면 트립와이어를 세우지 않는다. 한도 있는 cc 행은
         /// 같은 발행으로 다음 5시간 리셋까지 세운다.
         @Test func unlimitedCcRowDoesNotTripWhileLent() throws {
-            let unlimited = try forcedOpen(ccLimit: "\"unlimited\"", ccSession: "100")
+            let unlimited = try forcedOpen(ccLimit: "\"unlimited\"", ccSession: 100)
             try publish(unlimited, lentLive: { _ in 1 })
             guard case .present(let unlimitedState) = unlimited.lendingState() else {
                 Issue.record("상태 파일이 없다"); return
@@ -806,7 +896,7 @@ extension UsagePublisherTests {
             #expect(unlimitedState.trip == nil)
             #expect(unlimitedState.samples.last?.u5 == 10_000)
 
-            let limited = try forcedOpen(ccLimit: "\"limited\"", ccSession: "100")
+            let limited = try forcedOpen(ccLimit: "\"limited\"", ccSession: 100)
             try publish(limited, lentLive: { _ in 1 })
             guard case .present(let limitedState) = limited.lendingState() else {
                 Issue.record("상태 파일이 없다"); return
@@ -817,7 +907,7 @@ extension UsagePublisherTests {
         /// 발행본 판독은 cc 행의 한도 없음을 옮기고, `cc-lane lending` 상태 줄은 그 행의 5시간 상한을 적용하지
         /// 않는다고 낸다.
         @Test func statusSaysTheFiveHourCapDoesNotApplyToAnUnlimitedRow() throws {
-            let unlimited = try forcedOpen(ccLimit: "\"unlimited\"", ccSession: "60")
+            let unlimited = try forcedOpen(ccLimit: "\"unlimited\"", ccSession: 60)
             try publish(unlimited)
             let row = try #require(LendingPublishedRow.read(usageFile: unlimited.environment.usageFile, id: "cc"))
             #expect(row.fiveHourUnlimited)
@@ -825,7 +915,7 @@ extension UsagePublisherTests {
             #expect(status.out.contains("5시간: 한도 없음 (상한 적용 안 함)"))
             #expect(!status.out.contains { $0.hasPrefix("5시간: u5=") })
 
-            let limited = try forcedOpen(ccLimit: nil, ccSession: "60")
+            let limited = try forcedOpen(ccLimit: nil, ccSession: 60)
             try publish(limited)
             #expect(LendingPublishedRow.read(usageFile: limited.environment.usageFile, id: "cc")?.fiveHourUnlimited
                     == false)
@@ -897,7 +987,7 @@ extension UsagePublisherTests {
 
         /// 기한 안의 강제 열기는 설정 키가 없어도 열린다.
         @Test func forcedOpenWithinItsDeadlineOpensWithoutTheKey() throws {
-            let fixture = try forcedOpen(ccLimit: nil, ccSession: "10")
+            let fixture = try forcedOpen(ccLimit: nil, ccSession: 10)
             try publishReadingTheConfig(fixture)
             let lending = try #require(try fixture.publishedLending("cc"))
             #expect(LendingCommandCore.token(lending.get("state")) == "open")
@@ -938,14 +1028,14 @@ extension UsagePublisherTests {
         private static let orgAHash = UsageFixture.orgAHash
         private static let orgBHash = OrgHash(organizationUUID: UsageFixture.orgB).value
 
-        /// 5시간 창이 고정 0 인 트래커 행(사용률 0, 리셋 = 관측 + 18060초).
-        private static func fixedZero(org: String, name: String, weekly: String = "30") -> String {
-            UsageFixture.profile(org: org, name: name, weekly: weekly, session: "0", sessionResetIn: 18_000)
+        /// 응답이 5시간 창을 보고하지 않은 성공 수집(`null` 5시간 창, 주간 리셋 있음) — 5시간 한도가 없다는 증거다.
+        private static func fixedZero(_ id: String, weekly: Double = 30) -> UsageFixture.Collected {
+            UsageFixture.ok(id, weekly: weekly, session: nil)
         }
 
-        private static func flowing(org: String, name: String, session: String = "10",
-                                    weekly: String = "30") -> String {
-            UsageFixture.profile(org: org, name: name, weekly: weekly, session: session)
+        /// 5시간 창이 리셋 시각과 함께 보고된 성공 수집 — 5시간 한도가 있다는 증거다.
+        private static func flowing(_ id: String, session: Double = 10, weekly: Double = 30) -> UsageFixture.Collected {
+            UsageFixture.ok(id, weekly: weekly, session: session)
         }
 
         /// 차용 기록 한 벌. `home` 이 없으면 차용 없음으로 되돌린 기록 모양이다.
@@ -973,8 +1063,7 @@ extension UsagePublisherTests {
             try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgA, others: [
                 ("u1", UsageFixture.orgB, "\"unlimited\""),
             ])
-            try fixture.writeTracker("[\(Self.flowing(org: UsageFixture.orgA, name: "cc")), "
-                                     + "\(Self.flowing(org: UsageFixture.orgB, name: "u1"))]")
+            try fixture.writeCollection([Self.flowing("cc"), Self.flowing("u1")])
             let report = try publish(fixture, sources: fixture.lendingSources())
             #expect(try limit(fixture, "u1") == ["unlimited", "manual"])
             #expect(try limit(fixture, "cc") == ["limited", "auto"])
@@ -989,8 +1078,7 @@ extension UsagePublisherTests {
                 ("u1", UsageFixture.orgB, "\"limited\""), ("u2", UsageFixture.orgB, nil),
             ])
             try fixture.writeFiveHourLimitState(UsageFixture.fiveHourLimitState([(Self.orgBHash, "unlimited")]))
-            try fixture.writeTracker("[\(Self.flowing(org: UsageFixture.orgA, name: "cc")), "
-                                     + "\(Self.fixedZero(org: UsageFixture.orgB, name: "u1"))]")
+            try fixture.writeCollection([Self.flowing("cc"), Self.fixedZero("u1")])
             let report = try publish(fixture, sources: fixture.lendingSources())
             #expect(try limit(fixture, "u1") == ["limited", "manual"])
             #expect(try limit(fixture, "u2") == ["unlimited", "auto"])
@@ -1003,8 +1091,7 @@ extension UsagePublisherTests {
             try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgA, others: [
                 ("u1", UsageFixture.orgB, "\"unlimited\""),
             ])
-            try fixture.writeTracker("[\(Self.flowing(org: UsageFixture.orgA, name: "cc", session: "100")), "
-                                     + "\(Self.flowing(org: UsageFixture.orgB, name: "u1", session: "100"))]")
+            try fixture.writeCollection([Self.flowing("cc", session: 100), Self.flowing("u1", session: 100)])
             try publish(fixture, sources: fixture.lendingSources())
             #expect(try fixture.publishedExhaustedUntil("u1") == nil)
             #expect(try fixture.publishedExhaustedUntil("cc") == UsageFixture.nowEpoch + 3600)
@@ -1026,8 +1113,7 @@ extension UsagePublisherTests {
                 ("u0", UsageFixture.orgA, nil), ("u1", UsageFixture.orgB, "\"unlimited\""),
                 ("u2", UsageFixture.orgB, "\"limited\""),
             ])
-            try fixture.writeTracker("[\(Self.flowing(org: UsageFixture.orgA, name: "u0")), "
-                                     + "\(Self.fixedZero(org: UsageFixture.orgB, name: "u1"))]")
+            try fixture.writeCollection([Self.flowing("u0"), Self.fixedZero("u1")])
             let report = try publish(fixture, sources: fixture.lendingSources(homeOrg: Self.orgAHash))
             #expect(try limit(fixture, "cc") == ["unlimited", "manual"])
             #expect(report.sideWarnings.filter { $0.hasPrefix("five-hour-limit-") }.isEmpty)
@@ -1040,7 +1126,7 @@ extension UsagePublisherTests {
             try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgB, ccLimit: "\"limited\"", others: [
                 ("u1", UsageFixture.orgB, nil), ("u2", UsageFixture.orgB, "\"unlimited\""),
             ])
-            try fixture.writeTracker("[\(Self.flowing(org: UsageFixture.orgB, name: "u1"))]")
+            try fixture.writeCollection([Self.flowing("u1")])
             let orgA = Self.orgAHash
             let borrowing = fixture.lendingSources(homeOrg: Self.orgBHash,
                                                    borrowRecord: Self.record(home: "home", donorID: "u2"),
@@ -1064,7 +1150,7 @@ extension UsagePublisherTests {
             try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgA, ccLimit: "\"unlimited\"", others: [
                 ("u1", UsageFixture.orgA, "\"limited\""),
             ])
-            try fixture.writeTracker("[\(Self.fixedZero(org: UsageFixture.orgA, name: "cc"))]")
+            try fixture.writeCollection([Self.fixedZero("cc")])
             let orgB = Self.orgBHash
             try publish(fixture, sources: fixture.lendingSources(homeOrg: Self.orgAHash,
                                                                  borrowRecord: Self.record(home: nil, donorID: nil),
@@ -1084,7 +1170,7 @@ extension UsagePublisherTests {
             ] {
                 let fixture = try UsageFixture(trash: trash)
                 try fixture.writeFiveHourLimitInventory(ccOrg: ccOrg, ccLimit: "\"unlimited\"", others: [])
-                try fixture.writeTracker("[\(Self.flowing(org: UsageFixture.orgA, name: "cc"))]")
+                try fixture.writeCollection([Self.flowing("cc")])
                 let report = try publish(fixture, sources: fixture.lendingSources(homeOrg: homeOrg,
                                                                                   borrowRecord: record))
                 let auto = ccOrg == nil ? "unknown" : "limited"
@@ -1099,7 +1185,7 @@ extension UsagePublisherTests {
             try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgB, ccLimit: "\"unlimited\"", others: [
                 ("u1", nil, "\"unlimited\""),
             ])
-            try fixture.writeTracker("[\(Self.flowing(org: UsageFixture.orgB, name: "cc"))]")
+            try fixture.writeCollection([Self.flowing("cc")])
             try publish(fixture, sources: fixture.lendingSources(homeOrg: Self.orgAHash))
             #expect(try limit(fixture, "u1") == ["unlimited", "manual"])
             #expect(try limit(fixture, "cc") == ["limited", "auto"])
@@ -1119,7 +1205,7 @@ extension UsagePublisherTests {
             try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgA, ccLimit: "\"unlimited\"", others: [
                 ("r1", UsageFixture.orgA, "\"limited\""),
             ])
-            try fixture.writeTracker("[\(Self.flowing(org: UsageFixture.orgA, name: "cc"))]")
+            try fixture.writeCollection([Self.flowing("cc")])
             let report = try publish(fixture, sources: fixture.lendingSources(homeOrg: Self.orgAHash,
                                                                               bindingSlug: "r1"))
             #expect(try limit(fixture, "cc") == ["limited", "manual"])
@@ -1136,7 +1222,7 @@ extension UsagePublisherTests {
                 ("r1", UsageFixture.orgA, nil),
             ])
             try fixture.writeFiveHourLimitState(UsageFixture.fiveHourLimitState([(Self.orgAHash, "unlimited")]))
-            try fixture.writeTracker("[\(Self.fixedZero(org: UsageFixture.orgA, name: "cc"))]")
+            try fixture.writeCollection([Self.fixedZero("cc")])
             let report = try publish(fixture, sources: fixture.lendingSources(homeOrg: Self.orgAHash,
                                                                               bindingSlug: "r1"))
             #expect(try limit(fixture, "r1") == ["unlimited", "auto"])
@@ -1153,7 +1239,7 @@ extension UsagePublisherTests {
                 try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgA, ccLimit: "\"unlimited\"", others: [
                     ("r1", UsageFixture.orgA, "\"limited\""),
                 ])
-                try fixture.writeTracker("[\(Self.fixedZero(org: UsageFixture.orgA, name: "cc"))]")
+                try fixture.writeCollection([Self.fixedZero("cc")])
                 let report = try publish(fixture, sources: fixture.lendingSources(homeOrg: Self.orgAHash,
                                                                                   bindingSlug: slug))
                 #expect(try limit(fixture, "cc") == ["unlimited", "manual"], "\(slug)")
@@ -1168,7 +1254,7 @@ extension UsagePublisherTests {
             try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgA, ccLimit: "\"unlimited\"", others: [
                 ("r1", UsageFixture.orgA, "\"limited\""), ("d1", UsageFixture.orgB, "\"unlimited\""),
             ])
-            try fixture.writeTracker("[\(Self.flowing(org: UsageFixture.orgA, name: "cc"))]")
+            try fixture.writeCollection([Self.flowing("cc")])
             let orgA = Self.orgAHash
             let report = try publish(fixture, sources: fixture.lendingSources(
                 homeOrg: Self.orgBHash, bindingSlug: "d1", borrowRecord: Self.record(home: "r1", donorID: "d1"),
@@ -1186,7 +1272,7 @@ extension UsagePublisherTests {
             try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgA, others: [
                 ("u1", UsageFixture.orgB, "\"limited\""),
             ])
-            try fixture.writeTracker("[\(Self.flowing(org: UsageFixture.orgA, name: "cc"))]")
+            try fixture.writeCollection([Self.flowing("cc")])
             try fixture.writeFiveHourLimitState(Data("{".utf8))
             let report = try publish(fixture, sources: fixture.lendingSources())
             #expect(report.accountCount == 2)
@@ -1201,7 +1287,7 @@ extension UsagePublisherTests {
         @Test func bindingHomeOrgIsReadOncePerPublish() throws {
             let counted = try UsageFixture(trash: trash)
             try counted.writeLendingInventory()
-            try counted.writeLendingTracker()
+            try counted.writeLendingCollection()
             let reads = ReadCounter()
             try publish(counted, sources: counted.lendingSources(homeOrgReads: reads))
             #expect(reads.count == 1)

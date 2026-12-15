@@ -8,8 +8,8 @@ package enum BorrowPolicyConfig {
     /// 파일 신선도와 창 앎의 지평은 파일이 적은 발행 주기의 이 배수다.
     static let horizonIntervals: Int64 = 3
 
-    /// 차용 중 홈 실시간 창의 생존 한계. 트래커 판독의 생존 규칙과 같은 값이다.
-    static let homeLiveSeconds: Double = TrackerIngest.staleSeconds
+    /// 차용 중 홈 실시간 창의 생존 한계(초). 판독기가 `oauth-usage` 출처 창을 살아 있다고 보는 TTL 과 같은 값이다.
+    static let homeLiveSeconds: Double = 1800
 
     /// 반환 체류와 재차용 체류(초).
     static let dwellSeconds: Int64 = 1800
@@ -240,6 +240,13 @@ struct BorrowCandidateSelection: Sendable, Equatable {
     let censusCauses: [String]
     var toleratedHolders: [BorrowGroupMember]? = nil
     var share = false
+}
+
+/// 계정 하나의 마지막 성공 관측과 그 계정의 조직 해시. 홈 생존 판정의 입력이다.
+struct BorrowHomeObservation: Sendable, Equatable {
+    /// 그 계정 디렉터리의 조직 해시. 모르면 `nil`.
+    let orgHash: String?
+    let success: UsageCollectionSuccess
 }
 
 /// 차용 중 홈의 실시간 창. 모르면 `nil`.
@@ -633,27 +640,25 @@ enum BorrowPolicy {
 
     // MARK: - 반환
 
-    /// 홈 실시간 창. 조직이 홈과 같고 생존 한계 안에서 갱신된 트래커 행 가운데 가장 최근 것을 쓴다.
-    /// 홈 조직을 모르거나 그런 행이 없으면 모른다. 리셋이 지난 창도 모른다.
-    static func homeLive(rows: [TrackerRow], homeOrg: String?, now: Int64) -> BorrowHomeLive {
+    /// 홈 실시간 창. 조직이 홈과 같은 계정들의 수집 상태 파일 마지막 성공 관측 가운데, 생존 한계 안에서 관측된
+    /// 가장 최근 것을 쓴다. 홈 조직을 모르거나 그런 관측이 없으면 모른다. 리셋이 지난 창과 응답이 보고하지
+    /// 않은 창도 모른다.
+    static func homeLive(observations: [BorrowHomeObservation], homeOrg: String?, now: Int64) -> BorrowHomeLive {
         guard let homeOrg else { return .unknown }
-        let offset = TrackerIngest.cocoaEpochOffset
-        var best: (row: TrackerRow, updated: Double)?
-        for row in rows where row.orgHash?.value == homeOrg {
-            guard let lastUpdated = row.lastUpdatedCocoa else { continue }
-            let updated = lastUpdated + offset
-            guard Double(now) - updated <= BorrowPolicyConfig.homeLiveSeconds else { continue }
-            if let current = best, current.updated >= updated { continue }
-            best = (row, updated)
+        var best: UsageCollectionSuccess?
+        for observation in observations where observation.orgHash == homeOrg {
+            let success = observation.success
+            guard Double(now - success.observedAtEpoch) <= BorrowPolicyConfig.homeLiveSeconds else { continue }
+            if let current = best, current.observedAtEpoch >= success.observedAtEpoch { continue }
+            best = success
         }
-        guard let row = best?.row else { return .unknown }
-        func live(_ percent: Double?, _ reset: Double?) -> Double? {
-            guard let percent, percent.isFinite else { return nil }
-            if let reset, reset + offset <= Double(now) { return nil }
-            return percent / 100
+        guard let success = best else { return .unknown }
+        func live(_ window: UsageCollectionWindow?) -> Double? {
+            guard let window, window.utilization.isFinite else { return nil }
+            if let reset = window.resetsAtEpoch, reset <= now { return nil }
+            return window.utilization
         }
-        return BorrowHomeLive(fiveHour: live(row.sessionPercentRaw, row.sessionResetCocoa),
-                              sevenDay: live(row.weeklyPercentRaw, row.weeklyResetCocoa))
+        return BorrowHomeLive(fiveHour: live(success.fiveHour), sevenDay: live(success.sevenDay))
     }
 
     /// 반환의 세 조건 — 기록된 트리거 창의 리셋이 지남, 홈이 하한 미만, 체류 충족.
