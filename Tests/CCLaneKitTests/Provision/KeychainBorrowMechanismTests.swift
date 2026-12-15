@@ -1166,6 +1166,25 @@ struct BorrowFixture {
         #expect(await locked.keychain.spawnCount == 1)
     }
 
+    /// 차용의 주입부터 기증자 슬롯 비우기까지는 레인 갱신 잠금 안이다. 잠금 하나가 이미 쥐어져 있으면 레인과
+    /// 기증자 슬롯에 쓰지 않고 단계 실패로 끝나며, 기록은 주입 전 자리(`intent/park`)에 남는다.
+    @Test(arguments: HeldLock.allCases)
+    func borrowStopsBeforeInjectingWhenTheLaneRefreshLockIsHeld(_ held: HeldLock) async throws {
+        let fx = try BorrowFixture(trash: trash)
+        let locks = Self.refreshLocks(fx)
+        let planted = held == .fresh ? locks.fresh : locks.legacy
+        try FileManager.default.createDirectory(at: planted, withIntermediateDirectories: false)
+        let laneBytes = await fx.keychain.peek(fx.liveSlot)
+        let donorBytes = await fx.keychain.peek(fx.donorSlot)
+
+        await #expect(throws: Self.lockHeld) { try await fx.borrow() }
+        #expect(fx.phase == .intent(.park))
+        #expect(await fx.keychain.peek(fx.liveSlot) == laneBytes)
+        #expect(await fx.keychain.peek(fx.donorSlot) == donorBytes)
+        #expect(Self.exists(planted))
+        #expect(held == .fresh || !Self.exists(locks.fresh))
+    }
+
     // MARK: - 갱신 잠금의 보유자 표지와 회수
 
     /// 잠금 안의 판독 훅이 읽은 표지들.
@@ -1178,7 +1197,7 @@ struct BorrowFixture {
 
     private static func holderMark(_ url: URL) -> String? {
         var buffer = [UInt8](repeating: 0, count: 64)
-        let size = getxattr(url.path, KeychainBorrowMechanism.lockHolderAttribute, &buffer, buffer.count, 0,
+        let size = getxattr(url.path, ConfigDirRefreshLock.lockHolderAttribute, &buffer, buffer.count, 0,
                             XATTR_NOFOLLOW)
         guard size > 0 else { return nil }
         return String(decoding: buffer.prefix(size), as: UTF8.self)
@@ -1188,7 +1207,7 @@ struct BorrowFixture {
     private static func plantLock(_ url: URL, holder: String) throws {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
         let value = Array(holder.utf8)
-        #expect(setxattr(url.path, KeychainBorrowMechanism.lockHolderAttribute, value, value.count, 0,
+        #expect(setxattr(url.path, ConfigDirRefreshLock.lockHolderAttribute, value, value.count, 0,
                          XATTR_NOFOLLOW) == 0)
     }
 
@@ -1249,12 +1268,12 @@ struct BorrowFixture {
     /// 보유자 생존 판정은 죽음이 증명될 때만 거짓이다.
     @Test func lockHolderLivenessNeedsProofOfDeath() {
         let probe = FakeProcessProbe(alive: [41, 42], starts: [41: 1_000])
-        #expect(!KeychainBorrowMechanism.lockHolderIsLive("40 1000", probe: probe))
-        #expect(KeychainBorrowMechanism.lockHolderIsLive("41 1000", probe: probe))
-        #expect(!KeychainBorrowMechanism.lockHolderIsLive("41 999", probe: probe))
-        #expect(KeychainBorrowMechanism.lockHolderIsLive("42 1000", probe: probe))
+        #expect(!ConfigDirRefreshLock.lockHolderIsLive("40 1000", probe: probe))
+        #expect(ConfigDirRefreshLock.lockHolderIsLive("41 1000", probe: probe))
+        #expect(!ConfigDirRefreshLock.lockHolderIsLive("41 999", probe: probe))
+        #expect(ConfigDirRefreshLock.lockHolderIsLive("42 1000", probe: probe))
         for unparsable in ["", "41", "x 1000", "41 x", "41 1000 7", "41  1000", "0 1000", "-3 1000"] {
-            #expect(KeychainBorrowMechanism.lockHolderIsLive(unparsable, probe: probe), "\(unparsable)")
+            #expect(ConfigDirRefreshLock.lockHolderIsLive(unparsable, probe: probe), "\(unparsable)")
         }
     }
 
