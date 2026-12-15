@@ -497,12 +497,27 @@ import Testing
     }
 
     /// CLI 조정자의 주 슬롯은 `.migrate` 를 홈 결합 기구로 보낸다 — 예약 행이 없는 인벤토리에서 그 기구의 0단계
-    /// 거부가 나오고, 플래그는 켜지지 않는다.
+    /// 거부가 나오고, 플래그는 켜지지 않는다. 고지 흐름은 받은 정책 설정 파일에 동의를 먼저 기록한다.
     @Test func cliFactoryMainSlotTakesMigrate() async throws {
         let inputs = try inputs()
-        let report = await cliCore(inputs, audit: InMemoryAuditLog()).enable()
+        let report = await cliCore(inputs, audit: InMemoryAuditLog())
+            .enable(input: ConfirmationInput(flagGiven: true))
         #expect(report.err == ["cc-lane: 거부: home_not_reserved"])
         #expect(report.exit == 1)
+        let root = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: inputs.policy))
+                                    as? [String: Any])
+        let entry = (root["consent"] as? [String: Any])?["borrow-enable"] as? [String: Any]
+        #expect(entry?["version"] as? Int == 1)
+        #expect(root["borrow"] == nil)
+        #expect(FeatureConsent(file: inputs.policy).hasCurrent(.borrowEnable))
+    }
+
+    /// 생산 조립의 고지 흐름은 같은 정책 설정 파일의 동의를 본다 — 동의가 없고 확인 수단이 없으면 아무것도 쓰지
+    /// 않고 거절한다.
+    @Test func cliFactoryRefusesWithoutConsent() async throws {
+        let inputs = try inputs()
+        let enable = await cliCore(inputs, audit: InMemoryAuditLog()).enable()
+        #expect(enable == BorrowCommandReport(exit: 1, out: [], err: ["cc-lane: 거부: consent_required"]))
         #expect(!FileManager.default.fileExists(atPath: inputs.policy.path))
     }
 

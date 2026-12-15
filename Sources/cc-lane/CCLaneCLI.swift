@@ -13,6 +13,7 @@ struct CCLaneCLI {
         switch arguments.first {
         case nil:
             Console.err(AccountCommands.usage)
+            Console.err(FeatureCommands.usage)
             Console.err(BorrowCommands.usage)
             Console.err(ResetPassCommands.usage)
             Console.err(PhaseCommands.usage)
@@ -25,6 +26,7 @@ struct CCLaneCLI {
             code = .success
         case "help", "-h", "--help":
             Console.out(AccountCommands.usage)
+            Console.out(FeatureCommands.usage)
             Console.out(BorrowCommands.usage)
             Console.out(ResetPassCommands.usage)
             Console.out(PhaseCommands.usage)
@@ -65,6 +67,9 @@ struct CCLaneCLI {
                     xdgConfigHome: environment["XDG_CONFIG_HOME"],
                     xdgStateHome: environment["XDG_STATE_HOME"])
             }
+        case "feature":
+            // 정책 설정 파일은 계정 홈에서만 나오므로 HOME 대조에 쓸 HOME 하나만 읽는다.
+            code = FeatureCommands.run(Array(arguments.dropFirst()), home: ProcessInfo.processInfo.environment["HOME"])
         case "borrow":
             let environment = ProcessInfo.processInfo.environment
             code = BorrowCommands.run(Array(arguments.dropFirst()), inputs: BorrowInputs(
@@ -115,6 +120,7 @@ struct CCLaneCLI {
         default:
             Console.err("cc-lane: 모르는 명령: \(arguments[0])")
             Console.err(AccountCommands.usage)
+            Console.err(FeatureCommands.usage)
             Console.err(BorrowCommands.usage)
             Console.err(ResetPassCommands.usage)
             Console.err(PhaseCommands.usage)

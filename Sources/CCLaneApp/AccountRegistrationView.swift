@@ -29,6 +29,8 @@ struct AccountRegistrationView: View {
     let onClose: () -> Void
 
     @State private var name = ""
+    /// 본인 계정 확인. 뷰 상태라 창을 새로 열 때마다 풀린 채로 시작한다.
+    @State private var ownAccountConfirmed = false
     @Environment(\.dismissWindow) private var dismissWindow
     @Environment(\.openURL) private var openURL
 
@@ -123,6 +125,16 @@ struct AccountRegistrationView: View {
                     .truncationMode(.middle)
             }
         }
+        VStack(alignment: .leading, spacing: 6) {
+            Text(AccountRegistrationFlow.ownAccountNotice.joined(separator: " "))
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Toggle(AccountRegistrationFlow.ownAccountConfirmationText, isOn: $ownAccountConfirmed)
+                .toggleStyle(.checkbox)
+                .font(.system(size: 12))
+                .disabled(busy)
+        }
         buttons {
             if busy { ProgressView().controlSize(.small) }
             Spacer()
@@ -130,13 +142,13 @@ struct AccountRegistrationView: View {
                 .keyboardShortcut(.cancelAction)
             Button("등록하고 로그인", action: submit)
                 .keyboardShortcut(.defaultAction)
-                .disabled(name.isEmpty || busy)
+                .disabled(name.isEmpty || !ownAccountConfirmed || busy)
         }
     }
 
     private func submit() {
-        guard !name.isEmpty else { return }
-        flow.register(name: name)
+        guard !name.isEmpty, ownAccountConfirmed else { return }
+        flow.register(name: name, ownAccountConfirmed: ownAccountConfirmed)
     }
 
     // MARK: - 조각

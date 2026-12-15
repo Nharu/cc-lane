@@ -41,7 +41,7 @@ enum AccountCommands {
         사용법:
           cc-lane account add <id> [--config-dir <경로>] [--label <이름>] [--interactive-reserved]
                                    [--unattended enabled|draining|disabled] [--publish-only]
-                                   [--five-hour-limit auto|unlimited|limited]
+                                   [--five-hour-limit auto|unlimited|limited] [--own-account]
           cc-lane account list
           cc-lane account check
           cc-lane account set <id> [--unattended enabled|draining|disabled]
@@ -56,6 +56,9 @@ enum AccountCommands {
           cc-lane usage help
           cc-lane --version
 
+        add 는 등록할 때마다 본인 소유 계정만 등록할 수 있다는 고지를 보이고 확인을 받는다 — 표준 입력이 터미널이면
+        yes 입력을, 터미널이 아니면 --own-account 를 받는다. 둘 다 없으면 cc-lane: 거부: own_account_unconfirmed
+        로 끝나고 등록하지 않는다. 이 확인은 기록하지 않으므로 다음 등록에서도 다시 묻는다.
         add 는 --config-dir 가 없으면 $HOME/.claude-<id> 를 만들고 공유 링크를 준비한다. 새 계정의
         unattended 기본값은 disabled 다 — 사람이 그 디렉터리 안에서 로그인한 뒤 set 으로 enabled 로 올린다.
         사람의 대화형 디렉터리 $HOME/.claude-cc 는 --config-dir 와 --interactive-reserved 로만 올린다.
@@ -114,7 +117,8 @@ enum AccountCommands {
 
     enum Command {
         case help
-        case add(AccountAddRequest)
+        /// `ownAccount` 는 `--own-account` 를 받았는지다.
+        case add(AccountAddRequest, ownAccount: Bool)
         case list
         case check
         case set(id: String, unattended: UnattendedState?, interactiveReserved: Bool?, label: String?,
@@ -128,7 +132,8 @@ enum AccountCommands {
             case "add":
                 let parsed = try CommandLineParsing.parse(rest, valued: ["--config-dir", "--label", "--unattended",
                                                                          "--five-hour-limit"],
-                                                          flags: ["--interactive-reserved", "--publish-only"])
+                                                          flags: ["--interactive-reserved", "--publish-only",
+                                                                  "--own-account"])
                 return .add(AccountAddRequest(
                     id: try parsed.single("<id>"),
                     configDir: parsed.values["--config-dir"],
@@ -136,7 +141,8 @@ enum AccountCommands {
                     interactiveReserved: parsed.flags.contains("--interactive-reserved"),
                     unattended: try parsed.values["--unattended"].map(state),
                     publishOnly: parsed.flags.contains("--publish-only"),
-                    fiveHourLimit: try parsed.values["--five-hour-limit"].map(fiveHourLimit) ?? .auto))
+                    fiveHourLimit: try parsed.values["--five-hour-limit"].map(fiveHourLimit) ?? .auto),
+                            ownAccount: parsed.flags.contains("--own-account"))
             case "list":
                 try CommandLineParsing.parse(rest, valued: [], flags: []).none()
                 return .list
@@ -222,7 +228,11 @@ enum AccountCommands {
             case .help:
                 Console.out(usage)
                 return .success
-            case .add(let request):
+            case .add(let request, let ownAccount):
+                if let refusal = OwnAccountConfirmation.confirm(ConsentPrompt.input(flagGiven: ownAccount)) {
+                    Console.err(refusal)
+                    return .refused
+                }
                 let result = try engine.add(request)
                 requestPublish()
                 Console.out("추가함: \(row(result.account))")

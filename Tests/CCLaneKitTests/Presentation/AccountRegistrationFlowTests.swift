@@ -134,7 +134,7 @@ import os
 
     /// 이름으로 시작해 로그인 대기에 닿을 때까지.
     private func startLogin(_ flow: AccountRegistrationFlow, _ name: String) async throws {
-        flow.register(name: name)
+        flow.register(name: name, ownAccountConfirmed: true)
         try #require(await eventually { isWaiting(flow) }, "로그인 대기에 닿지 않았다: \(flow.stage)")
     }
 
@@ -239,7 +239,7 @@ import os
             ("a/b", "영문·숫자·- 만 쓸 수 있습니다"),
             ("", "계정을 등록하지 못했습니다(id)"),
         ] {
-            flow.register(name: name)
+            flow.register(name: name, ownAccountConfirmed: true)
             #expect(await eventually {
                 if case .input(let message?) = flow.stage { return !message.isEmpty }
                 return false
@@ -288,7 +288,7 @@ import os
         #expect(runner.logins.first?.environment["CLAUDE_CONFIG_DIR"] == disabledDir)
         flow.cancel()
 
-        flow.register(name: "work")
+        flow.register(name: "work", ownAccountConfirmed: true)
         #expect(await eventually { flow.stage == .input(message: "이미 등록된 계정입니다") }, "\(flow.stage)")
         #expect(runner.logins.count == 1)
         #expect(try fixture.lifecycle().list().accounts.count == 2)
@@ -357,12 +357,43 @@ import os
         let fixture = try InventoryFixture(trash: trash)
         let runner = FakeRunner()
         let flow = flow(fixture, runner: runner, cliFound: false)
-        flow.register(name: "work2")
+        flow.register(name: "work2", ownAccountConfirmed: true)
 
         #expect(await eventually { failure(flow) != nil }, "\(flow.stage)")
         #expect(failure(flow) == RegistrationFailure(
             title: nil, detail: "Claude Code CLI 를 찾지 못했습니다 — 설치한 뒤 다시 시도하세요", retry: .none))
         #expect(try row(fixture, "work2")?.unattended == .disabled)
         #expect(runner.logins.isEmpty)
+    }
+
+    // MARK: - 본인 계정 확인
+
+    /// 확인 없이 등록에 들어가면 인벤토리를 건드리지 않고 입력 단계에 머문다.
+    @Test func registeringWithoutOwnAccountConfirmationAddsNothing() async throws {
+        let fixture = try InventoryFixture(trash: trash)
+        try fixture.write(InventoryFixture.document([InventoryFixture.account("work", fixture.accountDirectory("work"))]))
+        let before = try fixture.bytes()
+        let runner = FakeRunner()
+        let flow = flow(fixture, runner: runner)
+
+        flow.register(name: "work2", ownAccountConfirmed: false)
+        #expect(flow.stage == .input(message: nil))
+        await OffPool.pause(.milliseconds(100))
+        #expect(flow.stage == .input(message: nil))
+        #expect(try fixture.bytes() == before)
+        #expect(try row(fixture, "work2") == nil)
+        #expect(!FileManager.default.fileExists(atPath: fixture.accountDirectory("work2")))
+        #expect(runner.logins.isEmpty)
+
+        // 확인이 매번 새로 필요하다 — 같은 흐름에서 확인과 함께 들어가면 그때 등록한다.
+        try await startLogin(flow, "work2")
+        #expect(try row(fixture, "work2") != nil)
+        flow.cancel()
+    }
+
+    /// 앱은 따로 문자열을 두지 않고 CLI 와 같은 고지 문면을 낸다.
+    @Test func ownAccountNoticeIsTheSharedText() {
+        #expect(AccountRegistrationFlow.ownAccountNotice == OwnAccountConfirmation.noticeLines)
+        #expect(!AccountRegistrationFlow.ownAccountNotice.isEmpty)
     }
 }
