@@ -62,6 +62,10 @@ struct LoginFeedSchedule: Sendable {
 
     /// 틱 주기. 정책과 무관하다 — 정책이 없는 수명도 틱마다 발행한다.
     static let tick: Duration = .seconds(PublishSchedule.intervalSeconds)
+    /// 사용량 수집 회차의 주기. 발행 틱과 같다.
+    static let collectionPeriod: Duration = tick
+    /// 수집 회차 한 번의 시간 상한. 감시견에서 틱 하나를 뺀 값이라 회차 하나가 감시견보다 먼저 끝난다.
+    static let collectionRoundLimit: Duration = watchdog - tick
     /// 원격 배치 사이의 간격 — 앞 원격 배치 완료부터 잰다.
     let spacing: Duration
     let batchDeadline: Duration

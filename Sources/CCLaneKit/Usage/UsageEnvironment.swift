@@ -97,6 +97,22 @@ package struct UsageEnvironment: Sendable, Equatable {
         usageDirectory.appendingPathComponent(Self.fiveHourLimitStateFileName)
     }
 
+    /// 계정별 사용량 수집 상태. 수집기만 원자 교체로 쓰고, 발행기는 읽기만 한다.
+    package var usageCollectionFile: URL {
+        usageDirectory.appendingPathComponent(Self.usageCollectionFileName)
+    }
+
+    /// 수집기의 토큰 갱신을 멈추는 표지 파일. 있으면 갱신과 되쓰기를 하지 않는다. 수집기가 회차마다 다시 본다.
+    package var usageRefreshDisabledFile: URL {
+        usageDirectory.appendingPathComponent(Self.usageRefreshDisabledFileName)
+    }
+
+    /// 수집 작업의 설치 기록. 표지를 만들지 정하는 근거라 수집 상태 파일과 따로 둔다 — 상태 파일을 지우거나
+    /// 초기화해도 이 기록이 남아 있으면 표지를 다시 만들지 않는다.
+    package var usageCollectionInstallFile: URL {
+        usageDirectory.appendingPathComponent(Self.usageCollectionInstallFileName)
+    }
+
     /// cc-cmds 라우터의 관측 로그. 임대 표 디렉터리의 형제 `observe/` 에 있다. 읽기만 한다.
     var routeObserveFile: URL {
         inventory.leasesDirectory.deletingLastPathComponent()
@@ -112,6 +128,9 @@ package struct UsageEnvironment: Sendable, Equatable {
     static let weeklyResetStateFileName = "weekly-reset-state.json"
     static let weeklyResetMissesFileName = "weekly-reset-misses.jsonl"
     static let fiveHourLimitStateFileName = "five-hour-limit-state.json"
+    package static let usageCollectionFileName = "usage-collection.json"
+    package static let usageRefreshDisabledFileName = "usage-refresh.disabled"
+    package static let usageCollectionInstallFileName = "usage-collection-install.json"
     static let routeObserveDirectoryName = "observe"
     static let routeObserveFileName = "route.jsonl"
     /// 홈 아래 트래커 plist 의 기본 자리. `fleet.sh` 의 `TRACKER_PLIST` 기본값과 같은 철자다.

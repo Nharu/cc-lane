@@ -28,6 +28,27 @@ package enum LoginJudges {
                           policy: policy)
     }
 
+    /// 주입된 keychain 파일 하나로 스코프된 사용량 수집기. 판정기와 같은 keychain 저장소·판독기·ACL 점검기
+    /// 구현을 여기서 조립해 수집 쪽 조립에 넘긴다 — 전송·갱신기·자격의 주인 판독·표지 확인은 수집 쪽이 묶는다.
+    /// 되쓰지 못한 갱신 블롭을 돌려받은 값의 메모리에 두므로 수명마다 한 번만 부른다.
+    ///
+    /// - Parameters:
+    ///   - credentialsSignal: 갱신한 자격을 되써 넣은 설정 디렉터리에 보낼 자격 파일 신호. 감사 행위자는 조립
+    ///     지점이 정한다.
+    ///   - lifetimeRemaining: 수명 마감까지 남은 시간. 회차 상한보다 짧으면 새 갱신 요청을 시작하지 않는다.
+    package static func usageCollection(keychainPath: String, environmentUser: String?, systemUserName: String?,
+                                        usage: UsageEnvironment, engine: EngineEnv,
+                                        credentialsSignal: LaneCredentialsSignal,
+                                        lifetimeRemaining: @escaping @Sendable () -> Duration?) -> UsageCollection {
+        let store = SecurityCLIKeychain(environment: InjectedLoginKeychainPath(keychainPath: keychainPath),
+                                        runner: SecuritySpawn())
+        let access = LoginKeychainAccessCheck(keychainPath: keychainPath)
+        return UsageCollection.assemble(
+            store: store, access: access,
+            keychainAccount: LoginKeychainAccount(environmentUser: environmentUser, systemUserName: systemUserName).name,
+            usage: usage, engine: engine, credentialsSignal: credentialsSignal, lifetimeRemaining: lifetimeRemaining)
+    }
+
     /// 사용자 기본 keychain 의 파일 경로. CC 는 경로 없이 쓰므로 자격 항목이 여기에 있다. 풀지 못하면
     /// 판정기를 조립하지 말아야 한다 — 추측한 경로는 풀 전체를 신선한 logged_out 으로 만든다.
     package static func defaultKeychainPath() throws(KeychainError) -> String {
