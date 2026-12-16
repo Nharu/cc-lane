@@ -478,7 +478,18 @@ num_cmp() { awk -v a="${1:-0}" -v op="$2" -v b="${3:-0}" 'BEGIN {
     a += 0; b += 0
     if (op == ">") exit !(a > b); if (op == ">=") exit !(a >= b); if (op == "<") exit !(a < b); exit !(a == b) }'; }
 field_cmp() { num_cmp "$(field_of "$1" "$2")" "$3" "$4"; }
-field_equal() { [ -n "$(field_of "$1" "$2")" ] && [ "$(field_of "$1" "$2")" = "$(field_of "$1" "$3")" ]; }
+# 보유자는 틱마다 상태 파일을 rename 으로 통째로 바꾼다. 두 키를 따로 읽으면 사이에 rename 이 끼어 서로
+# 다른 틱의 값을 비교하게 되므로, 아래 둘은 한 번 연 파일에서 두 키를 함께 읽는다.
+# field_equal <참가자> <키1> <키2> — 두 값이 비어 있지 않고 같은지 본다.
+field_equal() {
+    awk -F= -v a="$2" -v b="$3" '$1 == a { x = substr($0, length(a) + 2) } $1 == b { y = substr($0, length(b) + 2) }
+        END { exit !(x != "" && x == y) }' "$T/st-$1/state" 2>/dev/null
+}
+# field_pair <참가자> <키1> <키2> — 두 값을 「<값1> <값2>」 한 줄로 찍는다.
+field_pair() {
+    awk -F= -v a="$2" -v b="$3" '$1 == a { x = substr($0, length(a) + 2) } $1 == b { y = substr($0, length(b) + 2) }
+        END { print x + 0, y + 0 }' "$T/st-$1/state" 2>/dev/null
+}
 sampled_at_least() { [ "$(cat "$1.count" 2>/dev/null || echo 0)" -ge "$2" ]; }
 
 # clock_hold <참가자> <예산 초> <실행체> [이름=값 …] — 자기 Worker 로 EX 를 잡는다(작업 상한 1분 문면).
@@ -492,12 +503,20 @@ clock_hold() {
 release_rc() { release "$1"; echo "$?"; }
 
 # 혼잡 + 실행 가능한데 CPU 를 거의 못 받는 자식: 벽시계가 예산의 두 배를 넘어도 끊기지 않는다.
+# 첫 혼잡 틱은 앞 틱의 기준이 없어 「틱 + 첫 표본 실행 시간」을 전액 과금하고, 붐빈 기기에서는 그 표본이
+# 몇 초 걸린다. 그래서 예산은 10초로 두어 첫 틱 과금이 예산에 닿지 않게 하고, 굶음은 첫 틱 뒤의 값을
+# 기준으로 「보유 벽시계가 는 만큼에 비해 과금이 훨씬 덜 늘었는가」로 본다.
 c_starve() {
-    local ok=1 id="$T/x-c1" child
+    local ok=1 id="$T/x-c1" child base now
     own_worker "$PERL" -e 'sleep 600' "$id"
     child="$(pgrep -P "$WPID")"
-    clock_hold c1 3 "$(make_sampler c1 50 1 starve "$id")" || { fail C1 "획득 실패: $(cat "$T/out-c1")"; end_worker; return; }
-    wait_for 300 field_cmp c1 held_wall ">" 6 || { fail C1 "30초 안에 보유 벽시계가 6초를 넘지 않았다"; ok=0; }
+    clock_hold c1 10 "$(make_sampler c1 50 1 starve "$id")" || { fail C1 "획득 실패: $(cat "$T/out-c1")"; end_worker; return; }
+    wait_for 300 field_cmp c1 held_wall ">" 0 || { fail C1 "30초 안에 첫 틱이 기록되지 않았다"; ok=0; }
+    base="$(field_pair c1 charged held_wall)"
+    wait_for 600 field_cmp c1 held_wall ">" 20 || { fail C1 "60초 안에 보유 벽시계가 예산의 두 배를 넘지 않았다"; ok=0; }
+    now="$(field_pair c1 charged held_wall)"
+    awk -v b="$base" -v n="$now" 'BEGIN { split(b, x, " "); split(n, y, " "); exit !(y[2] > x[2] && (y[1] - x[1]) * 2 < y[2] - x[2]) }' \
+        || { fail C1 "첫 틱 뒤 과금이 보유 벽시계만큼 늘었다: 기준 $base, 지금 $now (charged held_wall)"; ok=0; }
     field_set c1 capped && { fail C1 "굶는 자식이 작업 상한에 끊겼다: charged=$(field_of c1 charged)"; ok=0; }
     alive "$child" || { fail C1 "굶는 자식이 끝났다"; ok=0; }
     [ "$(release_rc c1)" = 0 ] || { fail C1 "release 가 0 이 아니다: $(tail -n 2 "$T/out-c1")"; ok=0; }
@@ -685,8 +704,10 @@ l_codes() {
     id="$T/x-l3s"
     rc="$(limit_rc l3s "$(make_sampler l3s 50 1 sleep "$id")" -- 3 -- "$PERL" -e 'sleep 600' "$id")"
     [ "$rc" = 124 ] || { fail L3 "잠든 자식이 $rc 로 끝났다: $(tail -n 2 "$T/out-l3s")"; ok=0; }
+    # 굶는 자식은 상한보다 오래 돈다. 첫 혼잡 틱의 전액 과금(틱 + 첫 표본 실행 시간)이 상한에 닿지
+    # 않게 상한은 10초로 두고, 비율 1 로 과금했다면 끊겼을 만큼(13초) 자식을 돌린다.
     id="$T/x-l3r"
-    rc="$(limit_rc l3r "$(make_sampler l3r 50 1 starve "$id")" -- 3 -- "$PERL" -e 'sleep 6' "$id")"
+    rc="$(limit_rc l3r "$(make_sampler l3r 50 1 starve "$id")" -- 10 -- "$PERL" -e 'sleep 13' "$id")"
     [ "$rc" = 0 ] || { fail L3 "굶는 자식이 $rc 로 끝났다: $(tail -n 2 "$T/out-l3r")"; ok=0; }
     # `DYLD_*` 는 SIP 보호를 받는 실행체에서 지워지므로 홈브루 perl 이 있을 때만 본다.
     want="bar /x/fw"
