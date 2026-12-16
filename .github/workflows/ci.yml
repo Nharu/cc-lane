@@ -165,11 +165,16 @@ env:
 #       공유 잠금(`Host lock (shared)`)을 잡고, 판정이 호스트 상태에 기대는 구간 앞에서 배타
 #       잠금(`Host lock (exclusive)`)으로 바꾸며, 마지막 스텝 `Host lock release` 에서 놓는다.
 #       배타 구간은 다른 잡의 어떤 잠금 구간과도 겹치지 않는다. 러너가 한 대면 모든 획득이 곧바로
-#       성공한다. 한 번의 잠금 대기 상한은 W = (러너 수 4 − 1) × 가장 큰 작업 상한 40분 = 120분이고,
-#       잡의 `timeout-minutes` 는 작업 상한(잠금 대기를 뺀 작업 시간의 상한)에 W 를 잠금 요청
-#       횟수만큼 더한 값이다. 작업 상한은 잡의 첫 잠금 요청부터 잰다 — 그 앞의 러너 작업 시작 훅
-#       (기기의 호스트 큐 대기)과 체크아웃 시간은 들지 않는다. 러너 수나 어느 잡의 작업 상한을 바꾸면 W, 세 워크플로의
-#       `timeout-minutes`, 그리고 `Scripts/ci-host-lock.sh` 의 `W_SECONDS` 를 같은 변경에서 다시 계산한다.
+#       성공한다. 작업 상한은 잠금을 쥔 동안의 과금 시간으로 잰다. 기기가 붐벼 부하가 코어 수를
+#       넘으면 잡의 프로세스가 실행 가능한데 CPU 를 받지 못한 몫을 빼고, 실행 가능한 프로세스가 없는
+#       시간(잠들어 멈춘 잡)은 그대로 과금한다. 한 잡이 잠금을 쥐는 벽시계는 보유 한도 H = 720분을
+#       넘지 않으므로, 한 번의 잠금 대기 상한은 W = (러너 수 4 − 1) × H = 2160분이다. 러너의 작업
+#       시작 훅이 체크아웃 전에 기기의 호스트 큐에서 기다리는 시간도 `timeout-minutes` 안에서 흐르고
+#       큐는 대기에 한도를 두지 않으므로, 자기호스트 잡마다 훅 대기 여유 Q = 1440분을 둔다. 그래서
+#       잡의 `timeout-minutes` = Q + H + W × (잠금 요청 수)이고 작업 상한과는 무관하다. 스텝 안의
+#       테스트 상한은 `ci-host-lock.sh limit` 이 같은 시계로 잰다. 러너 수나 H 를 바꾸면 세 워크플로의
+#       `timeout-minutes` 와 `Scripts/ci-host-lock.sh` 의 `H_MINUTES`·`RUNNERS` 를 같은 변경에서
+#       다시 계산한다. `Scripts/test-ci-host-lock.sh` 가 이 산술을 대조한다.
 #   (2) **깨끗한 워크스페이스** — 런마다 새 VM 이 아니라 같은 디렉터리를 다시 쓰므로 `.build`
 #       가 남는다. 섞인 빌드 산출물은 코드 결함 없이 테스트를 빨갛게 만들 수 있다.
 #   (3) **버려지는 키체인** — `keychain-fixture` 잡의 스위트는 `security create-keychain` 으로
@@ -193,39 +198,20 @@ jobs:
   build-test:
     name: build-test
     runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 265
+    timeout-minutes: 6480
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       # 가변 태그가 아니라 전체 SHA로 고정한다. **버전 업그레이드가 아니라 동작 변화 0의
       # 강화**이며, 핀 시점에 `v4`가 가리키던 커밋 그대로다.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      # 마지막 인자는 이 잡의 작업 상한(분)이다. `timeout-minutes` 는 여기에 2W 를 더한 값이다.
+      # 마지막 인자는 이 잡의 작업 상한(분)이다. 잠금 요청이 둘(공유, 배타)이라
+      # `timeout-minutes` 는 Q + H + 2W 다.
       - name: Host lock (shared)
         run: ./Scripts/ci-host-lock.sh acquire sh build-test 25
 
       - name: Show toolchain
         run: swift --version
-
-      # macOS 러너에 GNU `timeout` 이 항상 있지는 않다. 잡 단위 `timeout-minutes` 만으로는
-      # 한 테스트의 행이 10배 과금 러너에서 20분을 태우고도 **어느 테스트인지 남기지 않으므로**,
-      # 모든 테스트 호출을 개별 상한으로 감싼다. 둘은 대체 관계가 아니라 층이 다르다.
-      - name: Resolve timeout binary
-        id: to
-        run: |
-          if command -v timeout >/dev/null 2>&1; then
-            echo "bin=timeout" >> "$GITHUB_OUTPUT"
-          elif command -v gtimeout >/dev/null 2>&1; then
-            echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
-          else
-            brew install coreutils
-            if command -v gtimeout >/dev/null 2>&1; then
-              echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
-            else
-              echo "::error::timeout 바이너리를 해소하지 못했습니다"
-              exit 1
-            fi
-          fi
 
       # EngineGuards 프리빌드 플러그인이 여기서 함께 돈다(자격증명 파괴 패턴 스캔).
       - name: Build
@@ -282,8 +268,12 @@ jobs:
         run: |
           "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" acquire ex build-test 25
 
+      # 잡 단위 `timeout-minutes` 만으로는 한 테스트의 행이 상한까지 러너를 태우고도 **어느 테스트인지
+      # 남기지 않으므로**, 모든 테스트 호출을 개별 상한으로 감싼다. 둘은 대체 관계가 아니라 층이 다르다.
+      # 개별 상한은 `limit` 이 작업 상한과 같은 혼잡 보정 시계로 재고, 넘으면 124 로 끝난다.
       - name: Test (debug)
-        run: ${{ steps.to.outputs.bin }} 900 swift test --skip "$SKIP_SUITE"
+        run: |
+          "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" limit 900 -- swift test --skip "$SKIP_SUITE"
 
       # 세 검사 중 오늘 존재하는 것은 하나뿐이다. **없으면 건너뛰도록** 두는 이유는, 그렇게
       # 하지 않으면 이 워크플로가 뒤에 올 변경이 저작할 파일을 참조한다는 이유로 첫날부터 빨개지기
@@ -315,7 +305,7 @@ jobs:
   keychain-fixture:
     name: keychain-fixture
     runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 265
+    timeout-minutes: 6480
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     # 이 스위트들은 임시 디렉터리에 `security create-keychain` 으로 픽스처 keychain 을 만들고
     # teardown 이 지운다. 한때 잠금 해제가 exit 51 로 실패했고 그것을 비대화형 셸의 제약으로
@@ -331,23 +321,6 @@ jobs:
 
       - name: Host lock (shared)
         run: ./Scripts/ci-host-lock.sh acquire sh keychain-fixture 25
-
-      - name: Resolve timeout binary
-        id: to
-        run: |
-          if command -v timeout >/dev/null 2>&1; then
-            echo "bin=timeout" >> "$GITHUB_OUTPUT"
-          elif command -v gtimeout >/dev/null 2>&1; then
-            echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
-          else
-            brew install coreutils
-            if command -v gtimeout >/dev/null 2>&1; then
-              echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
-            else
-              echo "::error::timeout 바이너리를 해소하지 못했습니다"
-              exit 1
-            fi
-          fi
 
       - name: Build
         run: swift build --build-tests
@@ -369,7 +342,8 @@ jobs:
         run: security list-keychains
 
       - name: Test (debug, fixture keychain)
-        run: ${{ steps.to.outputs.bin }} 900 swift test --filter "$SKIP_SUITE"
+        run: |
+          "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" limit 900 -- swift test --filter "$SKIP_SUITE"
 
       - name: Keychain search list (after)
         if: always()
@@ -383,7 +357,7 @@ jobs:
   strict-pool-gate:
     name: strict-pool-gate
     runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 275
+    timeout-minutes: 6480
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -469,8 +443,8 @@ jobs:
       # (잡 시작 → 게이트 스텝 시작, 게이트 스텝 종료 → 잡 종료)에서 잰 값이다. 따라서
       # `1 + 30 = 31 ≤ 35` 로 닫힌다. **바로 위의 「35분 13초」를 `O` 로 읽지 말 것** — 그 수는
       # 취소된 런의 잡 전체 벽시계 시간이지 고정 오버헤드가 아니다. **둘 중 하나를 바꾸면
-      # 다른 하나를 반드시 다시 계산할 것.**
-      # `timeout-minutes` = 작업 상한 35 + 2W = 275, 잠금 대기는 작업 상한에서 빠진다.
+      # 다른 하나를 반드시 다시 계산할 것.** 회당 상한과 작업 상한은 둘 다 혼잡 보정 시계로
+      # 잰다. 잡의 `timeout-minutes` 는 Q + H + 2W 이고 이 부등식과 무관하다.
       #
       # **출력을 버퍼링하지 않는다.** 명령 치환으로 전량 버퍼링하면 회당 상한만큼 로그가
       # 완전히 침묵하고, 잡이 그 사이에 죽으면 그 회차의 출력이 셸과 함께 사라진다. 어느
@@ -523,7 +497,6 @@ jobs:
           # 후보 목록이 빗나가도 조용히 빨개지지 않도록 유계 `find` 로 되받는다. 그 되받기는
           # 후보가 전부 빗나간 경우에만 도는데, 그때 상한 120초가 고정 오버헤드 `O` 에 더해져도
           # `3 + 30 = 33 ≤ 35` 로 작업 상한에 대한 아래 예산 부등식이 그대로 닫힌다.
-          # `timeout-minutes` = 작업 상한 35 + 2W = 275, 잠금 대기는 작업 상한에서 빠진다.
           DEVDIR="$(xcode-select -p)"
           FWDIR=""
           for c in \
@@ -610,9 +583,9 @@ jobs:
                 # 인자 없이 부른 것과 `--testing-library xctest` 로 부른 것이 둘 다 출력 0줄 ·
                 # exit 0 으로 동일했고, `--testing-library swift-testing` 을 준 것만 개수 줄을
                 # 인쇄했다(번들별로 36·1·1). 그 조용한 초록을 잡은 것이 아래 개수 대조다.
-                LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 DYLD_FRAMEWORK_PATH="$FWDIR" \
+                "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" limit 200 -- \
+                  LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 DYLD_FRAMEWORK_PATH="$FWDIR" \
                   DYLD_LIBRARY_PATH="$LIBDIR" \
-                  ${{ steps.to.outputs.bin }} 200 \
                   "$HELPER" --test-bundle-path "$TESTBIN" \
                   --testing-library swift-testing \
                   --no-parallel --skip "$SKIP_SUITE" --filter "$STRICT_FILTER" 2>&1
@@ -656,7 +629,7 @@ jobs:
   strict-full-canary:
     name: strict-full-canary
     runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 280
+    timeout-minutes: 6480
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     # 비차단이다. 3회 연속 red면 이슈를 발행하거나 필수로 승격한다(그 승격은 저장소 설정 작업이라
     # 이 파일이 하지 못한다 — 파일 머리의 「이 파일에서 「필수」가 뜻하는 것」 참조).
@@ -725,8 +698,8 @@ jobs:
       # **예산.** 회당 상한 1800초(30분)에 관측된 고정 오버헤드 1분 미만을 더해 `1 + 30 = 31 ≤ 40`
       # 으로 작업 상한 40분 안에 닫힌다. 둘 중 하나를 바꾸면 다른 하나를 반드시 다시
       # 계산할 것. 후보 목록이 빗나가 아래 유계 `find` 가 도는 경우에도 상한 120초가 더해져
-      # `3 + 30 = 33 ≤ 40` 으로 그대로 닫힌다.
-      # `timeout-minutes` = 작업 상한 40 + 2W = 280, 잠금 대기는 작업 상한에서 빠진다.
+      # `3 + 30 = 33 ≤ 40` 으로 그대로 닫힌다. 잡의 `timeout-minutes` 는 Q + H + 2W 이고 이
+      # 예산과 무관하다.
       - name: Test (STRICT, full suite)
         run: |
           HELPER="$(dirname "$(xcrun --find swift-build)")/../libexec/swift/pm/swiftpm-testing-helper"
@@ -815,16 +788,16 @@ jobs:
           # 스텝을 죽인다. 아래 형태는 어느 쪽에서도 정확하다.
           #
           # 번들당 상한은 600초이고 번들이 셋이라 합은 30분으로, 작업 상한 40분 안에 든다.
-          # `timeout-minutes` = 작업 상한 40 + 2W = 280, 잠금 대기는 작업 상한에서 빠진다.
+          # 번들당 상한도 작업 상한과 같은 혼잡 보정 시계로 잰다.
           : > "$RUNNER_TEMP/canary-run.log"
           rc=0
           for BUNDLE in "$@"; do
             TESTBIN="$BUNDLE/Contents/MacOS/$(basename "$BUNDLE" .xctest)"
             echo "--- $TESTBIN"
             ( set +e
-              LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 DYLD_FRAMEWORK_PATH="$FWDIR" \
+              "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" limit 600 -- \
+                LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 DYLD_FRAMEWORK_PATH="$FWDIR" \
                 DYLD_LIBRARY_PATH="$LIBDIR" \
-                ${{ steps.to.outputs.bin }} 600 \
                 "$HELPER" --test-bundle-path "$TESTBIN" \
                 --testing-library swift-testing 2>&1
               echo "$?" > "$RUNNER_TEMP/canary-rc"
@@ -871,31 +844,14 @@ jobs:
   release-bytefidelity:
     name: release-bytefidelity
     runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 150
+    timeout-minutes: 4320
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      # 잡 전체가 공유 잠금이다. `timeout-minutes` 는 작업 상한 30 에 W 를 한 번 더한 값이다.
+      # 잡 전체가 공유 잠금이다. 잠금 요청이 하나라 `timeout-minutes` 는 Q + H + W 다.
       - name: Host lock (shared)
         run: ./Scripts/ci-host-lock.sh acquire sh release-bytefidelity 30
-
-      - name: Resolve timeout binary
-        id: to
-        run: |
-          if command -v timeout >/dev/null 2>&1; then
-            echo "bin=timeout" >> "$GITHUB_OUTPUT"
-          elif command -v gtimeout >/dev/null 2>&1; then
-            echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
-          else
-            brew install coreutils
-            if command -v gtimeout >/dev/null 2>&1; then
-              echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
-            else
-              echo "::error::timeout 바이너리를 해소하지 못했습니다"
-              exit 1
-            fi
-          fi
 
       - name: Build (debug, for selection)
         run: swift build --build-tests
@@ -912,7 +868,7 @@ jobs:
             echo "::notice::바이트 충실 스위트가 0개입니다 — release 레그를 건너뜁니다"
             exit 0
           fi
-          ${{ steps.to.outputs.bin }} 900 swift test -c release --filter "$RELEASE_FILTER"
+          "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" limit 900 -- swift test -c release --filter "$RELEASE_FILTER"
 
       - name: Host lock release
         if: always()
