@@ -149,17 +149,21 @@ struct BorrowVaultPool: BorrowPoolSource {
 }
 
 /// 수집 상태 파일(`usage-collection.json`)의 마지막 성공 관측. 인벤토리 계정과 id·축자 `config_dir` 가 모두
-/// 맞는 항목만 쓰고, 조직 해시는 그 계정 디렉터리의 신원에서 읽는다. 인벤토리를 읽지 못하면 빈 목록이다.
+/// 맞는 항목만 쓰고, 조직 해시는 발행 행과 같은 규칙(``UsageAccountPositions``)으로 정한다 — 레인에 걸린 계정이
+/// 파킹됐으면 금고 스냅숏의 조직이다. 인벤토리를 읽지 못하면 빈 목록이다.
 struct BorrowCollectionFile: BorrowCollectionSource {
     let file: URL
     let inventory: any BorrowInventorySource
+    let owners: UsageSlotOwnerReader
 
     func observations() -> [BorrowHomeObservation] {
         guard let accounts = inventory.accounts() else { return [] }
         let entries = UsageCollectionStore.load(from: file).reconciled(with: accounts).accounts
+        let positions = owners.positions()
         return accounts.compactMap { account in
             guard let success = entries[account.id]?.lastSuccess else { return nil }
-            return BorrowHomeObservation(orgHash: AccountIdentity.read(configDir: account.configDir).orgHash?.value,
+            let directoryOrg = AccountIdentity.read(configDir: account.configDir).orgHash
+            return BorrowHomeObservation(orgHash: positions.orgHash(of: account, directoryOrg: directoryOrg)?.value,
                                          success: success)
         }
     }
@@ -240,14 +244,16 @@ struct BorrowVisualPins: BorrowVisualPinSource {
 struct BorrowVaultHomeOrg: BorrowHomeOrgSource {
     let layout: VaultLayout
 
-    func orgHash(homeSlug: String) -> String? {
+    func orgHash(homeSlug: String) -> String? { organization(homeSlug: homeSlug)?.value }
+
+    func organization(homeSlug: String) -> OrgHash? {
         guard let slug = AccountSlug(homeSlug),
               let snapshot = try? AccountSnapshotStore(layout: layout).load(slug: slug),
               case .present(.object(let account)) = snapshot.present.get("oauthAccount"),
               case .present(.string(let uuid)) = account.get("organizationUuid"),
               !uuid.value.isEmpty
         else { return nil }
-        return OrgHash(organizationUUID: uuid.value).value
+        return OrgHash(organizationUUID: uuid.value)
     }
 }
 
@@ -292,7 +298,10 @@ extension BorrowController {
         return BorrowController(wiring: BorrowControllerWiring(
             usage: core.borrowUsage, inventory: core.borrowInventory, flag: BorrowSwitch(file: policyConfigFile),
             records: core.borrowRecords, pool: BorrowVaultPool(layout: core.env.vault),
-            collection: BorrowCollectionFile(file: core.usage.usageCollectionFile, inventory: core.borrowInventory),
+            collection: BorrowCollectionFile(
+                file: core.usage.usageCollectionFile, inventory: core.borrowInventory,
+                owners: UsageSlotOwnerReader(borrowRecord: core.borrowRecords, layout: core.env.vault,
+                                             laneConfigRoots: core.env.laneConfigRoots)),
             census: census,
             leases: BorrowRouterLeases(table: core.leaseTable), homeOrg: core.homeOrg, lock: core.lockProbe,
             submitter: GateReportingSubmitter(coordinator: core.coordinator, gate: gate), audit: audit,
@@ -394,7 +403,8 @@ extension BorrowCommandCore {
         }
         return BorrowCommandCore(
             submitter: submitter, records: records, flag: BorrowSwitch(file: policyConfigFile), inventory: inventory,
-            usage: usage, leases: BorrowRouterLeases(table: BorrowAssembly.leaseTable(usageEnvironment)),
+            usage: usage, pool: BorrowVaultPool(layout: env.vault),
+            leases: BorrowRouterLeases(table: BorrowAssembly.leaseTable(usageEnvironment)),
             controllerSignal: BorrowControllerHeartbeatFile(
                 url: BorrowControllerHeartbeatFile.file(usageDirectory: usageEnvironment.usageDirectory)),
             visualPins: BorrowVisualPins(table: VisualPinTable(directory: usageEnvironment.inventory.visualPinsDirectory)),

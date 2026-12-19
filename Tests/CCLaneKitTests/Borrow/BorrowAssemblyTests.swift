@@ -100,6 +100,52 @@ import Testing
         #expect(source.orgHash(homeSlug: "../work") == nil)
     }
 
+    private struct FixedInventory: BorrowInventorySource {
+        let list: [InventoryAccount]
+        func accounts() -> [InventoryAccount]? { list }
+    }
+
+    /// 수집 관측의 조직은 발행 행과 같은 규칙을 따른다. 레인에 걸린 계정이 파킹됐으면 금고 스냅숏의 조직이고,
+    /// 자기 자격이 레인에 들었으면 설정 디렉터리의 조직, 위치를 모르면 비운다. 두 레인이 같다.
+    @Test(arguments: [LaneID.cc, .cci])
+    func collectionObservationsCarryTheAccountsOwnOrganization(lane: LaneID) throws {
+        let root = testTemporaryRoot.appendingPathComponent("cc-lane-collection-\(UUID().uuidString)", isDirectory: true)
+        trash.track(root)
+        let laneDirectory = root.appendingPathComponent("lane", isDirectory: true)
+        try FileManager.default.createDirectory(at: laneDirectory, withIntermediateDirectories: true)
+        try Data(#"{"oauthAccount":{"organizationUuid":"org-occupant"}}"#.utf8)
+            .write(to: AccountIdentity.file(configDir: laneDirectory.path))
+        let roots = [lane.rawValue: laneDirectory]
+        let env = EngineEnv(vaultRoot: root.appendingPathComponent("vault", isDirectory: true), runStateRoot: root,
+                            laneConfigRoots: roots)
+        try VaultBootstrap.ensure(env.vault)
+        try AccountSnapshotStore(layout: env.vault).captureAndSave(from: RebindFixture.object(
+            #"{"oauthAccount":{"accountUuid":"uuid-home","emailAddress":"h@example.test","organizationUuid":"\#(Self.homeUUID)"},"userID":"user-h"}"#),
+            slug: RebindFixture.slug("home"))
+
+        let account = F.account("home", configDir: laneDirectory.path)
+        var state = UsageCollectionState()
+        let success = UsageCollectionSuccess(fiveHour: nil, sevenDay: nil, observedAtEpoch: 100)
+        state.accounts["home"] = UsageCollectionEntry(configDir: account.configDir, lastSuccess: success,
+                                                      lastAttemptAtEpoch: 100, lastReason: nil)
+        let file = root.appendingPathComponent("usage-collection.json")
+        try UsageCollectionStore.write(state, to: file)
+        let source = BorrowCollectionFile(
+            file: file, inventory: FixedInventory(list: [account]),
+            owners: UsageSlotOwnerReader(borrowRecord: InMemoryBorrowRecordStore(), layout: env.vault,
+                                         laneConfigRoots: roots))
+        func bind(_ slug: String) throws {
+            try PoolFile(bindings: [PoolFile.Binding(lane: lane.rawValue, slug: slug, generation: 2)]).encoded()
+                .write(to: env.vault.poolFile)
+        }
+        try bind("r1")
+        #expect(source.observations() == [BorrowHomeObservation(orgHash: Self.homeOrg, success: success)])
+        try bind("home")
+        #expect(source.observations().map(\.orgHash) == [OrgHash(organizationUUID: "org-occupant").value])
+        try Data("{".utf8).write(to: env.vault.poolFile)
+        #expect(source.observations().map(\.orgHash) == [nil])
+    }
+
     // MARK: 증인을 거친 반환
 
     /// 메커니즘에 그대로 제출한다. 시험 시계가 실시간과 무관하게 흐르므로 조정자의 데드라인을 거치지 않는다.

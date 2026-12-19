@@ -35,6 +35,9 @@ enum UsageSlotOwner: Sendable, Equatable {
     case own
     /// 다른 계정 것이다.
     case other
+    /// 레인 슬롯에는 다른 계정의 자격이 들고, 이 계정의 자격은 금고에 파킹돼 있다. 금고 슬롯 이름을 만들 수 있는
+    /// id 일 때만 이 값이다.
+    case parked
     /// 기록으로 정할 수 없다.
     case unknown
     /// 그 계정의 자격이 대여 기록의 레인 슬롯(`configDir`)에 든다 — 비공유 차용으로 기증자 자기 슬롯을 비운
@@ -55,29 +58,63 @@ struct UsageSlotRecords: Sendable {
     var pool: UsagePoolRead
     var backups: [LaneID: RebindBackup.Read]
 
-    /// 자격의 주인 판정 표.
+    /// 자격의 주인 판정 표. 위에서부터 먼저 맞는 줄을 쓴다.
     /// - 대여 기록을 읽지 못하면 어느 슬롯에 다른 계정의 자격이 드는지 가를 수 없어 모두 확인 불가다.
     /// - 대여 기록이 `borrowed` 단계(`shared` 제외)이고 공유 차용이 아니면, 기록의 기증자 계정은 자기 슬롯이
     ///   비어 있고 자격이 기록의 레인 슬롯에 든다. 기록의 기증자 디렉터리가 계정의 것과 다르거나 그 레인의
     ///   재결속 기록이 주인을 정하지 못하면 확인 불가다.
     /// - 레인에 걸리지 않은 계정은 그 계정 것이다.
     /// - 레인에 걸린 계정은 풀 파일을 읽지 못하거나, 그 레인의 재결속 백업을 읽지 못하거나 백업의 재결속이
-    ///   끝나지 않았으면 확인 불가, 바인딩의 slug 가 다른 계정이면 다른 계정 것이다. 대여 레인이면 대여 단계로
-    ///   가른다.
+    ///   끝나지 않았으면 확인 불가다.
+    /// - 대여 기록의 홈 계정은 대여 단계로 가른다(``homeOwner(during:)``). 차용 중에는 바인딩이 기증자를
+    ///   가리키므로 바인딩 비교보다 먼저 본다.
+    /// - 바인딩의 slug 가 다른 계정이면 파킹이다. 바인딩이 이 계정이면, 기록에 다른 홈이 적혔거나 대여 레인이
+    ///   아닐 때 그 계정 것이다.
+    /// - 남은 대여 레인(기록에 홈이 없거나 바인딩이 없음)은 슬롯의 대여 단계로 가른다(``owner(during:)``).
+    ///
+    /// 파킹은 금고 슬롯 이름을 만들 수 있는 id 일 때만이고, 만들 수 없으면 확인 불가다.
     func owner(of account: InventoryAccount, laneConfigRoots: [String: URL]) -> UsageSlotOwner {
         if case .corrupt = borrow { return .unknown }
         if let donor = donorLaneOwner(of: account, laneConfigRoots: laneConfigRoots) { return donor }
         guard let link = UsageLaneLink.link(configDir: account.configDir, borrowRecord: borrow,
                                             laneConfigRoots: laneConfigRoots) else { return .own }
+        var binding: PoolFile.Binding?
         if let lane = link.lane {
             switch rebindRead(lane) {
             case .unconfirmed: return .unknown
-            case .settled(let binding):
-                if let binding, binding.slug != account.id { return .other }
+            case .settled(let settled): binding = settled
             }
         }
-        guard link.borrowLane, case .valid(let record) = borrow else { return .own }
+        let parked: UsageSlotOwner = AccountSlug(account.id) == nil ? .unknown : .parked
+        var record: BorrowRecord?
+        if case .valid(let valid) = borrow { record = valid }
+        if let record, record.home == account.id, let home = Self.homeOwner(during: record.phase) {
+            return home == .parked ? parked : home
+        }
+        if let binding {
+            if binding.slug != account.id { return parked }
+            if !link.borrowLane || record?.home != nil { return .own }
+        }
+        guard link.borrowLane, let record else { return .own }
         return Self.owner(during: record.phase)
+    }
+
+    /// 대여 기록의 홈 계정의 위치. 파킹하기 전 단계는 바인딩으로 정하므로 nil 이다.
+    ///
+    /// 레인 자격을 금고에 파킹한 뒤 기증자 자격을 넣고 기증자 슬롯을 비우는 동안과, 되돌려 넣는 동안은 확인
+    /// 불가다. 기증자 자격이 레인에 든 동안과 기증자 자격을 되쓰는 동안은 공유 차용까지 파킹이고, 되돌려 넣은
+    /// 뒤는 그 계정 것이다.
+    private static func homeOwner(during phase: BorrowPhase) -> UsageSlotOwner? {
+        switch phase {
+        case .none, .intent(.admit), .intent(.park):
+            return nil
+        case .intent(.inject), .intent(.empty), .returning(.reinject):
+            return .unknown
+        case .borrowed, .returning(.writeback):
+            return .parked
+        case .returning(.settle), .returning(.publish):
+            return .own
+        }
     }
 
     /// 비공유 차용의 기증자 판정. 그 계정이 비공유 `borrowed` 기록의 기증자가 아니면 nil 이다.
@@ -155,6 +192,40 @@ struct UsageSlotOwnerReader: Sendable {
 
     func owner(of account: InventoryAccount) -> UsageSlotOwner {
         records().owner(of: account, laneConfigRoots: laneConfigRoots)
+    }
+
+    /// 기록을 한 번 읽어 여러 계정에 답하는 값.
+    func positions() -> UsageAccountPositions {
+        let vault = BorrowVaultHomeOrg(layout: layout)
+        return UsageAccountPositions(records: records(), laneConfigRoots: laneConfigRoots,
+                                     vaultOrg: { vault.organization(homeSlug: $0) })
+    }
+}
+
+/// 한 번 읽은 기록으로 계정마다 자격의 위치와 행의 조직을 답한다.
+struct UsageAccountPositions: Sendable {
+    let records: UsageSlotRecords
+    let laneConfigRoots: [String: URL]
+    /// 금고 스냅숏의 조직. 모르면 nil.
+    let vaultOrg: @Sendable (_ slug: String) -> OrgHash?
+
+    func owner(of account: InventoryAccount) -> UsageSlotOwner {
+        records.owner(of: account, laneConfigRoots: laneConfigRoots)
+    }
+
+    /// 그 계정 행의 조직. 행의 사용률은 그 계정 것이므로 조직도 그 계정의 조직이어야 한다.
+    ///
+    /// 레인에 걸리지 않은 계정은 위치와 상관없이 자기 설정 디렉터리의 조직이다. 레인에 걸린 계정의 설정
+    /// 디렉터리에는 지금 레인에 든 계정의 신원이 적히므로, 자기 자격이 레인에 들었을 때만 그 조직을 쓰고
+    /// 파킹됐으면 금고 스냅숏의 조직, 위치를 정하지 못하면 nil 이다.
+    func orgHash(of account: InventoryAccount, directoryOrg: OrgHash?) -> OrgHash? {
+        guard UsageLaneLink.link(configDir: account.configDir, borrowRecord: records.borrow,
+                                 laneConfigRoots: laneConfigRoots) != nil else { return directoryOrg }
+        switch owner(of: account) {
+        case .own, .donorLane: return directoryOrg
+        case .parked: return vaultOrg(account.id)
+        case .other, .unknown: return nil
+        }
     }
 }
 
@@ -283,7 +354,7 @@ struct UsageCollectionAttempt: Sendable {
             break
         case .donorLane(let laneConfigDir):
             return await donorLaneAttempt(laneConfigDir: laneConfigDir, conditions: conditions)
-        case .other, .unknown:
+        case .other, .parked, .unknown:
             return .failure(.credentialUnreadable, retryAfterSeconds: nil, cause: .ownershipUnconfirmed)
         }
         guard let slot = BorrowAssembly.slot(configDir: account.configDir, account: keychainAccount) else {

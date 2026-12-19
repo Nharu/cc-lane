@@ -212,6 +212,52 @@ import Testing
         #expect(rig.events(BorrowController.Event.blocked).first?.fields["reason"] == .string("pool_unreadable"))
     }
 
+    /// 대화형 교체로 예약 계정 `me` 가 레인 cc 에 묶인 풀.
+    private static let reservedPool = PoolFile(
+        accounts: [PoolFile.Account(slug: "me", label: "me", credentialService: "svc-me")],
+        bindings: [PoolFile.Binding(lane: "cc", slug: "me", generation: 3)])
+
+    /// 트리거와 홈 창은 레인에 묶인 계정의 행에서 온다. cc 계정이 파킹됐으면 cc 행이 꽉 차도 발동하지 않고, 묶인
+    /// 계정이 차면 cc 행에 여유가 있어도 그 계정의 창으로 발동한다.
+    @Test func triggerFollowsTheAccountBoundToTheLane() async throws {
+        let reserved = F.account("me", reserved: true, unattended: .disabled)
+        func boundRig(cc: Double, me: Double) -> BorrowControllerRig {
+            let rig = Self.rig(accounts: [F.ccAccount, reserved, F.account("d1")])
+            rig.setPool(Self.reservedPool)
+            rig.setUsage(Self.usage([("cc", Self.ccOrg, cc, 0.3), ("me", "me-org", me, 0.4),
+                                     ("d1", Self.donorOrg, 0.2, 0.2)]))
+            return rig
+        }
+        let idle = boundRig(cc: 1.0, me: 0.5)
+        await idle.controller().tick(now: F.now)
+        #expect(idle.submitted.isEmpty)
+
+        let full = boundRig(cc: 0.2, me: 1.0)
+        await full.controller().tick(now: F.now)
+        let request = try #require(full.submitted.first)
+        guard case .borrow(_, let donor) = request.intent else { Issue.record("차용 의도 기대"); return }
+        #expect(donor.id == "d1")
+        #expect(donor.homeWindows.fiveHour.utilizationBP == 10_000)
+        #expect(donor.homeWindows.sevenDay.utilizationBP == 4000)
+    }
+
+    /// 한 발행의 확인 이력은 레인에 든 계정마다 따로 센다. cc 행의 확인 하나와 묶인 계정의 확인 하나가 합쳐져
+    /// 발동하지 않는다.
+    @Test func confirmationHistoryIsKeptPerAccountInTheLane() async {
+        let reserved = F.account("me", reserved: true, unattended: .disabled)
+        let rig = Self.rig(accounts: [F.ccAccount, reserved, F.account("d1")])
+        let controller = rig.controller()
+        rig.setUsage(Self.usage(writtenAt: F.now - 65, [("cc", Self.ccOrg, 0.92, 0.3), ("me", "me-org", 0.2, 0.3),
+                                                        ("d1", Self.donorOrg, 0.2, 0.2)]))
+        await controller.tick(now: F.now - 60)
+        rig.setPool(Self.reservedPool)
+        rig.setUsage(Self.usage(writtenAt: F.now - 5, [("cc", Self.ccOrg, 0.2, 0.3), ("me", "me-org", 0.92, 0.3),
+                                                       ("d1", Self.donorOrg, 0.2, 0.2)]))
+        await controller.tick(now: F.now)
+        #expect(rig.submitted.isEmpty)
+        #expect(rig.holds.last == BorrowHoldRow(stage: "borrow", reason: "trigger_unconfirmed"))
+    }
+
     @Test func saturatedCcSubmitsBorrowWithReadingWindows() async throws {
         let rig = Self.rig()
         rig.setUsage(Self.usage([("cc", Self.ccOrg, 1.0, 0.3), ("d1", Self.donorOrg, 0.2, 0.2)]))

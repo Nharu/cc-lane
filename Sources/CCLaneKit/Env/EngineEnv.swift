@@ -34,6 +34,15 @@ package struct EngineEnv: Sendable, Equatable {
         self.laneConfigRoots = laneConfigRoots
     }
 
+    /// 계정 홈에서 두 레인의 설정 디렉터리 표를 만든다. 홈은 부르는 쪽이 넘긴다.
+    ///
+    /// 앱·차용 명령·사용량 수집·사용량 발행이 모두 이 표를 쓴다 — 자리마다 따로 만들면 한 자리만 레인이 빠지거나
+    /// 어긋나도 드러나지 않고, 그 자리에서만 계정이 레인에 걸리지 않은 것으로 읽힌다.
+    package static func laneConfigRoots(accountHome: URL) -> [String: URL] {
+        [LaneID.cc.rawValue: accountHome.appendingPathComponent(FeatureSwitch.laneDirectoryName, isDirectory: true),
+         LaneID.cci.rawValue: accountHome.appendingPathComponent(".claude-cci", isDirectory: true)]
+    }
+
     /// 이 봉투가 아는 레인 이름. 이름순이라 열거가 결정적이다.
     package var lanes: [String] { laneConfigRoots.keys.sorted() }
 

@@ -362,14 +362,14 @@ enum BorrowPolicy {
         return "acct:" + id
     }
 
-    /// 후보에서 뺄 그룹: cc 의 현재 조직 그룹, 홈 조직 그룹, 살아 있는 대기가 지명한 그룹.
+    /// 후보에서 뺄 그룹: 레인에 든 계정(`laneRow`)의 그룹, 홈 조직 그룹, 살아 있는 대기가 지명한 그룹.
     ///
     /// 대기가 지명한 그룹은 대기가 겨냥한 인벤토리 계정의 그룹이다. 그 계정의 행이 없으면 계정 단위다.
-    static func excludedGroups(snapshot: BorrowUsageSnapshot, laneConfigDir: String?, homeOrg: String?,
+    static func excludedGroups(snapshot: BorrowUsageSnapshot, laneRow: BorrowUsageRow?, homeOrg: String?,
                                waits: [BorrowLiveWait], inventory: [InventoryAccount]) -> BorrowExcludedGroups {
         var groups = BorrowExcludedGroups()
-        if let cc = snapshot.ccRow(laneConfigDir: laneConfigDir) {
-            groups.own.insert(groupKey(orgHash: cc.orgHash, id: cc.id ?? LaneID.cc.rawValue))
+        if let laneRow {
+            groups.own.insert(groupKey(orgHash: laneRow.orgHash, id: laneRow.id ?? LaneID.cc.rawValue))
         }
         if let homeOrg { groups.own.insert(groupKey(orgHash: homeOrg, id: LaneID.cc.rawValue)) }
         for account in inventory where waits.contains(where: { targets($0, id: account.id, configDir: account.configDir) }) {
@@ -636,13 +636,13 @@ enum BorrowPolicy {
         }
     }
 
-    /// 지켜보는 행. 기록이 없거나 `none` 이면 cc 행, `borrowed` 면 인벤토리 id 로 찾은 기증자 행이다.
-    /// 차용 중 cc 행은 경보 입력이 아니다. 그 밖의 단계에서는 지켜보는 행이 없다.
+    /// 지켜보는 행. 기록이 없거나 `none` 이면 레인에 든 계정의 행(`laneRow`), `borrowed` 면 인벤토리 id 로 찾은
+    /// 기증자 행이다. 차용 중 cc 행은 경보 입력이 아니다. 그 밖의 단계에서는 지켜보는 행이 없다.
     static func watchedRow(_ snapshot: BorrowUsageSnapshot, record: BorrowRecord?,
-                           laneConfigDir: String?) -> BorrowUsageRow? {
-        guard let record else { return snapshot.ccRow(laneConfigDir: laneConfigDir) }
+                           laneRow: BorrowUsageRow?) -> BorrowUsageRow? {
+        guard let record else { return laneRow }
         switch record.phase {
-        case .none: return snapshot.ccRow(laneConfigDir: laneConfigDir)
+        case .none: return laneRow
         case .borrowed: return record.donor.flatMap { snapshot.row(id: $0.id) }
         case .intent, .returning: return nil
         }
@@ -652,8 +652,7 @@ enum BorrowPolicy {
 
     /// 홈 실시간 창. 조직이 홈과 같은 계정들의 수집 상태 파일 마지막 성공 관측 가운데, 생존 한계 안에서 관측된
     /// 가장 최근 것을 쓴다. 홈 조직을 모르거나 그런 관측이 없으면 모른다. 리셋이 지난 창과 응답이 보고하지
-    /// 않은 창도 모른다. 차용 중에는 홈 계정의 레인 슬롯에 기증자 자격이 들어 홈 계정이 관측되지 않으므로,
-    /// 차용 전 마지막 성공에서 생존 한계가 지나면 모른다.
+    /// 않은 창도 모른다. 차용 중에도 홈 조직의 최신 관측이 있으면 그 값을 쓴다.
     static func homeLive(observations: [BorrowHomeObservation], homeOrg: String?, now: Int64) -> BorrowHomeLive {
         guard let homeOrg else { return .unknown }
         var best: UsageCollectionSuccess?
@@ -677,7 +676,7 @@ enum BorrowPolicy {
     /// 홈 하한은 창마다 본다. 실시간 창을 알면 그 값이 하한 미만이어야 하고, 모르면 기록된 그 창이
     /// 하한 미만이었거나 그 창의 리셋이 지났을 때 선다. 트리거 창이 `manual`·`rejected` 이거나 없거나,
     /// 기록된 트리거 창의 리셋을 모르면 따질 리셋이 없으므로 리셋 조건은 선 것으로 보고, 홈 하한은 같은
-    /// 창별 규칙으로 본다 — 차용 중에는 홈 계정이 관측되지 않아 실시간 창을 모르는 때가 많다.
+    /// 창별 규칙으로 본다 — 홈의 최신 사용률이 보이면 기록된 값보다 그 값이 앞선다.
     ///
     /// 홈이 5시간 한도 없음으로 기록된 차용은 홈 하한을 주간 창만으로 본다. 트리거 창이 `fiveHour` 여도(체인
     /// 차용이 이전 기록의 트리거 창을 넘긴 경우) 리셋 조건은 주간 창의 리셋이다.
@@ -763,20 +762,19 @@ enum BorrowPolicy {
                                    resetsAtEpoch: Int64(known.resetsAtEpoch.rounded(.down)))
     }
 
-    /// `.borrow` 의 기증자 인자. `homeWindows` 는 같은 판독의 cc 행 두 창이다. 경계와 구성원 집합은 2단·공유 단
-    /// 기증자와 공유를 허용한 수동 경로가 묵은 `grant` 그룹에 낸 기증자만 싣는다 — 1단과 공유를 허용하지 않은
-    /// 수동 경로는 기본값이라 살아 있는 임대 하나로 입장이 거부된다. `share` 는 공유 단 기증자와 그 수동 경로
-    /// 기증자만 참이다. `homeFiveHourUnlimited` 는 같은 판독의 cc 행이 5시간 한도 없음인지다.
+    /// `.borrow` 의 기증자 인자. `homeWindows` 는 같은 판독에서 레인에 든 계정의 행(`laneRow`) 두 창이다. 경계와
+    /// 구성원 집합은 2단·공유 단 기증자와 공유를 허용한 수동 경로가 묵은 `grant` 그룹에 낸 기증자만 싣는다 — 1단과
+    /// 공유를 허용하지 않은 수동 경로는 기본값이라 살아 있는 임대 하나로 입장이 거부된다. `share` 는 공유 단 기증자와 그 수동 경로
+    /// 기증자만 참이다. `homeFiveHourUnlimited` 는 그 행이 5시간 한도 없음인지다.
     static func donor(_ account: InventoryAccount, triggerWindow: BorrowTriggerWindow, snapshot: BorrowUsageSnapshot,
-                      laneConfigDir: String?, now: Int64, toleratingGrantsWrittenBy bound: Int64? = nil,
+                      laneRow: BorrowUsageRow?, now: Int64, toleratingGrantsWrittenBy bound: Int64? = nil,
                       toleratedGrantHolders holders: [BorrowGroupMember] = [], share: Bool = false) -> BorrowDonor {
         let fresh = freshHorizon(snapshot, now: now) != nil
-        let cc = snapshot.ccRow(laneConfigDir: laneConfigDir)
-        let home = BorrowHomeWindows(fiveHour: reading(cc?.fiveHour, now: now, fresh: fresh),
-                                     sevenDay: reading(cc?.sevenDay, now: now, fresh: fresh))
+        let home = BorrowHomeWindows(fiveHour: reading(laneRow?.fiveHour, now: now, fresh: fresh),
+                                     sevenDay: reading(laneRow?.sevenDay, now: now, fresh: fresh))
         return BorrowDonor(id: account.id, configDir: account.configDir, triggerWindow: triggerWindow,
                            homeWindows: home, toleratedGrantsWrittenBy: bound, toleratedGrantHolders: holders,
-                           share: share, homeFiveHourUnlimited: cc?.fiveHourUnlimited ?? false)
+                           share: share, homeFiveHourUnlimited: laneRow?.fiveHourUnlimited ?? false)
     }
 
     // MARK: - 증인
