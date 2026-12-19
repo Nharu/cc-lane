@@ -860,7 +860,7 @@ run_self_check() {
 <dict>
 	<key>keychain-access-groups</key>
 	<array>
-		<string>SSHKTP82GD.cc-lane</string>
+		<string>ABCDE12345.cc-lane</string>
 	</array>
 </dict>
 </plist>
