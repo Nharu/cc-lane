@@ -22,28 +22,25 @@ extension MutationCoordinator {
 
 /// 반환 마지막 단계의 증인. `usage.json` 을 쓰지 않는 증인이며 LaunchAgent 가 그 파일의 유일한 기록자다.
 ///
-/// 파일과 기록을 직접 읽어, 발행이 단계 도장보다 엄격히 나중이고 cc 행이 홈 조직을 실었을 때만 반환한다. 그
-/// 밖은 대기 오류를 던지고, 메커니즘은 그것을 발행 실패로 접어 단계를 유지한다. 넘겨받는 시각은 신선도에만
-/// 쓴다 — 단계 도장이 아니다. 컨트롤러의 사전 거름과 같은 술어를 부른다.
+/// 파일과 기록을 직접 읽어, 발행이 신선하고 단계 도장보다 엄격히 나중일 때만 반환한다. 그 밖은 대기 오류를
+/// 던지고, 메커니즘은 그것을 발행 실패로 접어 단계를 유지한다. 넘겨받는 시각은 신선도에만 쓴다 — 단계 도장이
+/// 아니다. 컨트롤러의 사전 거름과 같은 술어를 부른다.
 struct PublishedHomeWitness: BorrowPublishing {
     enum Waiting: Error, Equatable, Sendable {
         /// 기록이 없거나 손상이다.
         case recordUnavailable
-        /// 신선하고 도장보다 나중이며 홈 조직을 실은 발행이 아직 없다.
+        /// 신선하고 도장보다 나중인 발행이 아직 없다.
         case notYetPublished
     }
 
     let usage: any BorrowUsageSource
     let records: any BorrowRecordStoring
-    let homeOrg: any BorrowHomeOrgSource
 
     func publishOnce(now: Date) throws {
         guard case .valid(let record) = records.read() else { throw Waiting.recordUnavailable }
         let snapshot = usage.read().flatMap(BorrowUsageSnapshot.decode)
-        let homeOrg = record.home.flatMap { homeOrg.orgHash(homeSlug: $0) }
-        guard BorrowPolicy.publishWitnessed(usage: snapshot, recordWrittenAt: record.writtenAtEpoch, homeOrg: homeOrg,
-                                            now: BorrowAssembly.epochSeconds(now),
-                                            laneConfigDir: record.laneConfigDir)
+        guard BorrowPolicy.publishWitnessed(usage: snapshot, recordWrittenAt: record.writtenAtEpoch,
+                                            now: BorrowAssembly.epochSeconds(now))
         else { throw Waiting.notYetPublished }
     }
 }
@@ -88,7 +85,7 @@ enum BorrowAssembly {
                        census: any BorrowCensusSource = UndeterminableBorrowCensus(),
                        credentialsSignal: LaneCredentialsSignal,
                        approvalSignal: AccountMoveApprovalSignal = .disabled) -> BorrowWiring {
-        let witness = PublishedHomeWitness(usage: usage, records: records, homeOrg: homeOrg)
+        let witness = PublishedHomeWitness(usage: usage, records: records)
         let mechanism = KeychainBorrowMechanism(
             env: env, keychain: store, liveSlots: [.cc: liveSlot],
             // 인벤토리의 설정 디렉터리는 절대 경로라 유도가 실패하지 않는다. 실패하면 빈 서비스명이 키체인

@@ -718,6 +718,7 @@ import Testing
 
     // MARK: 반환의 발행 단계
 
+    /// 도장과 같은 초의 발행은 cc 행이 홈 조직이어도 제출하지 않고, 도장 뒤의 발행은 기증자 조직이어도 제출한다.
     @Test func publishStepSubmitsOnlyWhenWitnessed() async {
         let stamp = F.now - 30
         let rig = Self.rig(.valid(Self.record(.returning(.publish), written: stamp)))
@@ -727,9 +728,6 @@ import Testing
         #expect(rig.submitted.isEmpty)
         rig.setUsage(Self.usage(writtenAt: stamp + 1, [("cc", Self.donorOrg, 0.2, 0.2)]))
         await controller.tick(now: F.now + 1)
-        #expect(rig.submitted.isEmpty)
-        rig.setUsage(Self.usage(writtenAt: stamp + 1, [("cc", Self.homeOrg, 0.2, 0.2)]))
-        await controller.tick(now: F.now + 2)
         #expect(rig.intents == [.reconcileBorrow(lane: .cc)])
     }
 
@@ -1104,11 +1102,11 @@ import Testing
         return try #require(await controller.takeTickReport())
     }
 
-    /// 제출하지 않는 단계에서도 기증자 행의 5시간 판독을 싣는다.
+    /// 제출하지 않는 단계에서도 기증자 행의 5시간 판독을 싣는다. 발행 단계의 도장은 사용량 발행(`F.now - 5`) 뒤다.
     @Test(arguments: [Self.record(.intent(.park), written: F.now - 1),
                       Self.record(.borrowed(.settle), notBefore: F.now + 10),
                       Self.record(.returning(.settle), notBefore: F.now + 10),
-                      Self.record(.returning(.publish), written: F.now - 30)])
+                      Self.record(.returning(.publish), written: F.now - 1)])
     func reportCarriesDonorFiveHourInEveryPhase(record: BorrowRecord) async throws {
         let rig = Self.rig(.valid(record))
         rig.setUsage(Self.usage([("cc", Self.donorOrg, 0.3, 0.3), ("d1", Self.donorOrg, 0.2, 0.4)]))

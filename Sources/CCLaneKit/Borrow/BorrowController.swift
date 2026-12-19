@@ -819,9 +819,8 @@ package actor BorrowController {
     // MARK: 반환의 발행 단계
 
     private func publishStep(_ record: BorrowRecord, reading: Reading, wiring: BorrowControllerWiring) async {
-        let homeOrg = homeOrgHash(record, wiring: wiring)
         if BorrowPolicy.publishWitnessed(usage: reading.usage, recordWrittenAt: record.writtenAtEpoch,
-                                         homeOrg: homeOrg, now: reading.now, laneConfigDir: reading.laneConfigDir) {
+                                         now: reading.now) {
             guard lockFree(wiring) else { return }
             await submit(.reconcileBorrow(lane: .cc), key: .reconcileBorrow(.cc), wiring: wiring)
             return

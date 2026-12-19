@@ -1056,18 +1056,19 @@ import Testing
         F.snapshot(writtenAt: writtenAt, [F.row("cc", org: org, five: nil, seven: nil, configDir: "/acct/cc")])
     }
 
+    /// 증인은 도장과 신선도만 본다. cc 행의 조직이 무엇이든, 비어 있든, 행이 없든 답이 같다.
     @Test func witnessPredicate() {
         let stamp = F.now
-        func witnessed(_ usage: BorrowUsageSnapshot?, homeOrg: String? = "home", now: Int64 = F.now + 30) -> Bool {
-            BorrowPolicy.publishWitnessed(usage: usage, recordWrittenAt: stamp, homeOrg: homeOrg, now: now,
-                                          laneConfigDir: "/acct/cc")
+        func witnessed(_ usage: BorrowUsageSnapshot?, now: Int64 = F.now + 30) -> Bool {
+            BorrowPolicy.publishWitnessed(usage: usage, recordWrittenAt: stamp, now: now)
         }
-        #expect(!witnessed(Self.witnessUsage(writtenAt: stamp, org: "home")))
-        #expect(witnessed(Self.witnessUsage(writtenAt: stamp + 1, org: "home")))
-        #expect(!witnessed(Self.witnessUsage(writtenAt: stamp - 1, org: "home")))
-        #expect(!witnessed(Self.witnessUsage(writtenAt: stamp + 1, org: "donor")))
-        #expect(!witnessed(Self.witnessUsage(writtenAt: stamp + 1, org: nil)))
-        #expect(!witnessed(Self.witnessUsage(writtenAt: stamp + 1, org: "home"), homeOrg: nil))
+        for org in ["home", "donor", nil] {
+            #expect(!witnessed(Self.witnessUsage(writtenAt: stamp - 1, org: org)))
+            #expect(!witnessed(Self.witnessUsage(writtenAt: stamp, org: org)))
+            #expect(witnessed(Self.witnessUsage(writtenAt: stamp + 1, org: org)))
+        }
+        #expect(!witnessed(F.snapshot(writtenAt: stamp, [])))
+        #expect(witnessed(F.snapshot(writtenAt: stamp + 1, [])))
         #expect(!witnessed(nil))
         // 신선도 경계.
         #expect(witnessed(Self.witnessUsage(writtenAt: stamp + 1, org: "home"), now: stamp + 181))

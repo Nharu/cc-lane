@@ -779,18 +779,16 @@ enum BorrowPolicy {
 
     // MARK: - 증인
 
-    /// 반환의 마지막 단계를 끝내도 되는가 — 파일이 신선하고, 그 발행이 단계 도장보다 엄격히 나중이고,
-    /// cc 행의 조직이 홈 조직이다. 홈 조직을 모르면 거짓이다.
+    /// 반환의 마지막 단계를 끝내도 되는가 — 파일이 신선하고, 그 발행이 단계 도장보다 엄격히 나중이다.
     ///
-    /// cc 행은 레인 디렉터리로 먼저, 인벤토리 id `cc` 로 다음에 찾는다. 조정자의 증인과 컨트롤러의
-    /// 사전 거름이 이 함수 하나를 부른다 — 둘이 어긋나면 매 틱이 발행 실패가 된다.
-    static func publishWitnessed(usage: BorrowUsageSnapshot?, recordWrittenAt: Int64, homeOrg: String?, now: Int64,
-                                 laneConfigDir: String?) -> Bool {
-        guard let usage, let homeOrg, freshHorizon(usage, now: now) != nil,
-              let writtenAt = usage.writtenAtEpoch, writtenAt > recordWrittenAt,
-              let cc = usage.ccRow(laneConfigDir: laneConfigDir), cc.orgHash == homeOrg
+    /// 행의 조직은 보지 않는다. 행에는 그 계정 자신의 조직이 실리므로 레인에 든 자격을 말해 주지 않고, 위치를
+    /// 정하지 못한 계정은 조직이 비어 있다. 레인에 홈 자격이 돌아왔다는 것은 앞 단계의 계보 확인이 정한다.
+    ///
+    /// 조정자의 증인과 컨트롤러의 사전 거름이 이 함수 하나를 부른다 — 둘이 어긋나면 매 틱이 발행 실패가 된다.
+    static func publishWitnessed(usage: BorrowUsageSnapshot?, recordWrittenAt: Int64, now: Int64) -> Bool {
+        guard let usage, freshHorizon(usage, now: now) != nil, let writtenAt = usage.writtenAtEpoch
         else { return false }
-        return true
+        return writtenAt > recordWrittenAt
     }
 }
 
