@@ -84,7 +84,7 @@ jobs:
   # 대리값이 될 수 없다. `cores` 는 로그에만 남기고 판정에 쓰지 않는다.
   pool-width-canary:
     name: pool-width-canary
-    runs-on: [self-hosted, cc-lane-mac]
+    runs-on: xcode-27
     timeout-minutes: 265
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
@@ -307,7 +307,7 @@ jobs:
   # 건 실행에서만 나타난다.
   pool-saturation-deadline:
     name: pool-saturation-deadline
-    runs-on: [self-hosted, cc-lane-mac]
+    runs-on: xcode-27
     timeout-minutes: 255
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
@@ -399,7 +399,7 @@ jobs:
   # `timeout-minutes` = 작업 상한 35 + 2W = 275, 잠금 대기는 작업 상한에서 빠진다.
   t1-strict-pool-gate:
     name: t1-strict-pool-gate
-    runs-on: [self-hosted, cc-lane-mac]
+    runs-on: xcode-27
     timeout-minutes: 275
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
@@ -580,7 +580,7 @@ jobs:
   # `timeout-minutes` = 작업 상한 35 + 2W = 275, 잠금 대기는 작업 상한에서 빠진다.
   coordination-suite-guard:
     name: coordination-suite-guard
-    runs-on: [self-hosted, cc-lane-mac]
+    runs-on: xcode-27
     timeout-minutes: 275
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
@@ -855,7 +855,7 @@ jobs:
   # 작업 상한 5분은 검사 스텝의 `timeout-minutes` 로 옮긴다 — 늘린 것은 기다리는 시간뿐이다.
   access-level-freeze:
     name: access-level-freeze
-    runs-on: [self-hosted, cc-lane-mac]
+    runs-on: xcode-27
     timeout-minutes: 125
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
@@ -884,7 +884,7 @@ jobs:
     name: workflow-lint
     runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 130
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    if: false
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 

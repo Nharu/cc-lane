@@ -192,7 +192,7 @@ env:
 jobs:
   build-test:
     name: build-test
-    runs-on: [self-hosted, cc-lane-mac]
+    runs-on: xcode-27
     timeout-minutes: 265
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
@@ -314,7 +314,7 @@ jobs:
 
   keychain-fixture:
     name: keychain-fixture
-    runs-on: [self-hosted, cc-lane-mac]
+    runs-on: xcode-27
     timeout-minutes: 265
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     # 이 스위트들은 임시 디렉터리에 `security create-keychain` 으로 픽스처 keychain 을 만들고
@@ -382,7 +382,7 @@ jobs:
 
   strict-pool-gate:
     name: strict-pool-gate
-    runs-on: [self-hosted, cc-lane-mac]
+    runs-on: xcode-27
     timeout-minutes: 275
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
@@ -655,7 +655,7 @@ jobs:
 
   strict-full-canary:
     name: strict-full-canary
-    runs-on: [self-hosted, cc-lane-mac]
+    runs-on: xcode-27
     timeout-minutes: 280
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     # 비차단이다. 3회 연속 red면 이슈를 발행하거나 필수로 승격한다(그 승격은 저장소 설정 작업이라
@@ -870,7 +870,7 @@ jobs:
 
   release-bytefidelity:
     name: release-bytefidelity
-    runs-on: [self-hosted, cc-lane-mac]
+    runs-on: xcode-27
     timeout-minutes: 150
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
