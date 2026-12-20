@@ -39,7 +39,8 @@ package enum ResetPassRecordStatus: String, Equatable, Sendable {
 
 /// 사용량 파일(`usage.json`)의 유일한 기록자.
 ///
-/// 인벤토리의 계정마다 디렉터리의 신원(로그인 상태·조직 해시)을 읽고, 수집 상태 파일
+/// 인벤토리의 계정마다 디렉터리의 신원(로그인 상태·조직 해시)을 읽고 — 레인에 걸린 계정이 파킹됐으면 조직은
+/// 금고 스냅숏에서 읽고 로그인 상태는 비운다 — 수집 상태 파일
 /// (`usage-collection.json`)의 그 계정 마지막 성공 관측으로 두 창을 채운다(출처 `oauth-usage`). 수집이
 /// 실패한 계정도 마지막 성공을 원래 관측 시각 그대로 싣고, 성공한 적이 없거나 그 창을 보고하지 않았으면
 /// 창은 `null` 이며 판독기는 그것을 `unknown` 으로 읽는다 — 결코 여유로 읽히지 않는다. 계정마다 수집
@@ -111,10 +112,13 @@ package struct UsagePublisher: Sendable {
         case .unreadable:
             (resetPasses, resetPassStatus) = (nil, .unreadable)
         }
+        // 위치 기록은 한 번만 읽는다 — 행의 조직, 5시간 상태, 대여 게이트가 같은 판독을 봐야 서로 어긋나지 않는다.
+        let positions = lendingSources.positions()
         let document = Self.document(accounts: accounts, collection: collection, resetPasses: resetPasses,
                                      nowSeconds: nowSeconds, publishIntervalSeconds: publishIntervalSeconds,
-                                     login: login)
-        let warnings = try write(document, enrolled: accounts.first(where: \.isLendingEnrolled), inventory: accounts)
+                                     login: login, positions: positions)
+        let warnings = try write(document, enrolled: accounts.first(where: \.isLendingEnrolled), inventory: accounts,
+                                 positions: positions)
         return UsagePublishReport(
             collectionOkCount: document.accounts.filter { $0.collection.state == .ok }.count,
             accountCount: document.accounts.count,
@@ -123,7 +127,8 @@ package struct UsagePublisher: Sendable {
             sideWarnings: warnings)
     }
 
-    /// 인벤토리 계정과 수집 상태에서 문서로. 신원 판독 외에는 I/O 가 없다.
+    /// 인벤토리 계정과 수집 상태에서 문서로. 신원과 금고 스냅숏의 판독 외에는 I/O 가 없다. 행의 조직과 `login` 은
+    /// `positions` 가 답하는 그 계정의 위치로 정한다.
     ///
     /// 계정은 id 와 축자 `config_dir` 가 모두 같은 수집 항목과만 잇는다 — `config_dir` 가 어긋난 항목은
     /// 없는 것으로 읽어 `pending` 이다. 리셋 시각으로 거르지 않는다 — 리셋이 지난 창도 판독기가
@@ -131,7 +136,7 @@ package struct UsagePublisher: Sendable {
     /// 요약이 `nil` 이다.
     static func document(accounts: [InventoryAccount], collection: UsageCollectionState,
                          resetPasses: ResetPassRecord?, nowSeconds: Int64, publishIntervalSeconds: Int64,
-                         login: UsageLoginSource) -> UsageDocument {
+                         login: UsageLoginSource, positions: UsageAccountPositions) -> UsageDocument {
         let entries = collection.reconciled(with: accounts).accounts
         let usage = accounts.map { account -> UsageAccount in
             let identity = AccountIdentity.read(configDir: account.configDir)
@@ -146,8 +151,9 @@ package struct UsagePublisher: Sendable {
             var row = UsageAccount(
                 id: account.id,
                 configDir: account.configDir,
-                orgHash: identity.orgHash,
-                login: login.token(id: account.id, configDir: account.configDir, identity: identity),
+                orgHash: positions.orgHash(of: account, directoryOrg: identity.orgHash),
+                login: login.token(id: account.id, configDir: account.configDir, identity: identity,
+                                   owner: positions.owner(of: account)),
                 status: nil,
                 fiveHour: fiveHour,
                 sevenDay: sevenDay,
@@ -195,8 +201,8 @@ package struct UsagePublisher: Sendable {
     /// 해시)은 여기서 한 번씩 읽고, 대여 갈래는 그 바인딩의 홈 조직 해시를 받는다. 대조 행은 직전 문서의
     /// 관측을 그룹별 리셋 기억에 합친 뒤 그 기억에서 정하고, 기억 파일도 같은 잠금 아래에서 읽고 쓴다. 돌려주는 것은 판정기·유효 상태·대여 갈래와
     /// 부수 기록의 경고 줄이다. usage.json 쓰기가 실패하면 던지고 부수 기록은 하지 않는다.
-    private func write(_ base: UsageDocument, enrolled: InventoryAccount?,
-                       inventory: [InventoryAccount]) throws(UsagePublishError) -> [String] {
+    private func write(_ base: UsageDocument, enrolled: InventoryAccount?, inventory: [InventoryAccount],
+                       positions: UsageAccountPositions) throws(UsagePublishError) -> [String] {
         let directory = environment.usageDirectory
         do {
             try StoreIO.ensureDirectory(at: directory)
@@ -212,11 +218,13 @@ package struct UsagePublisher: Sendable {
         let home = FiveHourLimitComposer.home(record: lendingSources.borrowRecord(), binding: binding,
                                               homeOrgForSlug: lendingSources.homeOrgForSlug)
         var (document, limitWarnings) = FiveHourLimitComposer.compose(
-            base, inventory: inventory, verdicts: verdicts, home: home, laneConfigDir: enrolled?.configDir)
+            base, inventory: inventory, verdicts: verdicts, home: home, laneConfigDir: enrolled?.configDir,
+            positions: positions)
         var lendingWarnings: [String] = []
         if let enrolled {
             (document, lendingWarnings) = lendingPass(document, enrolled: enrolled, inventory: inventory,
-                                                      homeOrg: binding.homeOrg)
+                                                      binding: binding,
+                                                      ccHoldsOwn: positions.owner(of: enrolled) == .own)
         }
         let file = environment.usageFile
         let previous = WeeklyResetRecorder.previousDocument(at: file)
@@ -240,10 +248,10 @@ package struct UsagePublisher: Sendable {
     ///
     /// 상태를 읽고 이번 관측을 보탠 뒤 결정하고, 상태를 쓴 다음 등록 행에 결정을 단 문서를 돌려준다. 상태가
     /// 깨졌으면 새 상태에서 시작해 쓰고 이번 결정은 싣지 않는다. 임대 표를 판정할 수 없거나 상태 쓰기가 실패해도
-    /// 결정을 싣지 않는다. 어느 경우에도 나머지 행과 다른 계정은 그대로 발행된다. `homeOrg` 는 같은 잠금
-    /// 구간에서 이미 읽은 바인딩의 홈 조직 해시이고 다시 읽지 않는다.
-    private func lendingPass(_ document: UsageDocument, enrolled: InventoryAccount,
-                             inventory: [InventoryAccount], homeOrg: String?) -> (UsageDocument, [String]) {
+    /// 결정을 싣지 않는다. 어느 경우에도 나머지 행과 다른 계정은 그대로 발행된다. `binding` 은 같은 잠금
+    /// 구간에서 이미 읽은 바인딩이고 다시 읽지 않는다. `ccHoldsOwn` 은 레인에 등록 계정 자신의 자격이 들었는가다.
+    private func lendingPass(_ document: UsageDocument, enrolled: InventoryAccount, inventory: [InventoryAccount],
+                             binding: LendingSources.Binding, ccHoldsOwn: Bool) -> (UsageDocument, [String]) {
         guard let index = document.accounts.firstIndex(where: { $0.id == enrolled.id }) else { return (document, []) }
         let row = document.accounts[index]
         let now = document.writtenAtEpoch
@@ -281,14 +289,14 @@ package struct UsagePublisher: Sendable {
             let snapshot = BorrowUsageSnapshot.decode(document.bytes)
             let loggedIn = Set(document.accounts.filter { $0.login == .ok }.map(\.id))
             let input = LendingInput(
-                now: now, fiveHour: fiveHour, sevenDay: sevenDay, ccOrgHash: row.orgHash?.value,
-                homeOrgHash: homeOrg, override: override,
+                now: now, fiveHour: fiveHour, sevenDay: sevenDay, ccHoldsOwn: ccHoldsOwn, override: override,
                 autoLendingEffective: lendingSources.autoLendingEffective(), state: state, lentLive: lentLive,
                 netArmed: BorrowInterlock.evaluate(enabled: lendingSources.borrowEnabled(),
                                                    inventory: lendingSources.borrowInventory()),
                 donorReady: LendingPolicy.donorReady(
                     inventory: inventory, snapshot: snapshot, loggedIn: loggedIn, laneConfigDir: enrolled.configDir,
-                    homeOrg: homeOrg, now: now, homeTriggerSeenEpoch: state.homeTriggerSeenEpoch,
+                    occupant: binding.occupant, homeOrg: binding.homeOrg, now: now,
+                    homeTriggerSeenEpoch: state.homeTriggerSeenEpoch,
                     publishIntervalSeconds: publishIntervalSeconds),
                 unattendedHeadroomBp: LendingPolicy.unattendedHeadroomBp(inventory: inventory, snapshot: snapshot,
                                                                          now: now),
@@ -357,14 +365,22 @@ struct LendingSources: Sendable {
     var homeOrgForSlug: @Sendable (_ slug: String) -> String?
     /// 그 계정에 부여된 살아 있는 임대 수. 임대 표를 판정할 수 없으면 `nil`.
     var lentLive: @Sendable (_ accountID: String) -> Int64?
+    /// 계정마다 자격의 위치를 답하는 값. 부를 때마다 기록을 새로 읽으므로 발행 한 번에 한 번만 부른다.
+    var positions: @Sendable () -> UsageAccountPositions
 
     /// 금고 풀의 레인 cc 바인딩 한 번의 판독. 차용 중에는 기증자를, 대화형 교체 뒤에는 들어온 예약 계정을
     /// 가리킨다.
     struct Binding: Equatable, Sendable {
-        /// 바인딩 슬러그. 풀을 읽지 못했거나 cc 바인딩이 없으면 `nil`.
-        let slug: String?
-        /// 그 슬러그가 가리키는 신원의 조직 해시. 모르면 `nil`.
+        /// 레인에 묶인 계정. 묶임 없음과 판독 실패를 가른다.
+        let occupant: LaneOccupant
+        /// 바인딩 슬러그가 가리키는 신원의 조직 해시. 모르면 `nil`.
         let homeOrg: String?
+
+        /// 바인딩 슬러그. 풀을 읽지 못했거나 cc 바인딩이 없으면 `nil`.
+        var slug: String? {
+            if case .bound(let slug) = occupant { return slug }
+            return nil
+        }
     }
 
     /// 운영 원천. 차용 명령과 같은 자리(홈의 `.claude-cc` 아래 볼트와 정책 설정, 라우터 임대 표)를 읽기만 한다.
@@ -373,24 +389,25 @@ struct LendingSources: Sendable {
     static func production(_ environment: UsageEnvironment) -> LendingSources {
         let home = URL(fileURLWithPath: environment.inventory.home, isDirectory: true)
         let ccLane = home.appendingPathComponent(".claude-cc", isDirectory: true)
+        let laneConfigRoots = EngineEnv.laneConfigRoots(accountHome: home)
         let vault = EngineEnv(vaultRoot: ccLane.appendingPathComponent("vault", isDirectory: true),
                               runStateRoot: environment.usageDirectory,
-                              laneConfigRoots: [LaneID.cc.rawValue: ccLane]).vault
+                              laneConfigRoots: laneConfigRoots).vault
         let policyConfig = FeatureSwitch.policyConfigFile(accountHome: home)
         let borrowSwitch = BorrowSwitch(file: policyConfig)
         let autoLending = FeatureSwitch(feature: .autoLending, file: policyConfig)
         let inventory = BorrowInventoryFile(environment: environment.inventory)
         let table = BorrowAssembly.leaseTable(environment)
         let records = BorrowRecordFile(url: environment.usageDirectory.appendingPathComponent("borrow.json"))
+        let owners = UsageSlotOwnerReader(borrowRecord: records, layout: vault, laneConfigRoots: laneConfigRoots)
         return LendingSources(
             borrowEnabled: { borrowSwitch.isEnabled() },
             autoLendingEffective: { autoLending.isEffective() },
             borrowInventory: { inventory.accounts() },
             binding: {
-                guard let pool = BorrowVaultPool(layout: vault).read(),
-                      let slug = pool.bindings.first(where: { $0.lane == LaneID.cc.rawValue })?.slug
-                else { return Binding(slug: nil, homeOrg: nil) }
-                return Binding(slug: slug, homeOrg: BorrowVaultHomeOrg(layout: vault).orgHash(homeSlug: slug))
+                let occupant = LaneOccupant(pool: BorrowVaultPool(layout: vault).read(), lane: .cc)
+                guard case .bound(let slug) = occupant else { return Binding(occupant: occupant, homeOrg: nil) }
+                return Binding(occupant: occupant, homeOrg: BorrowVaultHomeOrg(layout: vault).orgHash(homeSlug: slug))
             },
             borrowRecord: { records.read() },
             homeOrgForSlug: { slug in BorrowVaultHomeOrg(layout: vault).orgHash(homeSlug: slug) },
@@ -403,18 +420,19 @@ struct LendingSources: Sendable {
                         $0.kind == "grant" && $0.account == accountID && RouterLeaseTable.isLive($0, probe: table.probe)
                     }.count)
                 }
-            })
+            },
+            positions: { owners.positions() })
     }
 }
 
 /// 계정마다 5시간 한도의 유효 상태를 정한다. I/O 가 없다 — 판정 결과와 판독 값은 발행기가 잠금 안에서 읽어 넘긴다.
 ///
 /// 인벤토리 `five_hour_limit` 가 `unlimited`·`limited` 면 그 값(`manual`), 아니면 그 계정 조직의 판정
-/// (`auto`)이다. 레인 루트 cc 행은 차용 중이면 기증자 행의 유효 상태를 싣는다. 차용 중이 아니면(cc 행의 조직이
-/// 홈 조직과 같으면) 홈 슬러그와 id 가 같은 cc 행 아닌 행의 유효 상태를 싣고, 그런 행이 없을 때만 cc 행 자신의
-/// 수동 지정을 쓴다 — 대화형 교체는 바인딩을 들어온 예약 계정으로 옮기므로 cc 행이 그 계정의 상태를 싣는다.
-/// 홈 조직이나 cc 행의 조직을 모르면 차용 여부를 가를 수 없으므로 cc 행의 수동 지정을 쓰지 않는다. 경고 줄은
-/// 계정 id 와 값 토큰만 싣고 조직 해시는 싣지 않는다.
+/// (`auto`)이다. cc 행의 계정이 파킹됐으면 행의 사용률과 조직이 그 계정 것이므로 다른 행처럼 자신의 상태를
+/// 싣는다. 파킹이 아닌 cc 행은 조직이 홈 조직과 같으면 홈 슬러그와 id 가 같은 cc 행 아닌 행의 유효 상태를 싣고,
+/// 그런 행이 없을 때만 자신의 수동 지정을 쓴다. 조직이 홈 조직과 다르면 기증자 행의 유효 상태를 싣는다. 홈
+/// 조직이나 cc 행의 조직을 모르면 차용 여부를 가를 수 없으므로 cc 행의 수동 지정을 쓰지 않는다. 경고 줄은 계정
+/// id 와 값 토큰만 싣고 조직 해시는 싣지 않는다.
 enum FiveHourLimitComposer {
     /// 차용 여부를 가르는 홈 조직, 그 조직을 읽은 홈 슬러그, 차용 기록의 기증자.
     struct Home: Equatable, Sendable {
@@ -447,7 +465,7 @@ enum FiveHourLimitComposer {
     /// id `cc` 인 행이다.
     static func compose(_ document: UsageDocument, inventory: [InventoryAccount],
                         verdicts: FiveHourLimitRecorder.Outcome, home: Home,
-                        laneConfigDir: String?) -> (UsageDocument, [String]) {
+                        laneConfigDir: String?, positions: UsageAccountPositions) -> (UsageDocument, [String]) {
         var warnings: [String] = []
         let settings = Dictionary(inventory.map { ($0.id, $0.fiveHourLimit) }, uniquingKeysWith: { first, _ in first })
         let ccIndex = laneConfigDir.flatMap { dir in document.accounts.firstIndex { $0.configDir == dir } }
@@ -472,7 +490,9 @@ enum FiveHourLimitComposer {
         }
         if let ccIndex {
             let cc = accounts[ccIndex]
-            if let ccOrg = cc.orgHash?.value, let homeOrg = home.orgHash {
+            if let account = inventory.first(where: { $0.id == cc.id }), positions.owner(of: account) == .parked {
+                accounts[ccIndex].fiveHourLimit = effective(cc)
+            } else if let ccOrg = cc.orgHash?.value, let homeOrg = home.orgHash {
                 if ccOrg == homeOrg {
                     let homeRow = home.slug.flatMap { slug in
                         accounts.indices.first { $0 != ccIndex && accounts[$0].id == slug }

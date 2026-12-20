@@ -126,7 +126,8 @@ enum UsageFileFacts: Sendable, Equatable {
         return accounts.last { $0.id == id }
     }
 
-    /// `config_dir` 로 행을 찾는다. 레인 루트 행이 그 디렉터리에 지금 묶인 신원을 보고한다.
+    /// `config_dir` 로 행을 찾는다. 레인 루트 행은 그 디렉터리의 인벤토리 계정을 보고하며, 레인에 다른 계정이 묶인
+    /// 동안에는 레인에 든 계정의 행이 아니다.
     func account(configDir: String) -> AccountUsageFacts? {
         guard case .present(_, _, let accounts) = self else { return nil }
         return accounts.last { $0.configDir == configDir }

@@ -144,6 +144,25 @@ import Foundation
         #expect(!FileManager.default.fileExists(atPath: usage.appendingPathComponent("Tracker" + "Ingest.swift").path))
     }
 
+    // MARK: - 레인 디렉터리 표
+
+    /// 레인 디렉터리 표를 만드는 곳은 하나다. 자리마다 따로 만들면 한 자리가 `cci` 를 빠뜨려 수집과 발행이 같은
+    /// 계정을 다른 위치로 읽는다.
+    @Test func laneDirectoryTableIsBuiltInOnePlace() throws {
+        let literal = "\".claude" + "-cci\""
+        var holders: [String] = []
+        for directory in ["Sources/CCLaneKit", "Sources/cc-lane", "Sources/CCLaneApp"] {
+            let base = Self.root.appendingPathComponent(directory, isDirectory: true)
+            let enumerator = try #require(FileManager.default.enumerator(atPath: base.path))
+            while let relative = enumerator.nextObject() as? String {
+                guard relative.hasSuffix(".swift") else { continue }
+                let text = try String(contentsOf: base.appendingPathComponent(relative), encoding: .utf8)
+                if text.contains(literal) { holders.append("\(directory)/\(relative)") }
+            }
+        }
+        #expect(holders == ["Sources/CCLaneKit/Env/EngineEnv.swift"])
+    }
+
     // MARK: - 같은 스냅숏 함수
 
     @Test func manualPublishWritesInJudgedMode() throws {

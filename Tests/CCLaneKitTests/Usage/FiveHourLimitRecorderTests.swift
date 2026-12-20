@@ -276,6 +276,22 @@ import Foundation
         #expect(!FileManager.default.fileExists(atPath: recorder.stateFile.path))
     }
 
+    /// 조직이 빈 행은 다른 조직의 구간과 판정을 바꾸지 않는다.
+    @Test func aRowWithoutAnOrgLeavesOtherOrgsUntouched() throws {
+        let alone = try recorder(), mixed = try recorder()
+        for (offset, weekly) in [(0.0, 45.0), (600, 46), (1200, 47)] {
+            observe(alone, Self.nullFive(weekly, at: offset), at: offset)
+            observe(mixed, Self.account("cc", org: nil, at: offset + 30,
+                                        fiveHour: Self.fiveHour(80, resetIn: 3600, at: offset + 30),
+                                        sevenDay: Self.weekly(90)),
+                    Self.nullFive(weekly, at: offset), at: offset)
+        }
+        let expected = try stored(alone).orgs
+        #expect(try stored(mixed).orgs == expected)
+        #expect(expected.map(\.orgHash) == [Self.orgA.value])
+        #expect(expected.first?.state == .unlimited)
+    }
+
     @Test func aFailingAccountDoesNotTakeTheOrgsTurn() throws {
         let recorder = try recorder()
         let limited = Self.account("busy", at: 0, fiveHour: Self.fiveHour(5, resetIn: 9_000, at: 0),

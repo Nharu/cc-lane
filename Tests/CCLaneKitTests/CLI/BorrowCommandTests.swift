@@ -61,6 +61,11 @@ import Testing
         func read() -> Data? { data }
     }
 
+    private struct FakePool: BorrowPoolSource {
+        let pool: PoolFile?
+        func read() -> PoolFile? { pool }
+    }
+
     /// 정한 분류를 돌려주고, 받은 그룹과 경계를 남긴다.
     private final class FakeLeases: BorrowLeaseSource, @unchecked Sendable {
         private let lock = NSLock()
@@ -156,6 +161,7 @@ import Testing
 
     private static func rig(record: BorrowRecordRead = .absent, enabled: Bool = true, flagFails: Bool = false,
                             inventory: [InventoryAccount]? = inventory, usage: Data? = usage,
+                            pool: PoolFile? = PoolFile(),
                             leases: RouterLeaseClassification = .free, signal: BorrowControllerSignal = .live,
                             pins: [BorrowVisualPin]? = [],
                             consented: Set<RiskNoticeID> = Set(RiskNoticeID.allCases),
@@ -170,7 +176,8 @@ import Testing
         let consent = FakeConsent(consented, failure: consentFailure)
         let core = BorrowCommandCore(submitter: submitter, records: records, flag: flag,
                                      inventory: FakeInventory(rows: inventory), usage: FakeUsage(data: usage),
-                                     leases: fakeLeases, controllerSignal: FakeControllerSignal(value: signal),
+                                     pool: FakePool(pool: pool), leases: fakeLeases,
+                                     controllerSignal: FakeControllerSignal(value: signal),
                                      visualPins: FixedVisualPins(pins: pins), audit: audit, consent: consent,
                                      clock: { F.now })
         return Rig(core: core, submitter: submitter, flag: flag, records: records, leases: fakeLeases, audit: audit,
@@ -433,8 +440,32 @@ import Testing
         #expect(donor.triggerWindow == .manual)
         let snapshot = try #require(BorrowUsageSnapshot.decode(Self.usage))
         #expect(donor == BorrowPolicy.donor(F.account("u3"), triggerWindow: .manual, snapshot: snapshot,
-                                            laneConfigDir: "/acct/cc", now: F.now))
+                                            laneRow: snapshot.row(id: "cc"), now: F.now))
     }
+
+    /// 수동 차용 기록의 홈 사용률은 레인에 든 계정의 행에서 온다. 다른 계정이 묶였으면 그 계정의 행이고, 풀을
+    /// 읽지 못하면 cc 행으로 대신하지 않고 모름이다.
+    @Test func startTakesHomeWindowsFromTheAccountInTheLane() async throws {
+        let usage = F.encode(F.snapshot(writtenAt: F.now - 10, [
+            F.row("cc", org: "org-home-hash", five: F.window(0.95, observed: Double(F.now - 10)), seven: nil),
+            F.row("me", org: "org-me-hash", five: F.window(0.4, observed: Double(F.now - 10)), seven: nil),
+            F.row("u3", org: "org-donor-hash", five: F.window(0.2, observed: Double(F.now - 10)), seven: nil),
+        ]))
+        func homeWindows(_ pool: PoolFile?) async throws -> BorrowHomeWindows {
+            let rig = Self.rig(record: Self.record(.none), usage: usage, pool: pool)
+            #expect(await rig.core.start("u3").exit == 0)
+            guard case .borrow(_, let donor)? = rig.submitter.intents.first else {
+                throw FeatureConfigMissingIntent()
+            }
+            return donor.homeWindows
+        }
+        let bound = PoolFile(bindings: [PoolFile.Binding(lane: "cc", slug: "me", generation: 2)])
+        #expect(try await homeWindows(bound).fiveHour.utilizationBP == 4000)
+        #expect(try await homeWindows(PoolFile()).fiveHour.utilizationBP == 9500)
+        #expect(try await homeWindows(nil) == .unknown)
+    }
+
+    private struct FeatureConfigMissingIntent: Error {}
 
     @Test func startRefusesWhenTheFlagIsOff() async {
         let rig = Self.rig(enabled: false)
@@ -1052,7 +1083,7 @@ extension BorrowCommandTests {
             #expect(call.group == BorrowController.group(of: F.account("u3"), usage: snapshot, inventory: T.inventory))
             let donor = try #require(Self.donor(of: rig))
             #expect(donor == BorrowPolicy.donor(F.account("u3"), triggerWindow: .manual, snapshot: snapshot,
-                                                laneConfigDir: "/acct/cc", now: F.now,
+                                                laneRow: snapshot.row(id: "cc"), now: F.now,
                                                 toleratingGrantsWrittenBy: F.now - 300,
                                                 toleratedGrantHolders: [Self.holder], share: true))
             #expect(donor.share)

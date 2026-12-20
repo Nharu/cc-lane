@@ -113,4 +113,24 @@ import Testing
         #expect(snapshot.ccRow(laneConfigDir: "/missing")?.orgHash == "id")
         #expect(snapshot.ccRow(laneConfigDir: nil)?.orgHash == "id")
     }
+
+    /// 레인에 든 계정을 알면 그 id 의 행만 답하고, 행이 없어도 레인 디렉터리 행으로 대신하지 않는다. 묶임이
+    /// 없으면 레인 디렉터리 행, 풀을 읽지 못하면 행이 없다.
+    @Test func laneRowFollowsTheAccountInTheLane() {
+        let snapshot = BorrowPolicyFixture.snapshot(writtenAt: 1, [
+            BorrowPolicyFixture.row("cc", org: "lane", five: nil, seven: nil, configDir: "/lane"),
+            BorrowPolicyFixture.row("r1", org: "bound", five: nil, seven: nil, configDir: "/acct/r1"),
+        ])
+        func row(_ pool: PoolFile?) -> String?? {
+            snapshot.laneRow(LaneOccupant(pool: pool, lane: .cc), laneConfigDir: "/lane").map(\.orgHash)
+        }
+        func pool(_ lane: String, _ slug: String) -> PoolFile {
+            PoolFile(bindings: [PoolFile.Binding(lane: lane, slug: slug, generation: 1)])
+        }
+        #expect(row(pool("cc", "r1")) == "bound")
+        #expect(row(pool("cc", "gone")) == nil)
+        #expect(row(PoolFile()) == "lane")
+        #expect(row(pool("cci", "r1")) == "lane")
+        #expect(row(nil) == nil)
+    }
 }

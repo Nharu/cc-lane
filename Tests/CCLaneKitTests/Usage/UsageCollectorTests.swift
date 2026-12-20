@@ -872,13 +872,13 @@ import Testing
         #expect(owner(.absent) == .own)
         #expect(owner(.file(PoolFile())) == .own)
         #expect(owner(.file(boundToA)) == .own)
-        #expect(owner(.file(boundToB)) == .other)
+        #expect(owner(.file(boundToB)) == .parked)
         #expect(owner(.unreadable) == .unknown)
         #expect(owner(.file(boundToA), .unreadable) == .unknown)
 
         // 레인당 마지막 재결속의 백업은 늘 남는다. 끝난 재결속의 백업은 바인딩을 따르고, 끝나지 않은 것만 확인 불가다.
         #expect(owner(.file(boundToA), .valid(try Self.backup(target: "a", after: 4))) == .own)
-        #expect(owner(.file(boundToB), .valid(try Self.backup(target: "b", after: 4))) == .other)
+        #expect(owner(.file(boundToB), .valid(try Self.backup(target: "b", after: 4))) == .parked)
         #expect(owner(.file(boundToA), .valid(try Self.backup(target: "b", after: 9, restored: 10))) == .own)
         #expect(owner(.file(boundToA), .valid(try Self.backup(target: "a", after: 5))) == .unknown)
         #expect(owner(.file(boundToA), .valid(try Self.backup(target: "b", after: 4))) == .unknown)
@@ -894,12 +894,102 @@ import Testing
             #expect(records.owner(of: account, laneConfigRoots: Self.laneRoots)
                     == UsageSlotRecords.owner(during: phase), "\(phase)")
         }
-        // 바인딩이 이미 다른 계정이면 단계와 상관없이 다른 계정 것이다.
+        // 바인딩이 이미 다른 계정이면 이 계정은 파킹이다.
         let other = UsageSlotRecords(borrow: .valid(Self.borrowRecord(phase: .none, lane: "/lanes/cc")),
                                      pool: .file(PoolFile(bindings: [PoolFile.Binding(lane: "cc", slug: "b",
                                                                                       generation: 1)])),
                                      backups: [:])
-        #expect(other.owner(of: account, laneConfigRoots: Self.laneRoots) == .other)
+        #expect(other.owner(of: account, laneConfigRoots: Self.laneRoots) == .parked)
+    }
+
+    /// 대여 기록의 홈 계정은 바인딩보다 대여 단계를 먼저 본다. 차용 중 바인딩은 기증자를 가리키므로 바인딩만
+    /// 보면 되돌린 뒤의 단계까지 파킹으로 읽는다. 파킹하기 전 단계만 바인딩을 따른다.
+    @Test func borrowedHomeAccountIsParkedByThePhase() {
+        let home = Self.laneAccount("a", "/lanes/cc")
+        func owner(_ phase: BorrowPhase, boundTo slug: String, share: Bool = false) -> UsageSlotOwner {
+            var record = Self.borrowRecord(phase: phase, lane: "/lanes/cc", donor: "/acct/donor", share: share)
+            record.home = "a"
+            let pool = UsagePoolRead.file(PoolFile(bindings: [PoolFile.Binding(lane: "cc", slug: slug, generation: 4)]))
+            return UsageSlotRecords(borrow: .valid(record), pool: pool, backups: [:])
+                .owner(of: home, laneConfigRoots: Self.laneRoots)
+        }
+        let beforeParking: Set<BorrowPhase> = [.none, .intent(.admit), .intent(.park)]
+        let moving: Set<BorrowPhase> = [.intent(.inject), .intent(.empty), .returning(.reinject)]
+        let returned: Set<BorrowPhase> = [.returning(.settle), .returning(.publish)]
+        for phase in BorrowPhase.allPhases {
+            if beforeParking.contains(phase) {
+                #expect(owner(phase, boundTo: "a") == .own, "\(phase)")
+                #expect(owner(phase, boundTo: "donor") == .parked, "\(phase)")
+                continue
+            }
+            let expected: UsageSlotOwner = moving.contains(phase) ? .unknown : returned.contains(phase) ? .own : .parked
+            #expect(owner(phase, boundTo: "a") == expected, "\(phase)")
+            #expect(owner(phase, boundTo: "donor") == expected, "\(phase)")
+        }
+        #expect(owner(.borrowed(.shared), boundTo: "donor", share: true) == .parked)
+    }
+
+    /// 다른 계정이 홈인 차용 중에 레인에 걸린 계정은 바인딩을 따른다. 바인딩이 자기면 그 계정 것이고 다른
+    /// 계정이면 파킹이다.
+    @Test func laneAccountOutsideTheBorrowFollowsTheBinding() {
+        func owner(boundTo slug: String) -> UsageSlotOwner {
+            var record = Self.borrowRecord(phase: .borrowed(.steady), lane: "/lanes/cc", donor: "/acct/donor")
+            record.home = "r1"
+            let pool = UsagePoolRead.file(PoolFile(bindings: [PoolFile.Binding(lane: "cc", slug: slug, generation: 4)]))
+            return UsageSlotRecords(borrow: .valid(record), pool: pool, backups: [:])
+                .owner(of: Self.laneAccount("a", "/lanes/cc"), laneConfigRoots: Self.laneRoots)
+        }
+        #expect(owner(boundTo: "a") == .own)
+        #expect(owner(boundTo: "donor") == .parked)
+    }
+
+    /// 금고 슬롯 이름을 만들 수 없는 id 는 파킹 자리를 알 수 없어 확인 불가다.
+    @Test func parkedAccountWithoutAVaultNameIsUnknown() {
+        let account = Self.laneAccount("../a", "/lanes/cc")
+        #expect(AccountSlug(account.id) == nil)
+        let bound = UsagePoolRead.file(PoolFile(bindings: [PoolFile.Binding(lane: "cc", slug: "b", generation: 4)]))
+        #expect(UsageSlotRecords(borrow: .absent, pool: bound, backups: [:])
+            .owner(of: account, laneConfigRoots: Self.laneRoots) == .unknown)
+        var record = Self.borrowRecord(phase: .borrowed(.steady), lane: "/lanes/cc", donor: "/acct/donor")
+        record.home = account.id
+        #expect(UsageSlotRecords(borrow: .valid(record), pool: bound, backups: [:])
+            .owner(of: account, laneConfigRoots: Self.laneRoots) == .unknown)
+    }
+
+    /// 행의 조직은 그 계정 것이다. 레인에 걸린 계정은 파킹이면 금고 조직, 위치를 모르면 nil 이고, 레인에 걸리지
+    /// 않은 계정은 위치와 상관없이 자기 설정 디렉터리의 조직이다.
+    @Test(arguments: [LaneID.cc, .cci])
+    func rowOrganizationFollowsThePosition(lane: LaneID) {
+        let directory = OrgHash(organizationUUID: "directory"), vault = OrgHash(organizationUUID: "vault")
+        func org(_ pool: UsagePoolRead, borrow: BorrowRecordRead = .absent, dir: String? = nil) -> OrgHash? {
+            let positions = UsageAccountPositions(
+                records: UsageSlotRecords(borrow: borrow, pool: pool, backups: [:]), laneConfigRoots: Self.laneRoots,
+                vaultOrg: { $0 == "a" ? vault : nil })
+            return positions.orgHash(of: Self.laneAccount("a", dir ?? "/lanes/\(lane.rawValue)"), directoryOrg: directory)
+        }
+        func bound(_ slug: String) -> UsagePoolRead {
+            .file(PoolFile(bindings: [PoolFile.Binding(lane: lane.rawValue, slug: slug, generation: 4)]))
+        }
+        #expect(org(bound("a")) == directory)
+        #expect(org(bound("b")) == vault)
+        #expect(org(.unreadable) == nil)
+        #expect(org(bound("a"), borrow: .corrupt) == nil)
+        #expect(org(.unreadable, dir: "/acct/a") == directory)
+        #expect(org(bound("b"), borrow: .corrupt, dir: "/acct/a") == directory)
+    }
+
+    /// 파킹된 계정은 레인 슬롯을 읽지 않고 요청도 보내지 않는다. 확인 불가로 남겨 고정 간격 뒤에 다시 본다.
+    @Test func parkedAccountReadsNoSlotAndSendsNothing() async throws {
+        let rig = try Rig(blobs: ["home": Self.freshBlob(1)], replies: [Self.usageReply()], owner: { _ in .parked })
+        let round = await rig.collector.runRound(accounts: [Self.account("home")])
+        let entry = try #require(round.state.accounts["home"])
+        #expect(entry.lastReason == .credentialUnreadable)
+        #expect(entry.nextAttemptAtEpoch == Self.start + 300)
+        #expect(entry.lastSuccess == nil)
+        #expect(await rig.keychain.reads(of: F.slot("home")) == 0)
+        #expect(await rig.usageRequests() == 0)
+        #expect(await rig.tokenRequests() == 0)
+        #expect(await rig.keychain.totalWriteAttempts == 0)
     }
 
     /// 프로덕션 판독은 판정마다 풀 파일·재결속 백업·대여 기록을 다시 읽는다.
@@ -921,7 +1011,7 @@ import Testing
 
         try PoolFile(bindings: [PoolFile.Binding(lane: "cc", slug: "b", generation: 2)]).encoded()
             .write(to: env.vault.poolFile)
-        #expect(reader.owner(of: lane) == .other)
+        #expect(reader.owner(of: lane) == .parked)
 
         try PoolFile(bindings: [PoolFile.Binding(lane: "cc", slug: "a", generation: 2)]).encoded()
             .write(to: env.vault.poolFile)

@@ -139,7 +139,36 @@ import Foundation
 
     @Test func missingLaneRowIsUnknown() {
         var scenario = Scenario()
-        scenario.laneRow = Scenario.row(id: "a", configDir: "/elsewhere", org: "g1", peak: 0.98)
+        scenario.laneRow = Scenario.row(id: "cc", configDir: "/elsewhere", org: "g1", peak: 0.98)
+        #expect(holdReason(scenario.evaluate()) == .usageUnknown)
+    }
+
+    /// 트리거는 레인 루트 행이 아니라 레인에 묶인 계정의 행을 본다. 레인 루트 계정이 파킹되면 그 행은 자기
+    /// 사용률을 싣는다.
+    @Test func triggerReadsTheBoundAccountRow() {
+        var scenario = Scenario()
+        scenario.laneRow = Scenario.row(id: "cc", configDir: Self.laneRoot, org: "g0", peak: 0.98)
+        scenario.rows["a"] = Scenario.row(id: "a", configDir: "/acct/a", org: "g1", peak: 0.3)
+        #expect(holdReason(scenario.evaluate()) == .belowTrigger)
+
+        // 묶인 계정의 행이 없으면 레인 루트 행으로 대신하지 않는다.
+        scenario.rows["a"] = nil
+        #expect(holdReason(scenario.evaluate()) == .usageUnknown)
+
+        scenario.laneRow = Scenario.row(id: "cc", configDir: Self.laneRoot, org: "g0", peak: 0.3)
+        scenario.rows["a"] = Scenario.row(id: "a", configDir: "/acct/a", org: "g1", peak: 0.98)
+        #expect(candidateIDs(scenario.evaluate()) == ["b"])
+    }
+
+    /// 묶임이 없으면 레인 루트 행이 트리거를 정하고, 풀을 읽지 못하면 그 행으로도 발동하지 않는다.
+    @Test func unboundLaneTriggersOnTheLaneRootRow() {
+        var scenario = Scenario()
+        scenario.cc = .unbound
+        #expect(holdReason(scenario.evaluate()) == .laneUnbound)
+        scenario.laneRow = Scenario.row(id: "cc", configDir: Self.laneRoot, org: "g0", peak: 0.3)
+        #expect(holdReason(scenario.evaluate()) == .belowTrigger)
+        scenario.laneRow = Scenario.row(id: "cc", configDir: Self.laneRoot, org: "g0", peak: 0.98)
+        scenario.pool = .unreadable
         #expect(holdReason(scenario.evaluate()) == .usageUnknown)
     }
 
@@ -150,8 +179,8 @@ import Foundation
             ("인벤토리 무효", .inventoryUnusable, nil, { $0.inventoryUsable = false }),
             ("제출 백오프", .submitBackoff, nil, { $0.envelope.bumpSubmitBackoff(now: InteractiveSwapPolicyTests.nowEpoch) }),
             ("하드 쿨다운", .cooldown, nil, { $0.envelope.startCooldown(at: InteractiveSwapPolicyTests.nowEpoch - 60) }),
-            ("풀 읽기 불가", .poolUnreadable, nil, { $0.pool = .unreadable }),
-            ("레인 읽기 불가", .laneUnreadable, nil, { $0.cc = .unreadable("fixture") }),
+            ("풀 읽기 불가", .usageUnknown, nil, { $0.pool = .unreadable }),
+            ("레인 읽기 불가", .usageUnknown, nil,{ $0.cc = .unreadable("fixture") }),
             ("레인 바인딩 없음", .laneUnbound, nil, { $0.cc = .unbound }),
             ("예약 아닌 계정에 묶임", .laneBoundToUnreserved, .laneBoundToUnreserved(slug: "a"), {
                 $0.inventory[0] = ReservedAccountFacts(id: "a", configDir: "/acct/a", interactiveReserved: true,

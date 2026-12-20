@@ -923,6 +923,24 @@ extension UsagePublisherTests {
                         .contains("5시간: u5=6000 bp / 상한 5000"))
         }
 
+        // MARK: 레인에 든 계정
+
+        /// 레인에 등록 계정 자신의 자격이 들지 않았으면 — 차용 중이든 다른 예약 계정으로 바뀌었든 판독하지 못했든 —
+        /// 대여를 닫는다. 조직이 같아도 같다.
+        @Test func lendingClosesWhenTheLaneHoldsAnotherAccount() throws {
+            for slug in ["r1", nil] {
+                let fixture = try enrolled()
+                let positions = fixture.lanePositions(boundTo: slug, vaultOrg: UsageFixture.orgA)
+                try fixture.publisher(sources: fixture.lendingSources(bindingSlug: slug, positions: positions))
+                    .publishOnce(now: UsageFixture.now)
+                #expect(try reason(fixture) == "org-mismatch", "\(slug ?? "nil")")
+            }
+            let own = try enrolled()
+            try own.publisher(sources: own.lendingSources(bindingSlug: "cc", positions: own.lanePositions(boundTo: "cc")))
+                .publishOnce(now: UsageFixture.now)
+            #expect(try reason(own) == "history-short")
+        }
+
         // MARK: 자동 대여 효력
 
         /// 임시 홈의 정책 설정 파일. 위치 함수가 계정 홈에서 낸 자리다.
@@ -1262,6 +1280,88 @@ extension UsagePublisherTests {
             #expect(try limit(fixture, "cc") == ["limited", "manual"])
             #expect(report.sideWarnings.filter { $0.hasPrefix("five-hour-limit-") }
                         == [Self.superseded(manual: "unlimited", carried: "r1")])
+        }
+
+        // MARK: - 파킹된 cc 행
+
+        private func org(_ fixture: UsageFixture, _ id: String) throws -> String? {
+            guard case .present(.string(let value))? = try fixture.publishedRow(id)?.get("org_hash") else { return nil }
+            return value.value
+        }
+
+        private func login(_ fixture: UsageFixture, _ id: String) throws -> String? {
+            guard case .present(.string(let value))? = try fixture.publishedRow(id)?.get("login") else { return nil }
+            return value.value
+        }
+
+        /// 비공유 차용 중 cc 계정은 파킹이다. cc 행은 설정 디렉터리에 적힌 기증자 조직이 아니라 금고의 자기 조직을
+        /// 싣고 로그인 상태는 비며, cc 계정의 5시간 창은 기증자 조직의 판정에 섞이지 않고 자기 조직의 판정을 싣는다.
+        @Test func parkedCcRowCarriesItsOwnOrganizationAndLimit() throws {
+            let fixture = try UsageFixture(trash: trash)
+            try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgB, others: [("u1", UsageFixture.orgB, nil)])
+            try fixture.writeFiveHourLimitState(UsageFixture.fiveHourLimitState([(Self.orgBHash, "unlimited")]))
+            try fixture.writeCollection([Self.flowing("cc"), Self.fixedZero("u1")])
+            let orgA = Self.orgAHash
+            let prefix = fixture.inventory.prefix
+            let record = BorrowRecordRead.valid(BorrowRecord(
+                phase: .borrowed(.steady), laneConfigDir: prefix + "cc",
+                donor: BorrowRecordDonor(id: "u1", configDir: prefix + "u1", group: []), triggerWindow: .fiveHour,
+                homeWindows: .unknown, home: "cc", sinceEpoch: 0, nonce: "fixture", writtenAtEpoch: 0,
+                notBeforeEpoch: nil, attempt: 0))
+            try publish(fixture, sources: fixture.lendingSources(
+                homeOrg: Self.orgBHash, bindingSlug: "u1", borrowRecord: record,
+                homeOrgForSlug: { $0 == "cc" ? orgA : nil },
+                positions: fixture.lanePositions(boundTo: "u1", borrow: record, vaultOrg: UsageFixture.orgA)))
+            #expect(try org(fixture, "cc") == Self.orgAHash)
+            #expect(try org(fixture, "u1") == Self.orgBHash)
+            #expect(try login(fixture, "cc") == nil)
+            #expect(try login(fixture, "u1") == "ok")
+            #expect(try limit(fixture, "cc") == ["limited", "auto"])
+            #expect(try limit(fixture, "u1") == ["unlimited", "auto"])
+        }
+
+        /// 다른 예약 계정으로 바뀐 레인에서 파킹된 cc 행은 들어온 계정의 상태가 아니라 자신의 수동 지정을 싣는다.
+        @Test func parkedCcRowKeepsItsManualSetting() throws {
+            let fixture = try UsageFixture(trash: trash)
+            try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgB, ccLimit: "\"unlimited\"", others: [
+                ("r1", UsageFixture.orgB, "\"limited\""),
+            ])
+            try fixture.writeCollection([Self.fixedZero("cc")])
+            let report = try publish(fixture, sources: fixture.lendingSources(
+                homeOrg: Self.orgBHash, bindingSlug: "r1",
+                positions: fixture.lanePositions(boundTo: "r1", vaultOrg: UsageFixture.orgA)))
+            #expect(try limit(fixture, "cc") == ["unlimited", "manual"])
+            #expect(report.sideWarnings.filter { $0.hasPrefix("five-hour-limit-") }.isEmpty)
+        }
+
+        /// 위치를 정하지 못한 cc 행은 조직과 로그인 상태를 비운다. 레인에 걸리지 않은 행은 그대로다.
+        @Test func undecidedCcRowLeavesOrganizationAndLoginEmpty() throws {
+            let fixture = try UsageFixture(trash: trash)
+            try fixture.writeFiveHourLimitInventory(ccOrg: UsageFixture.orgB, others: [("u1", UsageFixture.orgB, nil)])
+            try fixture.writeCollection([Self.flowing("cc"), Self.flowing("u1")])
+            try publish(fixture, sources: fixture.lendingSources(
+                positions: fixture.lanePositions(boundTo: nil, vaultOrg: UsageFixture.orgA)))
+            #expect(try org(fixture, "cc") == nil)
+            #expect(try login(fixture, "cc") == nil)
+            #expect(try org(fixture, "u1") == Self.orgBHash)
+            #expect(try login(fixture, "u1") == "ok")
+        }
+
+        /// 운영 원천은 두 레인의 설정 디렉터리를 모두 안다. 어느 레인에 걸린 계정이든 금고의 바인딩으로 위치를 정한다.
+        @Test(arguments: [(LaneID.cc, ".claude-cc"), (.cci, ".claude-cci")])
+        func productionPositionsKnowBothLanes(lane: LaneID, directory: String) throws {
+            let fixture = try UsageFixture(trash: trash)
+            let home = URL(fileURLWithPath: fixture.environment.inventory.home, isDirectory: true)
+            let layout = EngineEnv(vaultRoot: home.appendingPathComponent(".claude-cc/vault", isDirectory: true),
+                                   runStateRoot: fixture.environment.usageDirectory, laneConfigRoots: [:]).vault
+            try VaultBootstrap.ensure(layout)
+            let account = BorrowPolicyFixture.account("home", configDir: home.appendingPathComponent(directory).path)
+            let positions = LendingSources.production(fixture.environment).positions
+            for (slug, expected) in [("r1", UsageSlotOwner.parked), ("home", .own)] {
+                try PoolFile(bindings: [PoolFile.Binding(lane: lane.rawValue, slug: slug, generation: 2)]).encoded()
+                    .write(to: layout.poolFile)
+                #expect(positions().owner(of: account) == expected, "\(slug)")
+            }
         }
 
         // MARK: - 판정 기억과 원천 판독

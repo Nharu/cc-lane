@@ -478,7 +478,8 @@ package actor BorrowController {
                 noteBlocked(.recordCorrupt)
             case .consistent:
                 noteBlocked(blockReason(enabled: enabled, gateOpen: gateOpen))
-                await decideBorrow(record, reading: reading, wiring: wiring)
+                await decideBorrow(record, occupant: LaneOccupant(pool: pool, lane: .cc), reading: reading,
+                                   wiring: wiring)
             }
         case .abort, .settleBorrowed, .settleReturning, .continueReturn:
             observeWatched(nil, reading: reading)
@@ -528,9 +529,14 @@ package actor BorrowController {
 
     // MARK: 차용 판단
 
-    private func decideBorrow(_ record: BorrowRecord?, reading: Reading, wiring: BorrowControllerWiring) async {
-        let ccRow = reading.usage?.ccRow(laneConfigDir: reading.laneConfigDir)
-        let trigger = observeWatched((key: "cc", row: ccRow, confirm: BorrowPolicyConfig.homeConfirm),
+    /// `occupant` 는 같은 틱의 풀 판독이 답한, 레인에 든 계정이다. 지켜보는 행·홈 창·제외 그룹이 모두 그 계정의
+    /// 행을 쓴다. 이력의 키에 그 계정을 넣어, 레인의 계정이 바뀌면 앞 계정의 관측을 이어 세지 않는다.
+    private func decideBorrow(_ record: BorrowRecord?, occupant: LaneOccupant, reading: Reading,
+                              wiring: BorrowControllerWiring) async {
+        let laneRow = reading.usage?.laneRow(occupant, laneConfigDir: reading.laneConfigDir)
+        var key = "cc"
+        if case .bound(let slug) = occupant { key += ":" + slug }
+        let trigger = observeWatched((key: key, row: laneRow, confirm: BorrowPolicyConfig.homeConfirm),
                                      reading: reading)
         let basis: BorrowDwellBasis = record.map { .none(writtenAtEpoch: $0.writtenAtEpoch) } ?? .noRecord
         // 표지는 그것을 세운 기록이 반환으로 `none` 에 닿았을 때만 따른다 — 반환은 nonce 를 유지한다.
@@ -540,14 +546,14 @@ package actor BorrowController {
                                              trigger: trigger, basis: basis, now: reading.now)
         notes.newBorrowTriggerStood = stood
         guard reading.gateOpen else { return }
-        let ccWindows = knownCCWindows(ccRow, reading: reading)
-        // 아는 cc 창이 모두 홈 확인 문턱 아래면 새 차용의 보류 에피소드가 끝난다.
-        if !ccWindows.isEmpty,
-           ccWindows.allSatisfy({ $0.value.utilization < BorrowPolicyConfig.homeConfirm.value($0.key) }) {
+        let laneWindows = knownLaneWindows(laneRow, reading: reading)
+        // 레인에 든 계정의 아는 창이 모두 홈 확인 문턱 아래면 새 차용의 보류 에피소드가 끝난다.
+        if !laneWindows.isEmpty,
+           laneWindows.allSatisfy({ $0.value.utilization < BorrowPolicyConfig.homeConfirm.value($0.key) }) {
             lastHold[.borrow] = nil
         }
         guard stood else {
-            if let reason = silentReason(ccRow: ccRow, windows: ccWindows, trigger: trigger, reading: reading) {
+            if let reason = silentReason(laneRow: laneRow, windows: laneWindows, trigger: trigger, reading: reading) {
                 noteHold(.borrow, reason)
             }
             return
@@ -564,7 +570,7 @@ package actor BorrowController {
             return
         }
         // 고정 후보만 통과하면 그 후보를 빌린다 — 고정은 순위를 미는 것뿐이다.
-        let selection = firstCandidate(usage: usage, reading: reading, homeOrg: nil,
+        let selection = firstCandidate(usage: usage, laneRow: laneRow, reading: reading, homeOrg: nil,
                                        excludedIDs: refusedDonorIDs(now: reading.now),
                                        pins: wiring.visualPins.liveVisualPins() ?? [], wiring: wiring)
         guard let candidate = selection.chosen else {
@@ -577,7 +583,7 @@ package actor BorrowController {
         // 보유자다.
         let tolerated = selection.toleratedHolders
         let donor = BorrowPolicy.donor(candidate, triggerWindow: window, snapshot: usage,
-                                       laneConfigDir: reading.laneConfigDir, now: reading.now,
+                                       laneRow: laneRow, now: reading.now,
                                        toleratingGrantsWrittenBy: tolerated == nil ? nil : reading.leaseBound,
                                        toleratedGrantHolders: tolerated ?? [], share: selection.share)
         let chained = chainMarker != nil
@@ -596,26 +602,26 @@ package actor BorrowController {
         return Set(refusedDonors.keys)
     }
 
-    /// 이 발행에서 아는 cc 창. 파일이 신선하지 않거나 cc 행이 없으면 비어 있다.
-    private func knownCCWindows(_ ccRow: BorrowUsageRow?,
-                                reading: Reading) -> [BorrowWindowKind: BorrowKnownWindow] {
-        guard let usage = reading.usage, let ccRow,
+    /// 이 발행에서 아는, 레인에 든 계정의 창. 파일이 신선하지 않거나 그 행이 없으면 비어 있다.
+    private func knownLaneWindows(_ laneRow: BorrowUsageRow?,
+                                  reading: Reading) -> [BorrowWindowKind: BorrowKnownWindow] {
+        guard let usage = reading.usage, let laneRow,
               BorrowPolicy.freshHorizon(usage, now: reading.now) != nil
         else { return [:] }
         var windows: [BorrowWindowKind: BorrowKnownWindow] = [:]
         for kind in BorrowWindowKind.allCases {
-            if let window = BorrowPolicy.known(ccRow.window(kind), now: reading.now) {
+            if let window = BorrowPolicy.known(laneRow.window(kind), now: reading.now) {
                 windows[kind] = window
             }
         }
         return windows
     }
 
-    /// 열린 게이트 아래 트리거가 서지 않은 틱의 보류 사유. 우선순위대로 — cc 를 모름, 트리거는 섰으나
-    /// 체류에 막힘, 아는 cc 창 하나가 홈 확인 문턱 이상(확인이 아직 서지 않음). 그 밖에는 행이 없다.
-    private func silentReason(ccRow: BorrowUsageRow?, windows: [BorrowWindowKind: BorrowKnownWindow],
+    /// 열린 게이트 아래 트리거가 서지 않은 틱의 보류 사유. 우선순위대로 — 레인에 든 계정을 모름, 트리거는 섰으나
+    /// 체류에 막힘, 아는 창 하나가 홈 확인 문턱 이상(확인이 아직 서지 않음). 그 밖에는 행이 없다.
+    private func silentReason(laneRow: BorrowUsageRow?, windows: [BorrowWindowKind: BorrowKnownWindow],
                               trigger: BorrowTriggerOutcome, reading: Reading) -> HoldReason? {
-        if reading.usage == nil || ccRow == nil || windows.isEmpty { return .usageUnknown }
+        if reading.usage == nil || laneRow == nil || windows.isEmpty { return .usageUnknown }
         if trigger.isTriggered { return .triggerDwell }
         if windows.contains(where: { $0.value.utilization >= BorrowPolicyConfig.homeConfirm.value($0.key) }) {
             return .triggerUnconfirmed
@@ -624,7 +630,8 @@ package actor BorrowController {
     }
 
     /// 순위대로 두 단으로 임대 표와 센서스를 보고 처음 통과한 후보와, 걸린 계정마다의 토큰. 새 차용과 체인
-    /// 탐색이 같은 경계로 이 함수를 부른다.
+    /// 탐색이 같은 경계로 이 함수를 부른다. `laneRow` 는 지금 레인에 든 계정의 행 — 새 차용은 풀의 바인딩이
+    /// 가리키는 계정, 체인 탐색은 기록의 기증자 — 이고 그 그룹을 후보에서 뺀다.
     ///
     /// 멈춘 무인 세션의 보호 그룹은 두 단 모두의 뒤로 민다. 쓰는 쪽은 보호 기록을 쓴 뒤에 임대를 반납하므로,
     /// 선택 앞에서 한 번만 읽으면 그 사이에 쓰기와 반납을 마친 계정이 `free` 로 보이고 보호는 보이지 않는다. 그래서
@@ -634,11 +641,11 @@ package actor BorrowController {
     /// 살아 있는 시각 고정의 그룹은 보호 그룹을 포함한 모든 후보의 뒤로 민다. 고정 목록은 부르는 쪽이 그 틱에 한
     /// 번 읽어 넘긴다 — 한 틱의 강제 판정과 체인 탐색이 같은 고정을 본다. 고정은 런이 끝날 때까지 사는 기록이라
     /// 보호처럼 선택 뒤에 다시 읽지 않는다.
-    private func firstCandidate(usage: BorrowUsageSnapshot, reading: Reading, homeOrg: String?,
-                                excludedIDs: Set<String>, pins: [BorrowVisualPin],
+    private func firstCandidate(usage: BorrowUsageSnapshot, laneRow: BorrowUsageRow?, reading: Reading,
+                                homeOrg: String?, excludedIDs: Set<String>, pins: [BorrowVisualPin],
                                 wiring: BorrowControllerWiring) -> BorrowCandidateSelection {
         let waits = wiring.leases.liveWaits()
-        let excluded = BorrowPolicy.excludedGroups(snapshot: usage, laneConfigDir: reading.laneConfigDir,
+        let excluded = BorrowPolicy.excludedGroups(snapshot: usage, laneRow: laneRow,
                                                    homeOrg: homeOrg, waits: waits ?? [],
                                                    inventory: reading.inventory)
         let screen = BorrowPolicy.screenCandidates(inventory: reading.inventory, snapshot: usage, now: reading.now,
@@ -729,8 +736,8 @@ package actor BorrowController {
                 return false
             }
             let excluded = refusedDonorIDs(now: reading.now).union([donor.id])
-            let selection = firstCandidate(usage: usage, reading: reading, homeOrg: homeOrg, excludedIDs: excluded,
-                                           pins: pins, wiring: wiring)
+            let selection = firstCandidate(usage: usage, laneRow: donorRow, reading: reading, homeOrg: homeOrg,
+                                           excludedIDs: excluded, pins: pins, wiring: wiring)
             searched = true
             var found = selection.chosen != nil
             // 고정이 기증자 그룹을 겨냥해 선 강제에서 경보만으로는 강제되지 않을 때만 고정 그룹 후보를 「후보 없음」으로
@@ -812,9 +819,8 @@ package actor BorrowController {
     // MARK: 반환의 발행 단계
 
     private func publishStep(_ record: BorrowRecord, reading: Reading, wiring: BorrowControllerWiring) async {
-        let homeOrg = homeOrgHash(record, wiring: wiring)
         if BorrowPolicy.publishWitnessed(usage: reading.usage, recordWrittenAt: record.writtenAtEpoch,
-                                         homeOrg: homeOrg, now: reading.now, laneConfigDir: reading.laneConfigDir) {
+                                         now: reading.now) {
             guard lockFree(wiring) else { return }
             await submit(.reconcileBorrow(lane: .cc), key: .reconcileBorrow(.cc), wiring: wiring)
             return
