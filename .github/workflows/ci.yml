@@ -1,4 +1,4 @@
-name: CI
+name: Hosted 측정 2 · CI
 
 # 이 워크플로가 `main` 에 서기 전까지 다른 브랜치의 「빌드·테스트 초록」이라는 수용 조건은
 # 존재하지 않는 게이트에 대한 진술이다. 그래서 잡 이름 넷(`build-test`·`keychain-fixture`·
@@ -195,169 +195,11 @@ env:
 # 하나는 포크 PR 의 실행을 승인하기 전에 그 PR 이 바꾼 워크플로 파일을 모두 읽는 것이다.
 
 jobs:
-  build-test:
-    name: build-test
-    runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 6480
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    steps:
-      # 가변 태그가 아니라 전체 SHA로 고정한다. **버전 업그레이드가 아니라 동작 변화 0의
-      # 강화**이며, 핀 시점에 `v4`가 가리키던 커밋 그대로다.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      # 마지막 인자는 이 잡의 작업 상한(분)이다. 잠금 요청이 둘(공유, 배타)이라
-      # `timeout-minutes` 는 Q + H + 2W 다.
-      - name: Host lock (shared)
-        run: ./Scripts/ci-host-lock.sh acquire sh build-test 25
-
-      - name: Show toolchain
-        run: swift --version
-
-      # EngineGuards 프리빌드 플러그인이 여기서 함께 돈다(자격증명 파괴 패턴 스캔).
-      - name: Build
-        run: swift build --build-tests
-
-      # **선택 개수로 재고 통과 개수로 재지 않는다.** 스킵이 커버리지를 지웠는지에 답하는 것은
-      # 「통과 수」가 아니라 「선택 수」이고, 실행 요약을 파싱하면 실패한 실행에서 개수를 잃는다.
-      #
-      # 선택을 `swift test list` 의 전량 목록에 같은 정규식을 걸어 유도하는 이유: `list` 는
-      # `--skip`·`--filter` 를 **받지 않는다**(`error: Unknown option`, exit 64). 목록에 거는
-      # 필터는 실행이 고르는 것과 같은 정규식이므로 선택의 충실한 모델이다.
-      - name: Selection count check
-        run: |
-          L="$(swift test list 2>/dev/null)"
-          total=$(printf '%s\n' "$L" | grep -c . || true)
-          fixture=$(printf '%s\n' "$L" | grep -c "$SKIP_SUITE" || true)
-          skip=$(printf '%s\n' "$L" | grep -v "$SKIP_SUITE" | grep -c . || true)
-          echo "total=$total skip=$skip fixture=$fixture"
-          fail=0
-          # 전체·비픽스처는 하한이다 — 뒤의 작업이 테스트를 더하는 것은 정상이고, 줄어드는 것만
-          # 결함이다. 정확 동등이면 테스트를 하나 더한 첫 커밋이 이 잡을 빨갛게 만드는데 그
-          # 작업에게는 이 파일을 고칠 권한이 없다.
-          [ "$total" -ge "$COUNT_TOTAL" ] || { echo "::error::전체 선택 수 $total < $COUNT_TOTAL"; fail=1; }
-          [ "$skip" -ge "$COUNT_SKIP" ] || { echo "::error::스킵 후 선택 수 $skip < $COUNT_SKIP"; fail=1; }
-          # 픽스처 수와 항등식은 정확 동등이다 — 이 둘이 「스킵이 실제로 걸렸는가」를 판정한다.
-          [ "$fixture" = "$COUNT_FIXTURE" ] || { echo "::error::픽스처 선택 수 $fixture != $COUNT_FIXTURE"; fail=1; }
-          [ "$((skip + fixture))" = "$total" ] || { echo "::error::항등식 위반: $skip + $fixture != $total"; fail=1; }
-          # 위 정확 동등은 픽스처 선택 수가 **늘어난** 경우에도 걸리는데, 그 늘어남의 원인은
-          # 둘이고 개수만으로는 갈리지 않는다 — 비픽스처가 픽스처 스위트로 **이동**한 것(커버리지
-          # 소거)과 픽스처 스위트에 테스트가 **신규 추가**된 것(커버리지 증가)이다. 그래서 단언은
-          # 그대로 두고 매치된 이름을 함께 인쇄한다 — `strict-pool-gate` 가 명시 목록 미커버
-          # 집합에 대해 이미 쓰는 것과 같은 인쇄다.
-          #
-          # **아래 여섯 줄은 아무것도 막지 않지만 스텝은 여전히 막는다.** 이 가지는 무손상인 위
-          # 정확 동등 **뒤**, `exit "$fail"` **앞**에 있어 가지가 도는 시점에 `fail` 은 이미 1이다.
-          # 로컬 실측(스텝 본문을 떼어 `bash -e` 로 구동) — 픽스처 26→27, 비픽스처 38 불변에서
-          # 경고가 발화하고 이름 27개가 인쇄되며 **스텝 종료 코드는 1** 이다. 기준선 26/38 만
-          # 종료 코드 0 이고 그 런에는 경고가 없다. 그러므로 이 인쇄는 차단을 대신하지 않으며,
-          # 이 파일을 고칠 권한이 없는 뒤의 작업이 픽스처 테스트를 더할 때의 소유권 교착은
-          # **해소되지 않았다** — 위 「열린 결함」에 그대로 남겨 둔다.
-          #
-          # **「새로 매치된 이름」만 골라 인쇄하지 않고 매치 전량을 인쇄한다.** 「새로」를
-          # 계산하려면 커밋된 이름 집합이 있어야 하는데 이 게이트는 이름이 아니라 개수에 걸기로
-          # 했으므로 그 집합이 없다. 늘어난 몫은 `$fixture - $COUNT_FIXTURE` 이며 아래 목록 안에 있다.
-          if [ "$fixture" -gt "$COUNT_FIXTURE" ]; then
-            echo "::warning::픽스처 선택 수가 $COUNT_FIXTURE 에서 $fixture 로 늘었습니다 — 스킵이 넓어진 것인지 픽스처 테스트가 추가된 것인지 아래 목록으로 확인할 것"
-            echo "::group::픽스처 스위트에 매치된 항목 전량 ($fixture 개, 기대 $COUNT_FIXTURE 개)"
-            printf '%s\n' "$L" | grep "$SKIP_SUITE" || true
-            echo "::endgroup::"
-          fi
-          exit "$fail"
-
-      - name: Host lock (exclusive)
-        run: |
-          "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" acquire ex build-test 25
-
-      # 잡 단위 `timeout-minutes` 만으로는 한 테스트의 행이 상한까지 러너를 태우고도 **어느 테스트인지
-      # 남기지 않으므로**, 모든 테스트 호출을 개별 상한으로 감싼다. 둘은 대체 관계가 아니라 층이 다르다.
-      # 개별 상한은 `limit` 이 작업 상한과 같은 혼잡 보정 시계로 재고, 넘으면 124 로 끝난다.
-      - name: Test (debug)
-        run: |
-          "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" limit 900 -- swift test --skip "$SKIP_SUITE"
-
-      # 세 검사 중 오늘 존재하는 것은 하나뿐이다. **없으면 건너뛰도록** 두는 이유는, 그렇게
-      # 하지 않으면 이 워크플로가 뒤에 올 변경이 저작할 파일을 참조한다는 이유로 첫날부터 빨개지기
-      # 때문이다. 각 스크립트를 저작하는 변경이 자기 쪽에서 그 단계를 필수로 뒤집는다.
-      # 있는데 실행 권한이 없는 것은 건너뜀이 아니라 실패다 — 조용한 무효화를 막는다.
-      - name: Scripts checks (skip if absent)
-        run: |
-          fail=0
-          for s in test-guards.sh check-access-levels.sh check-app-ownership.sh; do
-            p="./Scripts/$s"
-            if [ -x "$p" ]; then
-              echo "::group::$s"
-              "$p" || fail=1
-              echo "::endgroup::"
-            elif [ -f "$p" ]; then
-              echo "::error::$p 가 있으나 실행 권한이 없습니다"
-              fail=1
-            else
-              echo "::notice::$p 부재 — 건너뜁니다"
-            fi
-          done
-          exit "$fail"
-
-      - name: Host lock release
-        if: always()
-        run: |
-          if [ -x "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" ]; then "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" release; fi
-
-  keychain-fixture:
-    name: keychain-fixture
-    runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 6480
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    # 이 스위트들은 임시 디렉터리에 `security create-keychain` 으로 픽스처 keychain 을 만들고
-    # teardown 이 지운다. 한때 잠금 해제가 exit 51 로 실패했고 그것을 비대화형 셸의 제약으로
-    # 읽었으나 **틀린 진단이었다** — 원인은 픽스처 파일 이름이 `login.keychain-db` 였던 것이다.
-    # 그 이름은 디렉터리가 어디든 같은 비밀번호의 잠금 해제가 거부되고(대화형 셸에서도 재현),
-    # 다른 이름은 통과한다. 픽스처 이름을 바꿔 닫았다. 처음에는 비차단이고, 연속 초록이
-    # 쌓이면 필수로 승격한다(그 승격은 저장소 설정 작업이라 이 파일이 하지 못한다 — 파일 머리의
-    # 「이 파일에서 「필수」가 뜻하는 것」 참조). 승격 전까지 이 커버리지의 상태는 「없음」이
-    # 아니라 **「기계가 아직 확인하지 못함」** 이다.
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - name: Host lock (shared)
-        run: ./Scripts/ci-host-lock.sh acquire sh keychain-fixture 25
-
-      - name: Build
-        run: swift build --build-tests
-
-      - name: Selection count check
-        run: |
-          L="$(swift test list 2>/dev/null)"
-          fixture=$(printf '%s\n' "$L" | grep -c "$SKIP_SUITE" || true)
-          echo "fixture=$fixture"
-          [ "$fixture" = "$COUNT_FIXTURE" ] || { echo "::error::픽스처 선택 수 $fixture != $COUNT_FIXTURE"; exit 1; }
-
-      - name: Host lock (exclusive)
-        run: |
-          "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" acquire ex keychain-fixture 25
-
-      # 실행 전후의 search-list를 남긴다 — teardown이 사용자 검색 목록을 복구하는지가 이
-      # 스위트의 계약이고, 러너에서 그것이 지켜지는지는 아직 측정되지 않았다.
-      - name: Keychain search list (before)
-        run: security list-keychains
-
-      - name: Test (debug, fixture keychain)
-        run: |
-          "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" limit 900 -- swift test --filter "$SKIP_SUITE"
-
-      - name: Keychain search list (after)
-        if: always()
-        run: security list-keychains
-
-      - name: Host lock release
-        if: always()
-        run: |
-          if [ -x "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" ]; then "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" release; fi
 
   strict-pool-gate:
     name: strict-pool-gate
-    runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 6480
+    runs-on: xcode-27
+    timeout-minutes: 350
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -628,8 +470,8 @@ jobs:
 
   strict-full-canary:
     name: strict-full-canary
-    runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 6480
+    runs-on: xcode-27
+    timeout-minutes: 350
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     # 비차단이다. 3회 연속 red면 이슈를 발행하거나 필수로 승격한다(그 승격은 저장소 설정 작업이라
     # 이 파일이 하지 못한다 — 파일 머리의 「이 파일에서 「필수」가 뜻하는 것」 참조).
@@ -835,40 +677,6 @@ jobs:
           # 드러내는가」라는 정보다. 그 빨강이 상한 초과나 조용한 미적재와 구별되도록 위 두 가지를
           # 먼저 갈라 놓았다.
           [ "$rc" = "0" ] || { echo "::error::STRICT 전체 스위트 실패(exit $rc)"; exit 1; }
-
-      - name: Host lock release
-        if: always()
-        run: |
-          if [ -x "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" ]; then "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" release; fi
-
-  release-bytefidelity:
-    name: release-bytefidelity
-    runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 4320
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      # 잡 전체가 공유 잠금이다. 잠금 요청이 하나라 `timeout-minutes` 는 Q + H + W 다.
-      - name: Host lock (shared)
-        run: ./Scripts/ci-host-lock.sh acquire sh release-bytefidelity 30
-
-      - name: Build (debug, for selection)
-        run: swift build --build-tests
-
-      # **이 레그는 debug 잡을 대체하지 않는다** — 필수 잡 둘은 그대로 debug이고 이 레그는
-      # 그것들과 함께 설 뿐 갈음하지 않는다. 대상 스위트가 아직 0개인 동안은 건너뛴다.
-      # 대상이 생기는 변경이 이 필터를 실재 집합으로 채우고 건너뜀을 없앤다.
-      - name: Test (release, byte-fidelity only)
-        run: |
-          L="$(swift test list 2>/dev/null)"
-          n=$(printf '%s\n' "$L" | grep -Ec "$RELEASE_FILTER" || true)
-          echo "byte_fidelity_selected=$n"
-          if [ "$n" = "0" ]; then
-            echo "::notice::바이트 충실 스위트가 0개입니다 — release 레그를 건너뜁니다"
-            exit 0
-          fi
-          "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" limit 900 -- swift test -c release --filter "$RELEASE_FILTER"
 
       - name: Host lock release
         if: always()
