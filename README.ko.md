@@ -72,6 +72,10 @@ cc-lane feature disable <auto-swap|auto-lending|profile-check>
 6. 이 도구는 공개 문서로 보장되지 않은 인터페이스에 기대므로 예고 없이 동작을 멈출 수 있습니다. 해당 인터페이스: `api/oauth/profile` 엔드포인트, Claude Code 키체인 항목의 이름과 값 구조, 설정 디렉터리의 `.claude.json` 계정 키, `.credentials.json` 수정 시각에 반응하는 Claude Code 동작, Claude Usage Tracker 환경설정 파일 형식.
 7. 사용량 표시에는 별도 서드파티 앱 Claude Usage Tracker 가 필요하고, 그 앱도 Claude 자격증명을 읽고 보관합니다.
 
+## 후원
+
+cc-lane 은 무료 오픈소스입니다. 도움이 됐다면 [GitHub Sponsors](https://github.com/sponsors/Nharu) 로 유지보수를 후원할 수 있습니다. 후원은 선택이며, 후원 여부에 따라 달라지는 기능은 없습니다.
+
 ## 라이선스
 
 [MIT](LICENSE)

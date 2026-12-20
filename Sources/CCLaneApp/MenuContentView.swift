@@ -1258,7 +1258,13 @@ struct EmptyAccountsView: View {
 
 // MARK: - 설정 창
 
-/// 설정 창 — 계정별 「메뉴에 표시」 토글. 값은 드롭다운에 그 계정 카드를 보이는지다.
+/// 설정 창이 여는 프로젝트 주소.
+enum ProjectLinks {
+    static let repository = URL(string: "https://github.com/Nharu/cc-lane")!
+    static let sponsor = URL(string: "https://github.com/sponsors/Nharu")!
+}
+
+/// 설정 창 — 계정별 「메뉴에 표시」 토글과 프로젝트 링크. 토글 값은 드롭다운에 그 계정 카드를 보이는지다.
 struct SettingsView: View {
     let state: EngineState
     let actions: any MenuActions
@@ -1279,6 +1285,15 @@ struct SettingsView: View {
                 Text("메뉴에 표시")
             } footer: {
                 Text("켜진 계정의 카드만 드롭다운에 보입니다. 대화형 계정과 차용 중인 기증 계정은 늘 보입니다.")
+                    .foregroundStyle(.secondary)
+            }
+            Section {
+                Link("GitHub 저장소", destination: ProjectLinks.repository)
+                Link("프로젝트 후원하기", destination: ProjectLinks.sponsor)
+            } header: {
+                Text("프로젝트")
+            } footer: {
+                Text("후원은 선택이며, 후원 여부에 따라 달라지는 기능은 없습니다.")
                     .foregroundStyle(.secondary)
             }
         }
