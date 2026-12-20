@@ -520,6 +520,10 @@ jobs:
       #
       # 바이너리는 이 잡 전용 `GOBIN` 에 둔다. 기본 `$(go env GOPATH)/bin` 은 같은 계정의 모든
       # 러너가 함께 쓰므로, 두 잡이 겹치면 한쪽이 다른 쪽이 실행 중인 바이너리를 덮어쓴다.
+      # 측정용: 호스티드 러너에는 go 가 없어 먼저 받는다.
+      - name: Install go
+        run: command -v go >/dev/null 2>&1 || brew install go
+
       - name: Install actionlint
         run: |
           command -v go >/dev/null 2>&1 || {
