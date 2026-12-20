@@ -7,7 +7,7 @@ import Testing
 // 상주 수명 잠금. 재시도 예산, 기술자의 close-on-exec, 외부 보유자, 잠금을 얻지 못한 수명이 아무것도
 // 건드리지 않음을 잰다.
 
-@Suite struct LoginFeedLockTests {
+@Suite(.offPool) struct LoginFeedLockTests {
     private let trash = FixtureTrash()
 
     private func lockFile() throws -> URL {
@@ -81,11 +81,15 @@ import Testing
     @Test func externalHolderBlocksAndHeldLockIsSeenBusy() async throws {
         let file = try lockFile()
         let script = try FlockHelper.materialize(trash: trash)
-        let holder = try await FlockHelper.startHolder(scriptURL: script, lockPath: file.path, seconds: 30)
-        let blocked = await OffPool.runNonThrowing {
+        // 막히는 획득은 홀더의 전용 스레드가 "ACQUIRED" 직후에 시도한다. 테스트 태스크에서 하면 태스크의
+        // 재개 홉이 홀더 보유 시간을 잠식해, 시도할 때 홀더가 이미 물러나 있다.
+        let (holder, blocked) = try await FlockHelper.startHolder(scriptURL: script, lockPath: file.path,
+                                                                  seconds: 30) {
             LoginFeedLock.acquire(at: file, budget: .milliseconds(300))
         }
         #expect(blocked == nil)
+        // 막히지 않았다면 그 잠금을 놓는다. 쥔 채로 두면 아래 획득까지 실패해 원인이 가려진다.
+        blocked?.release()
         kill(holder.processIdentifier, SIGTERM)
         await holder.reap()
 
