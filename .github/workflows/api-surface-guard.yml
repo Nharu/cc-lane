@@ -1,4 +1,4 @@
-name: API Surface Guard
+name: Hosted 측정 · API Surface Guard
 
 # 이 워크플로는 `t1-gate.yml` 에서 떼어 낸 공개 표면 가드 하나만 돈다.
 #
@@ -54,8 +54,8 @@ jobs:
   # 조용히 변하는 것**이라, 사람이 `surface-change` 라벨로 그 변경을 인정하면 통과시킨다.
   api-surface-guard:
     name: api-surface-guard
-    runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 4320
+    runs-on: xcode-27
+    timeout-minutes: 120
     # 라벨은 PR 의 성질이다. `push` 이벤트에는 라벨이 없어 탈출구가 원리적으로 존재하지
     # 않고, main 에 이미 들어온 커밋에 대해 「인정하라」고 요구할 상대도 없다.
     # 포크에서 온 PR 은 건너뛴다 — 이 잡은 자기호스트 러너에서 PR 의 코드를 빌드하므로, head
