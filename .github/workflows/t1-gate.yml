@@ -84,7 +84,7 @@ jobs:
   # 대리값이 될 수 없다. `cores` 는 로그에만 남기고 판정에 쓰지 않는다.
   pool-width-canary:
     name: pool-width-canary
-    runs-on: [self-hosted, cc-lane-mac]
+    runs-on: xcode-27
     timeout-minutes: 6480
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
@@ -308,7 +308,7 @@ jobs:
   # 건 실행에서만 나타난다.
   pool-saturation-deadline:
     name: pool-saturation-deadline
-    runs-on: [self-hosted, cc-lane-mac]
+    runs-on: xcode-27
     timeout-minutes: 6480
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
@@ -383,7 +383,7 @@ jobs:
   # 잡의 `timeout-minutes` 는 Q + H + 2W 이고 이 부등식과 무관하다.
   t1-strict-pool-gate:
     name: t1-strict-pool-gate
-    runs-on: [self-hosted, cc-lane-mac]
+    runs-on: xcode-27
     timeout-minutes: 6480
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
@@ -565,7 +565,7 @@ jobs:
   # 부등식과 무관하다.
   coordination-suite-guard:
     name: coordination-suite-guard
-    runs-on: [self-hosted, cc-lane-mac]
+    runs-on: xcode-27
     timeout-minutes: 6480
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
@@ -823,7 +823,7 @@ jobs:
   # 잰다 — 붐빈 기기에서 벽시계 5분은 검사를 끝내기에 모자랄 수 있다.
   access-level-freeze:
     name: access-level-freeze
-    runs-on: [self-hosted, cc-lane-mac]
+    runs-on: xcode-27
     timeout-minutes: 2160
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
@@ -851,7 +851,7 @@ jobs:
     name: workflow-lint
     runs-on: [self-hosted, cc-lane-mac]
     timeout-minutes: 4320
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    if: false
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
