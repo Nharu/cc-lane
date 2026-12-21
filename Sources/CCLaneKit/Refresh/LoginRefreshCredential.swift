@@ -75,6 +75,40 @@ struct LoginRefreshCredential: Sendable, CustomStringConvertible, CustomDebugStr
         }
         return LoginRefreshBlob(Data(bytes))
     }
+
+    /// 다른 슬롯으로 옮겨 간 자격에 토큰을 옮긴 결과.
+    enum Transplant: Sendable {
+        /// 지금 블롭에 새 토큰 칸만 옮겼다.
+        case moved(LoginRefreshBlob)
+        /// 지금 블롭의 리프레시 토큰이 요청에 쓴 것이 아니다.
+        case differentToken
+        /// 지금 블롭의 리프레시 토큰을 읽지 못했다.
+        case unreadable
+    }
+
+    /// `pending` 의 토큰 칸(액세스 토큰·만료·리프레시 토큰)만 `current` 에 옮긴다. `current` 의 리프레시 토큰이
+    /// 요청에 쓴 것(`used`)과 같을 때만 옮기고, `current` 의 나머지 바이트는 그대로다. 두 리프레시 토큰의 원값
+    /// 비교는 여기 하나다.
+    static func transplanting(_ pending: LoginRefreshBlob, into current: Data, used: LoginRefreshSecret) -> Transplant {
+        let stored: LoginRefreshCredential
+        switch read(current) {
+        case .dead, .unrecognized:
+            // 죽은 표시에는 견줄 리프레시 토큰이 없다. 다른 토큰이 나타난 것이 아니므로 버릴 근거가 못 된다.
+            return .unreadable
+        case .credential(let credential):
+            stored = credential
+        }
+        guard stored.refresh.isSameToken(as: used) else { return .differentToken }
+        guard let fields = LoginRefreshScan.oauthFields([UInt8](pending.revealedBytes)),
+              let access = fields.string("accessToken"), let refresh = fields.string("refreshToken"),
+              let expiresAt = fields.integer("expiresAt"),
+              let moved = replacingTokens(in: stored.blob, accessToken: access, expiresAt: expiresAt,
+                                          refreshToken: stored.refresh.isSameToken(as: LoginRefreshSecret(refresh))
+                                              ? nil : refresh) else {
+            return .unreadable
+        }
+        return .moved(moved)
+    }
 }
 
 /// 리프레시 토큰 원값을 담는 값. 문자열 변환·반사·dump 어디로도 값이 나가지 않는다.
@@ -91,6 +125,11 @@ struct LoginRefreshSecret: Sendable, CustomStringConvertible, CustomDebugStringC
 
     /// 원값. 갱신 요청 본문을 만드는 자리 하나에서만 읽는다.
     var revealedRefreshToken: String { raw }
+
+    /// 두 토큰이 같은지만 돌려준다.
+    func isSameToken(as other: LoginRefreshSecret) -> Bool {
+        raw == other.raw
+    }
 }
 
 /// 자격 블롭 원바이트를 담는 값. 문자열 변환·반사·dump 어디로도 바이트가 나가지 않는다.

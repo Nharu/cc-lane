@@ -51,6 +51,14 @@ struct InterruptedAttemptClassifier: Sendable {
         }
         let generation = LaneGenerationWriter.laneGeneration(of: document)
 
+        if let restored = backup.restoredGeneration, generation == restored {
+            return .rolledBack
+        }
+        // 롤백이 쓰기를 시작하고 끝내지 못했다. 문서와 풀이 아직 대상으로 착지한 모양이어도 라이브 슬롯은 이미
+        // 이전 계정 것일 수 있으므로 착지로 세지 않는다.
+        if backup.phase == .restoring {
+            return .undetermined("rollback_in_progress")
+        }
         if generation == backup.generationAfter {
             guard let pool = try? store.loadPool() else { return .undetermined("pool_unreadable") }
             guard let binding = pool.bindings.first(where: { $0.lane == LaneID.cc.rawValue }),
@@ -65,9 +73,6 @@ struct InterruptedAttemptClassifier: Sendable {
                 return .undetermined("identity_mismatch")
             }
             return .landed(generationAfter: backup.generationAfter)
-        }
-        if let restored = backup.restoredGeneration, generation == restored {
-            return .rolledBack
         }
         return .undetermined("generation_unexplained")
     }

@@ -307,3 +307,129 @@ import Foundation
                 == LaneObservation(lane: .cc, boundSlug: "a", boundAccountUuid: "uuid-a", laneGeneration: 3))
     }
 }
+
+/// 재결속 백업에 적히는 단계와, 재결속·롤백 도중에 끼어든 사용량 수집이 보는 자격.
+@Suite(.offPool) struct KeychainRebindPhaseTests {
+    private let trash = FixtureTrash()
+    private let spawn = BoundChildSpawner(spawner: NoopChildSpawner(), timeout: .seconds(2))
+    private static let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    private static func credential(_ access: String) -> Data {
+        Data(BorrowFixture.credential(access: access, refresh: "ref-" + access, expiresAt: 1_800_003_600_000).utf8)
+    }
+
+    private func backup(_ fx: RebindFixture) -> RebindBackup? {
+        guard case .valid(let backup) = RebindBackup.read(in: fx.env.vault, lane: .cc) else { return nil }
+        return backup
+    }
+
+    private static func setBackupDirectory(_ fx: RebindFixture, mode: Int) throws {
+        try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: mode)],
+                                              ofItemAtPath: fx.env.vault.backupDir.path)
+    }
+
+    @Test func finishedRebindAndRollbackLeaveTheirPhases() async throws {
+        let fx = try RebindFixture(trash: trash)
+        _ = try await fx.mechanism().apply(.rebind(lane: .cc, targetSlug: "b"), spawn: spawn)
+        let applied = try #require(backup(fx))
+        #expect(applied.phase == .applied)
+        #expect(applied.restoredGeneration == nil)
+        #expect(applied.isSettled(binding: try fx.binding()))
+
+        _ = try await fx.mechanism().rollback(.cc, spawn: spawn)
+        let restored = try #require(backup(fx))
+        #expect(restored.phase == nil)
+        #expect(restored.restoredGeneration == 5)
+        #expect(restored.isSettled(binding: try fx.binding()))
+    }
+
+    /// 롤백의 첫 키체인 쓰기 때 백업은 이미 복원 중이다.
+    @Test func rollbackRecordsRestoringBeforeItsFirstKeychainWrite() async throws {
+        let fx = try RebindFixture(trash: trash)
+        _ = try await fx.mechanism().apply(.rebind(lane: .cc, targetSlug: "b"), spawn: spawn)
+        let seen = CollectFlags()
+        let vault = fx.env.vault
+        let keychain = ObservedKeychain(fx.keychain) { moment in
+            guard case .beforeWrite = moment else { return }
+            guard case .valid(let backup) = RebindBackup.read(in: vault, lane: .cc) else { return seen.append(false) }
+            seen.append(backup.phase == .restoring && backup.restoredGeneration == nil)
+        }
+        _ = try await fx.mechanism(keychain: keychain).rollback(.cc, spawn: spawn)
+        #expect(!seen.all.isEmpty)
+        #expect(seen.all.allSatisfy { $0 })
+    }
+
+    /// 복원 시작을 적지 못하면 롤백은 어떤 슬롯도 문서도 풀도 쓰지 않은 채 실패한다.
+    @Test func rollbackThatCannotRecordRestoringWritesNothing() async throws {
+        let fx = try RebindFixture(trash: trash)
+        _ = try await fx.mechanism().apply(.rebind(lane: .cc, targetSlug: "b"), spawn: spawn)
+        let live = try await fx.keychain.read(fx.liveSlot)
+        let document = try Data(contentsOf: fx.documentURL)
+        let writes = CollectFlags()
+        let keychain = ObservedKeychain(fx.keychain) { moment in
+            if case .beforeWrite = moment { writes.append(true) }
+        }
+        try Self.setBackupDirectory(fx, mode: 0o500)
+        defer { try? Self.setBackupDirectory(fx, mode: 0o700) }
+        await #expect(throws: (any Error).self) {
+            _ = try await fx.mechanism(keychain: keychain).rollback(.cc, spawn: spawn)
+        }
+        #expect(writes.all.isEmpty)
+        #expect(try await fx.keychain.read(fx.liveSlot) == live)
+        #expect(try Data(contentsOf: fx.documentURL) == document)
+        #expect(try fx.binding() == PoolFile.Binding(lane: "cc", slug: "b", generation: 4))
+        #expect(backup(fx)?.phase == .applied)
+    }
+
+    /// 착지 표시를 적지 못해도 재결속은 끝난 것이다. 표시 없는 백업은 바인딩으로 착지를 판정한다.
+    @Test func rebindThatCannotRecordAppliedStillSucceeds() async throws {
+        let fx = try RebindFixture(trash: trash)
+        let live = fx.liveSlot
+        let keychain = ObservedKeychain(fx.keychain) { moment in
+            if moment == .afterWrite(live) { try? Self.setBackupDirectory(fx, mode: 0o500) }
+        }
+        defer { try? Self.setBackupDirectory(fx, mode: 0o700) }
+        _ = try await fx.mechanism(keychain: keychain).apply(.rebind(lane: .cc, targetSlug: "b"), spawn: spawn)
+        #expect(try fx.binding() == PoolFile.Binding(lane: "cc", slug: "b", generation: 4))
+        let left = try #require(backup(fx))
+        #expect(left.phase == nil)
+        #expect(left.isSettled(binding: try fx.binding()))
+    }
+
+    /// 재결속과 롤백의 키체인 호출 앞뒤 어디에 수집이 끼어도, 계정마다 자기 토큰으로 묻거나 묻지 않는다.
+    @Test func collectionBetweenTheStepsNeverUsesAnotherAccountsToken() async throws {
+        let fx = try RebindFixture(trash: trash)
+        try await fx.keychain.write(Self.credential("acc-a"), to: fx.liveSlot)
+        try await fx.keychain.write(Self.credential("acc-a-old"), to: fx.parking("a"))
+        try await fx.keychain.write(Self.credential("acc-b"), to: fx.parking("b"))
+        let a = BorrowPolicyFixture.account("a", configDir: fx.laneDirectory(.cc).path)
+        let b = BorrowPolicyFixture.account("b", configDir: fx.root.appendingPathComponent("own-b").path)
+        let derived = try #require(BorrowAssembly.slot(configDir: a.configDir, account: "tester"))
+        let probe = UsageBearerProbe(
+            owners: UsageSlotOwnerReader(borrowRecord: InMemoryBorrowRecordStore(), layout: fx.env.vault,
+                                         laneConfigRoots: fx.env.laneConfigRoots),
+            keychain: ObservedKeychain(fx.keychain, aliases: [derived: fx.liveSlot]), keychainAccount: "tester",
+            now: Self.now)
+        let sightings = UsageBearerSightings(probe: probe, accounts: [a, b])
+        let keychain = ObservedKeychain(fx.keychain) { await sightings.look(at: $0) }
+        #expect(await probe.bearer(for: a) == "acc-a")
+        #expect(await probe.bearer(for: b) == "acc-b")
+
+        _ = try await fx.mechanism(keychain: keychain).apply(.rebind(lane: .cc, targetSlug: "b"), spawn: spawn)
+        #expect(await probe.bearer(for: a) == "acc-a")
+        #expect(await probe.bearer(for: b) == "acc-b")
+        let forward = await sightings.all
+        #expect(forward.contains { $0.moment == .afterWrite(fx.liveSlot) })
+
+        // 레인이 쓰이는 동안 갱신된 대상 계정의 토큰. 롤백은 이것을 먼저 파킹한다.
+        try await fx.keychain.write(Self.credential("acc-b-new"), to: fx.liveSlot)
+        _ = try await fx.mechanism(keychain: keychain).rollback(.cc, spawn: spawn)
+        #expect(await probe.bearer(for: a) == "acc-a")
+        #expect(await probe.bearer(for: b) == "acc-b-new")
+        let all = await sightings.all
+        #expect(all.dropFirst(forward.count).contains { $0.moment == .afterWrite(fx.parking("b")) })
+        #expect(all.dropFirst(forward.count).contains { $0.moment == .afterWrite(fx.liveSlot) })
+        let strays = await sightings.strays(allowed: ["a": ["acc-a"], "b": ["acc-b", "acc-b-new"]])
+        #expect(strays.isEmpty, "\(strays)")
+    }
+}

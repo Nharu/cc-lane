@@ -542,6 +542,78 @@ private final class QueueLabelLog: @unchecked Sendable {
         #expect(ProcessExitCode.code(for: secondOutcome) == 4)
     }
 
+    // MARK: - 볼트 잠금의 다른 보유자
+
+    /// 같은 볼트의 잠금을 따로 연 보유자.
+    private func collectorHolder(pid: pid_t) -> LaneLockHolder {
+        LaneLockHolder(slug: "work", lane: "cc", actor: "usage-collector", startedAt: Date(), pid: pid)
+    }
+
+    /// 사용량 수집기가 볼트 잠금을 쥐고 있으면 변형은 아무것도 하지 않고 그 보유자의 pid 를 보고한다. 놓은 뒤의
+    /// 같은 변형은 적용된다.
+    @Test func mutationReportsTheCollectorHoldingTheVaultLock() async throws {
+        let vault = try makeVault()
+        let mech = FakeMutationMechanism()
+        let binding = LaneBinding(lane: .cc, slug: "b", boundAccountUuid: "u", generationAfter: 2)
+        mech.configure { $0.applyResult = .rebound(binding) }
+        let coord = MutationCoordinator(vaultDirectory: vault, laneLock: try LaneLock(vaultDirectory: vault),
+                                        mechanism: mech, childSpawner: NoopChildSpawner(), audit: InMemoryAuditLog(),
+                                        sidecarWriter: FileSystemAtomicWriter(),
+                                        config: CoordinatorConfig(lockAcquireBudget: .milliseconds(150),
+                                                                  debounceWindow: .zero),
+                                        now: Date.init)
+        let collector = try LaneLock(vaultDirectory: vault)
+        let sidecar = LaneLockHolderSidecar(vaultDirectory: vault)
+        #expect(try collector.acquireExclusive(within: .zero) == .acquired)
+        sidecar.write(collectorHolder(pid: 4242), with: FileSystemAtomicWriter())
+
+        let refused = await coord.runBlocking(rebind("b"))
+        guard case .fault(.lockHeldByOtherProcess(let contention)) = refused else {
+            Issue.record("다른 보유자가 있는데 잠금 경합으로 끝나지 않았다: \(refused)")
+            return
+        }
+        #expect(contention?.holderPid == 4242)
+        #expect(mech.read { $0.applyCount } == 0)
+
+        sidecar.clear()
+        try collector.release()
+        #expect(await coord.runBlocking(rebind("b")) == .applied(binding))
+    }
+
+    /// 변형은 잠금을 놓기 전에 자기 사이드카를 지운다. 놓자마자 잠금을 쥔 다음 보유자의 사이드카는 남는다.
+    @Test func finishedMutationLeavesTheNextHoldersSidecar() async throws {
+        let vault = try makeVault()
+        let mech = FakeMutationMechanism()
+        let binding = LaneBinding(lane: .cc, slug: "b", boundAccountUuid: "u", generationAfter: 2)
+        mech.configure {
+            $0.applyResult = .rebound(binding)
+            $0.applyDelay = .milliseconds(200)
+        }
+        let coord = MutationCoordinator(vaultDirectory: vault, laneLock: try LaneLock(vaultDirectory: vault),
+                                        mechanism: mech, childSpawner: NoopChildSpawner(), audit: InMemoryAuditLog(),
+                                        sidecarWriter: FileSystemAtomicWriter(), config: .init(), now: Date.init)
+        let request = rebind("b")
+        async let outcome = coord.runBlocking(request)
+        for _ in 0..<500 where mech.read({ $0.applyCount }) == 0 { await OffPool.pause(.milliseconds(10)) }
+        #expect(mech.read { $0.applyCount } == 1)
+
+        let next = try LaneLock(vaultDirectory: vault)
+        let sidecar = LaneLockHolderSidecar(vaultDirectory: vault)
+        let holder = collectorHolder(pid: 4243)
+        let acquired = try await OffPool.run { () -> Bool in
+            guard try next.acquireExclusive(within: .seconds(5), pollInterval: .milliseconds(1)) == .acquired
+            else { return false }
+            sidecar.write(holder, with: FileSystemAtomicWriter())
+            return true
+        }
+        #expect(acquired)
+        #expect(await outcome == .applied(binding))
+        await OffPool.pause(.milliseconds(100))
+        #expect(sidecar.read(waitedFor: .zero)?.holderPid == 4243)
+        sidecar.clear()
+        try next.release()
+    }
+
     // MARK: - 차용 의도
 
     /// 리바인드 페이크와 차용 배선을 함께 둔 코디네이터. 배선이 `nil` 이면 기본값 경로와 같다.

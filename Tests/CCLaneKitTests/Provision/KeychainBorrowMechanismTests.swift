@@ -214,6 +214,7 @@ struct BorrowFixture {
                       approvalSignal: approvalSignal, keychain: keychain)
     }
 
+    @discardableResult
     func run(_ intent: MutationIntent,
              credentialsSignal: LaneCredentialsSignal = .disabled,
              approvalSignal: AccountMoveApprovalSignal = .disabled,
@@ -1627,5 +1628,47 @@ final class FixtureBorrowCensus: BorrowCensusSource, @unchecked Sendable {
         #expect(try fx.documentUuid() == "uuid-home")
         #expect(try await fx.access(fx.donorSlot) == "donor-acc")
         #expect(RebindFixture.string(try await slotObject(fx, fx.donorSlot), "mcpOAuth", "donor") == "stays")
+    }
+}
+
+/// 차용과 반환 도중에 끼어든 사용량 수집이 보는 자격.
+@Suite(.offPool) struct KeychainBorrowCollectionTests {
+    private let trash = FixtureTrash()
+
+    /// 차용과 반환의 키체인 호출 앞뒤 어디에 수집이 끼어도, 홈 계정과 기증자는 자기 토큰으로 묻거나 묻지 않는다.
+    @Test func collectionBetweenTheStepsNeverUsesAnotherAccountsToken() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        let lane = try #require(BorrowAssembly.slot(configDir: fx.laneDirectory, account: "tester"))
+        let donor = try #require(BorrowAssembly.slot(configDir: fx.donorDirectory, account: "tester"))
+        let probe = UsageBearerProbe(
+            owners: UsageSlotOwnerReader(borrowRecord: fx.records, layout: fx.env.vault,
+                                         laneConfigRoots: fx.env.laneConfigRoots),
+            keychain: ObservedKeychain(fx.keychain, aliases: [lane: fx.liveSlot, donor: fx.donorSlot]),
+            keychainAccount: "tester", now: Date(timeIntervalSince1970: TimeInterval(BorrowFixture.epoch)))
+        let accounts = fx.inventory
+        let work = try #require(accounts.first { $0.id == "work" })
+        let u1 = try #require(accounts.first { $0.id == "u1" })
+        let sightings = UsageBearerSightings(probe: probe, accounts: [work, u1])
+        let keychain = ObservedKeychain(fx.keychain) { await sightings.look(at: $0) }
+
+        try await fx.borrow(keychain: keychain)
+        #expect(await probe.bearer(for: work) == "home-acc")
+        #expect(await probe.bearer(for: u1) == "donor-acc")
+        let forward = await sightings.all
+        #expect(forward.contains { $0.moment == .afterWrite(fx.liveSlot) })
+        #expect(forward.contains { $0.moment == .afterWrite(fx.donorSlot) })
+
+        try await fx.run(.unborrow(lane: .cc), keychain: keychain)
+        fx.clock.advance(BorrowRecovery.settleSeconds)
+        for _ in 0..<2 where fx.phase != BorrowPhase.none {
+            try await fx.run(.reconcileBorrow(lane: .cc), keychain: keychain)
+        }
+        #expect(await probe.bearer(for: work) == "home-acc")
+        #expect(await probe.bearer(for: u1) == "donor-acc")
+        let all = await sightings.all
+        #expect(all.dropFirst(forward.count).contains { $0.moment == .afterWrite(fx.liveSlot) })
+        #expect(all.dropFirst(forward.count).contains { $0.moment == .afterWrite(fx.donorSlot) })
+        let strays = await sightings.strays(allowed: ["work": ["home-acc"], "u1": ["donor-acc"]])
+        #expect(strays.isEmpty, "\(strays)")
     }
 }
