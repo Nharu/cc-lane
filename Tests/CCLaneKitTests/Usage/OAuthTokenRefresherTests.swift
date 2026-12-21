@@ -38,6 +38,11 @@ import Testing
                                   judgement: UsageSlotJudgement(position: position), missing: missing)
     }
 
+    static func target(judgement: UsageSlotJudgement, locks: OAuthRefreshLocks = .configDir(configDir))
+        -> OAuthRefreshTarget {
+        OAuthRefreshTarget(slot: slot, locks: locks, position: judgement.position, judgement: judgement)
+    }
+
     /// 카나리 1 의 리프레시 토큰으로 요청해 받았으나 되쓰지 못한 블롭.
     static func pending(_ blob: Data = refreshedBlob, from owner: UsageSlotOwner = .own) -> OAuthPendingRefresh {
         OAuthPendingRefresh(position: UsageSlotPosition(owner: owner), blob: LoginRefreshBlob(blob),
@@ -59,13 +64,14 @@ import Testing
         /// 갱신할 슬롯과 시도를 시작할 때의 판정. 기본은 레인이 아닌 설정 디렉터리의 자기 슬롯이다.
         var target = OAuthTokenRefresherTests.target()
 
+        /// `judgements` 를 주면 `owners` 대신 그 판정을 차례로 답한다.
         /// `duringRequest` 는 토큰 요청이 나가 있는 동안 일어나는 일이다(응답을 돌려주기 직전에 돈다).
         /// `stalls` 면 토큰 요청은 응답하지 않고 취소될 때까지 붙들리며, 요청이 나가고 요청 마감이 무장되면 그
         /// 마감을 당긴다. `onArm` 은 무장 번호마다 불린다.
         init(blob: Data? = OAuthTokenRefresherTests.expiredBlob(), replies: [OAuthHTTPReply] = [grant()],
              verdict: LoginAccessVerdict = .readable, reader: (any LoginCredentialReading)? = nil,
              lockRefusal: ConfigDirRefreshLock.Refusal? = nil, owners: [UsageSlotOwner] = [.own],
-             requestAllowed: Bool = true, stalls: Bool = false,
+             judgements: [UsageSlotJudgement]? = nil, requestAllowed: Bool = true, stalls: Bool = false,
              onArm: (@Sendable (Int, LoginTestDeadlineArming) -> Void)? = nil,
              duringRequest: (@Sendable (ScriptedBorrowKeychain, CollectMonotonic) async -> Void)? = nil) {
             let keychain = ScriptedBorrowKeychain(seed: blob.map { [OAuthTokenRefresherTests.slot: $0] } ?? [:])
@@ -74,7 +80,7 @@ import Testing
             self.keychain = keychain
             self.monotonic = monotonic
             self.arming = arming
-            self.owners = CollectOwnerScript(owners)
+            self.owners = judgements.map { CollectOwnerScript(judgements: $0) } ?? CollectOwnerScript(owners)
             self.requestAllowed = requestAllowed
             let transport = ScriptedHTTPTransport(replies: replies)
             self.transport = transport
@@ -418,6 +424,108 @@ import Testing
         #expect(rig.owners.calls == 2)
     }
 
+    // MARK: - 갱신 중에 시작된 차용
+
+    private static func marked(_ borrow: String?, owner: UsageSlotOwner = .own, seat: UsageSlotPosition.Seat? = nil,
+                               linkedLane: String = "", generations: [String: Int64] = [:],
+                               checksParking: Bool = false) -> UsageSlotJudgement {
+        UsageSlotJudgement(
+            position: UsageSlotPosition(owner: owner, seat: seat, linkedLane: linkedLane,
+                                        marks: UsageSlotPosition.Marks(generations: generations, borrow: borrow)),
+            checksParking: checksParking)
+    }
+
+    /// 기증자의 토큰 요청이 나가 있는 동안 차용이 기록을 열거나 단계를 옮겨도, 자격은 아직 이 슬롯에 있으므로
+    /// 회전한 토큰을 되쓴다.
+    @Test(arguments: [nil, "n intent/admit"] as [String?], ["n intent/admit", "n intent/park", "m intent/park", nil])
+    func borrowRecordThatMovesDuringTheRequestDoesNotStopTheWriteBack(before: String?, after: String?) async {
+        var rig = Rig(judgements: [Self.marked(before), Self.marked(after)])
+        rig.target = Self.target(judgement: Self.marked(before))
+        guard case .refreshed(let bearer) = await rig.refresh() else {
+            Issue.record("대여 표식만 달라졌는데 회전한 토큰을 되쓰지 않았다")
+            return
+        }
+        #expect(bearer.isSameCredential(as: F.bearer(2)))
+        #expect(await rig.stored == Self.refreshedBlob)
+        #expect(await rig.tokenRequests == 1)
+    }
+
+    /// 대여 표식이 달라졌어도 다른 쓰기 주체가 바꾼 슬롯은 덮지 않는다.
+    @Test func movedBorrowRecordDoesNotOverwriteARewrittenSlot() async {
+        let cli = F.liveBlob(access: F.accessCanary(5), refresh: F.refreshCanary(5), expiresAt: Self.nowMs + 600_000)
+        var rig = Rig(judgements: [Self.marked(nil), Self.marked("n intent/park")],
+                      duringRequest: { keychain, _ in await keychain.plant(cli, in: OAuthTokenRefresherTests.slot) })
+        rig.target = Self.target(judgement: Self.marked(nil))
+        guard case .failed(.refreshWriteFailed, _, nil) = await rig.refresh() else {
+            Issue.record("요청 중 바뀐 슬롯을 덮었거나 보류 블롭을 남겼다")
+            return
+        }
+        #expect(await rig.stored == cli)
+        #expect(await rig.keychain.totalWriteAttempts == 0)
+    }
+
+    /// 대여 표식 말고 다른 것이 함께 달라졌으면 자격이 이 슬롯을 떠났을 수 있다. 되쓰지 않고 보류로 둔다.
+    @Test func anyOtherMovedMarkStillKeepsTheGrantAsPending() async {
+        let before = Self.marked(nil, generations: ["cc": 4])
+        let borrow = "n intent/park"
+        let moved = [
+            Self.marked(borrow, owner: .unknown, generations: ["cc": 4]),
+            Self.marked(borrow, owner: .donorLane(configDir: "/lanes/cc"), generations: ["cc": 4]),
+            Self.marked(borrow, seat: UsageSlotPosition.Seat(configDir: "/lanes/cc", lane: "cc"),
+                        generations: ["cc": 4]),
+            Self.marked(borrow, linkedLane: "cc", generations: ["cc": 4]),
+            Self.marked(borrow, generations: ["cc": 5]),
+            Self.marked(borrow, generations: ["cc": 4], checksParking: true),
+        ]
+        for after in moved {
+            var rig = Rig(judgements: [before, after])
+            rig.target = Self.target(judgement: before)
+            guard case .failed(.tokenExpired, .ownershipUnconfirmed, let pending?) = await rig.refresh() else {
+                Issue.record("자격이 떠났을 수 있는 슬롯에 되썼거나 grant 를 버렸다: \(after)")
+                continue
+            }
+            #expect(pending.blob.isSameBytes(as: Self.refreshedBlob))
+            #expect(await rig.keychain.totalWriteAttempts == 0)
+        }
+    }
+
+    /// 볼트 잠금을 쥔 갱신 중에는 차용이 기록을 옮길 수 없다. 표식이 달라졌으면 잠금을 잃은 것이라 되쓰지 않는다.
+    @Test func movedBorrowRecordUnderTheVaultLockKeepsTheGrantAsPending() async {
+        let holder = OAuthVaultHolder(accountID: "a", lane: "cc")
+        for locks in [OAuthRefreshLocks.vault(holder), .vaultThenConfigDir(holder, Self.configDir)] {
+            var rig = Rig(judgements: [Self.marked(nil), Self.marked("n intent/park")])
+            rig.target = Self.target(judgement: Self.marked(nil), locks: locks)
+            guard case .failed(.tokenExpired, .ownershipUnconfirmed, .some) = await rig.refresh() else {
+                Issue.record("볼트 잠금 아래에서 표식이 달라졌는데 되썼거나 grant 를 버렸다: \(locks)")
+                continue
+            }
+            #expect(await rig.keychain.totalWriteAttempts == 0)
+        }
+    }
+
+    /// 보류를 되쓰는 동안 대여 표식만 달라졌으면, 슬롯이 요청에 쓴 토큰을 들었을 때만 되쓴다.
+    @Test func pendingIsWrittenThroughAMovedBorrowRecordOnlyOverTheUsedToken() async {
+        let judged = [Self.marked("n intent/park")]
+        var same = Rig(judgements: judged)
+        same.target = Self.target(judgement: Self.marked(nil))
+        guard case .refreshed = await same.writePending(Self.pending()) else {
+            Issue.record("대여 표식만 달라졌는데 보류를 되쓰지 않았다")
+            return
+        }
+        #expect(await same.stored == Self.refreshedBlob)
+        #expect(await same.tokenRequests == 0)
+
+        let stale = F.liveBlob(access: F.accessCanary(3), refresh: F.refreshCanary(3), expiresAt: Self.nowMs - 1)
+        var other = Rig(blob: stale, judgements: judged)
+        other.target = Self.target(judgement: Self.marked(nil))
+        guard case .failed(.tokenExpired, .other, nil) = await other.writePending(Self.pending()) else {
+            Issue.record("다른 토큰이 든 슬롯에 보류를 되썼거나 보류를 남겼다")
+            return
+        }
+        #expect(await other.stored == stale)
+        #expect(await other.keychain.totalWriteAttempts == 0)
+    }
+
     // MARK: - 다른 쓰기 주체와 보유 상한
 
     /// 요청이 나가 있는 동안 다른 쓰기 주체가 슬롯을 바꿨으면, 그 바이트를 덮지 않고 보류도 남기지 않는다.
@@ -559,6 +667,37 @@ import Testing
         #expect(try await fx.access(fx.liveSlot) == "home-acc")
         #expect(try await fx.access(fx.donorSlot) == "donor-acc")
         #expect(fx.phase == .intent(.park))
+    }
+
+    /// 기증자의 토큰 요청이 나가 있는 동안 온 차용은 기록만 남기고 물러나고, 갱신은 회전한 토큰을 기증자 슬롯에
+    /// 되쓴다. 판정은 차용이 남긴 실제 기록으로 한다.
+    @Test func donorRefreshWritesBackWhenABorrowStartsDuringTheRequest() async throws {
+        let fx = try BorrowFixture(trash: trash)
+        try await fx.keychain.write(Self.expiredBlob(), to: fx.donorSlot)
+        let donor = try #require(fx.inventory.first { $0.id == "u1" })
+        let owner: @Sendable () -> UsageSlotJudgement = {
+            UsageSlotRecords(borrow: fx.records.read(), pool: .absent, backups: [:])
+                .judgement(of: donor, laneConfigRoots: fx.env.laneConfigRoots)
+        }
+        let transport = CollectHookTransport(inner: ScriptedHTTPTransport(replies: [Self.grant()]), hook: {
+            await #expect(throws: MutationFault.self) { try await fx.borrow() }
+        })
+        let access = CollectFixedAccess(verdict: .readable)
+        let refresher = OAuthTokenRefresher(reader: LoginKeychainReader(store: fx.keychain, access: access),
+                                            store: fx.keychain, access: access, transport: transport,
+                                            lock: OAuthRefreshFileLock(), now: { Self.now },
+                                            deadlineArming: LoginTestDeadlineArming())
+        let before = owner()
+        let target = OAuthRefreshTarget(slot: fx.donorSlot, locks: .configDir(fx.donorDirectory),
+                                        position: before.position, judgement: before)
+        guard case .refreshed = await refresher.refresh(target, owner: owner, requestAllowed: { true }) else {
+            Issue.record("차용이 기록을 남긴 뒤 회전한 토큰을 되쓰지 않았다")
+            return
+        }
+        #expect(fx.phase == .intent(.park))
+        #expect(owner() != before)
+        #expect(await fx.keychain.peek(fx.donorSlot) == Self.refreshedBlob)
+        #expect(try await fx.access(fx.liveSlot) == "home-acc")
     }
 
     // MARK: - 실제 잠금
@@ -1069,10 +1208,12 @@ final class CollectOwnerScript: @unchecked Sendable {
     private let answers: [UsageSlotJudgement]
     private var count = 0
 
-    init(_ answers: [UsageSlotOwner]) {
-        self.answers = (answers.isEmpty ? [.own] : answers).map {
-            UsageSlotJudgement(position: UsageSlotPosition(owner: $0))
-        }
+    init(judgements: [UsageSlotJudgement]) {
+        answers = judgements.isEmpty ? [UsageSlotJudgement(position: UsageSlotPosition(owner: .own))] : judgements
+    }
+
+    convenience init(_ answers: [UsageSlotOwner]) {
+        self.init(judgements: answers.map { UsageSlotJudgement(position: UsageSlotPosition(owner: $0)) })
     }
 
     var calls: Int { lock.lock(); defer { lock.unlock() }; return count }

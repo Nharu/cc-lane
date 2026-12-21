@@ -9,8 +9,9 @@ import Foundation
 //   쥔다 — 재결속·차용의 키체인 쓰기가 모두 그 잠금 안에서 일어난다. 잠금을 쥐는 순간부터 되쓰기 확인까지가 한
 //   임계 구간이다.
 // - 잠금을 쥔 뒤 대여·재결속 기록으로 자격의 위치를 다시 판정하고(토큰 요청 직전), 시도를 시작할 때와 다르면
-//   갱신도 되쓰기도 하지 않는다. 갱신 응답을 받은 뒤 되쓰기 직전에 한 번 더 판정하고, 다르면 되쓰지 않고 받은
-//   grant 를 보류로 돌려준다.
+//   갱신도 되쓰기도 하지 않는다. 갱신 응답을 받은 뒤 되쓰기 직전에 한 번 더 판정하고, 자격이 그 슬롯을 떠났을 수
+//   있으면 되쓰지 않고 받은 grant 를 보류로 돌려준다. 이미 소모한 리프레시 토큰을 슬롯에 남기면 그 뒤의 차용이
+//   그것을 옮기므로, 쥔 잠금이 자격의 이동을 막는 동안 대여 기록의 단계만 나아간 것으로는 되쓰기를 멈추지 않는다.
 // - 잠금 안에서 항목을 다시 읽는다. 그사이 Claude Code 가 갱신했으면 그 토큰을 쓰고 요청을 보내지 않는다.
 // - 되쓰기가 가능한지(항목 존재·키체인 잠금 해제·허용 창 사전 점검)를 요청 전에 확인한다. 허용 창이 뜰
 //   되쓰기면 요청을 보내지 않는다.
@@ -146,10 +147,22 @@ struct OAuthRefreshTarget: Sendable {
     let locks: OAuthRefreshLocks
     /// 자격이 든 위치. 되쓰지 못한 응답이 이 값을 기억한다.
     let position: UsageSlotPosition
-    /// 시도를 시작할 때의 기록 판정. 잠금 안에서 다시 읽은 판정이 이것과 같아야 갱신하고 되쓴다.
+    /// 시도를 시작할 때의 기록 판정. 잠금 안에서 다시 읽은 판정이 이것과 같아야 갱신을 요청한다.
     let judgement: UsageSlotJudgement
     /// 슬롯에 항목이 없을 때의 사유.
     var missing: UsageCollectionReason = .credentialMissing
+
+    /// 잠금을 쥔 채 다시 읽은 판정이 `now` 일 때 이 슬롯에 되써도 되는가.
+    ///
+    /// 레인이 아닌 설정 디렉터리의 갱신은 볼트 잠금을 쥐지 않으므로 그동안에도 이 계정을 기증자로 한 차용이 기록을
+    /// 연다. 그 차용은 이 디렉터리의 갱신 잠금을 쥐어야 기증자 슬롯을 읽고 비우므로, 대여 표식만 달라졌으면 자격은
+    /// 아직 이 슬롯에 있다. 볼트 잠금을 쥔 갱신 중에는 대여 표식이 움직이지 않아야 하므로 판정이 모두 같아야 한다.
+    func allowsWriteBack(_ now: UsageSlotJudgement) -> Bool {
+        guard case .configDir = locks else { return now == judgement }
+        var sameBorrow = now
+        sameBorrow.position.marks.borrow = judgement.position.marks.borrow
+        return sameBorrow == judgement
+    }
 }
 
 /// 갱신 응답을 받았으나 되쓰지 못한 새 블롭. 자격이 다른 슬롯으로 옮겨 가면 따라가도록 받은 위치와 요청에 쓴
@@ -324,9 +337,10 @@ struct OAuthTokenRefresher: Sendable {
                                                                 refreshToken: grant.refreshToken) else {
             return .failed(.refreshWriteFailed, cause: .other, pending: nil)
         }
-        // 되쓰기 직전의 판정. 서지 않으면 되쓰지 않고 받은 grant 를 보류로 둔다.
+        // 되쓰기 직전의 판정. 서지 않으면 되쓰지 않고 받은 grant 를 보류로 둔다. 서면 요청에 쓴 블롭이 슬롯에 그대로
+        // 있을 때만 `commit` 이 쓴다.
         let held = OAuthPendingRefresh(position: target.position, blob: next, used: credential.refresh)
-        guard owner() == target.judgement else {
+        guard target.allowsWriteBack(owner()) else {
             return .failed(.tokenExpired, cause: .ownershipUnconfirmed, pending: held)
         }
         return await commit(held, expected: credential.blob, slot: target.slot, enteredAt: enteredAt)
@@ -337,7 +351,8 @@ struct OAuthTokenRefresher: Sendable {
                                          owner: @Sendable () -> UsageSlotJudgement) async -> OAuthRefreshOutcome {
         // 소유를 새 토큰 판정보다 먼저 묻는다 — 슬롯의 새 토큰이 대여가 넣은 기증자 자격이면, 그것을 이 계정이
         // 새로워진 것으로 읽어 유일한 유효 리프레시 토큰을 든 보류 블롭을 버리게 된다.
-        guard owner() == target.judgement else {
+        let judged = owner()
+        guard target.allowsWriteBack(judged) else {
             return .failed(.tokenExpired, cause: .ownershipUnconfirmed, pending: pending)
         }
         let current: Data
@@ -351,13 +366,13 @@ struct OAuthTokenRefresher: Sendable {
         }
         let fresh = freshBearer(in: current)
         let next: OAuthPendingRefresh
-        if pending.position == target.position {
+        if judged == target.judgement, pending.position == target.position {
             // 그사이 항목이 새 토큰을 갖게 됐으면(사람이 다시 로그인한 경우 등) 그것을 쓰고 보류를 버린다.
             if let fresh { return .alreadyFresh(fresh) }
             next = pending
         } else {
-            // 자격이 다른 위치로 옮겨 갔다. 그 슬롯이 요청에 쓴 리프레시 토큰을 아직 들고 있을 때만 응답이 그 자격의
-            // 것이다. 읽을 수 있는 다른 토큰이면 버리고, 읽지 못하면 쓰지도 버리지도 않는다.
+            // 자격이 다른 위치로 옮겨 갔거나 대여 표식이 달라졌다. 그 슬롯이 요청에 쓴 리프레시 토큰을 아직 들고 있을
+            // 때만 응답이 그 자격의 것이다. 읽을 수 있는 다른 토큰이면 버리고, 읽지 못하면 쓰지도 버리지도 않는다.
             switch LoginRefreshCredential.transplanting(pending.blob, into: current, used: pending.used) {
             case .unreadable:
                 return .failed(.credentialUnreadable, cause: .credentialRead, pending: pending)
