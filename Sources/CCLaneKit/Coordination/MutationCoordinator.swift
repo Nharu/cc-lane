@@ -54,6 +54,79 @@ final class OutcomeBox: Sendable {
     }
 }
 
+/// 레인 락을 쥔 쪽이 자기를 밝히는 값. 모르는 칸은 빈 문자열로 둔다.
+package struct LaneLockHolder: Sendable, Equatable {
+    package let slug: String
+    package let lane: String
+    package let actor: String
+    package let startedAt: Date
+    package let pid: pid_t
+
+    package init(slug: String, lane: String, actor: String, startedAt: Date, pid: pid_t) {
+        self.slug = slug
+        self.lane = lane
+        self.actor = actor
+        self.startedAt = startedAt
+        self.pid = pid
+    }
+}
+
+/// 레인 락 옆의 홀더 사이드카. 락을 쥐는 쪽은 변형 코디네이터든 수집기든 모두 이 한 형식으로 쓴다.
+///
+/// **쓰기와 지우기는 락을 쥔 동안에만 한다** — 쥐지 않고 지우면 다른 보유자의 것을 지운다.
+/// 관측을 돕는 기록일 뿐이라 쓰기 실패는 변형도 갱신도 막지 않는다.
+package struct LaneLockHolderSidecar: Sendable {
+    private let url: URL
+
+    package init(vaultDirectory: URL) {
+        url = vaultDirectory.appendingPathComponent("cc-lane.lock.holder")
+    }
+
+    package func write(_ holder: LaneLockHolder, with writer: any AtomicFileWriting) {
+        let fields: [String: AuditValue] = [
+            "slug": .string(holder.slug),
+            "lane": .string(holder.lane),
+            "actor": .string(holder.actor),
+            "startedAt": .string(Self.iso(holder.startedAt)),
+            "pid": .int(Int(holder.pid)),
+        ]
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(fields) else { return }
+        try? writer.writeAtomic(data, to: url)
+    }
+
+    package func clear() {
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    /// 경합 관측값을 읽는다. **읽히지 않으면 값을 지어내지 않고 nil을 돌려준다** — 추정한 pid·시각은
+    /// 실재하는 형태를 갖고 있어 하류에서 관측값과 구별되지 않는다.
+    package func read(waitedFor: Duration) -> LaneLockContention? {
+        let read: Data?
+        do { read = try StoreIO.readData(at: url) } catch { return nil }
+        guard let data = read else { return nil }
+        guard let holder = try? JSONDecoder().decode([String: AuditValue].self, from: data) else { return nil }
+        guard case .int(let pid)? = holder["pid"] else { return nil }
+        guard case .string(let started)? = holder["startedAt"],
+              let heldSince = Self.makeISOFormatter().date(from: started) else { return nil }
+        return LaneLockContention(holderPid: pid_t(pid), heldSince: heldSince, waitedFor: waitedFor)
+    }
+
+    static func iso(_ date: Date) -> String {
+        makeISOFormatter().string(from: date)
+    }
+
+    /// `ISO8601DateFormatter`는 `Sendable`이 아니므로 공유 인스턴스를 두지 않는다. 사이드카
+    /// 쓰기·읽기는 락을 쥘 때마다 한 번씩이라 재생성 비용이 문제되는 자리가 아니다.
+    private static func makeISOFormatter() -> ISO8601DateFormatter {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        return formatter
+    }
+}
+
 /// 단일 직렬 실행자 액터. 정확히 하나의 LaneLock을 소유해 모든 forward 변형·롤백·리프레시가 하나의
 /// open file description을 통과한다.
 ///
@@ -358,7 +431,7 @@ package actor MutationCoordinator {
         }
 
         if acquisition == .timedOut {
-            let contention = readHolderSidecar(waitedFor: config.lockAcquireBudget)
+            let contention = sidecar.read(waitedFor: config.lockAcquireBudget)
             audit.append(event: "lane_lock_contended",
                          actor: request.actor,
                          fields: ["waited_ms": .int(Int(config.lockAcquireBudget.asTimeInterval * 1000)),
@@ -676,7 +749,7 @@ package actor MutationCoordinator {
             // 부재 시 키를 생략하지 않고 `.null`로 내보낸다 — 키 누락은 "이 버전이 그 필드를 쓰지
             // 않는다"와 구분되지 않는다.
             "lane": report.lane.map { AuditValue.string($0.rawValue) } ?? .null,
-            "held_since": .string(Self.iso(startedAt)),
+            "held_since": .string(LaneLockHolderSidecar.iso(startedAt)),
             // 두 `nil`의 구분은 여기서 해소한다 — "자식 없음"과 "스텝 미시작(관측 불가)".
             "step_started": .bool(witnessed.operationStarted),
             "human_initiated": .bool(request.actor.isHumanInitiated),
@@ -693,7 +766,10 @@ package actor MutationCoordinator {
     private func terminate(_ step: Step, owner: UUID) -> MutationOutcome {
         switch step.disposition {
         case .completed:
-            // 순서 고정: 회전 → release → 미러·사이드카 → hand-off.
+            // 순서 고정: 회전 → 사이드카 지우기 → release → 미러 → hand-off.
+            //
+            // 사이드카를 락을 쥔 동안 지워야 한다. 놓은 뒤에 지우면 그 사이 락을 얻은 다음 보유자가
+            // 적어 둔 사이드카를 지워, 그 보유자에게 막힌 쪽이 보유자를 모르게 된다.
             //
             // hand-off가 release보다 앞서면 다음 변형이 같은 프로세스에서 락을 취득하는데, 그것은
             // **같은 open file description 재취득이라 rc=0 no-op**이다. 두 변형이 임계 구역에
@@ -703,9 +779,9 @@ package actor MutationCoordinator {
             // 회전이 락 보유 구간 안에 있어야 하는 이유도 같은 축이다: 회전 자체가 내재 배제를
             // 갖추기 전까지는 레인 락이 유일한 교차프로세스 회전 가드다.
             audit.rotateIfNeeded()
+            sidecar.clear()
             try? laneLock.release()
             _clock.markFinished()
-            clearSidecar()
             warnIfAuditDropped()
             handOffGate(from: owner)
         case .abortedBeforeLock:
@@ -745,36 +821,15 @@ package actor MutationCoordinator {
     // MARK: - 사이드카
 
     private func writeSidecar(_ request: MutationRequest, startedAt: Date) {
-        let holder: [String: AuditValue] = [
-            "slug": .string(slug(of: request.intent) ?? ""),
-            "lane": .string(lane(of: request.intent)?.rawValue ?? ""),
-            "actor": .string(request.actor.rawValue),
-            "startedAt": .string(Self.iso(startedAt)),
-            "pid": .int(Int(getpid())),
-        ]
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(holder) else { return }
-        try? sidecarWriter.writeAtomic(data, to: sidecarURL)
+        sidecar.write(LaneLockHolder(slug: slug(of: request.intent) ?? "",
+                                     lane: lane(of: request.intent)?.rawValue ?? "",
+                                     actor: request.actor.rawValue,
+                                     startedAt: startedAt,
+                                     pid: getpid()),
+                      with: sidecarWriter)
     }
 
-    private func clearSidecar() {
-        try? FileManager.default.removeItem(at: sidecarURL)
-    }
-
-    /// 홀더 사이드카에서 경합 관측값을 읽는다. **읽히지 않으면 값을 지어내지 않고 nil을 돌려준다** —
-    /// 추정한 pid·시각은 실재하는 형태를 갖고 있어 하류에서 관측값과 구별되지 않는다.
-    private func readHolderSidecar(waitedFor: Duration) -> LaneLockContention? {
-        let read: Data?
-        do { read = try StoreIO.readData(at: sidecarURL) } catch { return nil }
-        guard let data = read else { return nil }
-        guard let holder = try? JSONDecoder().decode([String: AuditValue].self, from: data) else { return nil }
-        guard case .int(let pid)? = holder["pid"] else { return nil }
-        guard case .string(let started)? = holder["startedAt"], let heldSince = Self.parseISO(started) else { return nil }
-        return LaneLockContention(holderPid: pid_t(pid), heldSince: heldSince, waitedFor: waitedFor)
-    }
-
-    private var sidecarURL: URL { vaultDirectory.appendingPathComponent("cc-lane.lock.holder") }
+    private var sidecar: LaneLockHolderSidecar { LaneLockHolderSidecar(vaultDirectory: vaultDirectory) }
 
     // MARK: - intent 투영
 
@@ -807,23 +862,6 @@ package actor MutationCoordinator {
     static func stepFailure(from error: any Error) -> StepFailure {
         if let spawnError = error as? ChildSpawnError { return .childSpawn(spawnError) }
         return .other(ErrorRedaction.describe(error))
-    }
-
-    private static func iso(_ date: Date) -> String {
-        makeISOFormatter().string(from: date)
-    }
-
-    private static func parseISO(_ text: String) -> Date? {
-        makeISOFormatter().date(from: text)
-    }
-
-    /// `ISO8601DateFormatter`는 `Sendable`이 아니므로 공유 인스턴스를 두지 않는다. 사이드카
-    /// 쓰기·읽기는 변형마다 한 번씩이라 재생성 비용이 문제되는 자리가 아니다.
-    private static func makeISOFormatter() -> ISO8601DateFormatter {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        formatter.timeZone = TimeZone(identifier: "UTC")
-        return formatter
     }
 
     // MARK: - 데드라인 레이스

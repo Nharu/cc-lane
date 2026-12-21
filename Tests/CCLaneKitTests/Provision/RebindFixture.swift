@@ -95,16 +95,21 @@ struct RebindFixture {
     /// 레인 설정 디렉터리 경로.
     func laneDirectory(_ lane: LaneID) -> URL { env.laneConfigRoots[lane.rawValue]! }
 
-    func mechanism(cacheFiles: [String] = [],
-                   credentialsSignal: LaneCredentialsSignal = .disabled) -> KeychainRebindMechanism {
+    /// `keychain` 을 주면 픽스처 키체인 대신 그것을 쓴다 — 호출 순간을 가로채는 시험이 픽스처 키체인을 감싸 넘긴다.
+    func mechanism(cacheFiles: [String] = [], credentialsSignal: LaneCredentialsSignal = .disabled,
+                   keychain: (any KeychainStore)? = nil) -> KeychainRebindMechanism {
         var slots: [LaneID: KeychainSlot] = [.cc: liveSlot]
         if env.laneConfigRoots["cci"] != nil { slots[.cci] = cciLiveSlot }
-        return KeychainRebindMechanism(env: env, keychain: keychain, liveSlots: slots, cacheFiles: cacheFiles,
-                                       credentialsSignal: credentialsSignal)
+        return KeychainRebindMechanism(env: env, keychain: keychain ?? self.keychain, liveSlots: slots,
+                                       cacheFiles: cacheFiles, credentialsSignal: credentialsSignal)
     }
 
-    func coordinator(_ mechanism: any MutationMechanism) throws -> MutationCoordinator {
-        let lockDir = root.appendingPathComponent("lock", isDirectory: true)
+    /// 코디네이터가 여는 볼트 잠금 파일의 디렉터리.
+    var lockDirectory: URL { root.appendingPathComponent("lock", isDirectory: true) }
+
+    func coordinator(_ mechanism: any MutationMechanism,
+                     config: CoordinatorConfig = .init()) throws -> MutationCoordinator {
+        let lockDir = lockDirectory
         try FileManager.default.createDirectory(at: lockDir, withIntermediateDirectories: true)
         return MutationCoordinator(vaultDirectory: lockDir,
                                    laneLock: try LaneLock(vaultDirectory: lockDir),
@@ -112,7 +117,7 @@ struct RebindFixture {
                                    childSpawner: NoopChildSpawner(),
                                    audit: InMemoryAuditLog(),
                                    sidecarWriter: InMemoryAtomicWriter(),
-                                   config: .init(),
+                                   config: config,
                                    now: Date.init)
     }
 

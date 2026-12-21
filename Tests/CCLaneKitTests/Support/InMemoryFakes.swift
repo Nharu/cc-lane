@@ -527,6 +527,127 @@ actor ScriptedBorrowKeychain: KeychainStore {
     }
 }
 
+/// 다른 키체인을 감싸, 읽기와 쓰기의 앞뒤마다 관찰자를 부르고 슬롯 이름을 바꿔 넘기는 키체인.
+///
+/// 관찰자는 안쪽 키체인을 직접 만질 수 있다 — 그 호출은 관찰되지 않는다. 이름 바꿈은 설정 디렉터리 경로에서 유도한
+/// 슬롯을 읽는 쪽이 고정 이름의 슬롯에 심은 자격을 보게 한다.
+final class ObservedKeychain: KeychainStore, @unchecked Sendable {
+    enum Moment: Hashable, Sendable {
+        case beforeRead(KeychainSlot), afterRead(KeychainSlot)
+        case beforeWrite(KeychainSlot), afterWrite(KeychainSlot)
+    }
+
+    private let inner: any KeychainStore
+    private let aliases: [KeychainSlot: KeychainSlot]
+    private let lock = NSLock()
+    private var observer: (@Sendable (Moment) async -> Void)?
+
+    init(_ inner: any KeychainStore, aliases: [KeychainSlot: KeychainSlot] = [:],
+         observer: (@Sendable (Moment) async -> Void)? = nil) {
+        self.inner = inner
+        self.aliases = aliases
+        self.observer = observer
+    }
+
+    /// 관찰자를 바꾼다. `nil` 이면 더는 부르지 않는다.
+    func observe(_ observer: (@Sendable (Moment) async -> Void)?) {
+        lock.lock(); self.observer = observer; lock.unlock()
+    }
+
+    private func notify(_ moment: Moment) async {
+        let observer = lock.withLock { self.observer }
+        await observer?(moment)
+    }
+
+    private func named(_ slot: KeychainSlot) -> KeychainSlot { aliases[slot] ?? slot }
+
+    func read(_ slot: KeychainSlot) async throws(KeychainError) -> Data {
+        await notify(.beforeRead(named(slot)))
+        let blob = try await inner.read(named(slot))
+        await notify(.afterRead(named(slot)))
+        return blob
+    }
+
+    func write(_ blob: Data, to slot: KeychainSlot) async throws(KeychainError) {
+        await notify(.beforeWrite(named(slot)))
+        try await inner.write(blob, to: named(slot))
+        await notify(.afterWrite(named(slot)))
+    }
+
+    func entryExists(_ slot: KeychainSlot) async throws(KeychainError) -> Bool {
+        try await inner.entryExists(named(slot))
+    }
+
+    func probeLockStatus(_ slot: KeychainSlot) async throws(KeychainError) -> KeychainLockStatus {
+        try await inner.probeLockStatus(named(slot))
+    }
+
+    func containingKeychain(_ slot: KeychainSlot) async throws(KeychainError) -> KeychainRef {
+        try await inner.containingKeychain(named(slot))
+    }
+}
+
+/// 지금 디스크의 기록과 키체인으로 계정 하나를 수집했을 때 사용량 요청에 실리는 액세스 토큰을 본다. 갱신은 하지
+/// 않으므로 기록도 키체인도 바꾸지 않는다.
+struct UsageBearerProbe: Sendable {
+    let owners: UsageSlotOwnerReader
+    let keychain: any KeychainStore
+    let keychainAccount: String
+    let now: Date
+
+    /// 요청을 보내지 않으면 `nil`.
+    func bearer(for account: InventoryAccount) async -> String? {
+        let transport = ScriptedHTTPTransport(replies: [UsageCollectorTests.usageReply()])
+        let access = CollectFixedAccess(verdict: .readable)
+        let reader = LoginKeychainReader(store: keychain, access: access)
+        let now = self.now
+        let clock: @Sendable () -> Date = { now }
+        let attempt = UsageCollectionAttempt(
+            keychainAccount: keychainAccount, reader: reader,
+            refresher: OAuthTokenRefresher(reader: reader, store: keychain, access: access, transport: transport,
+                                           lock: CollectTestLock(), now: clock),
+            client: OAuthUsageClient(transport: transport, now: clock),
+            credentialsSignal: { _, _ in }, log: { _ in }, now: clock)
+        let owners = self.owners
+        _ = await attempt.run(account, pending: nil, conditions: UsageCollectionAttempt.Conditions(
+            readSuspendedUntil: nil, refreshDisabled: true, requestAllowed: { false },
+            owner: { owners.judgement(of: account) }))
+        let header = await transport.requests(to: OAuthUsageClient.endpoint).first?
+            .value(forHTTPHeaderField: "Authorization")
+        return header.map { String($0.dropFirst("Bearer ".count)) }
+    }
+}
+
+/// 변형 도중의 순간마다 계정들을 수집해 본 결과.
+actor UsageBearerSightings {
+    struct Sighting: Sendable {
+        let moment: ObservedKeychain.Moment
+        let id: String
+        let bearer: String?
+    }
+
+    private let probe: UsageBearerProbe
+    private let accounts: [InventoryAccount]
+    private(set) var all: [Sighting] = []
+
+    init(probe: UsageBearerProbe, accounts: [InventoryAccount]) {
+        self.probe = probe
+        self.accounts = accounts
+    }
+
+    func look(at moment: ObservedKeychain.Moment) async {
+        for account in accounts {
+            let bearer = await probe.bearer(for: account)
+            all.append(Sighting(moment: moment, id: account.id, bearer: bearer))
+        }
+    }
+
+    /// 계정마다 허용한 토큰이 아닌 것으로 사용량을 물은 목격.
+    func strays(allowed: [String: Set<String>]) -> [Sighting] {
+        all.filter { sighting in sighting.bearer.map { !allowed[sighting.id, default: []].contains($0) } ?? false }
+    }
+}
+
 /// 시험용 차용 배선. 경로는 모두 `root` 아래이고 실제 상태 디렉터리에 닿지 않는다.
 func makeBorrowWiring(mechanism: any MutationMechanism, store: any BorrowRecordStoring, root: URL,
                       publisher: any BorrowPublishing = FakeBorrowPublisher()) -> BorrowWiring {
