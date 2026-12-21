@@ -18,6 +18,8 @@ import Foundation
     private final class ScriptedFacts: SchedulerFactSource, @unchecked Sendable {
         private let lock = NSLock()
         private var peak = 0.98
+        /// 값이 있으면 레인 루트에 파킹된 계정의 행을 이 사용률로 함께 싣는다.
+        private var laneRootPeak: Double?
         private var safetyScript: [SafetyFacts] = []
         private var gathers = 0
         private var safeties = 0
@@ -31,6 +33,7 @@ import Foundation
         }
 
         func setPeak(_ value: Double) { lock.lock(); peak = value; lock.unlock() }
+        func parkAtLaneRoot(peak: Double) { lock.lock(); laneRootPeak = peak; lock.unlock() }
         func script(_ results: [SafetyFacts]) { lock.lock(); safetyScript = results; lock.unlock() }
         func slowGather(_ seconds: TimeInterval) { lock.lock(); gatherDelay = seconds; lock.unlock() }
 
@@ -49,14 +52,20 @@ import Foundation
             inside += 1
             maxInside = max(maxInside, inside)
             let lanePeak = peak
+            let parkedPeak = laneRootPeak
             let delay = gatherDelay
             lock.unlock()
             if delay > 0 { Thread.sleep(forTimeInterval: delay) }
             defer { lock.lock(); inside -= 1; lock.unlock() }
 
-            let rows = [
-                AccountUsageFacts(id: "a", configDir: InteractiveSchedulerTests.laneRoot, orgHash: "g1", login: "ok",
-                                  status: nil, exhaustedUntilEpoch: nil, fiveHour: Self.window(lanePeak, now: now),
+            let parked = parkedPeak.map {
+                AccountUsageFacts(id: "cc", configDir: InteractiveSchedulerTests.laneRoot, orgHash: "g0", login: nil,
+                                  status: nil, exhaustedUntilEpoch: nil, fiveHour: Self.window($0, now: now),
+                                  sevenDay: Self.window($0 / 2, now: now))
+            }
+            let rows = (parked.map { [$0] } ?? []) + [
+                AccountUsageFacts(id: "a", configDir: parked == nil ? InteractiveSchedulerTests.laneRoot : "/acct/a",
+                                  orgHash: "g1", login: "ok", status: nil, exhaustedUntilEpoch: nil, fiveHour: Self.window(lanePeak, now: now),
                                   sevenDay: Self.window(lanePeak / 2, now: now)),
                 AccountUsageFacts(id: "b", configDir: "/acct/b", orgHash: "g2", login: "ok", status: nil,
                                   exhaustedUntilEpoch: nil, fiveHour: Self.window(0.3, now: now),
@@ -520,6 +529,16 @@ import Foundation
         #expect(harness.facts.gatherCount == 21)
         #expect(harness.events("scheduler_hold").count == holds)
         #expect(harness.coordinator.submitted.isEmpty)
+    }
+
+    /// 레인 루트 계정이 파킹돼 그 행이 꽉 차 있어도, 레인에 묶인 계정에 여유가 있으면 제출하지 않는다.
+    @Test func fullParkedLaneRootRowSubmitsNothing() throws {
+        let harness = try makeHarness()
+        harness.facts.setPeak(0.3)
+        harness.facts.parkAtLaneRoot(peak: 1.0)
+        harness.scheduler.runTick()
+        #expect(harness.coordinator.submitted.isEmpty)
+        #expect(harness.facts.safetyCount == 0)
     }
 
     // MARK: - 자동 스왑 스위치

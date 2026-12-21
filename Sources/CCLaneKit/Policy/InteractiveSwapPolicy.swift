@@ -18,8 +18,8 @@ enum InteractiveSwapPolicy {
             return .hold(.inventoryUnusable, notice: nil, window: nil)
         }
 
-        // 트리거: 레인 루트 행이 그 디렉터리에 지금 묶인 신원을 보고한다.
-        let laneRow = facts.usage.account(configDir: facts.laneRoot)
+        // 트리거: 레인에 지금 든 계정의 행을 본다.
+        let laneRow = laneRow(facts)
         let trigger: (kind: TriggerKind, window: TriggerWindow)
         switch triggerState(laneRow, facts: facts, confirmation: &confirmation) {
         case .hold(let reason, let window):
@@ -35,7 +35,8 @@ enum InteractiveSwapPolicy {
             return .hold(.cooldown, notice: nil, window: trigger.window)
         }
 
-        // 사용량만으로 판정하는 승인 행. 풀 검사보다 먼저 돌아 pool.json 이 없어도 후보 없음을 알린다.
+        // 사용량만으로 판정하는 승인 행. 풀과 레인 문서를 읽지 못한 회차는 트리거에서 이미 모름으로 보류됐다. 레인이
+        // 묶이지 않은 회차는 여기서 후보 없음을 먼저 알린다.
         let boundGroup = laneRow?.orgHash
         let usable = inventory.filter { account in
             usageAdmits(account, facts: facts, envelope: envelope, boundGroup: boundGroup, now: nowEpoch)
@@ -113,6 +114,18 @@ enum InteractiveSwapPolicy {
 
     // MARK: - 트리거
 
+    /// 레인에 든 계정의 행. 묶였으면 그 slug 의 행이고(없으면 nil), 묶이지 않았으면 레인 루트 디렉터리의 행이다.
+    /// 풀이나 레인 문서를 읽지 못하면 어느 계정이 들었는지 몰라 nil 이다 — 레인 루트 행으로 대신하면 파킹된
+    /// 계정의 사용률로 발동한다.
+    private static func laneRow(_ facts: PolicyFacts) -> AccountUsageFacts? {
+        guard case .present = facts.pool else { return nil }
+        switch facts.cc {
+        case .bound(let bound): return facts.usage.account(id: bound.slug)
+        case .unbound: return facts.usage.account(configDir: facts.laneRoot)
+        case .unreadable: return nil
+        }
+    }
+
     private enum TriggerState {
         case hold(HoldReason, TriggerWindow?)
         case fire(TriggerKind, TriggerWindow)
@@ -172,7 +185,7 @@ enum InteractiveSwapPolicy {
     private static func usageAdmits(_ account: ReservedAccountFacts, facts: PolicyFacts, envelope: TimingEnvelope,
                                     boundGroup: String?, now: Int64) -> Bool {
         guard account.isInteractiveOnly else { return false }
-        // 레인 루트 계정의 행은 레인에 지금 묶인 신원을 보고하므로 그 계정 자신에 대해서는 모름이다.
+        // 레인 루트 계정은 후보가 아니다 — 레인에 들었으면 떠날 쪽이고, 파킹됐으면 로그인 상태를 판정할 수 없다.
         guard account.configDir != facts.laneRoot else { return false }
         guard AccountSlug(account.id) != nil else { return false }
         guard !envelope.targetBackedOff(account.id, now: now) else { return false }

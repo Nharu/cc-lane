@@ -57,9 +57,7 @@ package enum LoginJudges {
         let ccLane = accountHome.appendingPathComponent(FeatureSwitch.laneDirectoryName, isDirectory: true)
         return EngineEnv(vaultRoot: ccLane.appendingPathComponent("vault", isDirectory: true),
                          runStateRoot: usage.usageDirectory,
-                         laneConfigRoots: [LaneID.cc.rawValue: ccLane,
-                                           LaneID.cci.rawValue: accountHome.appendingPathComponent(".claude-cci",
-                                                                                                  isDirectory: true)])
+                         laneConfigRoots: EngineEnv.laneConfigRoots(accountHome: accountHome))
     }
 
     /// 사용자 기본 keychain 의 파일 경로. CC 는 경로 없이 쓰므로 자격 항목이 여기에 있다. 풀지 못하면

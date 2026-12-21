@@ -130,8 +130,7 @@ enum BorrowCommands {
         let env = EngineEnv(
             vaultRoot: vaultRoot,
             runStateRoot: stateHome.appendingPathComponent("cc-cmds/run", isDirectory: true),
-            laneConfigRoots: [LaneID.cc.rawValue: ccLane,
-                              LaneID.cci.rawValue: home.appendingPathComponent(".claude-cci", isDirectory: true)])
+            laneConfigRoots: EngineEnv.laneConfigRoots(accountHome: home))
         let usageEnvironment: UsageEnvironment
         do throws(UsageEnvironmentError) {
             usageEnvironment = try UsageEnvironment.resolve(home: accountHome, xdgConfigHome: inputs.xdgConfigHome,

@@ -261,14 +261,17 @@ import Testing
             F.row("cc", org: "home", five: F.window(1.0, observed: Double(t - 5)), seven: nil),
             F.row("u1", org: "d1", five: F.window(0.3, observed: Double(t - 5)), seven: nil),
         ])
-        #expect(BorrowPolicy.watchedRow(snapshot, record: nil, laneConfigDir: "/acct/cc")?.id == "cc")
-        #expect(BorrowPolicy.watchedRow(snapshot, record: Self.record(.none, donor: nil), laneConfigDir: "/acct/cc")?.id == "cc")
-        #expect(BorrowPolicy.watchedRow(snapshot, record: Self.record(.borrowed(.steady)), laneConfigDir: "/acct/cc")?.id == "u1")
-        #expect(BorrowPolicy.watchedRow(snapshot, record: Self.record(.returning(.publish)), laneConfigDir: "/acct/cc") == nil)
+        let laneRow = snapshot.row(id: "cc")
+        #expect(BorrowPolicy.watchedRow(snapshot, record: nil, laneRow: laneRow)?.id == "cc")
+        #expect(BorrowPolicy.watchedRow(snapshot, record: Self.record(.none, donor: nil), laneRow: laneRow)?.id == "cc")
+        #expect(BorrowPolicy.watchedRow(snapshot, record: Self.record(.borrowed(.steady)), laneRow: laneRow)?.id == "u1")
+        #expect(BorrowPolicy.watchedRow(snapshot, record: Self.record(.returning(.publish)), laneRow: laneRow) == nil)
+        // 레인에 든 계정을 모르면 cc 행으로 대신하지 않는다.
+        #expect(BorrowPolicy.watchedRow(snapshot, record: nil, laneRow: nil) == nil)
 
         // 차용 중 cc 행의 1.0 은 경보가 아니다.
         var alarm = BorrowTriggerHistory()
-        let donorRow = BorrowPolicy.watchedRow(snapshot, record: Self.record(.borrowed(.steady)), laneConfigDir: "/acct/cc")
+        let donorRow = BorrowPolicy.watchedRow(snapshot, record: Self.record(.borrowed(.steady)), laneRow: laneRow)
         #expect(!alarm.observe(snapshot, row: donorRow, now: t + 5,
                                confirm: BorrowPolicyConfig.donorAlarmConfirm).isTriggered)
     }
@@ -288,12 +291,13 @@ import Testing
                 observedAtEpoch: observed),
             lastAttemptAtEpoch: observed, nextAttemptAtEpoch: observed + 300)
         let document = UsagePublisher.document(accounts: accounts, collection: collection, resetPasses: nil,
-                                               nowSeconds: t, publishIntervalSeconds: 60, login: .claudeJSON)
+                                               nowSeconds: t, publishIntervalSeconds: 60, login: .claudeJSON,
+                                               positions: UsageFixture.ownPositions)
         let snapshot = try #require(BorrowUsageSnapshot.decode(document.bytes))
         #expect(BorrowPolicy.freshHorizon(snapshot, now: t + 5) != nil)
 
         let row = try #require(BorrowPolicy.watchedRow(snapshot, record: Self.record(.borrowed(.steady)),
-                                                       laneConfigDir: "/acct/cc"))
+                                                       laneRow: snapshot.row(id: "cc")))
         #expect(row.id == "u1")
         #expect(BorrowPolicy.known(row.fiveHour, now: t + 5)?.utilization == 0.3)
         #expect(BorrowPolicy.known(row.sevenDay, now: t + 5)?.utilization == 0.4)
@@ -429,7 +433,7 @@ import Testing
             Self.usageRow("e", org: "free", five: 0.1, seven: 0.1),
         ])
         // 대기는 d 의 디렉터리를 겨냥하고, 같은 조직의 c 도 함께 빠진다.
-        let groups = BorrowPolicy.excludedGroups(snapshot: snapshot, laneConfigDir: "/acct/cc", homeOrg: "home",
+        let groups = BorrowPolicy.excludedGroups(snapshot: snapshot, laneRow: snapshot.row(id: "cc"), homeOrg: "home",
                                                  waits: [BorrowLiveWait(account: nil, configDir: "/acct/d")],
                                                  inventory: inventory)
         #expect(groups.own == ["org:seat", "org:home"])
@@ -1006,7 +1010,7 @@ import Testing
         ])
         // 체인이면 표지의 앞 기록 값을 그대로 싣는다 — 정책은 받은 값을 바꾸지 않는다.
         let donor = BorrowPolicy.donor(F.account("u3"), triggerWindow: .manual, snapshot: snapshot,
-                                       laneConfigDir: "/acct/cc", now: t)
+                                       laneRow: snapshot.row(id: "cc"), now: t)
         #expect(donor.id == "u3")
         #expect(donor.configDir == "/acct/u3")
         #expect(donor.triggerWindow == .manual)
@@ -1052,18 +1056,19 @@ import Testing
         F.snapshot(writtenAt: writtenAt, [F.row("cc", org: org, five: nil, seven: nil, configDir: "/acct/cc")])
     }
 
+    /// 증인은 도장과 신선도만 본다. cc 행의 조직이 무엇이든, 비어 있든, 행이 없든 답이 같다.
     @Test func witnessPredicate() {
         let stamp = F.now
-        func witnessed(_ usage: BorrowUsageSnapshot?, homeOrg: String? = "home", now: Int64 = F.now + 30) -> Bool {
-            BorrowPolicy.publishWitnessed(usage: usage, recordWrittenAt: stamp, homeOrg: homeOrg, now: now,
-                                          laneConfigDir: "/acct/cc")
+        func witnessed(_ usage: BorrowUsageSnapshot?, now: Int64 = F.now + 30) -> Bool {
+            BorrowPolicy.publishWitnessed(usage: usage, recordWrittenAt: stamp, now: now)
         }
-        #expect(!witnessed(Self.witnessUsage(writtenAt: stamp, org: "home")))
-        #expect(witnessed(Self.witnessUsage(writtenAt: stamp + 1, org: "home")))
-        #expect(!witnessed(Self.witnessUsage(writtenAt: stamp - 1, org: "home")))
-        #expect(!witnessed(Self.witnessUsage(writtenAt: stamp + 1, org: "donor")))
-        #expect(!witnessed(Self.witnessUsage(writtenAt: stamp + 1, org: nil)))
-        #expect(!witnessed(Self.witnessUsage(writtenAt: stamp + 1, org: "home"), homeOrg: nil))
+        for org in ["home", "donor", nil] {
+            #expect(!witnessed(Self.witnessUsage(writtenAt: stamp - 1, org: org)))
+            #expect(!witnessed(Self.witnessUsage(writtenAt: stamp, org: org)))
+            #expect(witnessed(Self.witnessUsage(writtenAt: stamp + 1, org: org)))
+        }
+        #expect(!witnessed(F.snapshot(writtenAt: stamp, [])))
+        #expect(witnessed(F.snapshot(writtenAt: stamp + 1, [])))
         #expect(!witnessed(nil))
         // 신선도 경계.
         #expect(witnessed(Self.witnessUsage(writtenAt: stamp + 1, org: "home"), now: stamp + 181))
@@ -1159,12 +1164,53 @@ import Testing
                       seven: F.window(0.5, observed: Double(t - 5)), configDir: "/acct/cc", fiveHourUnlimited: unlimited),
             ])
             let donor = BorrowPolicy.donor(F.account("u3"), triggerWindow: .sevenDay, snapshot: snapshot,
-                                           laneConfigDir: "/acct/cc", now: t)
+                                           laneRow: snapshot.row(id: "cc"), now: t)
             #expect(donor.homeFiveHourUnlimited == unlimited)
         }
         let empty = F.snapshot(writtenAt: t, [])
         #expect(!BorrowPolicy.donor(F.account("u3"), triggerWindow: .manual, snapshot: empty,
-                                    laneConfigDir: nil, now: t).homeFiveHourUnlimited)
+                                    laneRow: nil, now: t).homeFiveHourUnlimited)
+    }
+
+    /// 다른 계정이 레인에 묶였으면 홈 창과 제외 그룹이 cc 행이 아니라 묶인 계정의 행에서 온다. 레인에 든 계정을
+    /// 모르면 홈 창도 모른다.
+    @Test func laneRowSuppliesHomeWindowsAndTheExcludedGroup() {
+        let t = F.now
+        let snapshot = F.snapshot(writtenAt: t, [
+            F.row("cc", org: "cc-org", five: F.window(1.0, observed: Double(t - 5)),
+                  seven: F.window(1.0, observed: Double(t - 5))),
+            F.row("r1", org: "r1-org", five: F.window(0.2, observed: Double(t - 5)),
+                  seven: F.window(0.3, observed: Double(t - 5))),
+        ])
+        let bound = snapshot.laneRow(.bound("r1"), laneConfigDir: "/acct/cc")
+        let donor = BorrowPolicy.donor(F.account("u3"), triggerWindow: .manual, snapshot: snapshot, laneRow: bound, now: t)
+        #expect(donor.homeWindows.fiveHour.utilizationBP == 2000)
+        #expect(donor.homeWindows.sevenDay.utilizationBP == 3000)
+        #expect(BorrowPolicy.excludedGroups(snapshot: snapshot, laneRow: bound, homeOrg: nil, waits: [],
+                                            inventory: []).own == ["org:r1-org"])
+
+        let unreadable = snapshot.laneRow(.unreadable, laneConfigDir: "/acct/cc")
+        let blind = BorrowPolicy.donor(F.account("u3"), triggerWindow: .manual, snapshot: snapshot, laneRow: unreadable,
+                                       now: t)
+        #expect(blind.homeWindows == .unknown)
+    }
+
+    /// 차용 중에도 홈 조직의 최신 관측이 보이면 반환 조건이 기록된 홈 창 대신 그 값을 쓴다.
+    @Test func returnConditionsUseTheLatestHomeObservation() {
+        let t = F.now
+        func met(five: Double) -> Bool {
+            let observation = BorrowHomeObservation(orgHash: "home", success: UsageCollectionSuccess(
+                fiveHour: UsageCollectionWindow(utilization: five, resetsAtEpoch: t + 3600),
+                sevenDay: UsageCollectionWindow(utilization: 0.1, resetsAtEpoch: t + 86_400),
+                observedAtEpoch: t - 60))
+            let live = BorrowPolicy.homeLive(observations: [observation], homeOrg: "home", now: t)
+            // 기록된 5시간 창은 하한 이상이고 리셋은 지났다.
+            let record = Self.record(trigger: .fiveHour, home: Self.home(fiveResets: t - 60, sevenResets: t - 60),
+                                     unlimited: false)
+            return BorrowPolicy.returnConditions(record: record, live: live, now: t).homeBelow
+        }
+        #expect(met(five: 0.1))
+        #expect(!met(five: 0.99))
     }
 
     private static func record(trigger: BorrowTriggerWindow?, home: BorrowHomeWindows,
@@ -1332,10 +1378,10 @@ import Testing
                   seven: F.window(0.3, observed: Double(F.now - 15))),
         ])
         let donor = BorrowPolicy.donor(F.account("a"), triggerWindow: .fiveHour, snapshot: snapshot,
-                                       laneConfigDir: "/acct/cc", now: F.now, share: true)
+                                       laneRow: snapshot.row(id: "cc"), now: F.now, share: true)
         #expect(donor.share)
         #expect(!BorrowPolicy.donor(F.account("a"), triggerWindow: .fiveHour, snapshot: snapshot,
-                                    laneConfigDir: "/acct/cc", now: F.now).share)
+                                    laneRow: snapshot.row(id: "cc"), now: F.now).share)
     }
 
     /// 점검 주기에 레인 CLI 의 갱신 창·시계 허용·틱 주기를 더해도 공유 종료 여유 안이다 — 공유가 레인 CLI 의

@@ -14,8 +14,10 @@ import Testing
 
     // MARK: 반환 발행 단계까지
 
-    /// 메커니즘 시험 픽스처의 조각으로 만든 메커니즘. 발행 자리에 시험이 고른 증인을 넣는다.
-    private static func mechanism(_ fx: BorrowFixture, publisher: any BorrowPublishing) -> KeychainBorrowMechanism {
+    /// 메커니즘 시험 픽스처의 조각으로 만든 메커니즘. 발행 자리에 시험이 고른 증인을 넣는다. `usage` 가 없으면
+    /// 픽스처의 사용량 파일이다.
+    private static func mechanism(_ fx: BorrowFixture, publisher: any BorrowPublishing,
+                                  usage: URL? = nil) -> KeychainBorrowMechanism {
         let donorSlot = fx.donorSlot
         let donorDirectory = fx.donorDirectory
         let laneDirectory = fx.laneDirectory
@@ -26,7 +28,7 @@ import Testing
             donorSlot: { _ in donorSlot }, records: fx.records,
             leases: RouterLeaseTable(leasesDirectory: fx.root.appendingPathComponent("leases", isDirectory: true),
                                      probe: FakeProcessProbe(alive: [], starts: [:]), bootEpoch: { nil }),
-            usageFile: usageFile(fx), inventory: { inventory },
+            usageFile: usage ?? usageFile(fx), inventory: { inventory },
             identity: { dir in
                 dir == donorDirectory ? QuotaGroupMapTests.orgA
                     : dir == laneDirectory ? QuotaGroupMapTests.orgHome : nil
@@ -36,9 +38,8 @@ import Testing
 
     private static func usageFile(_ fx: BorrowFixture) -> URL { fx.root.appendingPathComponent("usage.json") }
 
-    private static func witness(_ fx: BorrowFixture) -> PublishedHomeWitness {
-        PublishedHomeWitness(usage: BorrowUsageFile(url: usageFile(fx)), records: fx.records,
-                             homeOrg: BorrowVaultHomeOrg(layout: fx.env.vault))
+    private static func witness(_ fx: BorrowFixture, usage: URL? = nil) -> PublishedHomeWitness {
+        PublishedHomeWitness(usage: BorrowUsageFile(url: usage ?? usageFile(fx)), records: fx.records)
     }
 
     /// cc 행 하나를 실은 발행을 쓴다.
@@ -70,20 +71,27 @@ import Testing
 
     // MARK: 증인
 
-    @Test func witnessSplitsOnStampAndOrganization() async throws {
+    /// 증인은 도장과 신선도로만 가른다. cc 행에 기증자 조직이 실려 있어도 도장 뒤의 신선한 발행이면 끝낸다.
+    @Test func witnessSplitsOnStampAndFreshness() async throws {
         let fx = try BorrowFixture(trash: trash)
         let record = try await Self.publishStage(fx)
         let stamp = record.writtenAtEpoch
         let witness = Self.witness(fx)
 
-        try Self.publish(fx, writtenAt: stamp - 1, org: Self.homeOrg)
-        #expect(throws: PublishedHomeWitness.Waiting.notYetPublished) { try witness.publishOnce(now: Self.date(stamp + 5)) }
-        try Self.publish(fx, writtenAt: stamp + 1, org: Self.donorOrg)
-        #expect(throws: PublishedHomeWitness.Waiting.notYetPublished) { try witness.publishOnce(now: Self.date(stamp + 5)) }
-        try Self.publish(fx, writtenAt: stamp + 1, org: Self.homeOrg)
-        try witness.publishOnce(now: Self.date(stamp + 5))
-        // 같은 발행도 지평을 넘기면 낡았다.
-        #expect(throws: PublishedHomeWitness.Waiting.notYetPublished) { try witness.publishOnce(now: Self.date(stamp + 182)) }
+        for org in [Self.homeOrg, Self.donorOrg] {
+            for early in [stamp - 1, stamp] {
+                try Self.publish(fx, writtenAt: early, org: org)
+                #expect(throws: PublishedHomeWitness.Waiting.notYetPublished) {
+                    try witness.publishOnce(now: Self.date(stamp + 5))
+                }
+            }
+            try Self.publish(fx, writtenAt: stamp + 1, org: org)
+            try witness.publishOnce(now: Self.date(stamp + 5))
+            // 같은 발행도 지평을 넘기면 낡았다.
+            #expect(throws: PublishedHomeWitness.Waiting.notYetPublished) {
+                try witness.publishOnce(now: Self.date(stamp + 182))
+            }
+        }
 
         fx.records.set(.corrupt)
         #expect(throws: PublishedHomeWitness.Waiting.recordUnavailable) { try witness.publishOnce(now: Self.date(stamp + 5)) }
@@ -98,6 +106,52 @@ import Testing
         #expect(source.orgHash(homeSlug: "work") == Self.homeOrg)
         #expect(source.orgHash(homeSlug: "missing") == nil)
         #expect(source.orgHash(homeSlug: "../work") == nil)
+    }
+
+    private struct FixedInventory: BorrowInventorySource {
+        let list: [InventoryAccount]
+        func accounts() -> [InventoryAccount]? { list }
+    }
+
+    /// 수집 관측의 조직은 발행 행과 같은 규칙을 따른다. 레인에 걸린 계정이 파킹됐으면 금고 스냅숏의 조직이고,
+    /// 자기 자격이 레인에 들었으면 설정 디렉터리의 조직, 위치를 모르면 비운다. 두 레인이 같다.
+    @Test(arguments: [LaneID.cc, .cci])
+    func collectionObservationsCarryTheAccountsOwnOrganization(lane: LaneID) throws {
+        let root = testTemporaryRoot.appendingPathComponent("cc-lane-collection-\(UUID().uuidString)", isDirectory: true)
+        trash.track(root)
+        let laneDirectory = root.appendingPathComponent("lane", isDirectory: true)
+        try FileManager.default.createDirectory(at: laneDirectory, withIntermediateDirectories: true)
+        try Data(#"{"oauthAccount":{"organizationUuid":"org-occupant"}}"#.utf8)
+            .write(to: AccountIdentity.file(configDir: laneDirectory.path))
+        let roots = [lane.rawValue: laneDirectory]
+        let env = EngineEnv(vaultRoot: root.appendingPathComponent("vault", isDirectory: true), runStateRoot: root,
+                            laneConfigRoots: roots)
+        try VaultBootstrap.ensure(env.vault)
+        try AccountSnapshotStore(layout: env.vault).captureAndSave(from: RebindFixture.object(
+            #"{"oauthAccount":{"accountUuid":"uuid-home","emailAddress":"h@example.test","organizationUuid":"\#(Self.homeUUID)"},"userID":"user-h"}"#),
+            slug: RebindFixture.slug("home"))
+
+        let account = F.account("home", configDir: laneDirectory.path)
+        var state = UsageCollectionState()
+        let success = UsageCollectionSuccess(fiveHour: nil, sevenDay: nil, observedAtEpoch: 100)
+        state.accounts["home"] = UsageCollectionEntry(configDir: account.configDir, lastSuccess: success,
+                                                      lastAttemptAtEpoch: 100, lastReason: nil)
+        let file = root.appendingPathComponent("usage-collection.json")
+        try UsageCollectionStore.write(state, to: file)
+        let source = BorrowCollectionFile(
+            file: file, inventory: FixedInventory(list: [account]),
+            owners: UsageSlotOwnerReader(borrowRecord: InMemoryBorrowRecordStore(), layout: env.vault,
+                                         laneConfigRoots: roots))
+        func bind(_ slug: String) throws {
+            try PoolFile(bindings: [PoolFile.Binding(lane: lane.rawValue, slug: slug, generation: 2)]).encoded()
+                .write(to: env.vault.poolFile)
+        }
+        try bind("r1")
+        #expect(source.observations() == [BorrowHomeObservation(orgHash: Self.homeOrg, success: success)])
+        try bind("home")
+        #expect(source.observations().map(\.orgHash) == [OrgHash(organizationUUID: "org-occupant").value])
+        try Data("{".utf8).write(to: env.vault.poolFile)
+        #expect(source.observations().map(\.orgHash) == [nil])
     }
 
     // MARK: 증인을 거친 반환
@@ -140,14 +194,15 @@ import Testing
         let audit: InMemoryAuditLog
     }
 
-    private static func returnRig(_ fx: BorrowFixture) -> ReturnRig {
+    private static func returnRig(_ fx: BorrowFixture, usage: URL? = nil) -> ReturnRig {
         let rig = BorrowControllerRig()
         let base = rig.wiring()
-        let submitter = MechanismSubmitter(mechanism(fx, publisher: witness(fx)), spawn: fx.spawn)
+        let submitter = MechanismSubmitter(mechanism(fx, publisher: witness(fx, usage: usage), usage: usage),
+                                           spawn: fx.spawn)
         let clock = fx.clock
         let wiring = BorrowControllerWiring(
-            usage: BorrowUsageFile(url: usageFile(fx)), inventory: base.inventory, flag: base.flag, records: fx.records,
-            pool: base.pool, collection: base.collection, census: base.census, leases: base.leases,
+            usage: BorrowUsageFile(url: usage ?? usageFile(fx)), inventory: base.inventory, flag: base.flag,
+            records: fx.records, pool: base.pool, collection: base.collection, census: base.census, leases: base.leases,
             homeOrg: BorrowVaultHomeOrg(layout: fx.env.vault), lock: base.lock, submitter: submitter,
             audit: rig.audit, clock: { clock.now })
         return ReturnRig(controller: BorrowController(wiring: wiring), submitter: submitter, audit: rig.audit)
@@ -243,6 +298,103 @@ import Testing
                 _ = try await mechanism.apply(.reconcileBorrow(lane: .cc), spawn: fx.spawn)
             }
             #expect(fx.records.read() == .valid(record))
+        }
+    }
+
+    // MARK: 발행기가 쓴 문서로 끝나는 반환
+
+    /// 발행기가 실제로 쓴 `usage.json` 으로 반환의 마지막 단계가 끝난다. 레인에 걸린 계정의 행은 조직이 비거나
+    /// 홈과 다를 수 있고, 어느 쪽이든 도장 뒤의 발행이 반환을 끝낸다.
+    @Suite(.offPool) struct PublishedReturnTests {
+        private typealias Outer = BorrowAssemblyTests
+
+        private let trash = FixtureTrash()
+
+        struct LaneCase: Sendable, CustomTestStringConvertible {
+            let testDescription: String
+            /// 레인 디렉터리에 걸린 인벤토리 계정. 차용 기록의 홈은 늘 `work` 다.
+            let laneAccount: String
+            /// 레인에 걸린 계정의 금고 스냅숏에 실을 조직 uuid. `nil` 이면 스냅숏을 두지 않는다.
+            let laneAccountOrg: String?
+            /// 차용 전 재결속의 백업이 남아 있는가. 차용과 반환이 generation 을 올려, 남은 백업은 끝나지 않은
+            /// 재결속으로 읽힌다.
+            let backupLeft: Bool
+            /// 도장 뒤 발행에서 레인에 걸린 계정의 행에 실릴 조직 uuid.
+            let publishedOrg: String?
+        }
+
+        static let laneCases = [
+            LaneCase(testDescription: "홈이 다른 계정, 백업 남음, 조직 같음", laneAccount: "cc",
+                     laneAccountOrg: homeUUID, backupLeft: true, publishedOrg: nil),
+            LaneCase(testDescription: "홈이 다른 계정, 백업 남음, 조직 다름", laneAccount: "cc",
+                     laneAccountOrg: UsageFixture.orgB, backupLeft: true, publishedOrg: nil),
+            LaneCase(testDescription: "홈이 다른 계정, 백업 없음, 조직 다름", laneAccount: "cc",
+                     laneAccountOrg: UsageFixture.orgB, backupLeft: false, publishedOrg: UsageFixture.orgB),
+            LaneCase(testDescription: "홈이 레인에 걸린 계정, 백업 남음", laneAccount: "work",
+                     laneAccountOrg: nil, backupLeft: true, publishedOrg: nil),
+        ]
+
+        /// 차용 전에 끝난 `work` 로의 재결속이 남긴 백업을 쓴다.
+        private static func leaveBackup(_ fx: BorrowFixture) throws {
+            let bound = try #require(try fx.binding())
+            #expect(bound.slug == "work")
+            let backup = RebindBackup(lane: .cc, previousSlug: RebindFixture.slug("alt"),
+                                      targetSlug: RebindFixture.slug("work"), generationBefore: bound.generation - 1,
+                                      generationAfter: bound.generation, snapshot: AccountSnapshot(),
+                                      restoredGeneration: nil)
+            #expect(backup.isSettled(binding: bound))
+            try backup.encoded().write(to: RebindBackup.file(in: fx.env.vault, lane: .cc))
+        }
+
+        private static func publishedOrg(_ usage: UsageFixture, _ id: String) throws -> String? {
+            let row = try #require(try usage.publishedRow(id))
+            guard case .present(.string(let org)) = row.get("org_hash") else { return nil }
+            return org.value
+        }
+
+        @Test(arguments: laneCases) func returnEndsOnThePublishersOwnDocument(_ lane: LaneCase) async throws {
+            let fx = try BorrowFixture(trash: trash)
+            if let org = lane.laneAccountOrg {
+                try fx.store.captureAndSave(from: RebindFixture.object(
+                    #"{"oauthAccount":{"accountUuid":"uuid-lane","emailAddress":"l@example.test","organizationUuid":"\#(org)"},"userID":"user-l"}"#),
+                    slug: RebindFixture.slug(lane.laneAccount))
+            }
+            if lane.backupLeft { try Self.leaveBackup(fx) }
+            let stamp = try await Outer.publishStage(fx).writtenAtEpoch
+
+            // 반환된 레인의 설정 디렉터리에는 홈 신원이 적혀 있다.
+            let usage = try UsageFixture(trash: trash)
+            let directory = try usage.account(lane.laneAccount, org: homeUUID)
+            try usage.inventory.write(InventoryFixture.document([
+                InventoryFixture.account(lane.laneAccount, directory, reserved: true),
+            ]))
+            let owners = UsageSlotOwnerReader(borrowRecord: fx.records, layout: fx.env.vault,
+                                              laneConfigRoots: ["cc": URL(fileURLWithPath: directory, isDirectory: true)])
+            let publisher = usage.publisher(sources: usage.lendingSources(positions: { owners.positions() }))
+            let rig = Outer.returnRig(fx, usage: usage.usageFile)
+
+            try publisher.publishOnce(now: Outer.date(stamp - 1), login: .claudeJSON)
+            fx.clock.set(stamp + 5)
+            await rig.controller.tick(now: stamp + 5)
+            #expect(rig.submitter.submissions == 0)
+            guard case .valid(let waiting) = fx.records.read() else {
+                Issue.record("차용 기록을 읽지 못했다")
+                return
+            }
+            #expect(waiting.phase == .returning(.publish))
+
+            try publisher.publishOnce(now: Outer.date(stamp + 30), login: .claudeJSON)
+            let org = try Self.publishedOrg(usage, lane.laneAccount)
+            #expect(org == lane.publishedOrg.map { OrgHash(organizationUUID: $0).value })
+            #expect(org != Outer.homeOrg)
+            fx.clock.set(stamp + 35)
+            await rig.controller.tick(now: stamp + 35)
+            #expect(rig.submitter.submissions == 1)
+            guard case .valid(let ended) = fx.records.read() else {
+                Issue.record("차용 기록을 읽지 못했다")
+                return
+            }
+            #expect(ended.phase == .none)
         }
     }
 
