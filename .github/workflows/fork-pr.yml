@@ -49,8 +49,8 @@ jobs:
     # 같은 저장소의 PR 은 자기호스트 잡이 전체 CI 를 돌므로 여기서는 건너뛴다.
     if: github.event.pull_request.head.repo.full_name != github.repository
     runs-on: xcode-27
-    # `ci.yml` 의 `build-test` 상한(265분)을 넘지 않는다. 그 상한은 잠금 대기를 더한 값이고 이
-    # 잡에는 잠금이 없으므로, 빌드와 시험 개별 상한 15분을 덮는 만큼만 둔다.
+    # `ci.yml` 의 `build-test` 상한은 호스트 큐·잠금 대기와 보유 한도를 더한 값이다. 이 잡에는
+    # 큐도 잠금도 없으므로, 빌드와 시험 개별 상한 15분을 덮는 만큼만 둔다.
     timeout-minutes: 60
     steps:
       # 기존 잡과 같은 전체 SHA 로 고정한다.

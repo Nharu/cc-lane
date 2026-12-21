@@ -85,12 +85,13 @@ jobs:
   pool-width-canary:
     name: pool-width-canary
     runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 265
+    timeout-minutes: 6480
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      # 마지막 인자는 이 잡의 작업 상한(분)이다. `timeout-minutes` 는 여기에 2W 를 더한 값이다.
+      # 마지막 인자는 이 잡의 작업 상한(분)이다. 잠금 요청이 둘(공유, 배타)이라
+      # `timeout-minutes` 는 Q + H + 2W 다.
       - name: Host lock (shared)
         run: ./Scripts/ci-host-lock.sh acquire sh pool-width-canary 25
 
@@ -233,9 +234,9 @@ jobs:
           run_leg() {
             leg="$1"; shift
             ( set +e
-              env "$@" DYLD_FRAMEWORK_PATH="$FWDIR" \
+              "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" limit 600 -- \
+                "$@" DYLD_FRAMEWORK_PATH="$FWDIR" \
                 DYLD_LIBRARY_PATH="$LIBDIR" \
-                ${{ steps.to.outputs.bin }} 600 \
                 "$HELPER" --test-bundle-path "$TESTBIN" \
                 --testing-library swift-testing \
                 --no-parallel --filter PoolWidthCanaryTests 2>&1
@@ -308,30 +309,13 @@ jobs:
   pool-saturation-deadline:
     name: pool-saturation-deadline
     runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 255
+    timeout-minutes: 6480
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Host lock (shared)
         run: ./Scripts/ci-host-lock.sh acquire sh pool-saturation-deadline 15
-
-      - name: Resolve timeout binary
-        id: to
-        run: |
-          if command -v timeout >/dev/null 2>&1; then
-            echo "bin=timeout" >> "$GITHUB_OUTPUT"
-          elif command -v gtimeout >/dev/null 2>&1; then
-            echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
-          else
-            brew install coreutils
-            if command -v gtimeout >/dev/null 2>&1; then
-              echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
-            else
-              echo "::error::timeout 바이너리를 해소하지 못했습니다"
-              exit 1
-            fi
-          fi
 
       # 이 테스트의 소요는 코어 수에 따라 달라지므로 로그에 남긴다. **판정에는 쓰지 않는다.**
       - name: Report core count
@@ -347,8 +331,8 @@ jobs:
       - name: Saturation deadline regression
         run: |
           ( set +e
-            CC_LANE_POOL_SATURATION=1 ${{ steps.to.outputs.bin }} 600 \
-              swift test --filter PoolSaturationDeadlineTests 2>&1
+            "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" limit 600 -- \
+              CC_LANE_POOL_SATURATION=1 swift test --filter PoolSaturationDeadlineTests 2>&1
             echo "$?" > "$RUNNER_TEMP/sat-rc"
           ) | tee "$RUNNER_TEMP/saturation.log"
           rc=$(cat "$RUNNER_TEMP/sat-rc")
@@ -395,12 +379,12 @@ jobs:
   # O 는 체크아웃·coreutils 대체 설치·빌드·번들 해소의 고정 비용이다. 상한이 내부 예산 3T 와
   # 같으면 O 만큼 모자라 최악의 경우 완주할 수 없고, 잡 취소는 `::error::` 를 남기지 않아
   # 인프라 문제로 오진된다. 30 + O ≤ 35 로 잡는다 — T 나 회차 수를 바꾸는 커밋은 이 값을 같은
-  # 커밋에서 다시 계산한다.
-  # `timeout-minutes` = 작업 상한 35 + 2W = 275, 잠금 대기는 작업 상한에서 빠진다.
+  # 커밋에서 다시 계산한다. 회당 상한과 작업 상한은 둘 다 혼잡 보정 시계로 잰다.
+  # 잡의 `timeout-minutes` 는 Q + H + 2W 이고 이 부등식과 무관하다.
   t1-strict-pool-gate:
     name: t1-strict-pool-gate
     runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 275
+    timeout-minutes: 6480
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -526,9 +510,9 @@ jobs:
           for i in 1 2 3; do
             echo "::group::strict gate leg $i"
             ( set +e
-              env LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 DYLD_FRAMEWORK_PATH="$FWDIR" \
+              "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" limit 600 -- \
+                LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 DYLD_FRAMEWORK_PATH="$FWDIR" \
                 DYLD_LIBRARY_PATH="$LIBDIR" \
-                ${{ steps.to.outputs.bin }} 600 \
                 "$HELPER" --test-bundle-path "$TESTBIN" \
                 --testing-library swift-testing \
                 --no-parallel --filter "$GATE" 2>&1
@@ -572,39 +556,23 @@ jobs:
   # 빨개지지 않는다.
   #
   # **작업 상한은 `O + 22 ≤ 35` 로 잡는다.** 내부 예산은 전체 스위트 600초 + 축약 배치 3 × 240초
-  # = 1320초 = 22분이고, O 는 체크아웃·coreutils 대체 설치·빌드의 고정 비용이다. 앞 판본은
+  # = 1320초 = 22분이고, O 는 체크아웃·빌드의 고정 비용이다. 앞 판본은
   # 600 + 3 × 600 = 40분 예산을 30분 잡 캡 아래 두어, 최악의 경우 잡이 예산에 도달하기 전에
   # 취소됐다 — 그리고 취소는 뒤의 가드 스텝을 실행하지 않으므로 누수·잔여 검사가 **없는
   # 채로** 끝났다. 축약 배치는 다섯 테스트가 몇 초 안에 끝나는 스위트라 240초도 넉넉하다.
-  # 레그 상한이나 회차 수를 바꾸는 커밋은 이 값을 같은 커밋에서 다시 계산한다.
-  # `timeout-minutes` = 작업 상한 35 + 2W = 275, 잠금 대기는 작업 상한에서 빠진다.
+  # 레그 상한이나 회차 수를 바꾸는 커밋은 이 값을 같은 커밋에서 다시 계산한다. 레그 상한과
+  # 작업 상한은 둘 다 혼잡 보정 시계로 잰다. 잡의 `timeout-minutes` 는 Q + H + 2W 이고 이
+  # 부등식과 무관하다.
   coordination-suite-guard:
     name: coordination-suite-guard
     runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 275
+    timeout-minutes: 6480
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Host lock (shared)
         run: ./Scripts/ci-host-lock.sh acquire sh coordination-suite-guard 35
-
-      - name: Resolve timeout binary
-        id: to
-        run: |
-          if command -v timeout >/dev/null 2>&1; then
-            echo "bin=timeout" >> "$GITHUB_OUTPUT"
-          elif command -v gtimeout >/dev/null 2>&1; then
-            echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
-          else
-            brew install coreutils
-            if command -v gtimeout >/dev/null 2>&1; then
-              echo "bin=gtimeout" >> "$GITHUB_OUTPUT"
-            else
-              echo "::error::timeout 바이너리를 해소하지 못했습니다"
-              exit 1
-            fi
-          fi
 
       # **픽스처는 이 잡 전용 디렉터리에만 만든다.** 이 러너는 같은 맥의 사용자 계정으로 돌고,
       # macOS 의 `FileManager.default.temporaryDirectory` 는 `TMPDIR` 를 따르지 않고 사용자별
@@ -681,7 +649,7 @@ jobs:
           pgrep -P 1 -f 'grandchild.pid|sleep 30' > "$RUNNER_TEMP/residual-before" || true
 
           ( set +e
-            ${{ steps.to.outputs.bin }} 600 swift test --skip RealKeychainFixtureSuite 2>&1
+            "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" limit 600 -- swift test --skip RealKeychainFixtureSuite 2>&1
             echo "$?" > "$RUNNER_TEMP/suite-rc"
           ) | tee "$RUNNER_TEMP/default.log"
           rc=$(cat "$RUNNER_TEMP/suite-rc")
@@ -813,7 +781,7 @@ jobs:
           for i in 1 2 3; do
             echo "::group::batch leg $i"
             ( set +e
-              ${{ steps.to.outputs.bin }} 240 swift test --filter GateArrangementTests 2>&1
+              "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" limit 240 -- swift test --filter GateArrangementTests 2>&1
               echo "$?" > "$RUNNER_TEMP/batch-rc-$i"
             ) | tee "$RUNNER_TEMP/batch-$i.log"
             echo "::endgroup::"
@@ -850,20 +818,19 @@ jobs:
   #
   # 이 잡은 호스트 잠금을 쓰지 않지만, 러너의 잡 시작 훅이 호스트 큐에서 차례를 기다리는 시간도
   # `timeout-minutes` 안에서 흐른다. 작업 상한 5분만 두었을 때 기기가 붐비자 큐 대기만 7분이
-  # 걸려 체크아웃 전에 취소됐고, 검사가 한 줄도 돌지 않은 채 실패로 찍혔다. 그래서 다른 잡과
-  # 같은 대기 상한 W(120분)를 한 번 더해 잡의 `timeout-minutes` 를 작업 상한 5 + W 로 두고,
-  # 작업 상한 5분은 검사 스텝의 `timeout-minutes` 로 옮긴다 — 늘린 것은 기다리는 시간뿐이다.
+  # 걸려 체크아웃 전에 취소됐고, 검사가 한 줄도 돌지 않은 채 실패로 찍혔다. 잠금 요청이 없어
+  # 잡의 `timeout-minutes` 는 Q + H 이고, 검사의 상한 5분은 `limit 300` 이 혼잡 보정 시계로
+  # 잰다 — 붐빈 기기에서 벽시계 5분은 검사를 끝내기에 모자랄 수 있다.
   access-level-freeze:
     name: access-level-freeze
     runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 125
+    timeout-minutes: 2160
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Freeze public surface of CCLaneKit
-        timeout-minutes: 5
-        run: ./Scripts/check-access-levels.sh
+        run: ./Scripts/ci-host-lock.sh limit 300 -- ./Scripts/check-access-levels.sh
 
   # ── 워크플로 문법 게이트 ──────────────────────────────────────────────────
   #
@@ -883,12 +850,12 @@ jobs:
   workflow-lint:
     name: workflow-lint
     runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 130
+    timeout-minutes: 4320
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      # 잡 전체가 공유 잠금이다. `timeout-minutes` 는 작업 상한 10 에 W 를 한 번 더한 값이다.
+      # 잡 전체가 공유 잠금이다. 잠금 요청이 하나라 `timeout-minutes` 는 Q + H + W 다.
       - name: Host lock (shared)
         run: ./Scripts/ci-host-lock.sh acquire sh workflow-lint 10
 
@@ -909,13 +876,15 @@ jobs:
 
       # 호스트 잠금 장치의 자기 시험. 사설 잠금 디렉터리와 가짜 Worker 를 쓰므로 실제 호스트
       # 잠금과 이 잡의 공유 잠금을 건드리지 않는다. 스크립트가 없으면 건너뛰지 않고 실패한다.
+      # 자기호스트 러너가 남아 있는 동안 이 스텝을 자기호스트에 둔다 — 혼잡 보정 시계의 실제
+      # `sysctl` 판독을 재는 항목이 macOS 를 요구한다.
       - name: Host lock self-test
         run: ./Scripts/test-ci-host-lock.sh
 
       # 보유자가 스텝을 넘어 사는지를 실제 러너에서 본다. 가짜 Worker 없이 조상을 걸어 실제
-      # `Runner.Worker` 를 기록해야 하므로, 잠금 디렉터리만 사설 경로로 바꾼다. 작업 상한은 이 잡의
-      # `timeout-minutes` 값으로 넉넉히 둔다 — 기준 시각은 이 사설 상태의 첫 획득이고, 상한이 이 잡의
-      # 남은 스텝을 끝내서는 안 된다.
+      # `Runner.Worker` 를 기록해야 하므로, 잠금 디렉터리만 사설 경로로 바꾼다. 작업 상한 130분은
+      # 이 잡의 작업 상한 10분보다 넉넉히 둔 값이다 — 과금은 이 사설 상태의 첫 획득부터 쌓이고,
+      # 상한이 이 잡의 남은 스텝을 끝내서는 안 된다.
       - name: Host lock cross-step survival (start)
         env:
           CC_LANE_HOST_LOCK_DIR: ${{ runner.temp }}/host-lock-s12/lock
