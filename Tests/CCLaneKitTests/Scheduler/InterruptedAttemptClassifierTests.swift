@@ -20,11 +20,11 @@ import Foundation
     }
 
     private func writeBackup(_ fixture: RebindFixture, generationBefore: Int64 = 3, generationAfter: Int64 = 4,
-                             restored: Int64? = nil) throws {
+                             restored: Int64? = nil, phase: RebindBackup.Phase? = nil) throws {
         let backup = RebindBackup(lane: .cc, previousSlug: RebindFixture.slug("a"), targetSlug: RebindFixture.slug("b"),
                                   generationBefore: generationBefore, generationAfter: generationAfter,
                                   snapshot: AccountSnapshot.capture(from: try fixture.document()),
-                                  restoredGeneration: restored)
+                                  restoredGeneration: restored, phase: phase)
         let url = RebindBackup.file(in: fixture.env.vault, lane: .cc)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try backup.encoded().write(to: url)
@@ -87,6 +87,36 @@ import Foundation
         try writeBackup(fixture)
         try LaneDocumentIO.write(LaneGenerationWriter.write(4, into: try fixture.document()), to: fixture.documentURL)
         #expect(InterruptedAttemptClassifier(env: fixture.env).classify(Self.row) == .undetermined("pool_not_landed"))
+    }
+
+    /// 되돌리는 도중에 죽은 모양. 문서와 풀이 아직 착지한 그대로여도 라이브 슬롯은 이미 이전 계정 것일 수
+    /// 있으므로 착지로 읽지 않는다.
+    @Test func rollbackInProgressIsUndeterminedEvenWhenDocumentAndPoolLanded() async throws {
+        let fixture = try RebindFixture(trash: trash)
+        let outcome = try await rebind(fixture, mechanism: fixture.mechanism())
+        guard case .applied = outcome else {
+            Issue.record("재바인딩이 착지해야 한다: \(outcome)")
+            return
+        }
+        try writeBackup(fixture, phase: .restoring)
+
+        let verdict = InterruptedAttemptClassifier(env: fixture.env).classify(Self.row)
+        #expect(verdict == .undetermined("rollback_in_progress"))
+
+        var envelope = TimingEnvelope.empty
+        envelope.attempting = Self.row
+        let before = envelope
+        InterruptedAttemptClassifier.apply(verdict, of: Self.row, to: &envelope)
+        #expect(envelope == before)
+    }
+
+    /// 되돌림이 끝난 기록은 단계 표시와 무관하게 롤백이다.
+    @Test(arguments: [RebindBackup.Phase?.none, .applied, .restoring])
+    func restoredGenerationWinsOverThePhase(_ phase: RebindBackup.Phase?) throws {
+        let fixture = try RebindFixture(trash: trash)
+        try writeBackup(fixture, restored: 5, phase: phase)
+        try LaneDocumentIO.write(LaneGenerationWriter.write(5, into: try fixture.document()), to: fixture.documentURL)
+        #expect(InterruptedAttemptClassifier(env: fixture.env).classify(Self.row) == .rolledBack)
     }
 
     // MARK: - 봉투 반영

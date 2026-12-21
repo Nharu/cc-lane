@@ -44,14 +44,18 @@ import Testing
         let lifetime = CollectLifetime()
         private let recorder = LineRecorder()
 
-        /// `owner` 는 계정마다 그 슬롯 자격의 주인을 답한다. 부를 때마다 다시 불린다.
-        init(blobs: [String: Data], replies: [OAuthHTTPReply] = [UsageCollectorTests.usageReply()],
+        /// `owner` 는 계정마다 그 슬롯 자격의 주인을 답한다. 부를 때마다 다시 불린다. 레인 자리·표식·파킹 확인까지
+        /// 정하려면 `judgement` 를 준다. `slots` 는 계정 자기 슬롯이 아닌 슬롯에 심는 블롭이다.
+        init(blobs: [String: Data], slots: [KeychainSlot: Data] = [:],
+             replies: [OAuthHTTPReply] = [UsageCollectorTests.usageReply()],
              routes: [String: [OAuthHTTPReply]] = [:], hold: Duration? = nil, concurrency: Int = 4,
              refreshDisabled: Bool = false,
              owner: @escaping @Sendable (InventoryAccount) -> UsageSlotOwner = { _ in .own },
+             judgement: (@Sendable (InventoryAccount) -> UsageSlotJudgement)? = nil,
+             access: any LoginCredentialAccessChecking = CollectFixedAccess(verdict: .readable),
              lockRefusal: ConfigDirRefreshLock.Refusal? = nil) throws {
             directory = try CollectScratch.make()
-            var seed: [KeychainSlot: Data] = [:]
+            var seed = slots
             for (name, blob) in blobs { seed[F.slot(name)] = blob }
             keychain = ScriptedBorrowKeychain(seed: seed)
             let transport = ScriptedHTTPTransport(replies: replies, routes: routes, hold: hold)
@@ -62,7 +66,6 @@ import Testing
             self.monotonic = monotonic
             let arming = LoginTestDeadlineArming()
             self.arming = arming
-            let access = CollectFixedAccess(verdict: .readable)
             let reader = LoginKeychainReader(store: keychain, access: access)
             let clock = self.clock
             let now: @Sendable () -> Date = { Date(timeIntervalSince1970: TimeInterval(clock.now)) }
@@ -77,11 +80,18 @@ import Testing
             let recorder = self.recorder
             let signals = self.signals
             let attempt = UsageCollectionAttempt(keychainAccount: F.userName, reader: reader, refresher: refresher,
-                                                 client: client, credentialsSignal: { signals.append($0.id) },
+                                                 client: client,
+                                                 credentialsSignal: { signals.append($0.id, directory: $1) },
                                                  log: { line in recorder.record(line) }, now: now)
             let lifetime = self.lifetime
+            let judge: @Sendable (InventoryAccount) -> UsageSlotJudgement
+            if let judgement {
+                judge = judgement
+            } else {
+                judge = { UsageSlotJudgement(position: UsageSlotPosition(owner: owner($0))) }
+            }
             collector = UsageCollector(configuration: configuration, attempt: attempt,
-                                       refreshDisabled: { refreshDisabled }, owner: owner,
+                                       refreshDisabled: { refreshDisabled }, owner: judge,
                                        lifetimeRemaining: { lifetime.value })
         }
 
@@ -978,18 +988,312 @@ import Testing
         #expect(org(bound("b"), borrow: .corrupt, dir: "/acct/a") == directory)
     }
 
-    /// 파킹된 계정은 레인 슬롯을 읽지 않고 요청도 보내지 않는다. 확인 불가로 남겨 고정 간격 뒤에 다시 본다.
-    @Test func parkedAccountReadsNoSlotAndSendsNothing() async throws {
-        let rig = try Rig(blobs: ["home": Self.freshBlob(1)], replies: [Self.usageReply()], owner: { _ in .parked })
+    // MARK: - 파킹 슬롯과 결속 레인 슬롯의 시도
+
+    static func parkingSlot(_ slug: String) throws -> KeychainSlot {
+        VaultSlotNaming.accountSlot(slug: try #require(AccountSlug(slug)), account: F.userName)
+    }
+
+    /// `name` 디렉터리를 레인으로 삼아 거기 결속된 계정의 판정.
+    static func boundJudgement(_ name: String, lane: String = "cci", generation: Int64 = 4) -> UsageSlotJudgement {
+        UsageSlotJudgement(position: UsageSlotPosition(
+            owner: .boundLane(configDir: F.directory(name), generation: generation),
+            seat: UsageSlotPosition.Seat(configDir: F.directory(name), lane: lane),
+            marks: UsageSlotPosition.Marks(generations: [lane: generation])))
+    }
+
+    static func usageBearers(_ rig: Rig) async -> [String?] {
+        await rig.transport.requests(to: OAuthUsageClient.endpoint)
+            .map { $0.value(forHTTPHeaderField: "Authorization") }
+    }
+
+    static func refreshToken(in blob: Data?) -> String? {
+        guard let blob, case .credential(let credential) = LoginRefreshCredential.read(blob) else { return nil }
+        return credential.refresh.revealedRefreshToken
+    }
+
+    /// 파킹된 계정은 금고 슬롯의 토큰으로 사용량을 받는다. 자기 디렉터리의 슬롯에는 다른 계정이 들었으므로 읽지 않는다.
+    @Test func parkedAccountIsCollectedFromItsVaultSlot() async throws {
+        let rig = try Rig(blobs: ["home": Self.freshBlob(1)], slots: [try Self.parkingSlot("home"): Self.freshBlob(2)],
+                          owner: { _ in .parked })
         let round = await rig.collector.runRound(accounts: [Self.account("home")])
         let entry = try #require(round.state.accounts["home"])
-        #expect(entry.lastReason == .credentialUnreadable)
-        #expect(entry.nextAttemptAtEpoch == Self.start + 300)
-        #expect(entry.lastSuccess == nil)
+        #expect(entry.lastReason == nil)
+        #expect(entry.lastSuccess?.observedAtEpoch == Self.start)
+        #expect(await Self.usageBearers(rig) == ["Bearer " + F.accessCanary(2)])
         #expect(await rig.keychain.reads(of: F.slot("home")) == 0)
-        #expect(await rig.usageRequests() == 0)
         #expect(await rig.tokenRequests() == 0)
         #expect(await rig.keychain.totalWriteAttempts == 0)
+        #expect(await rig.lock.entries.isEmpty)
+    }
+
+    /// 파킹된 만료 토큰은 볼트 잠금만 쥐고 금고 슬롯에서 갱신한다. 그 슬롯을 읽는 CLI 가 없어 신호도 없다.
+    @Test func expiredParkedTokenIsRefreshedInTheVaultSlot() async throws {
+        let parking = try Self.parkingSlot("home")
+        let rig = try Rig(blobs: ["home": Self.freshBlob(1)], slots: [parking: Self.expiredBlob(2)],
+                          replies: [Self.grantReply(), Self.usageReply()], owner: { _ in .parked })
+        let round = await rig.collector.runRound(accounts: [Self.account("home")])
+        #expect(round.state.accounts["home"]?.lastReason == nil)
+        #expect(await rig.lock.taken == [.vault(OAuthVaultHolder(accountID: "home", lane: ""))])
+        #expect(await Self.refreshToken(in: rig.keychain.peek(parking)) == F.refreshCanary(9))
+        #expect(await rig.keychain.peek(F.slot("home")) == Self.freshBlob(1))
+        #expect(await Self.usageBearers(rig) == ["Bearer " + F.accessCanary(9)])
+        #expect(rig.lines == ["attempt home", "refresh ok home"])
+        #expect(rig.signals.all.isEmpty)
+    }
+
+    /// 기록이 파킹이라는데 금고 슬롯에 항목이 없으면 자격이 없는 것이 아니라 읽지 못한 것이다.
+    @Test func parkedAccountWithoutAVaultItemIsUnreadable() async throws {
+        let rig = try Rig(blobs: ["home": Self.freshBlob(1)], owner: { _ in .parked })
+        let round = await rig.collector.runRound(accounts: [Self.account("home")])
+        #expect(round.state.accounts["home"]?.lastReason == .credentialUnreadable)
+        #expect(round.state.accounts["home"]?.nextAttemptAtEpoch == Self.start + 1800)
+        #expect(await rig.usageRequests() == 0)
+        #expect(await rig.keychain.reads(of: F.slot("home")) == 0)
+    }
+
+    /// 다른 레인에 결속된 계정은 그 레인 슬롯에서 갱신하고, 신호도 그 레인 디렉터리로 보낸다.
+    @Test func boundAccountIsRefreshedInItsLaneSlot() async throws {
+        let rig = try Rig(blobs: ["a": Self.freshBlob(1), "lane": Self.expiredBlob(2)],
+                          replies: [Self.grantReply(), Self.usageReply()],
+                          judgement: { _ in Self.boundJudgement("lane") })
+        let round = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(round.state.accounts["a"]?.lastReason == nil)
+        #expect(await rig.lock.taken == [.vaultThenConfigDir(OAuthVaultHolder(accountID: "a", lane: "cci"),
+                                                             F.directory("lane"))])
+        #expect(await Self.refreshToken(in: rig.keychain.peek(F.slot("lane"))) == F.refreshCanary(9))
+        #expect(await rig.keychain.reads(of: F.slot("a")) == 0)
+        #expect(await Self.usageBearers(rig) == ["Bearer " + F.accessCanary(9)])
+        #expect(rig.signals.all == ["a"])
+        #expect(rig.signals.directories == [F.directory("lane")])
+    }
+
+    /// 자기 디렉터리가 레인인 계정도 재결속·차용과 같은 슬롯을 쓰므로 볼트 잠금까지 쥔다.
+    @Test func accountOnItsOwnLaneAlsoTakesTheVaultLock() async throws {
+        let rig = try Rig(blobs: ["a": Self.expiredBlob(1)], replies: [Self.grantReply(), Self.usageReply()],
+                          judgement: { _ in
+            UsageSlotJudgement(position: UsageSlotPosition(
+                owner: .own, seat: UsageSlotPosition.Seat(configDir: F.directory("a"), lane: "cc"), linkedLane: "cc"))
+        })
+        let round = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(round.state.accounts["a"]?.lastReason == nil)
+        #expect(await rig.lock.taken == [.vaultThenConfigDir(OAuthVaultHolder(accountID: "a", lane: "cc"),
+                                                             F.directory("a"))])
+        #expect(rig.signals.directories == [F.directory("a")])
+    }
+
+    /// 갱신 중지 표지는 파킹·결속 슬롯의 갱신도 멈춘다.
+    @Test func refreshMarkerAlsoStopsVaultAndLaneRefreshes() async throws {
+        let parking = try Self.parkingSlot("home")
+        let rig = try Rig(blobs: ["lane": Self.expiredBlob(2)], slots: [parking: Self.expiredBlob(1)],
+                          replies: [Self.grantReply()], refreshDisabled: true,
+                          judgement: { account in
+            account.id == "home" ? UsageSlotJudgement(position: UsageSlotPosition(owner: .parked))
+                : Self.boundJudgement("lane")
+        })
+        let round = await rig.collector.runRound(accounts: [Self.account("home"), Self.account("b")])
+        for id in ["home", "b"] { #expect(round.state.accounts[id]?.lastReason == .tokenExpired, "\(id)") }
+        #expect(await rig.tokenRequests() == 0)
+        #expect(await rig.keychain.totalWriteAttempts == 0)
+        #expect(await rig.lock.taken.isEmpty)
+    }
+
+    // MARK: - 결속되지 않은 풀 계정의 파킹 확인
+
+    static let unboundPoolJudgement = UsageSlotJudgement(position: UsageSlotPosition(owner: .own), checksParking: true)
+
+    /// 금고 슬롯에 자격이 있으면 파킹이고, 항목이 없거나 자격 없는 봉투면 자기 슬롯이다.
+    @Test func parkingSlotDecidesWhereAnUnboundPoolAccountLives() async throws {
+        let parking = try Self.parkingSlot("p")
+        let cases: [(parked: Data?, bearer: Int)] = [
+            (Self.freshBlob(2), 2), (Data("{\"mcpOAuth\":{}}".utf8), 1), (nil, 1),
+        ]
+        for (parked, bearer) in cases {
+            var slots: [KeychainSlot: Data] = [:]
+            slots[parking] = parked
+            let rig = try Rig(blobs: ["p": Self.freshBlob(1)], slots: slots,
+                              judgement: { _ in Self.unboundPoolJudgement })
+            let round = await rig.collector.runRound(accounts: [Self.account("p")])
+            #expect(round.state.accounts["p"]?.lastReason == nil)
+            #expect(await Self.usageBearers(rig) == ["Bearer " + F.accessCanary(bearer)])
+        }
+    }
+
+    /// 금고 슬롯을 읽지 못하면 자격이 어디 있는지 알 수 없다. 자기 슬롯도 읽지 않고 요청도 보내지 않는다.
+    @Test(arguments: [LoginAccessVerdict.wouldPrompt(.decryptUntrusted), .unknown(-25293)])
+    func unreadableParkingSlotLeavesTheAccountUnknown(verdict: LoginAccessVerdict) async throws {
+        let parking = try Self.parkingSlot("p")
+        let rig = try Rig(blobs: ["p": Self.freshBlob(1)], slots: [parking: Self.freshBlob(2)],
+                          judgement: { _ in Self.unboundPoolJudgement },
+                          access: CollectSlotAccess(verdicts: [parking: verdict]))
+        let round = await rig.collector.runRound(accounts: [Self.account("p")])
+        #expect(round.state.accounts["p"]?.lastReason == .credentialUnreadable)
+        #expect(round.state.accounts["p"]?.nextAttemptAtEpoch == Self.start + 300)
+        #expect(await rig.usageRequests() == 0)
+        #expect(await rig.keychain.reads(of: F.slot("p")) == 0)
+    }
+
+    // MARK: - 판독과 요청 사이의 이동
+
+    /// 읽는 사이 다른 계정이 들어갔다 나와 주인이 같아 보여도 표식이 다르면 읽은 토큰을 쓰지 않는다.
+    @Test func recordThatMovedDuringTheReadSendsNothing() async throws {
+        let before = UsageSlotPosition.Marks(generations: ["cc": 4], borrow: "n steady")
+        let moved = [UsageSlotPosition.Marks(generations: ["cc": 6], borrow: "n steady"),
+                     UsageSlotPosition.Marks(generations: ["cc": 4], borrow: "m steady"),
+                     UsageSlotPosition.Marks(generations: ["cc": 4], borrow: "n convert")]
+        for after in moved {
+            let reads = CollectReadCount()
+            let rig = try Rig(blobs: ["a": Self.freshBlob(1)], judgement: { _ in
+                UsageSlotJudgement(position: UsageSlotPosition(owner: .own, marks: reads.next() == 1 ? before : after))
+            })
+            let round = await rig.collector.runRound(accounts: [Self.account("a")])
+            #expect(round.state.accounts["a"]?.lastReason == .credentialUnreadable)
+            #expect(round.state.accounts["a"]?.nextAttemptAtEpoch == Self.start + 300)
+            #expect(reads.count == 2)
+            #expect(await rig.usageRequests() == 0)
+        }
+    }
+
+    /// 금고 슬롯에 되쓰지 못한 응답은 자격이 레인으로 옮겨 가면 그 레인 슬롯에 요청 없이 되쓴다.
+    @Test func heldBlobFollowsTheAccountToItsNewLane() async throws {
+        let parking = try Self.parkingSlot("p")
+        let reads = CollectReadCount()
+        // 첫 회차는 판독 전·갱신 잠금 안·되쓰기 직전의 세 판정이 파킹이다.
+        let rig = try Rig(blobs: ["lane": Self.expiredBlob(1)], slots: [parking: Self.expiredBlob(1)],
+                          replies: [Self.grantReply(), Self.usageReply()], judgement: { _ in
+            reads.next() <= 3 ? UsageSlotJudgement(position: UsageSlotPosition(owner: .parked))
+                : Self.boundJudgement("lane")
+        })
+        for attempt in 1...3 { await rig.keychain.failWrite(attempt: attempt) }
+        let first = await rig.collector.runRound(accounts: [Self.account("p")])
+        #expect(first.state.accounts["p"]?.lastReason == .refreshWriteFailed)
+        #expect(await rig.collector.pendingAccounts == ["p"])
+        #expect(reads.count == 3)
+
+        rig.clock.advance(60)
+        let second = await rig.collector.runRound(accounts: [Self.account("p")])
+        #expect(second.state.accounts["p"]?.lastReason == nil)
+        #expect(await rig.collector.pendingAccounts.isEmpty)
+        #expect(await rig.tokenRequests() == 1)
+        #expect(await Self.refreshToken(in: rig.keychain.peek(F.slot("lane"))) == F.refreshCanary(9))
+        #expect(await rig.keychain.peek(parking) == Self.expiredBlob(1))
+        #expect(rig.signals.directories == [F.directory("lane")])
+    }
+
+    // MARK: - 풀 계정의 위치 판정
+
+    static func pool(_ slugs: [String], _ bindings: [(lane: String, slug: String, generation: Int64)]) -> UsagePoolRead {
+        .file(PoolFile(
+            accounts: slugs.map { PoolFile.Account(slug: $0, label: $0, credentialService: "svc-\($0)") },
+            bindings: bindings.map { PoolFile.Binding(lane: $0.lane, slug: $0.slug, generation: $0.generation) }))
+    }
+
+    static func judge(_ id: String, _ dir: String, pool: UsagePoolRead, borrow: BorrowRecordRead = .absent,
+                      backups: [LaneID: RebindBackup.Read] = [:]) -> UsageSlotJudgement {
+        UsageSlotRecords(borrow: borrow, pool: pool, backups: backups)
+            .judgement(of: laneAccount(id, dir), laneConfigRoots: laneRoots)
+    }
+
+    @Test func poolAccountLivesInTheLaneItIsBoundTo() {
+        let pool = Self.pool(["a", "b", "c"], [("cc", "b", 4)])
+        let bound = Self.judge("b", "/acct/b", pool: pool)
+        #expect(bound.position.owner == .boundLane(configDir: "/lanes/cc", generation: 4))
+        #expect(bound.position.seat == UsageSlotPosition.Seat(configDir: "/lanes/cc", lane: "cc"))
+        #expect(!bound.checksParking)
+        // 결속되지 않은 풀 계정만 금고 슬롯을 확인한다. 풀에 없는 계정은 확인하지 않는다.
+        let unbound = Self.judge("c", "/acct/c", pool: pool)
+        #expect(unbound.position.owner == .own)
+        #expect(unbound.checksParking)
+        #expect(!Self.judge("x", "/acct/x", pool: pool).checksParking)
+        // 두 레인에 결속되면 어느 사본이 살아 있는지 알 수 없다.
+        let twice = Self.pool(["b"], [("cc", "b", 4), ("cci", "b", 2)])
+        #expect(Self.judge("b", "/acct/b", pool: twice).position.owner == .unknown)
+    }
+
+    /// 끝나지 않은 재결속은 거기 이름이 오른 계정만 확인 불가로 만든다. 무관한 계정의 수집은 이어진다.
+    @Test func unfinishedRebindBlocksOnlyTheAccountsItNames() throws {
+        let slugs = ["p", "b", "c"]
+        let moving: [LaneID: RebindBackup.Read] = [.cc: .valid(try Self.backup(target: "b", after: 5))]
+        let before = Self.pool(slugs, [("cc", "p", 4)])
+        for id in ["p", "b"] {
+            #expect(Self.judge(id, "/acct/\(id)", pool: before, backups: moving).position.owner == .unknown, "\(id)")
+        }
+        #expect(Self.judge("c", "/acct/c", pool: before, backups: moving).position.owner == .own)
+
+        var settled = try Self.backup(target: "b", after: 5)
+        let after = Self.pool(slugs, [("cc", "b", 5)])
+        #expect(Self.judge("b", "/acct/b", pool: after, backups: [.cc: .valid(settled)]).position.owner
+                == .boundLane(configDir: "/lanes/cc", generation: 5))
+        // 바인딩이 아직 대상이어도 되돌리기가 시작됐으면 슬롯은 옮겨지는 중이다.
+        settled.phase = .restoring
+        for id in ["p", "b"] {
+            #expect(Self.judge(id, "/acct/\(id)", pool: after, backups: [.cc: .valid(settled)]).position.owner
+                    == .unknown, "\(id)")
+        }
+    }
+
+    @Test func unreadableRecordsBlockOnlyTheAccountsTheyReach() throws {
+        let pool = Self.pool(["b", "c"], [("cc", "b", 4)])
+        #expect(Self.judge("b", "/acct/b", pool: pool, backups: [.cc: .unreadable]).position.owner == .unknown)
+        #expect(Self.judge("c", "/acct/c", pool: pool, backups: [.cc: .unreadable]).position.owner == .own)
+        let backup: [LaneID: RebindBackup.Read] = [.cc: .valid(try Self.backup(target: "b", after: 4))]
+        #expect(Self.judge("b", "/acct/b", pool: .unreadable, backups: backup).position.owner == .unknown)
+        #expect(Self.judge("x", "/acct/x", pool: .unreadable, backups: backup).position.owner == .own)
+    }
+
+    /// 홈이 없는 대여 기록의 레인에 결속된 계정은 그 슬롯의 대여 단계로 가른다.
+    @Test func boundAccountOnABorrowLaneWithoutAHomeFollowsThePhase() {
+        let pool = Self.pool(["b"], [("cc", "b", 4)])
+        for phase in BorrowPhase.allPhases {
+            let during = UsageSlotRecords.owner(during: phase)
+            let expected = during == .own ? UsageSlotOwner.boundLane(configDir: "/lanes/cc", generation: 4) : during
+            let actual = Self.judge("b", "/acct/b", pool: pool,
+                                    borrow: .valid(Self.borrowRecord(phase: phase, lane: "/lanes/cc")))
+            #expect(actual.position.owner == expected, "\(phase)")
+        }
+    }
+
+    /// 위치의 표식은 그 계정에 닿는 기록만 싣는다 — 무관한 재결속·차용이 수집을 헛되이 멈추지 않는다.
+    @Test func positionChangesOnlyWithTheRecordsThatReachTheAccount() {
+        var first = Self.borrowRecord(phase: .borrowed(.steady), lane: "/lanes/cci", donor: "/acct/donor")
+        first.home = "h"
+        var renewed = first
+        renewed.nonce = "m"
+        var converting = Self.borrowRecord(phase: .borrowed(.convert), lane: "/lanes/cci", donor: "/acct/donor")
+        converting.home = "h"
+        func judge(_ id: String, _ dir: String, cc: Int64, _ record: BorrowRecord) -> UsageSlotJudgement {
+            Self.judge(id, dir, pool: Self.pool(["b", "h", "x"], [("cc", "b", cc)]), borrow: .valid(record))
+        }
+        // 결속 계정은 자기 레인의 재결속에만 움직인다.
+        let bound = judge("b", "/acct/b", cc: 4, first)
+        #expect(judge("b", "/acct/b", cc: 6, first) != bound)
+        #expect(judge("b", "/acct/b", cc: 4, renewed) == bound)
+        #expect(judge("b", "/acct/b", cc: 4, converting) == bound)
+        // 대여의 홈과 기증자는 그 대여에만 움직인다.
+        for (id, dir) in [("h", "/lanes/cci"), ("donor", "/acct/donor")] {
+            let position = judge(id, dir, cc: 4, first)
+            #expect(judge(id, dir, cc: 6, first) == position, "\(id)")
+            #expect(judge(id, dir, cc: 4, renewed) != position, "\(id)")
+            #expect(judge(id, dir, cc: 4, converting) != position, "\(id)")
+        }
+        // 어디에도 닿지 않는 계정은 움직이지 않는다.
+        let free = judge("x", "/acct/x", cc: 4, first)
+        #expect(judge("x", "/acct/x", cc: 6, converting) == free)
+    }
+
+    /// 레인에 걸린 계정이 다른 레인에 결속되면 자기 디렉터리의 신원은 남의 것이라 발행은 파킹과 같게 읽는다.
+    @Test func rowOfALaneAccountBoundElsewhereUsesTheVaultOrganization() {
+        let directory = OrgHash(organizationUUID: "directory"), vault = OrgHash(organizationUUID: "vault")
+        let positions = UsageAccountPositions(
+            records: UsageSlotRecords(borrow: .absent, pool: Self.pool(["a", "b"], [("cc", "b", 4), ("cci", "a", 2)]),
+                                      backups: [:]),
+            laneConfigRoots: Self.laneRoots, vaultOrg: { $0 == "a" ? vault : nil })
+        let linked = Self.laneAccount("a", "/lanes/cc")
+        #expect(positions.owner(of: linked) == .parked)
+        #expect(positions.orgHash(of: linked, directoryOrg: directory) == vault)
+        let free = Self.laneAccount("a", "/acct/a")
+        #expect(positions.owner(of: free) == .boundLane(configDir: "/lanes/cci", generation: 2))
+        #expect(positions.orgHash(of: free, directoryOrg: directory) == directory)
     }
 
     /// 프로덕션 판독은 판정마다 풀 파일·재결속 백업·대여 기록을 다시 읽는다.
@@ -1080,14 +1384,23 @@ final class CollectReadCount: @unchecked Sendable {
     }
 }
 
-/// 자격 파일 신호를 받은 계정 id.
+/// 자격 파일 신호를 받은 계정 id 와 그 신호가 향한 설정 디렉터리.
 final class CollectSignals: @unchecked Sendable {
     private let lock = NSLock()
-    private var ids: [String] = []
+    private var sent: [(id: String, directory: String)] = []
 
-    func append(_ id: String) { lock.lock(); ids.append(id); lock.unlock() }
+    func append(_ id: String, directory: String) { lock.lock(); sent.append((id, directory)); lock.unlock() }
 
-    var all: [String] { lock.lock(); defer { lock.unlock() }; return ids }
+    var all: [String] { lock.lock(); defer { lock.unlock() }; return sent.map(\.id) }
+
+    var directories: [String] { lock.lock(); defer { lock.unlock() }; return sent.map(\.directory) }
+}
+
+/// 정한 슬롯에만 다른 판정을 답하는 접근 점검. 나머지 슬롯은 읽을 수 있다.
+struct CollectSlotAccess: LoginCredentialAccessChecking {
+    let verdicts: [KeychainSlot: LoginAccessVerdict]
+
+    func check(_ slot: KeychainSlot) -> LoginAccessVerdict { verdicts[slot] ?? .readable }
 }
 
 /// 시험이 정하는 남은 수명.
