@@ -902,18 +902,33 @@ import Testing
     @Test func forcingConditions() {
         let confirmed = BorrowTriggerOutcome(saturated: [:], confirmed: [.fiveHour: F.reset])
         let saturated = BorrowTriggerOutcome(saturated: [.sevenDay: F.reset], confirmed: [:])
-        #expect(!BorrowPolicy.forcing(alarm: confirmed, waitNamesDonorGroup: false, pinNamesDonorGroup: false,
-                                      dwellMet: false))
         #expect(BorrowPolicy.forcing(alarm: confirmed, waitNamesDonorGroup: false, pinNamesDonorGroup: false,
-                                     dwellMet: true))
+                                     dwellMet: false).isEmpty)
+        #expect(BorrowPolicy.forcing(alarm: confirmed, waitNamesDonorGroup: false, pinNamesDonorGroup: false,
+                                     dwellMet: true).causes == [.confirmed])
         #expect(BorrowPolicy.forcing(alarm: saturated, waitNamesDonorGroup: false, pinNamesDonorGroup: false,
-                                     dwellMet: false))
-        #expect(!BorrowPolicy.forcing(alarm: .none, waitNamesDonorGroup: true, pinNamesDonorGroup: false,
-                                      dwellMet: false))
+                                     dwellMet: false).causes == [.saturated])
         #expect(BorrowPolicy.forcing(alarm: .none, waitNamesDonorGroup: true, pinNamesDonorGroup: false,
-                                     dwellMet: true))
-        #expect(!BorrowPolicy.forcing(alarm: .none, waitNamesDonorGroup: false, pinNamesDonorGroup: false,
-                                      dwellMet: true))
+                                     dwellMet: false).isEmpty)
+        #expect(BorrowPolicy.forcing(alarm: .none, waitNamesDonorGroup: true, pinNamesDonorGroup: false,
+                                     dwellMet: true).causes == [.wait])
+        #expect(BorrowPolicy.forcing(alarm: .none, waitNamesDonorGroup: false, pinNamesDonorGroup: false,
+                                     dwellMet: true).isEmpty)
+        // 경보·대기 원인은 고정 없이도 이른 반환을 연다.
+        for alarm in [confirmed, saturated] {
+            #expect(BorrowPolicy.forcing(alarm: alarm, waitNamesDonorGroup: true, pinNamesDonorGroup: true,
+                                         dwellMet: true).permitsEarlyReturn)
+        }
+    }
+
+    /// 원인은 선언 순서(`saturated`·`confirmed`·`wait`·`pin`)로 늘어선다.
+    @Test func forcingCausesAreOrdered() {
+        let both = BorrowTriggerOutcome(saturated: [.sevenDay: F.reset], confirmed: [.fiveHour: F.reset])
+        let all = BorrowPolicy.forcing(alarm: both, waitNamesDonorGroup: true, pinNamesDonorGroup: true, dwellMet: true)
+        #expect(all.orderedCauses == [.saturated, .confirmed, .wait, .pin])
+        #expect(all.orderedCauses.map(\.rawValue) == ["saturated", "confirmed", "wait", "pin"])
+        #expect(BorrowForcing([.pin, .wait]).orderedCauses == [.wait, .pin])
+        #expect(BorrowForcing().orderedCauses.isEmpty)
     }
 
     /// 경보만으로 체인이 강제되는가 — 포화는 체류와 무관하게, 확인 경보는 체류를 채웠을 때만 참이다.
@@ -938,23 +953,30 @@ import Testing
             BorrowTriggerOutcome(saturated: [.fiveHour: F.reset], confirmed: [:]),
         ]
         for alarm in alarms {
-            #expect(BorrowPolicy.forcing(alarm: alarm, waitNamesDonorGroup: false, pinNamesDonorGroup: false,
-                                         dwellMet: dwellMet)
-                    == BorrowPolicy.alarmForcing(alarm: alarm, dwellMet: dwellMet))
-            #expect(BorrowPolicy.forcing(alarm: alarm, waitNamesDonorGroup: false, pinNamesDonorGroup: true,
-                                         dwellMet: dwellMet))
-            #expect(BorrowPolicy.forcing(alarm: alarm, waitNamesDonorGroup: true, pinNamesDonorGroup: false,
-                                         dwellMet: dwellMet)
-                    == (dwellMet || BorrowPolicy.alarmForcing(alarm: alarm, dwellMet: dwellMet)))
+            let alarmOnly = BorrowPolicy.forcing(alarm: alarm, waitNamesDonorGroup: false, pinNamesDonorGroup: false,
+                                                 dwellMet: dwellMet)
+            #expect(!alarmOnly.isEmpty == BorrowPolicy.alarmForcing(alarm: alarm, dwellMet: dwellMet))
+            #expect(alarmOnly.permitsEarlyReturn == !alarmOnly.isEmpty)
+            let pinned = BorrowPolicy.forcing(alarm: alarm, waitNamesDonorGroup: false, pinNamesDonorGroup: true,
+                                              dwellMet: dwellMet)
+            #expect(pinned.causes.contains(.pin))
+            #expect(pinned.causes.subtracting([.pin]) == alarmOnly.causes)
+            let waiting = BorrowPolicy.forcing(alarm: alarm, waitNamesDonorGroup: true, pinNamesDonorGroup: false,
+                                               dwellMet: dwellMet)
+            #expect(waiting.causes.contains(.wait) == dwellMet)
+            #expect(!waiting.isEmpty == (dwellMet || BorrowPolicy.alarmForcing(alarm: alarm, dwellMet: dwellMet)))
         }
     }
 
-    /// 기증자 그룹을 겨냥한 시각 고정은 체류 없이 강제를 세운다.
+    /// 기증자 그룹을 겨냥한 시각 고정은 체류 없이 강제를 세우지만, 고정만 선 강제는 이른 반환을 열지 않는다.
     @Test func pinNamingDonorGroupForcesBeforeDwell() {
-        #expect(BorrowPolicy.forcing(alarm: .none, waitNamesDonorGroup: false, pinNamesDonorGroup: true,
-                                     dwellMet: false))
-        #expect(BorrowPolicy.forcing(alarm: .none, waitNamesDonorGroup: false, pinNamesDonorGroup: true,
-                                     dwellMet: true))
+        for dwellMet in [false, true] {
+            let forcing = BorrowPolicy.forcing(alarm: .none, waitNamesDonorGroup: false, pinNamesDonorGroup: true,
+                                               dwellMet: dwellMet)
+            #expect(forcing.causes == [.pin])
+            #expect(!forcing.isEmpty)
+            #expect(!forcing.permitsEarlyReturn)
+        }
     }
 
     @Test func waitNamingDonorGroup() {
@@ -968,18 +990,45 @@ import Testing
         let met = BorrowReturnConditions(resetPassed: true, homeBelow: true, dwellMet: true)
         let resetAndHome = BorrowReturnConditions(resetPassed: true, homeBelow: true, dwellMet: false)
         let neither = BorrowReturnConditions(resetPassed: false, homeBelow: true, dwellMet: true)
+        let none = BorrowForcing()
+        let forced = BorrowForcing([.saturated])
+        let pinOnly = BorrowForcing([.pin])
+        let pinAndSaturated = BorrowForcing([.saturated, .pin])
         var asked = 0
         func chain(_ answer: Bool) -> () -> Bool { { asked += 1; return answer } }
 
-        #expect(BorrowPolicy.steadyDecision(conditions: met, forcing: false, chainAvailable: chain(true)) == .unborrow)
-        #expect(BorrowPolicy.steadyDecision(conditions: neither, forcing: false, chainAvailable: chain(true)) == .hold)
+        #expect(BorrowPolicy.steadyDecision(conditions: met, forcing: none, chainAvailable: chain(true)) == .unborrow)
+        #expect(BorrowPolicy.steadyDecision(conditions: neither, forcing: none, chainAvailable: chain(true)) == .hold)
         #expect(asked == 0)
-        #expect(BorrowPolicy.steadyDecision(conditions: resetAndHome, forcing: true, chainAvailable: chain(true)) == .unborrow)
+        #expect(BorrowPolicy.steadyDecision(conditions: resetAndHome, forcing: forced, chainAvailable: chain(true)) == .unborrow)
         #expect(asked == 0)
         // 체인이 막혔으면(플래그 꺼짐·인터록 닫힘·후보 없음) (1)·(2) 가 서지 않는 한 유지한다.
-        #expect(BorrowPolicy.steadyDecision(conditions: neither, forcing: true, chainAvailable: chain(true)) == .chainUnborrow)
-        #expect(BorrowPolicy.steadyDecision(conditions: neither, forcing: true, chainAvailable: chain(false)) == .hold)
+        #expect(BorrowPolicy.steadyDecision(conditions: neither, forcing: forced, chainAvailable: chain(true)) == .chainUnborrow)
+        #expect(BorrowPolicy.steadyDecision(conditions: neither, forcing: forced, chainAvailable: chain(false)) == .hold)
         #expect(asked == 2)
+        // 고정만 선 강제는 리셋·홈이 서 있어도 반환하지 않고 체인을 묻는다.
+        #expect(BorrowPolicy.steadyDecision(conditions: resetAndHome, forcing: pinOnly,
+                                            chainAvailable: chain(true)) == .chainUnborrow)
+        #expect(BorrowPolicy.steadyDecision(conditions: resetAndHome, forcing: pinOnly,
+                                            chainAvailable: chain(false)) == .hold)
+        #expect(asked == 4)
+        // 고정과 포화 경보가 함께 서면 포화가 이른 반환을 열어 체인을 묻지 않는다.
+        #expect(BorrowPolicy.steadyDecision(conditions: resetAndHome, forcing: pinAndSaturated,
+                                            chainAvailable: chain(true)) == .unborrow)
+        #expect(asked == 4)
+        // 세 조건이 서면 고정만 선 강제에서도 평소처럼 반환한다.
+        #expect(BorrowPolicy.steadyDecision(conditions: met, forcing: pinOnly, chainAvailable: chain(true)) == .unborrow)
+        #expect(asked == 4)
+    }
+
+    @Test func returnReasonFollowsDecisionAndConditions() {
+        let met = BorrowReturnConditions(resetPassed: true, homeBelow: true, dwellMet: true)
+        let resetAndHome = BorrowReturnConditions(resetPassed: true, homeBelow: true, dwellMet: false)
+        #expect(BorrowPolicy.returnReason(decision: .unborrow, conditions: met) == .conditions)
+        #expect(BorrowPolicy.returnReason(decision: .unborrow, conditions: resetAndHome) == .forced)
+        #expect(BorrowPolicy.returnReason(decision: .chainUnborrow, conditions: resetAndHome) == .chain)
+        #expect(BorrowPolicy.returnReason(decision: .hold, conditions: met) == nil)
+        #expect([BorrowReturnReason.conditions, .forced, .chain].map(\.rawValue) == ["conditions", "forced", "chain"])
     }
 
     // MARK: - 트리거 창과 홈 창

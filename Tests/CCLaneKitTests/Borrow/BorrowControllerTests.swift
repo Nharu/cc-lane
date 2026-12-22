@@ -277,6 +277,9 @@ import Testing
         #expect(submitted.fields["intent"] == .string("borrow"))
         #expect(submitted.fields["outcome"] == .string("none->borrowed/settle"))
         #expect(submitted.fields["donor"] == .string("d1"))
+        // 차용 제출 행에는 반환 사유가 없다.
+        #expect(submitted.fields["return_reason"] == nil)
+        #expect(submitted.fields["forcing_causes"] == nil)
     }
 
     /// 한도 없는 계정만 남은 판독에서 — 기증자 후보의 5시간 창이 없어도 — 주간 순위로 기증자가 서고, 한도 없는
@@ -775,6 +778,9 @@ import Testing
         let rig = Self.steadyRig(home: Self.passedFive)
         await rig.controller().tick(now: F.now)
         #expect(rig.intents == [.unborrow(lane: .cc)])
+        let row = rig.events(BorrowController.Event.submitted).first
+        #expect(row?.fields["return_reason"] == .string("conditions"))
+        #expect(row?.fields["forcing_causes"] == nil)
     }
 
     @Test func steadyHoldsBeforeDwell() async {
@@ -805,6 +811,10 @@ import Testing
         await controller.tick(now: F.now)
         #expect(rig.intents == [.unborrow(lane: .cc)])
         #expect(await controller.chainMarker == nil)
+        // 경보 강제의 이른 반환은 남고, 반환 행이 그 사유와 원인을 싣는다.
+        let row = rig.events(BorrowController.Event.submitted).first
+        #expect(row?.fields["return_reason"] == .string("forced"))
+        #expect(row?.fields["forcing_causes"] == .array([.string("saturated")]))
     }
 
     /// 미상 홈 창으로 기록된 차용도 홈이 실시간으로 회복되면 반환한다.
@@ -2063,6 +2073,49 @@ extension BorrowControllerTests {
                                                          ("d2", "other-org", 0.3, 0.3)]))
             await controller.tick(now: F.now + 61)
             #expect(T.borrowDonors(rig) == ["d2"])
+        }
+
+        /// 리셋이 지나고 홈이 하한 아래여도 고정만 선 강제는 체류 전에 반환하지 않는다 — 고정 아닌 체인 후보가
+        /// 없으면 체류 내내 유지하고, 체류가 찬 틱에 세 조건으로 반환한다.
+        @Test func pinOnDonorGroupWithPassedResetHoldsUntilDwell() async {
+            let since = F.now - 100
+            let rig = T.steadyRig(home: T.passedFive, since: since, accounts: [F.ccAccount, F.account("d1")])
+            rig.setVisualPins([[Self.pin("d1")]])
+            let controller = rig.controller()
+            /// 그 틱에 막 발행된 사용량과 트래커 행.
+            func freshInputs(at now: Int64) {
+                rig.setUsage(T.usage(writtenAt: now - 5, [("cc", T.donorOrg, 0.3, 0.3), ("d1", T.donorOrg, 0.2, 0.3)]))
+                rig.setTracker([F.trackerRow(org: T.homeUUID, session: 20, weekly: 40, updated: now - 60)])
+            }
+            for now in [F.now, F.now + 600, F.now + 1200, since + BorrowPolicyConfig.dwellSeconds - 1] {
+                freshInputs(at: now)
+                await controller.tick(now: now)
+                #expect(rig.submitted.isEmpty, "체류 안 \(now - since)초")
+            }
+            let dwellEnd = since + BorrowPolicyConfig.dwellSeconds
+            freshInputs(at: dwellEnd)
+            await controller.tick(now: dwellEnd)
+            #expect(rig.intents == [.unborrow(lane: .cc)])
+            #expect(await controller.chainMarker == nil)
+            let rows = rig.events(BorrowController.Event.submitted)
+            #expect(rows.count == 1)
+            #expect(rows.first?.fields["return_reason"] == .string("conditions"))
+            #expect(rows.first?.fields["forcing_causes"] == nil)
+        }
+
+        /// 리셋이 지나고 홈이 하한 아래여도 고정만 선 강제는 고정 아닌 후보가 통과하면 첫 틱에 체인 반환을 내고,
+        /// 반환 행에 체인 사유와 고정 원인을 싣는다.
+        @Test func pinOnDonorGroupWithPassedResetChainsToUnpinned() async {
+            let rig = T.steadyRig(home: T.passedFive, since: F.now - 100)
+            rig.setVisualPins([[Self.pin("d1")]])
+            rig.setOutcome(T.returnStarted)
+            let controller = rig.controller()
+            await controller.tick(now: F.now)
+            #expect(rig.intents == [.unborrow(lane: .cc)])
+            #expect(await controller.chainMarker != nil)
+            let row = rig.events(BorrowController.Event.submitted).first
+            #expect(row?.fields["return_reason"] == .string("chain"))
+            #expect(row?.fields["forcing_causes"] == .array([.string("pin")]))
         }
 
         /// 고정이 기증자 그룹을 겨냥했는데 체인 탐색이 고정 그룹 후보밖에 고르지 못하면 유지하고, 체인 단계의

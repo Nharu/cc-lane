@@ -291,6 +291,46 @@ enum BorrowSteadyDecision: Sendable, Equatable {
     case chainUnborrow
 }
 
+/// `borrowed/steady` 한 틱에 선 강제와 그 원인. 비었으면 강제가 서지 않았다.
+struct BorrowForcing: Sendable, Equatable {
+    /// 강제 원인. 선언 순서가 감사 행 `forcing_causes` 의 순서다.
+    enum Cause: String, CaseIterable, Sendable {
+        /// 기증자 포화 경보(체류 무관).
+        case saturated
+        /// 체류를 채운 뒤의 기증자 두 발행 확인 경보.
+        case confirmed
+        /// 체류를 채운 뒤 기증자 그룹을 지명한 살아 있는 대기.
+        case wait
+        /// 기증자 그룹을 겨냥한 살아 있는 시각 고정(체류 무관).
+        case pin
+    }
+
+    let causes: Set<Cause>
+
+    init(_ causes: Set<Cause> = []) {
+        self.causes = causes
+    }
+
+    var isEmpty: Bool { causes.isEmpty }
+
+    /// 체류 전에 리셋 지남·홈 하한 미만만으로 반환해도 되는 강제인가 — `pin` 말고 다른 원인이 하나라도 있다.
+    /// 고정만 선 강제는 체인 이동만 일으킨다.
+    var permitsEarlyReturn: Bool { !causes.subtracting([.pin]).isEmpty }
+
+    /// 선언 순서로 늘어놓은 원인.
+    var orderedCauses: [Cause] { Cause.allCases.filter { causes.contains($0) } }
+}
+
+/// steady 가 낸 반환 제출의 사유. 감사 행 `return_reason` 의 값이다.
+enum BorrowReturnReason: String, Sendable, Equatable {
+    /// 세 조건(리셋 지남·홈 하한 미만·체류)이 섰다.
+    case conditions
+    /// 이른 반환을 여는 강제가 리셋 지남·홈 하한 미만만으로 반환했다.
+    case forced
+    /// 체인 반환.
+    case chain
+}
+
 /// 새 차용의 체류 기준점.
 enum BorrowDwellBasis: Sendable, Equatable {
     /// 기록이 없다. 기준점이 없으므로 기다리지 않는다.
@@ -712,13 +752,17 @@ enum BorrowPolicy {
         }
     }
 
-    /// 강제 조건 — 기증자의 두 발행 확인과 체류, 기증자 단발(체류를 건너뛴다), 기증자 그룹을 겨냥한 살아 있는
-    /// 시각 고정(체류를 건너뛴다), 기증자 그룹을 지명한 살아 있는 대기와 체류.
+    /// 강제 조건과 그 원인 — 기증자 단발(`saturated`, 체류 무관), 기증자의 두 발행 확인과 체류(`confirmed`),
+    /// 기증자 그룹을 지명한 살아 있는 대기와 체류(`wait`), 기증자 그룹을 겨냥한 살아 있는 시각 고정(`pin`, 체류
+    /// 무관). 고정은 체인 이동만 일으키고 이른 반환은 열지 않는다(`BorrowForcing.permitsEarlyReturn`).
     static func forcing(alarm: BorrowTriggerOutcome, waitNamesDonorGroup: Bool, pinNamesDonorGroup: Bool,
-                        dwellMet: Bool) -> Bool {
-        if alarmForcing(alarm: alarm, dwellMet: dwellMet) { return true }
-        if pinNamesDonorGroup { return true }
-        return dwellMet && waitNamesDonorGroup
+                        dwellMet: Bool) -> BorrowForcing {
+        var causes: Set<BorrowForcing.Cause> = []
+        if !alarm.saturated.isEmpty { causes.insert(.saturated) }
+        if dwellMet && !alarm.confirmed.isEmpty { causes.insert(.confirmed) }
+        if dwellMet && waitNamesDonorGroup { causes.insert(.wait) }
+        if pinNamesDonorGroup { causes.insert(.pin) }
+        return BorrowForcing(causes)
     }
 
     /// 경보만으로 체인이 강제되는가 — 기증자 포화는 즉시, 두 발행 확인 경보는 체류를 채운 뒤. 강제 판정과
@@ -727,14 +771,27 @@ enum BorrowPolicy {
         !alarm.saturated.isEmpty || (dwellMet && !alarm.confirmed.isEmpty)
     }
 
-    /// `borrowed/steady` 의 판단 순서. `chainAvailable` 은 플래그·인터록이 열리고 후보가 있는지이며,
-    /// 후보 평가가 비싸므로 필요할 때만 부른다.
-    static func steadyDecision(conditions: BorrowReturnConditions, forcing: Bool,
+    /// `borrowed/steady` 의 판단 순서. 세 조건이 서면 반환, 강제가 없으면 유지, 이른 반환을 여는 강제에서 리셋
+    /// 지남·홈 하한 미만이 서면 반환, 그 밖에는 체인 후보가 있으면 체인 반환이다. 고정만 선 강제는 리셋·홈이 서
+    /// 있어도 체인 이동만 묻는다. `chainAvailable` 은 플래그·인터록이 열리고 후보가 있는지이며, 후보 평가가
+    /// 비싸므로 필요할 때만 부른다.
+    static func steadyDecision(conditions: BorrowReturnConditions, forcing: BorrowForcing,
                                chainAvailable: () -> Bool) -> BorrowSteadyDecision {
         if conditions.isMet { return .unborrow }
-        guard forcing else { return .hold }
-        if conditions.resetAndHome { return .unborrow }
+        guard !forcing.isEmpty else { return .hold }
+        if forcing.permitsEarlyReturn, conditions.resetAndHome { return .unborrow }
         return chainAvailable() ? .chainUnborrow : .hold
+    }
+
+    /// steady 판단의 반환 사유. 세 조건에서 온 반환은 `conditions`, 그 밖의 반환은 강제가 연 `forced`, 체인
+    /// 반환은 `chain` 이고, 유지에는 사유가 없다.
+    static func returnReason(decision: BorrowSteadyDecision,
+                             conditions: BorrowReturnConditions) -> BorrowReturnReason? {
+        switch decision {
+        case .unborrow: return conditions.isMet ? .conditions : .forced
+        case .chainUnborrow: return .chain
+        case .hold: return nil
+        }
     }
 
     // MARK: - 차용
