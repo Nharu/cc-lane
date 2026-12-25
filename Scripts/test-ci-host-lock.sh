@@ -718,9 +718,16 @@ l_codes() {
     [ "$ok" = 1 ] && pass L3
 }
 
-# ── 산술 대조: 자기호스트 잡의 `timeout-minutes` = 훅 대기 여유 + H + W × (그 잡의 잠금 요청 수) ──
-# H 와 W 는 잠금 스크립트의 두 줄에서 계산한다. 훅 대기 여유는 스크립트가 쓰지 않으므로 여기 상수다.
+# ── 잡의 러너와 잠금 대조 ──
+# 세 워크플로의 모든 잡은 `runs-on` 이 아래 두 값 가운데 하나와 글자 그대로 같아야 한다.
+#   변수로 고르는 잡 — 잠금을 요청하지 않고 잡 수준 `timeout-minutes` 도 두지 않는다. GitHub 러너는
+#     잡마다 새 VM 이라 나눠 쓸 호스트가 없다.
+#   맥에 고정한 잡 — `timeout-minutes` = 훅 대기 여유 + H + W × (그 잡의 잠금 요청 수)이고 7200 을 넘지
+#     않는다. H 와 W 는 잠금 스크립트의 두 줄에서 계산한다. 훅 대기 여유는 스크립트가 쓰지 않으므로
+#     여기 상수다.
 HOOK_WAIT_MINUTES=1440
+RUNS_ON_VARIABLE="\${{ fromJSON(vars.CC_LANE_CI_RUNNER == 'mac' && '[\"self-hosted\",\"cc-lane-mac\"]' || '[\"xcode-27\"]') }}"
+RUNS_ON_MAC='[self-hosted, cc-lane-mac]'
 a_arith() {
     local h r w out
     h="$(sed -n 's/^H_MINUTES=\([0-9][0-9]*\)$/\1/p' "$LOCKSH")"
@@ -731,18 +738,29 @@ a_arith() {
     fi
     w=$(((r - 1) * h))
     out="$(for f in ci.yml t1-gate.yml api-surface-guard.yml; do
-        awk -v q="$HOOK_WAIT_MINUTES" -v h="$h" -v w="$w" -v file="$f" '
+        awk -v q="$HOOK_WAIT_MINUTES" -v h="$h" -v w="$w" -v file="$f" \
+            -v variable="$RUNS_ON_VARIABLE" -v mac="$RUNS_ON_MAC" '
             function flush() {
-                if (job == "" || !mac) return
-                n++
-                want = q + h + w * acq
-                if (tm != want) printf "%s %s: timeout-minutes %s, 기대 %d\n", file, job, tm, want
-                if (tm + 0 > 7200) printf "%s %s: timeout-minutes %s 가 7200 을 넘는다\n", file, job, tm
+                if (job == "") return
+                if (runner == variable) {
+                    n++
+                    if (acq > 0) printf "%s %s: 변수로 고르는 잡이 잠금을 %d번 요청한다\n", file, job, acq
+                    if (tm != "") printf "%s %s: 변수로 고르는 잡에 timeout-minutes %s 가 있다\n", file, job, tm
+                } else if (runner == mac) {
+                    n++
+                    want = q + h + w * acq
+                    if (tm != want) printf "%s %s: timeout-minutes %s, 기대 %d\n", file, job, tm, want
+                    if (tm + 0 > 7200) printf "%s %s: timeout-minutes %s 가 7200 을 넘는다\n", file, job, tm
+                } else if (runner == "") {
+                    printf "%s %s: runs-on 이 없다\n", file, job
+                } else {
+                    printf "%s %s: runs-on 이 정한 두 값이 아니다: %s\n", file, job, runner
+                }
             }
             /^jobs:/ { injobs = 1; next }
             !injobs { next }
-            /^  [A-Za-z0-9_-]+:[ \t]*$/ { flush(); job = $1; sub(/:$/, "", job); mac = 0; tm = ""; acq = 0; next }
-            /^    runs-on:/ && /cc-lane-mac/ { mac = 1 }
+            /^  [A-Za-z0-9_-]+:[ \t]*$/ { flush(); job = $1; sub(/:$/, "", job); runner = ""; tm = ""; acq = 0; next }
+            /^    runs-on: / { runner = substr($0, length("    runs-on: ") + 1) }
             /^    timeout-minutes:/ { tm = $2 }
             !/^[ \t]*#/ && job != "" && $0 ~ ("acquire (sh|ex) " job "( |$)") { acq++ }
             END { flush(); printf "잡 %d\n", n }
@@ -751,7 +769,7 @@ a_arith() {
     if printf '%s\n' "$out" | grep -qv '^잡 '; then
         fail A1 "$(printf '%s\n' "$out" | grep -v '^잡 ' | tr '\n' ';')"
     elif printf '%s\n' "$out" | grep -q '^잡 0$'; then
-        fail A1 "자기호스트 잡을 찾지 못한 워크플로가 있다"
+        fail A1 "잡을 찾지 못한 워크플로가 있다"
     else
         pass A1
     fi
