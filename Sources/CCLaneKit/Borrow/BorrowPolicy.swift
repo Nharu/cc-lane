@@ -270,17 +270,23 @@ struct BorrowHomeLive: Sendable, Equatable {
 
 /// 반환의 세 조건.
 struct BorrowReturnConditions: Sendable, Equatable {
-    /// (1) 기록된 트리거 창의 리셋이 지났다. 리셋을 따질 창이 없는 트리거(`manual`·`rejected`)이거나
-    /// 기록된 트리거 창의 리셋을 모르면 참이고, 그 대신 (2) 가 두 실시간 창을 모두 요구한다.
+    /// 기록된 트리거 창의 리셋이 지났다. 리셋을 따질 창이 없는 트리거(`manual`·`rejected`)이거나 기록된 트리거
+    /// 창의 리셋을 모르면 참이고, 그때 반환은 (2) 와 (3) 이 정한다.
     let resetPassed: Bool
+    /// 트리거 창의 실시간 홈 사용률이 반환 하한 미만이다. 트리거 창이 없거나 실시간 값을 모르면 거짓이다.
+    let homeRecovered: Bool
     /// (2) 홈이 하한 아래다.
     let homeBelow: Bool
     /// (3) 차용 뒤 체류가 지났다.
     let dwellMet: Bool
 
-    var isMet: Bool { resetPassed && homeBelow && dwellMet }
+    /// (1) 트리거 창이 풀렸다 — 기록된 리셋이 지났거나, 그 전이라도 홈 사용률이 회복됐다.
+    var windowCleared: Bool { resetPassed || homeRecovered }
+    var isMet: Bool { windowCleared && homeBelow && dwellMet }
     /// 체류를 뺀 (1)·(2).
-    var resetAndHome: Bool { resetPassed && homeBelow }
+    var metExceptDwell: Bool { windowCleared && homeBelow }
+    /// 기록된 리셋 전인데 홈 사용률로 (1) 이 섰다.
+    var clearedByUsageOnly: Bool { !resetPassed && homeRecovered }
 }
 
 /// `borrowed/steady` 한 틱의 판단.
@@ -313,7 +319,7 @@ struct BorrowForcing: Sendable, Equatable {
 
     var isEmpty: Bool { causes.isEmpty }
 
-    /// 체류 전에 리셋 지남·홈 하한 미만만으로 반환해도 되는 강제인가 — `pin` 말고 다른 원인이 하나라도 있다.
+    /// 체류 전에 트리거 창 풀림·홈 하한 미만만으로 반환해도 되는 강제인가 — `pin` 말고 다른 원인이 하나라도 있다.
     /// 고정만 선 강제는 체인 이동만 일으킨다.
     var permitsEarlyReturn: Bool { !causes.subtracting([.pin]).isEmpty }
 
@@ -323,9 +329,9 @@ struct BorrowForcing: Sendable, Equatable {
 
 /// steady 가 낸 반환 제출의 사유. 감사 행 `return_reason` 의 값이다.
 enum BorrowReturnReason: String, Sendable, Equatable {
-    /// 세 조건(리셋 지남·홈 하한 미만·체류)이 섰다.
+    /// 세 조건(트리거 창 풀림·홈 하한 미만·체류)이 섰다.
     case conditions
-    /// 이른 반환을 여는 강제가 리셋 지남·홈 하한 미만만으로 반환했다.
+    /// 이른 반환을 여는 강제가 트리거 창 풀림·홈 하한 미만만으로 반환했다.
     case forced
     /// 체인 반환.
     case chain
@@ -711,7 +717,11 @@ enum BorrowPolicy {
         return BorrowHomeLive(fiveHour: live(success.fiveHour), sevenDay: live(success.sevenDay))
     }
 
-    /// 반환의 세 조건 — 기록된 트리거 창의 리셋이 지남, 홈이 하한 미만, 체류 충족.
+    /// 반환의 세 조건 — 트리거 창이 풀림, 홈이 하한 미만, 체류 충족.
+    ///
+    /// 트리거 창은 기록된 리셋이 지났거나, 그 전이라도 그 창의 실시간 홈 사용률이 하한 미만이면 풀린다. 리셋
+    /// 시각은 그대로인데 사용률만 비는 일이 있기 때문이다. 실시간 값을 모르면 기록된 사용률로 대신하지 않고
+    /// 기록된 리셋을 기다린다.
     ///
     /// 홈 하한은 창마다 본다. 실시간 창을 알면 그 값이 하한 미만이어야 하고, 모르면 기록된 그 창이
     /// 하한 미만이었거나 그 창의 리셋이 지났을 때 선다. 트리거 창이 `manual`·`rejected` 이거나 없거나,
@@ -719,7 +729,7 @@ enum BorrowPolicy {
     /// 창별 규칙으로 본다 — 홈의 최신 사용률이 보이면 기록된 값보다 그 값이 앞선다.
     ///
     /// 홈이 5시간 한도 없음으로 기록된 차용은 홈 하한을 주간 창만으로 본다. 트리거 창이 `fiveHour` 여도(체인
-    /// 차용이 이전 기록의 트리거 창을 넘긴 경우) 리셋 조건은 주간 창의 리셋이다.
+    /// 차용이 이전 기록의 트리거 창을 넘긴 경우) 트리거 창의 리셋과 사용률은 주간 창으로 본다.
     static func returnConditions(record: BorrowRecord, live: BorrowHomeLive, now: Int64) -> BorrowReturnConditions {
         let dwellMet = now - record.sinceEpoch >= BorrowPolicyConfig.dwellSeconds
         let axes: [BorrowWindowKind] = record.homeFiveHourUnlimited ? [.sevenDay] : BorrowWindowKind.allCases
@@ -739,10 +749,16 @@ enum BorrowPolicy {
             if let resets = recorded.resetsAtEpoch, resets <= now { return true }
             return false
         }
-        guard let kind, let resets = reading(record.homeWindows, kind).resetsAtEpoch else {
-            return BorrowReturnConditions(resetPassed: true, homeBelow: homeBelow, dwellMet: dwellMet)
+        var homeRecovered = false
+        if let kind, let utilization = live.utilization(kind) {
+            homeRecovered = utilization < BorrowPolicyConfig.returnFloor.value(kind)
         }
-        return BorrowReturnConditions(resetPassed: resets <= now, homeBelow: homeBelow, dwellMet: dwellMet)
+        guard let kind, let resets = reading(record.homeWindows, kind).resetsAtEpoch else {
+            return BorrowReturnConditions(resetPassed: true, homeRecovered: homeRecovered, homeBelow: homeBelow,
+                                          dwellMet: dwellMet)
+        }
+        return BorrowReturnConditions(resetPassed: resets <= now, homeRecovered: homeRecovered, homeBelow: homeBelow,
+                                      dwellMet: dwellMet)
     }
 
     private static func reading(_ windows: BorrowHomeWindows, _ kind: BorrowWindowKind) -> BorrowWindowReading {
@@ -771,15 +787,15 @@ enum BorrowPolicy {
         !alarm.saturated.isEmpty || (dwellMet && !alarm.confirmed.isEmpty)
     }
 
-    /// `borrowed/steady` 의 판단 순서. 세 조건이 서면 반환, 강제가 없으면 유지, 이른 반환을 여는 강제에서 리셋
-    /// 지남·홈 하한 미만이 서면 반환, 그 밖에는 체인 후보가 있으면 체인 반환이다. 고정만 선 강제는 리셋·홈이 서
-    /// 있어도 체인 이동만 묻는다. `chainAvailable` 은 플래그·인터록이 열리고 후보가 있는지이며, 후보 평가가
+    /// `borrowed/steady` 의 판단 순서. 세 조건이 서면 반환, 강제가 없으면 유지, 이른 반환을 여는 강제에서 트리거
+    /// 창 풀림·홈 하한 미만이 서면 반환, 그 밖에는 체인 후보가 있으면 체인 반환이다. 고정만 선 강제는 그 두 조건이
+    /// 서 있어도 체인 이동만 묻는다. `chainAvailable` 은 플래그·인터록이 열리고 후보가 있는지이며, 후보 평가가
     /// 비싸므로 필요할 때만 부른다.
     static func steadyDecision(conditions: BorrowReturnConditions, forcing: BorrowForcing,
                                chainAvailable: () -> Bool) -> BorrowSteadyDecision {
         if conditions.isMet { return .unborrow }
         guard !forcing.isEmpty else { return .hold }
-        if forcing.permitsEarlyReturn, conditions.resetAndHome { return .unborrow }
+        if forcing.permitsEarlyReturn, conditions.metExceptDwell { return .unborrow }
         return chainAvailable() ? .chainUnborrow : .hold
     }
 

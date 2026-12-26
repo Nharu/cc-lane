@@ -762,15 +762,21 @@ import Testing
         fiveHour: BorrowWindowReading(utilizationBP: 9500, resetsAtEpoch: F.now + 1000),
         sevenDay: BorrowWindowReading(utilizationBP: 5000, resetsAtEpoch: F.now + 86_400))
 
+    /// 홈의 최신 5시간 사용률(%). 정하지 않으면 리셋이 남은 기록(`pendingFive`)은 아직 안 빈 95, 그 밖에는 20 이다.
+    private static func homeSessionPercent(_ given: Double?, home: BorrowHomeWindows) -> Double {
+        given ?? (home == pendingFive ? 95 : 20)
+    }
+
     private static func steadyRig(home: BorrowHomeWindows, since: Int64 = F.now - 4000, donorFive: Double = 0.2,
                                   trigger: BorrowTriggerWindow = .fiveHour,
-                                  accounts: [InventoryAccount] = [F.ccAccount, F.account("d1"), F.account("d2")])
-        -> BorrowControllerRig {
+                                  accounts: [InventoryAccount] = [F.ccAccount, F.account("d1"), F.account("d2")],
+                                  homeSession: Double? = nil) -> BorrowControllerRig {
         let rig = Self.rig(.valid(Self.record(.borrowed(.steady), since: since, trigger: trigger, home: home)),
                            accounts: accounts)
         rig.setUsage(Self.usage([("cc", Self.donorOrg, 0.3, 0.3), ("d1", Self.donorOrg, donorFive, 0.3),
                                  ("d2", "other-org", 0.1, 0.1)]))
-        rig.setCollection([F.homeObservation(org: Self.homeUUID, session: 20, weekly: 40, observed: F.now - 60)])
+        rig.setCollection([F.homeObservation(org: Self.homeUUID, session: homeSessionPercent(homeSession, home: home),
+                                             weekly: 40, observed: F.now - 60)])
         return rig
     }
 
@@ -781,6 +787,29 @@ import Testing
         let row = rig.events(BorrowController.Event.submitted).first
         #expect(row?.fields["return_reason"] == .string("conditions"))
         #expect(row?.fields["forcing_causes"] == nil)
+        #expect(row?.fields["return_basis"] == nil)
+    }
+
+    /// 기록된 리셋 전이라도 홈의 최신 사용률이 하한 미만이면 체류를 채운 차용은 반환하고, 행에 그 근거를 싣는다.
+    @Test func steadyReturnsOnHomeUsageBeforeReset() async {
+        let rig = Self.steadyRig(home: Self.pendingFive, homeSession: 20)
+        await rig.controller().tick(now: F.now)
+        #expect(rig.intents == [.unborrow(lane: .cc)])
+        let row = rig.events(BorrowController.Event.submitted).first
+        #expect(row?.fields["return_reason"] == .string("conditions"))
+        #expect(row?.fields["return_basis"] == .string("home_usage"))
+        #expect(row?.fields["forcing_causes"] == nil)
+    }
+
+    /// 리셋 전에 홈 관측이 없거나 생존 한계를 넘겼으면 체류를 채워도 유지한다.
+    @Test(arguments: [nil, Int64(1801)])
+    func steadyHoldsBeforeResetWithoutFreshHomeObservation(age: Int64?) async {
+        let rig = Self.steadyRig(home: Self.pendingFive)
+        rig.setCollection(age.map {
+            [F.homeObservation(org: Self.homeUUID, session: 20, weekly: 40, observed: F.now - $0)]
+        } ?? [])
+        await rig.controller().tick(now: F.now)
+        #expect(rig.submitted.isEmpty)
     }
 
     @Test func steadyHoldsBeforeDwell() async {
@@ -815,6 +844,21 @@ import Testing
         let row = rig.events(BorrowController.Event.submitted).first
         #expect(row?.fields["return_reason"] == .string("forced"))
         #expect(row?.fields["forcing_causes"] == .array([.string("saturated")]))
+        #expect(row?.fields["return_basis"] == nil)
+    }
+
+    /// 체류 전에 기증자가 포화면, 리셋 전이라도 홈이 비었을 때 체인 후보(d2)가 있어도 홈으로 반환한다.
+    @Test func forcedWithRecoveredHomeReturnsWithoutChain() async {
+        let rig = Self.steadyRig(home: Self.pendingFive, since: F.now - 100, donorFive: 1.0, homeSession: 20)
+        rig.setOutcome(Self.returnStarted)
+        let controller = rig.controller()
+        await controller.tick(now: F.now)
+        #expect(rig.intents == [.unborrow(lane: .cc)])
+        #expect(await controller.chainMarker == nil)
+        let row = rig.events(BorrowController.Event.submitted).first
+        #expect(row?.fields["return_reason"] == .string("forced"))
+        #expect(row?.fields["forcing_causes"] == .array([.string("saturated")]))
+        #expect(row?.fields["return_basis"] == .string("home_usage"))
     }
 
     /// 미상 홈 창으로 기록된 차용도 홈이 실시간으로 회복되면 반환한다.
@@ -1006,7 +1050,7 @@ import Testing
         let rig = Self.rig(.valid(Self.record(.borrowed(.steady), home: Self.pendingFive)), accounts: accounts)
         rig.setUsage(Self.usage([("cc", Self.donorOrg, 0.3, 0.3), ("d1", Self.donorOrg, 0.2, 0.3),
                                  ("d2", "o2", 0.2, 0.2), ("d3", "o3", 0.1, 0.1)]))
-        rig.setCollection([F.homeObservation(org: Self.homeUUID, session: 20, weekly: 40, observed: F.now - 60)])
+        rig.setCollection([F.homeObservation(org: Self.homeUUID, session: 95, weekly: 40, observed: F.now - 60)])
         rig.setWaits([BorrowLiveWait(account: "d1", configDir: nil)])
         rig.setHaltHolds([[Self.held("d3")]])
         rig.setOutcome(Self.returnStarted)
@@ -1870,12 +1914,14 @@ extension BorrowControllerTests {
         /// 반환 조건이 서지 않는 공유 기록. 홈 5시간 리셋은 1000초 뒤다.
         private static func sharedRig(_ phase: BorrowPhase = .borrowed(.shared), written: Int64 = F.now - 100,
                                       home: BorrowHomeWindows = T.pendingFive,
-                                      donor: DirLiveness? = live) -> BorrowControllerRig {
+                                      donor: DirLiveness? = live,
+                                      homeSession: Double? = nil) -> BorrowControllerRig {
             var record = T.record(phase, written: written, home: home)
             record.share = true
             let rig = T.rig(.valid(record))
             rig.setUsage(T.usage([("cc", T.donorOrg, 0.3, 0.3), ("d1", T.donorOrg, 0.2, 0.3)]))
-            rig.setCollection([F.homeObservation(org: T.homeUUID, session: 20, weekly: 40, observed: F.now - 60)])
+            rig.setCollection([F.homeObservation(org: T.homeUUID, session: T.homeSessionPercent(homeSession, home: home),
+                                                 weekly: 40, observed: F.now - 60)])
             if let donor { rig.setCensus("/acct/d1", donor) }
             return rig
         }
@@ -2116,6 +2162,31 @@ extension BorrowControllerTests {
             let row = rig.events(BorrowController.Event.submitted).first
             #expect(row?.fields["return_reason"] == .string("chain"))
             #expect(row?.fields["forcing_causes"] == .array([.string("pin")]))
+            #expect(row?.fields["return_basis"] == nil)
+        }
+
+        /// 리셋 전에 홈이 비었어도 고정만 선 강제는 체류 전에 홈으로 반환하지 않는다 — 고정 아닌 후보가 없으면 유지한다.
+        @Test func pinOnDonorGroupWithRecoveredHomeHoldsBeforeDwell() async {
+            let rig = T.steadyRig(home: T.pendingFive, since: F.now - 100, accounts: [F.ccAccount, F.account("d1")],
+                                  homeSession: 20)
+            rig.setVisualPins([[Self.pin("d1")]])
+            await rig.controller().tick(now: F.now)
+            #expect(rig.submitted.isEmpty)
+        }
+
+        /// 같은 상황에서 고정 아닌 후보가 통과하면 체인으로 나가고, 반환 행에 홈 사용률 근거를 싣지 않는다.
+        @Test func pinOnDonorGroupWithRecoveredHomeChainsToUnpinned() async {
+            let rig = T.steadyRig(home: T.pendingFive, since: F.now - 100, homeSession: 20)
+            rig.setVisualPins([[Self.pin("d1")]])
+            rig.setOutcome(T.returnStarted)
+            let controller = rig.controller()
+            await controller.tick(now: F.now)
+            #expect(rig.intents == [.unborrow(lane: .cc)])
+            #expect(await controller.chainMarker != nil)
+            let row = rig.events(BorrowController.Event.submitted).first
+            #expect(row?.fields["return_reason"] == .string("chain"))
+            #expect(row?.fields["forcing_causes"] == .array([.string("pin")]))
+            #expect(row?.fields["return_basis"] == nil)
         }
 
         /// 고정이 기증자 그룹을 겨냥했는데 체인 탐색이 고정 그룹 후보밖에 고르지 못하면 유지하고, 체인 단계의

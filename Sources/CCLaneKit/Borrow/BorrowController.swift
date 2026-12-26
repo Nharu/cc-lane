@@ -777,7 +777,8 @@ package actor BorrowController {
             clearChainMarker(of: record)
             guard lockFree(wiring) else { return false }
             await submit(.unborrow(lane: .cc), key: .unborrow(.cc), wiring: wiring,
-                         returnReason: returnReason, forcingCauses: forcing.orderedCauses)
+                         returnReason: returnReason, forcingCauses: forcing.orderedCauses,
+                         returnedOnHomeUsage: conditions.clearedByUsageOnly)
         case .chainUnborrow:
             guard lockFree(wiring) else { return false }
             let outcome = await submit(.unborrow(lane: .cc), key: .unborrow(.cc), wiring: wiring,
@@ -894,12 +895,14 @@ package actor BorrowController {
     }
 
     /// 호출자가 먼저 `lockFree` 로 탐침한다. 감사 행을 쓴 뒤 결과를 돌려준다. `returnReason`·`forcingCauses` 는
-    /// steady 의 반환 제출만 넘긴다.
+    /// steady 의 반환 제출만 넘긴다. `returnedOnHomeUsage` 는 그 가운데 홈으로 돌아가는 반환만 넘긴다 — 체인 반환은
+    /// 기본값을 쓴다.
     @discardableResult
     private func submit(_ intent: MutationIntent, key: CoalescingKey,
                         wiring: BorrowControllerWiring, chained: Bool = false,
                         returnReason: BorrowReturnReason? = nil,
-                        forcingCauses: [BorrowForcing.Cause] = []) async -> MutationOutcome {
+                        forcingCauses: [BorrowForcing.Cause] = [],
+                        returnedOnHomeUsage: Bool = false) async -> MutationOutcome {
         let request = MutationRequest(intent: intent, precondition: .none, actor: .scheduler, coalescingKey: key)
         let outcome = await wiring.submitter.submit(request)
         notes.submitted = BorrowTickReport.Submitted(intent: intent, outcome: outcome, chained: chained)
@@ -907,7 +910,8 @@ package actor BorrowController {
         lastHold = [:]
         audit.append(event: Event.submitted, actor: .scheduler,
                      fields: Self.submittedFields(intent: intent, key: key, outcome: outcome,
-                                                  returnReason: returnReason, forcingCauses: forcingCauses))
+                                                  returnReason: returnReason, forcingCauses: forcingCauses,
+                                                  returnedOnHomeUsage: returnedOnHomeUsage))
         // 공유 동기화는 방향만 남긴다. 토큰에서 유도한 값은 싣지 않는다.
         if case .borrowTransitioned(let transition) = outcome, let sync = transition.shareSync {
             audit.append(event: Event.shareSync, actor: .scheduler, fields: ["direction": .string(sync.rawValue)])
@@ -951,11 +955,13 @@ package actor BorrowController {
     /// 성공 결과에는 `reason` 이 없다.
     ///
     /// steady 의 반환 제출이면 `return_reason`(`conditions`·`forced`·`chain`)을 싣고, 그 값이 `forced`·`chain`
-    /// 이면 그 틱에 선 강제 원인을 원인 선언 순서의 문자열 배열 `forcing_causes` 로 싣는다. CLI 수동 제출과 차용
-    /// 제출은 기본값을 써서 두 필드가 없다.
+    /// 이면 그 틱에 선 강제 원인을 원인 선언 순서의 문자열 배열 `forcing_causes` 로 싣는다. 기록된 리셋 시각 전에
+    /// 홈 사용률을 근거로 홈에 돌아가는 제출에만 `return_basis`(`home_usage`)를 싣는다 — 리셋이 지난 반환, 따질
+    /// 리셋이 없는 반환, 체인 반환에는 없다. CLI 수동 제출과 차용 제출은 기본값을 써서 세 필드가 없다.
     static func submittedFields(intent: MutationIntent, key: CoalescingKey, outcome: MutationOutcome,
                                 returnReason: BorrowReturnReason? = nil,
-                                forcingCauses: [BorrowForcing.Cause] = []) -> [String: AuditValue] {
+                                forcingCauses: [BorrowForcing.Cause] = [],
+                                returnedOnHomeUsage: Bool = false) -> [String: AuditValue] {
         var fields: [String: AuditValue] = [
             "intent": .string(intentName(key)),
             "outcome": .string(outcomeName(outcome)),
@@ -973,6 +979,7 @@ package actor BorrowController {
                 fields["forcing_causes"] = .array(forcingCauses.map { .string($0.rawValue) })
             }
         }
+        if returnedOnHomeUsage { fields["return_basis"] = .string("home_usage") }
         return fields
     }
 
