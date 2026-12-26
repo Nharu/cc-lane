@@ -2082,10 +2082,10 @@ extension BorrowControllerTests {
             let rig = T.steadyRig(home: T.passedFive, since: since, accounts: [F.ccAccount, F.account("d1")])
             rig.setVisualPins([[Self.pin("d1")]])
             let controller = rig.controller()
-            /// 그 틱에 막 발행된 사용량과 트래커 행.
+            /// 그 틱에 막 발행된 사용량과 수집 관측.
             func freshInputs(at now: Int64) {
                 rig.setUsage(T.usage(writtenAt: now - 5, [("cc", T.donorOrg, 0.3, 0.3), ("d1", T.donorOrg, 0.2, 0.3)]))
-                rig.setTracker([F.trackerRow(org: T.homeUUID, session: 20, weekly: 40, updated: now - 60)])
+                rig.setCollection([F.homeObservation(org: T.homeUUID, session: 20, weekly: 40, observed: now - 60)])
             }
             for now in [F.now, F.now + 600, F.now + 1200, since + BorrowPolicyConfig.dwellSeconds - 1] {
                 freshInputs(at: now)
