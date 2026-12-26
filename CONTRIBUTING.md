@@ -16,7 +16,7 @@ swift test --skip RealKeychainFixtureSuite
 ### CI for pull requests from forks
 
 - A pull request from a fork runs only the build and the fast tests above, on a GitHub-hosted macOS runner.
-- The full CI (including the STRICT canary on the self-hosted runner) does not run on fork pull requests. A maintainer reviews the change and then moves it to a branch in this repository to run the full CI.
+- The full CI (including the STRICT canary) does not run on fork pull requests. A maintainer reviews the change and then moves it to a branch in this repository to run the full CI.
 
 ### Not accepted
 
@@ -36,7 +36,7 @@ swift test --skip RealKeychainFixtureSuite
 ### 포크 PR 의 CI
 
 - 포크에서 온 PR 은 GitHub 호스트 macOS 러너에서 위의 빌드와 빠른 시험만 돕니다.
-- 전체 CI(자기호스트 러너의 STRICT 카나리 등)는 포크 PR 에서 돌지 않습니다. 관리자가 변경 내용을 본 뒤 이 저장소 안의 브랜치로 옮겨 전체 CI 를 돌립니다.
+- 전체 CI(STRICT 카나리 등)는 포크 PR 에서 돌지 않습니다. 관리자가 변경 내용을 본 뒤 이 저장소 안의 브랜치로 옮겨 전체 CI 를 돌립니다.
 
 ### 받지 않는 기여
 
