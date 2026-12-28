@@ -41,3 +41,5 @@ swift test --skip RealKeychainFixtureSuite
 ### 받지 않는 기여
 
 자동 스왑(`auto-swap`), 자동 대여(`auto-lending`), profile 원격 확인(`profile-check`)의 기본 꺼짐을 바꾸는 기여는 받지 않습니다.
+
+<!-- fork PR runner check -->
