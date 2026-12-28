@@ -17,11 +17,9 @@ name: CI
 # 지정하려는 의도**를 진술하며, 오늘 그 잡들은 빨개져도 어떤 머지도 막지 못한다. 잡의 건전성을
 # 논하는 주석들(「필수 게이트가 초록을 보고한다」 류)도 그 지정이 이뤄진 뒤의 상태를 말한다.
 #
-# **켜는 순서가 있다.** 이 글을 쓰는 시점에 이 레포는 Actions 과금이 차단돼 잡이 스텝을 한 개도
-# 실행하지 못한 채 실패한다. 그 상태에서 필수 체크를 켜면 보고되지 않는 체크가 모든 PR 을
-# 「Expected — waiting for status to be reported」에 영구히 묶는다. 과금이 복구되고 `main` 에
-# 대해 런이 한 번 완주한 다음에 켠다 — GitHub 은 최근 보고된 체크 이름만 후보로 제시하므로 런이
-# 설정보다 먼저여야 한다.
+# **켜는 순서가 있다.** 필수 체크는 `main` 에 대해 런이 한 번 완주한 다음에 켠다. 보고되지 않는
+# 체크를 필수로 두면 모든 PR 이 「Expected — waiting for status to be reported」에 영구히 묶이고,
+# GitHub 은 최근 보고된 체크 이름만 후보로 제시하므로 런이 설정보다 먼저여야 한다.
 #
 # **「보고된 체크를 전부 필수로」 방식으로 켜지 말 것.** 잡 수준 `continue-on-error: true` 는
 # 워크플로 런의 결론만 가릴 뿐 그 잡 자신의 체크런은 `failure` 로 남는다(이 레포에서 잡이 스텝을
@@ -153,42 +151,41 @@ env:
   RELEASE_FILTER: 'CanonJSON(Corpus|Golden)'
 
 # ── 러너 ────────────────────────────────────────────────────────────────────
-# 다섯 잡 모두 **자기호스트 러너**에서 돈다. 호스티드 러너는 이 레포의 Actions 과금이 차단돼
-# 잡마다 스텝을 하나도 실행하지 못한 채 실패했고, 자기호스트 러너는 호스티드 분을 쓰지 않는다.
-# `self-hosted` 를 함께 적는 것은 호스티드 러너와 우연히 매치되지 않게 하려는 것이고,
-# `cc-lane-mac` 은 이 레포 전용으로 등록한 러너를 지목한다.
+# 다섯 잡의 러너는 레포 변수 `CC_LANE_CI_RUNNER` 하나로 고른다. 변수가 없거나 값이 `mac` 이 아니면
+# GitHub 호스트 러너 `xcode-27` 에서 돌고, 값이 `mac` 이면 이 레포 전용으로 등록한 맥 러너에서 돈다.
+# 라벨을 그대로 값으로 쓰지 않으므로 잘못 적은 값은 없는 러너를 기다리지 않고 GitHub 러너로 간다.
+# 맥 쪽에 `self-hosted` 를 `cc-lane-mac` 과 함께 적는 것은 호스티드 러너와 우연히 매치되지 않게 하려는
+# 것이다. `t1-gate.yml` 과 `api-surface-guard.yml` 의 잡도 같은 식을 쓰므로 변수 하나가 세 파일의 잡을
+# 함께 옮긴다. 식이 잡마다 같은지는 `Scripts/test-ci-host-lock.sh` 가 대조한다.
 #
-# 호스티드에서 공짜로 얻던 성질 셋을 잃는다.
-#   (1) **병렬성** — 같은 라벨 `cc-lane-mac` 을 단 러너(최대 4대, 모두 한 호스트·한 계정)가
-#       잡을 나눠 받지만, 잡들이 호스트의 시간·프로세스 표·사용자 키체인 검색 목록을 함께 쓰므로
-#       호스트 전역 잠금 `Scripts/ci-host-lock.sh` 가 격리를 맡는다. 잠금 잡은 체크아웃 직후
-#       공유 잠금(`Host lock (shared)`)을 잡고, 판정이 호스트 상태에 기대는 구간 앞에서 배타
-#       잠금(`Host lock (exclusive)`)으로 바꾸며, 마지막 스텝 `Host lock release` 에서 놓는다.
-#       배타 구간은 다른 잡의 어떤 잠금 구간과도 겹치지 않는다. 러너가 한 대면 모든 획득이 곧바로
-#       성공한다. 작업 상한은 잠금을 쥔 동안의 과금 시간으로 잰다. 기기가 붐벼 부하가 코어 수를
-#       넘으면 잡의 프로세스가 실행 가능한데 CPU 를 받지 못한 몫을 빼고, 실행 가능한 프로세스가 없는
-#       시간(잠들어 멈춘 잡)은 그대로 과금한다. 한 잡이 잠금을 쥐는 벽시계는 보유 한도 H = 720분을
-#       넘지 않으므로, 한 번의 잠금 대기 상한은 W = (러너 수 4 − 1) × H = 2160분이다. 러너의 작업
-#       시작 훅이 체크아웃 전에 기기의 호스트 큐에서 기다리는 시간도 `timeout-minutes` 안에서 흐르고
-#       큐는 대기에 한도를 두지 않으므로, 자기호스트 잡마다 훅 대기 여유 Q = 1440분을 둔다. 그래서
-#       잡의 `timeout-minutes` = Q + H + W × (잠금 요청 수)이고 작업 상한과는 무관하다. 스텝 안의
-#       테스트 상한은 `ci-host-lock.sh limit` 이 같은 시계로 잰다. 러너 수나 H 를 바꾸면 세 워크플로의
-#       `timeout-minutes` 와 `Scripts/ci-host-lock.sh` 의 `H_MINUTES`·`RUNNERS` 를 같은 변경에서
-#       다시 계산한다. `Scripts/test-ci-host-lock.sh` 가 이 산술을 대조한다.
-#   (2) **깨끗한 워크스페이스** — 런마다 새 VM 이 아니라 같은 디렉터리를 다시 쓰므로 `.build`
-#       가 남는다. 섞인 빌드 산출물은 코드 결함 없이 테스트를 빨갛게 만들 수 있다.
-#   (3) **버려지는 키체인** — `keychain-fixture` 잡의 스위트는 `security create-keychain` 으로
-#       실제 키체인을 만든다. 호스티드에서는 버려지는 VM 이었지만 여기서는 러너를 띄운 사용자의
-#       환경이다. macOS 26.6 에서는 `login` 이 아닌 이름의 키체인이 검색 목록에 올라가지 않아
-#       목록이 오염되지 않지만, 그 성질은 OS 동작에 기댄 것이다. 그 잡이 실행 전후의 목록을 찍는
-#       것과 스위트의 전후 집합 동등 단언이 누수의 감시다.
+# 맥으로 되돌리려면 `gh variable set CC_LANE_CI_RUNNER --body mac`, 다시 GitHub 러너로 보내려면
+# `gh variable delete CC_LANE_CI_RUNNER` 를 실행한다. 바꾼 값은 그 뒤 새 푸시나 새 PR 로 만든 실행에서
+# 확인한다.
+#
+# 잡에 `timeout-minutes` 를 적지 않아 GitHub 의 기본 상한 360분이 걸린다. 멈춘 테스트는 그 전에
+# 스텝 안의 `Scripts/ci-host-lock.sh limit` 이 끊는다.
+#
+# GitHub 러너는 잡마다 새 VM 이다. 맥으로 되돌린 동안에는 다음 셋이 달라진다.
+#   (1) **잡이 겹친다** — 같은 라벨을 단 러너(최대 4대, 모두 한 호스트·한 계정)가 잡을 나눠 받고,
+#       이 잡들은 호스트 잠금을 쥐지 않는다. 그래서 코어·프로세스 표·사용자 키체인 검색 목록을 함께
+#       쓰고, `keychain-fixture`·`coordination-suite-guard`·`pool-saturation-deadline` 과 STRICT 잡이
+#       코드와 무관하게 실패할 수 있다. 맥에 고정해 잠금을 쥐는 잡이 따로 있어도, 잠금 없이 도는 잡이
+#       옆에 있으므로 그 잡의 격리도 보장되지 않는다.
+#   (2) **워크스페이스가 남는다** — 같은 디렉터리를 다시 쓰므로 `.build` 가 남는다. 섞인 빌드
+#       산출물은 코드 결함 없이 테스트를 빨갛게 만들 수 있다.
+#   (3) **키체인이 버려지지 않는다** — `keychain-fixture` 잡의 스위트는 `security create-keychain`
+#       으로 실제 키체인을 만드는데, 맥에서는 그곳이 러너를 띄운 사용자의 환경이다. macOS 26.6
+#       에서는 `login` 이 아닌 이름의 키체인이 검색 목록에 올라가지 않아 목록이 오염되지 않지만, 그
+#       성질은 OS 동작에 기댄 것이다. 그 잡이 실행 전후의 목록을 찍는 것과 스위트의 전후 집합 동등
+#       단언이 누수의 감시다.
 #
 # **포크에서 온 PR 에서는 다섯 잡 모두 건너뛴다.** 잡마다 둔 잡 수준 `if` 는 `push` 이거나 PR 의
-# head 저장소가 이 저장소일 때만 참이라, 워크플로 파일을 고치지 않은 보통의 포크 PR 은 이 러너
-# 호스트에 닿지 않는다. 포크 PR 의 빌드와 빠른 시험은 `fork-pr.yml` 이 GitHub 호스트 러너에서 맡는다.
+# head 저장소가 이 저장소일 때만 참이라, 변수가 `mac` 인 동안에도 워크플로 파일을 고치지 않은 보통의
+# 포크 PR 은 맥에 닿지 않는다. 포크 PR 의 빌드와 빠른 시험은 `fork-pr.yml` 이 GitHub 호스트 러너에서
+# 맡는다.
 # **이 `if` 는 포크 작성자를 막는 경계가 아니다.** `pull_request` 실행은 PR 의 병합 커밋에 있는
 # 워크플로 파일, 곧 그 PR 이 고친 파일을 쓴다. 포크가 자기 PR 에서 이 조건을 지우거나 자기호스트
-# 라벨을 쓰는 잡을 더하면, 실행이 허용되는 순간 그 코드가 이 러너 호스트에서 돈다. 그 경로를
+# 라벨을 쓰는 잡을 더하면, 실행이 허용되는 순간 그 코드가 맥에서 돈다. 그 경로를
 # 닫는 통제는 둘이고, 둘 다 공개 전환의 전제 조건으로 공개 전 확인표에 항목으로 둔다. 하나는
 # 저장소의 포크 PR 워크플로 승인 설정을 "Require approval for all external contributors" 로 두는
 # 것이고(GitHub 기본값인 처음 기여자만 승인은 커밋이나 PR 하나가 머지된 기여자를 승인 없이 돌린다), 다른
@@ -197,18 +194,12 @@ env:
 jobs:
   build-test:
     name: build-test
-    runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 6480
+    runs-on: ${{ fromJSON(vars.CC_LANE_CI_RUNNER == 'mac' && '["self-hosted","cc-lane-mac"]' || '["xcode-27"]') }}
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       # 가변 태그가 아니라 전체 SHA로 고정한다. **버전 업그레이드가 아니라 동작 변화 0의
       # 강화**이며, 핀 시점에 `v4`가 가리키던 커밋 그대로다.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      # 마지막 인자는 이 잡의 작업 상한(분)이다. 잠금 요청이 둘(공유, 배타)이라
-      # `timeout-minutes` 는 Q + H + 2W 다.
-      - name: Host lock (shared)
-        run: ./Scripts/ci-host-lock.sh acquire sh build-test 25
 
       - name: Show toolchain
         run: swift --version
@@ -264,16 +255,12 @@ jobs:
           fi
           exit "$fail"
 
-      - name: Host lock (exclusive)
-        run: |
-          "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" acquire ex build-test 25
-
-      # 잡 단위 `timeout-minutes` 만으로는 한 테스트의 행이 상한까지 러너를 태우고도 **어느 테스트인지
+      # 잡의 기본 상한(360분)만으로는 한 테스트의 행이 상한까지 러너를 태우고도 **어느 테스트인지
       # 남기지 않으므로**, 모든 테스트 호출을 개별 상한으로 감싼다. 둘은 대체 관계가 아니라 층이 다르다.
-      # 개별 상한은 `limit` 이 작업 상한과 같은 혼잡 보정 시계로 재고, 넘으면 124 로 끝난다.
+      # 개별 상한은 `limit` 이 혼잡 보정 시계로 재고, 넘으면 124 로 끝난다.
       - name: Test (debug)
         run: |
-          "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" limit 900 -- swift test --skip "$SKIP_SUITE"
+          ./Scripts/ci-host-lock.sh limit 900 -- swift test --skip "$SKIP_SUITE"
 
       # 세 검사 중 오늘 존재하는 것은 하나뿐이다. **없으면 건너뛰도록** 두는 이유는, 그렇게
       # 하지 않으면 이 워크플로가 뒤에 올 변경이 저작할 파일을 참조한다는 이유로 첫날부터 빨개지기
@@ -297,15 +284,9 @@ jobs:
           done
           exit "$fail"
 
-      - name: Host lock release
-        if: always()
-        run: |
-          if [ -x "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" ]; then "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" release; fi
-
   keychain-fixture:
     name: keychain-fixture
-    runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 6480
+    runs-on: ${{ fromJSON(vars.CC_LANE_CI_RUNNER == 'mac' && '["self-hosted","cc-lane-mac"]' || '["xcode-27"]') }}
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     # 이 스위트들은 임시 디렉터리에 `security create-keychain` 으로 픽스처 keychain 을 만들고
     # teardown 이 지운다. 한때 잠금 해제가 exit 51 로 실패했고 그것을 비대화형 셸의 제약으로
@@ -319,9 +300,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Host lock (shared)
-        run: ./Scripts/ci-host-lock.sh acquire sh keychain-fixture 25
-
       - name: Build
         run: swift build --build-tests
 
@@ -332,10 +310,6 @@ jobs:
           echo "fixture=$fixture"
           [ "$fixture" = "$COUNT_FIXTURE" ] || { echo "::error::픽스처 선택 수 $fixture != $COUNT_FIXTURE"; exit 1; }
 
-      - name: Host lock (exclusive)
-        run: |
-          "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" acquire ex keychain-fixture 25
-
       # 실행 전후의 search-list를 남긴다 — teardown이 사용자 검색 목록을 복구하는지가 이
       # 스위트의 계약이고, 러너에서 그것이 지켜지는지는 아직 측정되지 않았다.
       - name: Keychain search list (before)
@@ -343,27 +317,18 @@ jobs:
 
       - name: Test (debug, fixture keychain)
         run: |
-          "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" limit 900 -- swift test --filter "$SKIP_SUITE"
+          ./Scripts/ci-host-lock.sh limit 900 -- swift test --filter "$SKIP_SUITE"
 
       - name: Keychain search list (after)
         if: always()
         run: security list-keychains
 
-      - name: Host lock release
-        if: always()
-        run: |
-          if [ -x "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" ]; then "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" release; fi
-
   strict-pool-gate:
     name: strict-pool-gate
-    runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 6480
+    runs-on: ${{ fromJSON(vars.CC_LANE_CI_RUNNER == 'mac' && '["self-hosted","cc-lane-mac"]' || '["xcode-27"]') }}
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - name: Host lock (shared)
-        run: ./Scripts/ci-host-lock.sh acquire sh strict-pool-gate 35
 
       - name: Resolve timeout binary
         id: to
@@ -418,10 +383,6 @@ jobs:
           printf '%s\n' "$L" | grep -v "$SKIP_SUITE" | grep -Ev "$STRICT_FILTER" || true
           echo "::endgroup::"
 
-      - name: Host lock (exclusive)
-        run: |
-          "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" acquire ex strict-pool-gate 35
-
       # **`--no-parallel` 의 값은 실패를 줄이는 것이 아니라 실패 집합을 결정적으로 만드는 것이다.**
       # 깨끗한 체크아웃 실측에서 병렬 STRICT는 7/6/5로 흔들리고 `--no-parallel` STRICT는 7/7/7로
       # 세 번 모두 같은 집합에 고정되며 실패가 한 건 늘어난다. 늘어난 한 건은 플래그가 만든 것이
@@ -431,20 +392,13 @@ jobs:
       # 매 회 **실행 개수까지** 단언한다. 목록 유도만으로는 필터가 실제로는 더 적게 고르는
       # 경우가 통과해 버리고, 그 형태의 결함이 이 목록에서 실제로 관측됐다.
       #
-      # **회당 상한과 작업 상한은 서로를 구속한다.** 고정 오버헤드를 O, 번들 하나의 소요를 T 라
-      # 하면 이 스텝이 완주할 조건은 `O + 3·B·T ≤ 작업 상한` 이고 B 는 번들 수다. 한때
-      # 900초 × 3 = 45분이 작업 상한 35분을 넘어 내부 상한이 **발화할 기회 자체가 없었고**, 이 잡이
-      # 실제로 35분 13초에 취소됐다 — 취소는 실패와 달리 `::error::` 주석을 하나도 남기지 않아
-      # 인프라 문제로 오진된다. 지금은 번들이 셋이라 한 회가 세 번 돌므로 번들당 200초로 낮춰
-      # `O + 3 × 3 × 200초 = O + 30분 ≤ 35분` 을 닫는다. 실측 T 는 1초 미만이라(개발 기기에서
-      # 필터 적용 실행이 0.5초) 이 상한은 행이 걸린 실행을 끊는 용도이지 정상 실행을 죄지 않는다.
-      #
-      # 관측된 `O` 는 세 런에서 각각 28·31·50초로 **모두 1분 미만**이며, 이 잡의 스텝 시각
-      # (잡 시작 → 게이트 스텝 시작, 게이트 스텝 종료 → 잡 종료)에서 잰 값이다. 따라서
-      # `1 + 30 = 31 ≤ 35` 로 닫힌다. **바로 위의 「35분 13초」를 `O` 로 읽지 말 것** — 그 수는
-      # 취소된 런의 잡 전체 벽시계 시간이지 고정 오버헤드가 아니다. **둘 중 하나를 바꾸면
-      # 다른 하나를 반드시 다시 계산할 것.** 회당 상한과 작업 상한은 둘 다 혼잡 보정 시계로
-      # 잰다. 잡의 `timeout-minutes` 는 Q + H + 2W 이고 이 부등식과 무관하다.
+      # **번들당 상한의 합은 잡 상한 안에 들어야 한다.** 번들 하나에 200초를 주고 번들 셋을 세 회
+      # 돌리므로 합은 `3 × 3 × 200초 = 30분` 이고, 체크아웃과 빌드를 더해도 잡의 기본 상한 360분
+      # 안에 든다. 합이 잡 상한을 넘으면 내부 상한이 **발화할 기회 자체가 없이** 잡이 취소되는데,
+      # 취소는 실패와 달리 `::error::` 주석을 하나도 남기지 않아 인프라 문제로 오진된다. 번들당
+      # 상한이나 번들 수, 회차 수를 바꾸면 합을 다시 계산할 것. 번들 하나의 실측 소요는 1초 미만이라
+      # (개발 기기에서 필터 적용 실행이 0.5초) 이 상한은 행이 걸린 실행을 끊는 용도이지 정상 실행을
+      # 죄지 않는다. 상한은 `limit` 이 혼잡 보정 시계로 잰다.
       #
       # **출력을 버퍼링하지 않는다.** 명령 치환으로 전량 버퍼링하면 회당 상한만큼 로그가
       # 완전히 침묵하고, 잡이 그 사이에 죽으면 그 회차의 출력이 셸과 함께 사라진다. 어느
@@ -495,8 +449,8 @@ jobs:
           # 그래서 위치를 여기서 실제로 재어 그 디렉터리를 dyld 검색 경로로 넘긴다.
           #
           # 후보 목록이 빗나가도 조용히 빨개지지 않도록 유계 `find` 로 되받는다. 그 되받기는
-          # 후보가 전부 빗나간 경우에만 도는데, 그때 상한 120초가 고정 오버헤드 `O` 에 더해져도
-          # `3 + 30 = 33 ≤ 35` 로 작업 상한에 대한 아래 예산 부등식이 그대로 닫힌다.
+          # 후보가 전부 빗나간 경우에만 도는데, 그때 상한 120초가 더해져도 위의 합 30분과 함께
+          # 잡의 기본 상한 360분 안에 든다.
           DEVDIR="$(xcode-select -p)"
           FWDIR=""
           for c in \
@@ -583,7 +537,7 @@ jobs:
                 # 인자 없이 부른 것과 `--testing-library xctest` 로 부른 것이 둘 다 출력 0줄 ·
                 # exit 0 으로 동일했고, `--testing-library swift-testing` 을 준 것만 개수 줄을
                 # 인쇄했다(번들별로 36·1·1). 그 조용한 초록을 잡은 것이 아래 개수 대조다.
-                "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" limit 200 -- \
+                ./Scripts/ci-host-lock.sh limit 200 -- \
                   LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 DYLD_FRAMEWORK_PATH="$FWDIR" \
                   DYLD_LIBRARY_PATH="$LIBDIR" \
                   "$HELPER" --test-bundle-path "$TESTBIN" \
@@ -621,24 +575,15 @@ jobs:
           done
           exit "$fail"
 
-      - name: Host lock release
-        if: always()
-        run: |
-          if [ -x "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" ]; then "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" release; fi
-
   strict-full-canary:
     name: strict-full-canary
-    runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 6480
+    runs-on: ${{ fromJSON(vars.CC_LANE_CI_RUNNER == 'mac' && '["self-hosted","cc-lane-mac"]' || '["xcode-27"]') }}
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     # 비차단이다. 3회 연속 red면 이슈를 발행하거나 필수로 승격한다(그 승격은 저장소 설정 작업이라
     # 이 파일이 하지 못한다 — 파일 머리의 「이 파일에서 「필수」가 뜻하는 것」 참조).
     continue-on-error: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - name: Host lock (shared)
-        run: ./Scripts/ci-host-lock.sh acquire sh strict-full-canary 40
 
       - name: Resolve timeout binary
         id: to
@@ -673,10 +618,6 @@ jobs:
           echo "필수 STRICT 목록이 덮지 않는 항목:"
           printf '%s\n' "$L" | grep -Ev "$STRICT_FILTER" || true
 
-      - name: Host lock (exclusive)
-        run: |
-          "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" acquire ex strict-full-canary 40
-
       # **진입점만 바뀌었고 이 잡이 재는 대상은 종전과 같다.** 종전 명령은
       # `LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 <timeout> 1800 swift test` 였는데, 그것은 이 파일이
       # `strict-pool-gate` 의 빌드 스텝 주석에 실측으로 적어 둔 정지 조합 그 자체였다 — STRICT 를
@@ -695,11 +636,9 @@ jobs:
       # 진입점에 그대로 넘기고 그 기본값이 XCTest 인데, 이 패키지의 테스트는 전부 swift-testing
       # 이라 XCTest 쪽에는 한 건도 없다. 빠지면 helper 가 출력 한 줄 없이 exit 0 으로 끝난다.
       #
-      # **예산.** 회당 상한 1800초(30분)에 관측된 고정 오버헤드 1분 미만을 더해 `1 + 30 = 31 ≤ 40`
-      # 으로 작업 상한 40분 안에 닫힌다. 둘 중 하나를 바꾸면 다른 하나를 반드시 다시
-      # 계산할 것. 후보 목록이 빗나가 아래 유계 `find` 가 도는 경우에도 상한 120초가 더해져
-      # `3 + 30 = 33 ≤ 40` 으로 그대로 닫힌다. 잡의 `timeout-minutes` 는 Q + H + 2W 이고 이
-      # 예산과 무관하다.
+      # **예산.** 번들당 상한 600초에 번들이 셋이라 합은 30분이고, 체크아웃과 빌드를 더해도 잡의 기본
+      # 상한 360분 안에 든다. 후보 목록이 빗나가 아래 유계 `find` 가 도는 경우에 더해지는 상한 120초도
+      # 마찬가지다. 번들당 상한이나 번들 수를 바꾸면 합을 다시 계산할 것.
       - name: Test (STRICT, full suite)
         run: |
           HELPER="$(dirname "$(xcrun --find swift-build)")/../libexec/swift/pm/swiftpm-testing-helper"
@@ -787,15 +726,14 @@ jobs:
           # 되고, 나중에 `shell: bash` 가 붙으면 반대로 pipefail 이 켜져 `-e` 가 그 자리에서
           # 스텝을 죽인다. 아래 형태는 어느 쪽에서도 정확하다.
           #
-          # 번들당 상한은 600초이고 번들이 셋이라 합은 30분으로, 작업 상한 40분 안에 든다.
-          # 번들당 상한도 작업 상한과 같은 혼잡 보정 시계로 잰다.
+          # 번들당 상한 600초는 `limit` 이 혼잡 보정 시계로 잰다.
           : > "$RUNNER_TEMP/canary-run.log"
           rc=0
           for BUNDLE in "$@"; do
             TESTBIN="$BUNDLE/Contents/MacOS/$(basename "$BUNDLE" .xctest)"
             echo "--- $TESTBIN"
             ( set +e
-              "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" limit 600 -- \
+              ./Scripts/ci-host-lock.sh limit 600 -- \
                 LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 DYLD_FRAMEWORK_PATH="$FWDIR" \
                 DYLD_LIBRARY_PATH="$LIBDIR" \
                 "$HELPER" --test-bundle-path "$TESTBIN" \
@@ -836,22 +774,12 @@ jobs:
           # 먼저 갈라 놓았다.
           [ "$rc" = "0" ] || { echo "::error::STRICT 전체 스위트 실패(exit $rc)"; exit 1; }
 
-      - name: Host lock release
-        if: always()
-        run: |
-          if [ -x "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" ]; then "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" release; fi
-
   release-bytefidelity:
     name: release-bytefidelity
-    runs-on: [self-hosted, cc-lane-mac]
-    timeout-minutes: 4320
+    runs-on: ${{ fromJSON(vars.CC_LANE_CI_RUNNER == 'mac' && '["self-hosted","cc-lane-mac"]' || '["xcode-27"]') }}
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      # 잡 전체가 공유 잠금이다. 잠금 요청이 하나라 `timeout-minutes` 는 Q + H + W 다.
-      - name: Host lock (shared)
-        run: ./Scripts/ci-host-lock.sh acquire sh release-bytefidelity 30
 
       - name: Build (debug, for selection)
         run: swift build --build-tests
@@ -868,9 +796,4 @@ jobs:
             echo "::notice::바이트 충실 스위트가 0개입니다 — release 레그를 건너뜁니다"
             exit 0
           fi
-          "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" limit 900 -- swift test -c release --filter "$RELEASE_FILTER"
-
-      - name: Host lock release
-        if: always()
-        run: |
-          if [ -x "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" ]; then "$RUNNER_TEMP/ci-host-lock/ci-host-lock.sh" release; fi
+          ./Scripts/ci-host-lock.sh limit 900 -- swift test -c release --filter "$RELEASE_FILTER"
