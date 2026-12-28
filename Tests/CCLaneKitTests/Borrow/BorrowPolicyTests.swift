@@ -756,7 +756,10 @@ import Testing
         let above = BorrowHomeLive(fiveHour: 0.75, sevenDay: 0.5)
         for (resetAt, live, since, expected) in [
             (past, below, t - 1800, true),
-            (future, below, t - 1800, false),
+            (future, below, t - 1800, true),
+            (future, BorrowHomeLive.unknown, t - 1800, false),
+            (future, above, t - 1800, false),
+            (future, below, t - 1799, false),
             (past, above, t - 1800, false),
             (past, below, t - 1799, false),
         ] {
@@ -765,6 +768,59 @@ import Testing
                                      since: since)
             #expect(BorrowPolicy.returnConditions(record: record, live: live, now: t).isMet == expected)
         }
+    }
+
+    /// 주간 창이 일으킨 차용도 리셋 전에 최신 주간 사용률이 비면 반환 조건이 선다.
+    @Test func weeklyTriggerRecoversBeforeItsReset() {
+        let t = F.now
+        let record = Self.record(.borrowed(.steady), trigger: .sevenDay,
+                                 home: Self.homeWindows(five: 3000, fiveResets: t + 600, seven: 9800, sevenResets: t + 86_400),
+                                 since: t - 1800)
+        let conditions = BorrowPolicy.returnConditions(record: record, live: BorrowHomeLive(fiveHour: 0, sevenDay: 0), now: t)
+        #expect(!conditions.resetPassed)
+        #expect(conditions.homeRecovered && conditions.clearedByUsageOnly && conditions.isMet)
+    }
+
+    /// 리셋 전의 회복은 트리거 창의 반환 하한(5시간 0.7, 주간 0.9) 미만에서만 선다.
+    @Test(arguments: [
+        (BorrowTriggerWindow.fiveHour, 0.69, 0.1, true), (.fiveHour, 0.70, 0.1, false),
+        (.sevenDay, 0.1, 0.89, true), (.sevenDay, 0.1, 0.90, false),
+    ])
+    func recoveryFloorBoundaries(trigger: BorrowTriggerWindow, five: Double, seven: Double, recovered: Bool) {
+        let t = F.now
+        let record = Self.record(.borrowed(.steady), trigger: trigger,
+                                 home: Self.homeWindows(five: 9500, fiveResets: t + 600, seven: 9500, sevenResets: t + 600),
+                                 since: t - 1800)
+        let conditions = BorrowPolicy.returnConditions(record: record, live: BorrowHomeLive(fiveHour: five, sevenDay: seven),
+                                                       now: t)
+        #expect(!conditions.resetPassed)
+        #expect(conditions.homeRecovered == recovered)
+        #expect(conditions.isMet == recovered)
+    }
+
+    /// 트리거 창이 회복했어도 다른 창이 하한 이상이면 반환 조건은 서지 않는다.
+    @Test func recoveredTriggerWindowStillNeedsTheOtherWindowBelowFloor() {
+        let t = F.now
+        let record = Self.record(.borrowed(.steady), home: Self.homeWindows(five: 9500, fiveResets: t + 600,
+                                                                              seven: 3000, sevenResets: t + 600),
+                                 since: t - 1800)
+        let conditions = BorrowPolicy.returnConditions(record: record, live: BorrowHomeLive(fiveHour: 0.1, sevenDay: 0.9),
+                                                       now: t)
+        #expect(conditions.homeRecovered)
+        #expect(!conditions.metExceptDwell && !conditions.isMet)
+    }
+
+    /// 리셋 전의 회복은 생존 한계 안의 관측으로만 선다.
+    @Test(arguments: [(Int64(1800), true), (1801, false)])
+    func recoveryObservationAgeBoundary(age: Int64, returns: Bool) {
+        let t = F.now
+        let live = BorrowPolicy.homeLive(
+            observations: [Self.observation(org: "home-uuid", ageSeconds: age, session: 20, weekly: 40)],
+            homeOrg: OrgHash(organizationUUID: "home-uuid").value, now: t)
+        let record = Self.record(.borrowed(.steady), home: Self.homeWindows(five: 9500, fiveResets: t + 600,
+                                                                              seven: 3000, sevenResets: t + 600),
+                                 since: t - 1800)
+        #expect(BorrowPolicy.returnConditions(record: record, live: live, now: t).isMet == returns)
     }
 
     /// 기록된 트리거 창의 리셋을 모르면 따질 리셋이 없어 리셋 조건은 서고, 홈 하한은 창마다 실시간 창 또는 기록한
@@ -987,9 +1043,10 @@ import Testing
     }
 
     @Test func steadyDecisionOrder() {
-        let met = BorrowReturnConditions(resetPassed: true, homeBelow: true, dwellMet: true)
-        let resetAndHome = BorrowReturnConditions(resetPassed: true, homeBelow: true, dwellMet: false)
-        let neither = BorrowReturnConditions(resetPassed: false, homeBelow: true, dwellMet: true)
+        let met = BorrowReturnConditions(resetPassed: true, homeRecovered: false, homeBelow: true, dwellMet: true)
+        let resetAndHome = BorrowReturnConditions(resetPassed: true, homeRecovered: false, homeBelow: true, dwellMet: false)
+        let neither = BorrowReturnConditions(resetPassed: false, homeRecovered: false, homeBelow: true, dwellMet: true)
+        let recovered = BorrowReturnConditions(resetPassed: false, homeRecovered: true, homeBelow: true, dwellMet: false)
         let none = BorrowForcing()
         let forced = BorrowForcing([.saturated])
         let pinOnly = BorrowForcing([.pin])
@@ -1019,11 +1076,20 @@ import Testing
         // 세 조건이 서면 고정만 선 강제에서도 평소처럼 반환한다.
         #expect(BorrowPolicy.steadyDecision(conditions: met, forcing: pinOnly, chainAvailable: chain(true)) == .unborrow)
         #expect(asked == 4)
+        // 리셋 전이라도 홈 사용률이 회복됐으면 리셋이 지난 때와 같다 — 체류 전에는 포화만 반환을 연다.
+        #expect(BorrowPolicy.steadyDecision(conditions: recovered, forcing: none, chainAvailable: chain(true)) == .hold)
+        #expect(BorrowPolicy.steadyDecision(conditions: recovered, forcing: forced, chainAvailable: chain(true)) == .unborrow)
+        #expect(asked == 4)
+        #expect(BorrowPolicy.steadyDecision(conditions: recovered, forcing: pinOnly,
+                                            chainAvailable: chain(true)) == .chainUnborrow)
+        #expect(BorrowPolicy.steadyDecision(conditions: recovered, forcing: pinOnly,
+                                            chainAvailable: chain(false)) == .hold)
+        #expect(asked == 6)
     }
 
     @Test func returnReasonFollowsDecisionAndConditions() {
-        let met = BorrowReturnConditions(resetPassed: true, homeBelow: true, dwellMet: true)
-        let resetAndHome = BorrowReturnConditions(resetPassed: true, homeBelow: true, dwellMet: false)
+        let met = BorrowReturnConditions(resetPassed: true, homeRecovered: false, homeBelow: true, dwellMet: true)
+        let resetAndHome = BorrowReturnConditions(resetPassed: true, homeRecovered: false, homeBelow: true, dwellMet: false)
         #expect(BorrowPolicy.returnReason(decision: .unborrow, conditions: met) == .conditions)
         #expect(BorrowPolicy.returnReason(decision: .unborrow, conditions: resetAndHome) == .forced)
         #expect(BorrowPolicy.returnReason(decision: .chainUnborrow, conditions: resetAndHome) == .chain)
@@ -1277,7 +1343,7 @@ import Testing
                           sevenDay: BorrowWindowReading(utilizationBP: 3000, resetsAtEpoch: sevenResets))
     }
 
-    /// 홈 한도 없음 기록은 반환 하한을 주간만 보고, 트리거 창이 5시간이어도 리셋 조건을 주간 리셋으로 본다.
+    /// 홈 한도 없음 기록은 반환 하한을 주간만 보고, 트리거 창이 5시간이어도 리셋과 회복을 주간 창으로 본다.
     /// 기록이 거짓이면 지금 동작 그대로다.
     @Test func returnConditionsLookOnlyAtTheWeeklyAxis() {
         let t = F.now
@@ -1291,7 +1357,8 @@ import Testing
         let weeklyAhead = Self.home(fiveResets: t - 1, sevenResets: t + 600)
         let ahead = BorrowPolicy.returnConditions(record: Self.record(trigger: .fiveHour, home: weeklyAhead, unlimited: true),
                                                   live: live, now: t)
-        #expect(!ahead.resetPassed && ahead.homeBelow)
+        #expect(!ahead.resetPassed && ahead.homeRecovered)
+        #expect(ahead.homeBelow && ahead.isMet)
         #expect(!BorrowPolicy.returnConditions(record: Self.record(trigger: .sevenDay, home: weeklyPassed, unlimited: true),
                                                live: BorrowHomeLive(fiveHour: 0.1, sevenDay: 0.9), now: t).isMet)
     }
