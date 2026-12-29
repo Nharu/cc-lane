@@ -374,7 +374,8 @@ import Testing
 
     // MARK: - 조립
 
-    /// 회차의 읽기는 읽기용 저장소로, 갱신 잠금 안의 읽기와 쓰기는 갱신용 저장소로 간다.
+    /// 회차의 읽기는 읽기용 저장소로, 갱신 잠금 안의 읽기와 쓰기는 갱신용 저장소로 간다. 시계는 멈춰 있고 마감은
+    /// 시험이 당기지 않으면 울리지 않는다. 무장한 길이가 맞으면 넘긴 시계와 마감이 갱신기까지 간 것이다.
     @Test func assemblyKeepsTheReadingAndRefreshStoresApart() async throws {
         let trash = FixtureTrash()
         let fixture = try UsageFixture(trash: trash)
@@ -387,13 +388,20 @@ import Testing
         let reading = ScriptedBorrowKeychain(seed: [slot: expired])
         let refreshing = ScriptedBorrowKeychain(seed: [slot: expired])
         let transport = ScriptedHTTPTransport(replies: [Self.grantReply(), Self.usageReply()])
+        let monotonic = CollectMonotonic()
+        let arming = LoginTestDeadlineArming()
         let collection = UsageCollection.assemble(
             readingStore: reading, refreshStore: refreshing, access: CollectFixedAccess(verdict: .readable),
             keychainAccount: F.userName, usage: fixture.environment, engine: engine, credentialsSignal: .disabled,
-            transport: transport, lifetimeRemaining: { nil })
+            transport: transport, now: { Date(timeIntervalSince1970: TimeInterval(Self.start)) },
+            monotonic: { monotonic.now }, deadlineArming: arming, lifetimeRemaining: { nil })
         let round = await collection.collector.runRound(
             accounts: [BorrowPolicyFixture.account("assembly", configDir: configDir)])
         #expect(round.state.accounts["assembly"]?.lastReason == nil)
+        #expect(round.state.accounts["assembly"]?.lastAttemptAtEpoch == Self.start)
+        #expect(arming.armedDurations == [OAuthTokenRefresher.requestTimeout + OAuthTokenRefresher.requestGrace,
+                                          OAuthTokenRefresher.holdLimit])
+        #expect(await transport.requests(to: OAuthTokenRefresher.endpoint).count == 1)
         #expect(await reading.reads(of: slot) == 1)
         #expect(await reading.totalWriteAttempts == 0)
         #expect(await refreshing.reads(of: slot) > 0)

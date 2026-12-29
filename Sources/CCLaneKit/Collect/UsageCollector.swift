@@ -742,11 +742,15 @@ package struct UsageCollection: Sendable {
     /// 잠금 안의 읽기와 쓰기는 `refreshStore` 로 한다 — 잠금의 보유 상한은 짧은 읽기 제한을 전제로 잡혀 있다.
     /// 전송·갱신기·사용량 클라이언트·자격의 주인 판독·갱신 중지 표지 확인을 여기서 묶는다. 대여 기록은 사용량
     /// 디렉터리의 것을, 풀 파일과 재결속 백업은 엔진 vault 의 것을 판정마다 다시 읽는다. 레인·파킹 슬롯의 갱신은
-    /// 같은 엔진 vault 의 볼트 잠금을 쥔다.
+    /// 같은 엔진 vault 의 볼트 잠금을 쥔다. 회차 상한과 만료를 재는 시계, 갱신기의 단조 시계와 마감은 기본값이
+    /// 프로덕션의 것이다.
     static func assemble(readingStore: any KeychainStore, refreshStore: any KeychainStore,
                          access: any LoginCredentialAccessChecking, keychainAccount: String,
                          usage: UsageEnvironment, engine: EngineEnv, credentialsSignal: LaneCredentialsSignal,
                          transport: any OAuthHTTPTransport = OAuthURLSessionTransport(),
+                         now: @escaping @Sendable () -> Date = { Date() },
+                         monotonic: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
+                         deadlineArming: any LoginDeadlineArming = LoginDispatchDeadlineArming(),
                          lifetimeRemaining: @escaping @Sendable () -> Duration?) -> UsageCollection {
         let reader = LoginKeychainReader(store: readingStore, access: access)
         let refreshReader = LoginKeychainReader(store: refreshStore, access: access)
@@ -754,13 +758,14 @@ package struct UsageCollection: Sendable {
             keychainAccount: keychainAccount, reader: reader,
             refresher: OAuthTokenRefresher(reader: refreshReader, store: refreshStore, access: access,
                                            transport: transport,
-                                           lock: OAuthRefreshFileLock(vaultDirectory: engine.vaultRoot)),
-            client: OAuthUsageClient(transport: transport),
+                                           lock: OAuthRefreshFileLock(vaultDirectory: engine.vaultRoot),
+                                           now: now, monotonic: monotonic, deadlineArming: deadlineArming),
+            client: OAuthUsageClient(transport: transport, now: now),
             credentialsSignal: { account, configDir in
                 credentialsSignal.send(configDir: configDir, accountID: account.id)
             },
             log: UsageCollectionLog.system,
-            now: { Date() })
+            now: now)
         let owners = UsageSlotOwnerReader(
             borrowRecord: BorrowRecordFile(url: usage.usageDirectory.appendingPathComponent("borrow.json")),
             layout: engine.vault, laneConfigRoots: engine.laneConfigRoots)
@@ -772,8 +777,7 @@ package struct UsageCollection: Sendable {
                 configuration: configuration, attempt: attempt,
                 refreshDisabled: { FileManager.default.fileExists(atPath: marker.path) },
                 owner: { owners.judgement(of: $0) }, lifetimeRemaining: lifetimeRemaining),
-            install: UsageCollectionInstall(record: usage.usageCollectionInstallFile, marker: marker,
-                                            now: { Date() }))
+            install: UsageCollectionInstall(record: usage.usageCollectionInstallFile, marker: marker, now: now))
     }
 }
 
