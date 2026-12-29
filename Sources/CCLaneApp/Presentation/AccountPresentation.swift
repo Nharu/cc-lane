@@ -182,6 +182,23 @@ struct LendingLine: Equatable, Sendable {
     var isWarning = false
 }
 
+/// 사용량 조회가 실패한 계정 카드의 한 줄. 카드는 두 토막을 왼쪽과 오른쪽 끝에 나눠 그린다.
+struct CollectionFailureLine: Equatable, Sendable {
+    let title: String
+    /// 사유 문구. 사유가 없거나 문구표에 없으면 `nil` 이고, 왼쪽 문구만 보인다.
+    let reason: String?
+
+    /// 두 토막을 ` · ` 로 이은 글자.
+    var text: String { joined(" \u{00B7} ") }
+
+    /// 접근성 문장에 들어가는 글자.
+    var accessibilityText: String { joined(", ") }
+
+    private func joined(_ separator: String) -> String {
+        reason.map { "\(title)\(separator)\($0)" } ?? title
+    }
+}
+
 /// 머리말 오른쪽의 갱신 표지.
 struct UpdateMark: Equatable, Sendable {
     let text: String
@@ -637,7 +654,7 @@ enum AccountPresentation {
         rows.first { $0.id == interactiveID }
     }
 
-    /// 차용 중 기증자의 행. 서드파티 트래커가 그 행을 내지 않으면 `nil` 이다.
+    /// 차용 중 기증자의 행. 행 목록에 그 계정이 없으면 `nil` 이다.
     static func donorRow(rows: [AccountRow], borrow: BorrowDisplay?) -> AccountRow? {
         guard let borrow else { return nil }
         return rows.first { $0.id == borrow.donorID }
@@ -709,6 +726,31 @@ enum AccountPresentation {
         }.count
     }
 
+    // MARK: - 사용량 조회 실패
+
+    static let collectionFailureTitle = "사용량 조회 실패"
+
+    /// 수집 실패 사유 토큰(발행본 `collection.reason` 의 원시 값) → 문구. 토큰은 이 표로만 바뀌어 화면에 나가지 않는다.
+    static let collectionReasonTexts: [String: String] = [
+        "token-expired": "토큰 만료",
+        "refresh-failed": "토큰 갱신 실패",
+        "refresh-write-failed": "토큰 갱신 실패",
+        "credential-missing": "키체인 판독 실패",
+        "credential-unreadable": "키체인 판독 실패",
+        "rate-limited": "요청 제한",
+        "unauthorized": "인증 거부",
+        "http-error": "응답 오류",
+        "parse-error": "응답 오류",
+        "network-error": "연결 실패",
+    ]
+
+    /// 계정 카드의 사용량 조회 실패 줄. 수집 상태가 `failed` 일 때만 값이고, `ok`·`pending`·칸 없음은 `nil` 이다.
+    static func collectionFailureLine(_ usage: AccountUsage) -> CollectionFailureLine? {
+        guard let collection = usage.collection, collection.state == .failed else { return nil }
+        return CollectionFailureLine(title: collectionFailureTitle,
+                                     reason: collection.reason.flatMap { collectionReasonTexts[$0] })
+    }
+
     // MARK: - 드롭다운 접근성
 
     /// 계정 카드의 실행 수 줄 `실행 n건 사용 중`. 줄을 끈 카드이거나 수를 모르거나 0 이하이면 `nil` 이다. cc-cmds 유무와
@@ -727,7 +769,8 @@ enum AccountPresentation {
     /// 계정 카드 한 요소의 문장. 머리는 id, 기증 설명이 있으면 `, 기증 중, <설명>`, 역할이 있으면 `, <역할 문구>`
     /// 순서다 — 역할 문구는 카드 오른쪽 위와 같은 ``AccountRole/label`` 이다. 창 문장은 카드가 그리는 막대 행
     /// (`visibleWindows`)만 읽고, 행마다 단계·창 경과·예상 소진을 화면과 같이 더한다. 확인 중 카드는 창 문장 대신
-    /// 확인 중 문구를 읽는다. 실행 수 줄은 창 문장 뒤에 오고, `suppressesRunnerLine` 이 참이면 카드와 같이 넣지 않는다.
+    /// 확인 중 문구를 읽는다. 창 문장 뒤에는 사용량 조회 실패 줄, 실행 수 줄 순서로 있는 것만 온다. 실행 수 줄은
+    /// `suppressesRunnerLine` 이 참이면 카드와 같이 넣지 않는다.
     static func accountCardAccessibilityLabel(row: AccountRow, now: Date, donorDescription: String? = nil,
                                               suppressesRunnerLine: Bool = false,
                                               calendar: Calendar = .autoupdatingCurrent,
@@ -739,6 +782,7 @@ enum AccountPresentation {
             windowAccessibilityText(span, reading(row.usage, span), now: now, calendar: calendar, locale: locale)
         }
         var text = "\(head). " + windows.map { "\($0)." }.joined(separator: " ")
+        if let line = collectionFailureLine(row.usage) { text += " \(line.accessibilityText)." }
         if let line = runnerLine(row: row, suppressed: suppressesRunnerLine) { text += " \(line)." }
         return text
     }
