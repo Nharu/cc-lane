@@ -20,6 +20,10 @@ import Foundation
         return spec
     }
 
+    private func bootstraps(_ launchctl: FakeLaunchctl) -> Int {
+        launchctl.calls.filter { $0.first == "bootstrap" }.count
+    }
+
     // MARK: register — 순서와 결과
 
     @Test func firstRegistrationRunsTheSequenceAndSucceeds() throws {
@@ -53,6 +57,7 @@ import Foundation
         let report = fixture.registrar(launchctl: launchctl, token: RunnerFixture.tokenC).register()
         #expect(report.exit == .success, "\(report)")
         #expect(launchctl.calls == [["print", gui(fixture)], ["print", service(fixture)], ["bootout", service(fixture)],
+                                    ["print", service(fixture)],
                                     ["bootstrap", gui(fixture), fixture.plistURL.path]])
         #expect(writtenSpec(fixture)?.token == RunnerFixture.tokenC)
     }
@@ -103,9 +108,11 @@ import Foundation
         let before = plistBytes(fixture)
         let launchctl = FakeLaunchctl(serviceLoaded: true, onBootstrap: fixture.standardRun())
         launchctl.script(.bootout, exit: 5, stderr: "Boot-out failed: 5: Input/output error")
-        let report = fixture.registrar(launchctl: launchctl).register()
+        let sleeps = SleepRecorder()
+        let report = fixture.registrar(launchctl: launchctl, sleeps: sleeps).register()
         #expect(report.exit == .refused)
         #expect(report.err.first == Self.unchanged)
+        #expect(sleeps.total == .seconds(7))
         #expect(plistBytes(fixture) == before)
         #expect(!launchctl.calls.contains { $0.first == "bootstrap" })
     }
@@ -114,10 +121,13 @@ import Foundation
         let fixture = try fixture()
         let launchctl = FakeLaunchctl()
         launchctl.script(.bootstrap, exit: 5, stderr: "Bootstrap failed: 5: Input/output error\nmore")
-        let report = fixture.registrar(launchctl: launchctl).register()
+        let sleeps = SleepRecorder()
+        let report = fixture.registrar(launchctl: launchctl, sleeps: sleeps).register()
         #expect(report.exit == .refused)
         #expect(report.err.first == PublishAgentRegistrar.notRegistered)
         #expect(report.err.contains("launchctl: Bootstrap failed: 5: Input/output error"))
+        #expect(bootstraps(launchctl) == 3)
+        #expect(sleeps.total == .seconds(2))
         #expect(plistBytes(fixture) == nil)
     }
 
@@ -126,10 +136,109 @@ import Foundation
         try fixture.writePlist(try fixture.spec(token: RunnerFixture.tokenB))
         let launchctl = FakeLaunchctl(serviceLoaded: true)
         launchctl.script(.bootstrap, exit: 5)
-        let report = fixture.registrar(launchctl: launchctl).register()
+        let sleeps = SleepRecorder()
+        let report = fixture.registrar(launchctl: launchctl, sleeps: sleeps).register()
         #expect(report.exit == .refused)
         #expect(report.err.first == PublishAgentRegistrar.notRegistered)
+        #expect(bootstraps(launchctl) == 3)
+        #expect(sleeps.total == .seconds(2))
         #expect(plistBytes(fixture) == nil)
+    }
+
+    // MARK: register — 옛 잡의 종료 대기와 재시도
+
+    @Test func registerWaitsForTheOldJobToExit() throws {
+        let fixture = try fixture()
+        try fixture.writePlist(try fixture.spec(token: RunnerFixture.tokenB))
+        let launchctl = FakeLaunchctl(serviceLoaded: true, terminatingPrints: 3, onBootstrap: fixture.standardRun())
+        let sleeps = SleepRecorder()
+        let report = fixture.registrar(launchctl: launchctl, sleeps: sleeps, token: RunnerFixture.tokenC).register()
+        #expect(report.exit == .success, "\(report)")
+        let printService = ["print", service(fixture)]
+        #expect(launchctl.calls == [["print", gui(fixture)], printService, ["bootout", service(fixture)],
+                                    printService, printService, printService, printService,
+                                    ["bootstrap", gui(fixture), fixture.plistURL.path]])
+        #expect(sleeps.total == .milliseconds(1500))
+    }
+
+    @Test func bootstrapIsTriedAfterTheTerminationBudget() throws {
+        let fixture = try fixture()
+        let launchctl = FakeLaunchctl(serviceLoaded: true, terminatingPrints: .max, onBootstrap: fixture.standardRun())
+        let sleeps = SleepRecorder()
+        let report = fixture.registrar(launchctl: launchctl, sleeps: sleeps).register()
+        #expect(report.exit == .success, "\(report)")
+        #expect(report.err.isEmpty)
+        #expect(sleeps.total == .seconds(7))
+        #expect(bootstraps(launchctl) == 1)
+    }
+
+    @Test func failureAfterTheTerminationBudgetReportsTheUnconfirmedExit() throws {
+        let fixture = try fixture()
+        try fixture.writePlist(try fixture.spec(token: RunnerFixture.tokenB))
+        let launchctl = FakeLaunchctl(serviceLoaded: true, terminatingPrints: .max)
+        launchctl.script(.bootstrap, exit: 5, stderr: "Bootstrap failed: 5: Input/output error")
+        let sleeps = SleepRecorder()
+        let report = fixture.registrar(launchctl: launchctl, sleeps: sleeps).register()
+        #expect(report.exit == .refused)
+        #expect(report.err == ["등록되지 않음", "launchctl bootstrap 실패 (exit 5)",
+                               "launchctl: Bootstrap failed: 5: Input/output error",
+                               "옛 잡의 종료를 확인하지 못함 (상한 7초)"])
+        #expect(plistBytes(fixture) == nil)
+        #expect(bootstraps(launchctl) == 3)
+        #expect(sleeps.total == .seconds(9))
+    }
+
+    @Test func bootstrapSucceedsOnTheThirdAttempt() throws {
+        let fixture = try fixture()
+        try fixture.writePlist(try fixture.spec(token: RunnerFixture.tokenB))
+        let launchctl = FakeLaunchctl(serviceLoaded: true, onBootstrap: fixture.standardRun())
+        launchctl.script(.bootstrap, exits: [5, 5, 0])
+        let sleeps = SleepRecorder()
+        let report = fixture.registrar(launchctl: launchctl, sleeps: sleeps, token: RunnerFixture.tokenC).register()
+        #expect(report.exit == .success, "\(report)")
+        #expect(bootstraps(launchctl) == 3)
+        #expect(sleeps.total == .seconds(2))
+        #expect(writtenSpec(fixture)?.token == RunnerFixture.tokenC)
+    }
+
+    /// 종료 코드 -1 은 launchctl 이 답하지 못한 결과다.
+    @Test func unansweredBootstrapIsNotRetried() throws {
+        let fixture = try fixture()
+        let launchctl = FakeLaunchctl()
+        launchctl.script(.bootstrap, exit: -1)
+        let sleeps = SleepRecorder()
+        let report = fixture.registrar(launchctl: launchctl, sleeps: sleeps).register()
+        #expect(report.exit == .refused)
+        #expect(report.err.first == PublishAgentRegistrar.notRegistered)
+        #expect(bootstraps(launchctl) == 1)
+        #expect(sleeps.total == .zero)
+        #expect(plistBytes(fixture) == nil)
+    }
+
+    @Test func bootoutFailureIsIgnoredOnceTheOldJobExits() throws {
+        let fixture = try fixture()
+        try fixture.writePlist(try fixture.spec(token: RunnerFixture.tokenB))
+        let launchctl = FakeLaunchctl(serviceLoaded: true, terminatingPrints: 1, onBootstrap: fixture.standardRun())
+        launchctl.script(.bootout, exit: 37)
+        let report = fixture.registrar(launchctl: launchctl, token: RunnerFixture.tokenC).register()
+        #expect(report.exit == .success, "\(report)")
+        #expect(writtenSpec(fixture)?.token == RunnerFixture.tokenC)
+    }
+
+    @Test func unansweredBootoutAndPrintChangeNothing() throws {
+        let fixture = try fixture()
+        try fixture.writePlist(try fixture.spec(token: RunnerFixture.tokenB))
+        let before = plistBytes(fixture)
+        let launchctl = FakeLaunchctl(serviceLoaded: true, onBootstrap: fixture.standardRun())
+        launchctl.script(.bootout, exit: -1)
+        launchctl.script(.printService, exits: [0, -1])
+        let sleeps = SleepRecorder()
+        let report = fixture.registrar(launchctl: launchctl, sleeps: sleeps).register()
+        #expect(report.exit == .refused)
+        #expect(report.err.first == Self.unchanged)
+        #expect(plistBytes(fixture) == before)
+        #expect(bootstraps(launchctl) == 0)
+        #expect(sleeps.total == .zero)
     }
 
     /// 잡 실행의 종료 4 는 다른 0 아닌 종료와 같다 — 등록은 남고 확인 실패로 거부된다.
@@ -510,6 +619,19 @@ import Foundation
             #expect(launchctl.calls.contains(["bootstrap", gui(fixture), fixture.plistURL.path]), "\(existing)")
             #expect(writtenSpec(fixture)?.programPath == RunnerFixture.programPath, "\(existing)")
         }
+    }
+
+    @Test func ensureWaitsForTheOldJobToExit() throws {
+        let fixture = try fixture()
+        let other = try fixture.makeProgram("libexec/cc-lane")
+        try fixture.writePlist(try fixture.spec(programPath: other, token: RunnerFixture.tokenB))
+        let launchctl = FakeLaunchctl(serviceLoaded: true, terminatingPrints: 3, onBootstrap: fixture.standardRun())
+        let sleeps = SleepRecorder()
+        let outcome = fixture.registrar(launchctl: launchctl, sleeps: sleeps, token: RunnerFixture.tokenC).ensure()
+        #expect(outcome == .registered)
+        #expect(sleeps.total == .milliseconds(1500))
+        #expect(bootstraps(launchctl) == 1)
+        #expect(writtenSpec(fixture)?.programPath == RunnerFixture.programPath)
     }
 
     @Test func ensureLeavesAMatchingConfigurationWithAStaleEnvelope() throws {
