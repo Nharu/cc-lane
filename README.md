@@ -72,6 +72,10 @@ The menu bar app has no toggles for these features; it only shows their state.
 6. This tool depends on interfaces that no public documentation guarantees, so it may stop working without notice. These interfaces are: the `api/oauth/profile` endpoint, the name and value structure of the Claude Code keychain item, the account keys in `.claude.json` in the configuration directory, Claude Code's behavior in response to the modification time of `.credentials.json`, and the Claude Usage Tracker preferences file format.
 7. Usage display requires Claude Usage Tracker, a separate third-party app, which also reads and stores Claude credentials.
 
+## Sponsor
+
+cc-lane is free and open source. If it is useful to you, you can support its maintenance through [GitHub Sponsors](https://github.com/sponsors/Nharu). Sponsorship is optional and changes nothing in the app: every feature works the same with or without it.
+
 ## License
 
 [MIT](LICENSE)
