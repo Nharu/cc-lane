@@ -18,14 +18,14 @@ private actor ScriptedSpawner: SecuritySpawner {
     }
 
     private var steps: [Step]
-    private(set) var calls: [(op: KeychainOp, arguments: [String], hadStdin: Bool)] = []
+    private(set) var calls: [(op: KeychainOp, arguments: [String], hadStdin: Bool, deadline: Duration)] = []
 
     init(_ steps: [Step]) { self.steps = steps }
 
     func run(_ op: KeychainOp, arguments: [String], stdin: Data?, deadline: Duration)
         async throws(KeychainError) -> SpawnResult
     {
-        calls.append((op, arguments, stdin != nil))
+        calls.append((op, arguments, stdin != nil, deadline))
         guard !steps.isEmpty else {
             // 스크립트 고갈은 테스트 설정 오류다 — 조용히 성공시키지 않는다.
             throw .securityCommandFailed(op: op, exitCode: -99, stderr: "script exhausted")
@@ -47,13 +47,16 @@ extension RealKeychainFixtureSuite {
     /// 실 keychain에 시드된 슬롯 하나를 준비하고, spawn만 스크립트로 대체한 어댑터를 건넨다.
     private func withSeededSlot(
         _ steps: [ScriptedSpawner.Step],
+        readDeadline: Duration? = nil,
         _ body: (SecurityCLIKeychain, KeychainSlot, ScriptedSpawner) async throws -> Void
     ) async rethrows {
         try await withFixture { fx in
             let acct = account()
             await fx.seed(service: "svc", account: acct, password: "{}")
             let spawner = ScriptedSpawner(steps)
-            let kc = SecurityCLIKeychain(environment: fx.env, runner: spawner)
+            let kc = readDeadline.map {
+                SecurityCLIKeychain(environment: fx.env, runner: spawner, readDeadline: $0)
+            } ?? SecurityCLIKeychain(environment: fx.env, runner: spawner)
             try await body(kc, KeychainSlot(service: "svc", account: acct), spawner)
         }
     }
@@ -61,8 +64,10 @@ extension RealKeychainFixtureSuite {
     // MARK: - read 분기
 
     @Test func readMapsItemNotFoundExitToEntryMissing() async throws {
-        try await withSeededSlot([.result(exitCode: 44, stdout: Data(), stderr: Data())]) { kc, slot, _ in
+        try await withSeededSlot([.result(exitCode: 44, stdout: Data(), stderr: Data())]) { kc, slot, spawner in
             await #expect(throws: KeychainError.entryMissing(slot: slot)) { _ = try await kc.read(slot) }
+            // 제한을 따로 주지 않은 저장소의 읽기.
+            #expect(await spawner.calls.map(\.deadline) == [.seconds(2)])
         }
     }
 
@@ -118,12 +123,16 @@ extension RealKeychainFixtureSuite {
     @Test func writeSucceedsWhenReadBackMatches() async throws {
         let payload = Data("{\"v\":1}".utf8)
         let hex = SecurityCLIKeychain.hexEncode(payload)
-        try await withSeededSlot([.success(""), .success(hex + "\n")]) { kc, slot, spawner in
+        try await withSeededSlot([.success(""), .success(hex + "\n"), .success(hex + "\n")],
+                                 readDeadline: .seconds(5)) { kc, slot, spawner in
             try await kc.write(payload, to: slot)
             let calls = await spawner.calls
             #expect(calls.count == 2)          // write + read-back
             #expect(calls[0].op == .write)
             #expect(calls[1].op == .read)
+            // 읽기 제한은 읽기와 되읽기에만 걸리고 쓰기의 제한은 그대로다.
+            _ = try await kc.read(slot)
+            #expect(await spawner.calls.map(\.deadline) == [.seconds(2), .seconds(5), .seconds(5)])
         }
     }
 

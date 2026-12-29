@@ -152,7 +152,7 @@ enum LoginFeedLedger {
 
     // MARK: - 가지치기
 
-    /// 인벤토리에 없는 id 의 항목은 보류나 읽기 억제가 지금보다 뒤에 끝나는 동안만 남긴다 — 다시 들어온
+    /// 인벤토리에 없는 id 의 항목은 보류나 유효한 읽기 억제가 지금보다 뒤에 끝나는 동안만 남긴다 — 다시 들어온
     /// 계정의 간격을 지키되 원장이 끝없이 자라지 않게.
     static func pruned(_ contents: LoginFeedLedgerContents, keeping ids: Set<String>,
                        now: Date) -> LoginFeedLedgerContents {
@@ -161,7 +161,7 @@ enum LoginFeedLedger {
         kept.entries = contents.entries.filter { id, entry in
             if ids.contains(id) { return true }
             let held = entry.record.remoteHeldUntil.map { $0 > nowMs } ?? false
-            let suspended = entry.record.readSuspensionUntil.map { $0 > nowMs } ?? false
+            let suspended = entry.record.validSuspension(now: now) != nil
             return held || suspended
         }
         return kept

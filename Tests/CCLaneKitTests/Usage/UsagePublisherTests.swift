@@ -342,6 +342,25 @@ import Foundation
         """))
     }
 
+    /// 수집 상태의 자격 실패 종류는 발행 문서에 실리지 않는다. 종류가 있든 없든 발행 바이트가 같다.
+    @Test func credentialFailureKindIsNotPublished() throws {
+        let fixture = try UsageFixture(trash: trash)
+        let work = try fixture.account("work", org: UsageFixture.orgA)
+        try fixture.writeInventory([("work", work)])
+        try fixture.writeCollection([UsageFixture.failed("work", reason: .credentialUnreadable, kind: .untrustedAccess)])
+        #expect(UsageCollectionStore.load(from: fixture.usageCollectionFile).accounts["work"]?.lastFailureKind
+            == .untrustedAccess)
+        _ = try fixture.publisher().publishOnce(now: UsageFixture.now)
+        let written = try text(fixture)
+        #expect(written.contains("\"reason\": \"credential-unreadable\","))
+        #expect(!written.contains("failure_kind"))
+        #expect(!written.contains("untrusted-access"))
+
+        try fixture.writeCollection([UsageFixture.failed("work", reason: .credentialUnreadable)])
+        _ = try fixture.publisher().publishOnce(now: UsageFixture.now)
+        #expect(try text(fixture) == written)
+    }
+
     /// 응답이 보고하지 않은 창(`null`)은 `null` 로 싣고, 리셋 시각이 없는 창은 리셋을 `null` 로 싣는다.
     @Test func unreportedWindowIsNullAndAMissingResetIsNull() throws {
         let fixture = try UsageFixture(trash: trash)

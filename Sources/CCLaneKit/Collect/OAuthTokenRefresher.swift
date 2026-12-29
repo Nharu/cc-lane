@@ -317,8 +317,8 @@ struct OAuthTokenRefresher: Sendable {
             credential = read
         }
         if let refusal = await writeRefusal(target.slot) {
-            return .failed(refusal == .credentialMissing ? target.missing : refusal, cause: .credentialRead,
-                           pending: nil)
+            return .failed(refusal.reason == .credentialMissing ? target.missing : refusal.reason,
+                           cause: .credentialRead(refusal.kind, code: refusal.code), pending: nil)
         }
         guard requestAllowed() else { return .failed(.tokenExpired, cause: .other, pending: nil) }
         // 요청부터 되쓰기 복구까지가 보유 상한 안에 들어갈 때만 보낸다 — 보낸 요청은 저장된 리프레시 토큰을
@@ -358,9 +358,9 @@ struct OAuthTokenRefresher: Sendable {
         let current: Data
         switch await reader.read(target.slot) {
         case .entryMissing:
-            return .failed(target.missing, cause: .credentialRead, pending: pending)
-        case .failed:
-            return .failed(.refreshWriteFailed, cause: .other, pending: pending)
+            return .failed(target.missing, cause: .pendingCredential(.entryMissing), pending: pending)
+        case .failed(let failure):
+            return .failed(.refreshWriteFailed, cause: .pendingReadFailed(failure), pending: pending)
         case .blob(let data):
             current = data
         }
@@ -375,7 +375,7 @@ struct OAuthTokenRefresher: Sendable {
             // 때만 응답이 그 자격의 것이다. 읽을 수 있는 다른 토큰이면 버리고, 읽지 못하면 쓰지도 버리지도 않는다.
             switch LoginRefreshCredential.transplanting(pending.blob, into: current, used: pending.used) {
             case .unreadable:
-                return .failed(.credentialUnreadable, cause: .credentialRead, pending: pending)
+                return .failed(.credentialUnreadable, cause: .pendingCredential(.unrecognized), pending: pending)
             case .differentToken:
                 return fresh.map { .alreadyFresh($0) } ?? .failed(.tokenExpired, cause: .other, pending: nil)
             case .moved(let blob):
@@ -383,8 +383,8 @@ struct OAuthTokenRefresher: Sendable {
             }
         }
         if let refusal = await writeRefusal(target.slot) {
-            return .failed(refusal == .credentialMissing ? target.missing : .refreshWriteFailed,
-                           cause: .credentialRead, pending: pending)
+            return .failed(refusal.reason == .credentialMissing ? target.missing : .refreshWriteFailed,
+                           cause: .pendingCredential(refusal.kind, code: refusal.code), pending: pending)
         }
         return await commit(next, expected: LoginRefreshBlob(current), slot: target.slot, enteredAt: enteredAt)
     }
@@ -405,9 +405,9 @@ struct OAuthTokenRefresher: Sendable {
         let blob: Data
         switch await reader.read(target.slot) {
         case .entryMissing:
-            return .done(.failed(target.missing, cause: .credentialRead, pending: nil))
-        case .failed:
-            return .done(.failed(.credentialUnreadable, cause: .credentialRead, pending: nil))
+            return .done(.failed(target.missing, cause: .credentialRead(.entryMissing), pending: nil))
+        case .failed(let failure):
+            return .done(.failed(.credentialUnreadable, cause: .readFailed(failure), pending: nil))
         case .blob(let data):
             blob = data
         }
@@ -416,11 +416,11 @@ struct OAuthTokenRefresher: Sendable {
             return .done(.failed(.tokenExpired, cause: .other, pending: nil))
         case .unrecognized:
             // 바꿀 칸(액세스 토큰·리프레시 토큰·만료)을 저마다 하나로 찾지 못한 모양도 여기다.
-            return .done(.failed(.credentialUnreadable, cause: .credentialRead, pending: nil))
+            return .done(.failed(.credentialUnreadable, cause: .credentialRead(.unrecognized), pending: nil))
         case .credential(let credential):
             guard Self.needsRefresh(expiresAt: credential.expiresAt, at: now()) else {
                 guard case .live(let live) = LoginCredentialProjection.project(blob) else {
-                    return .done(.failed(.credentialUnreadable, cause: .credentialRead, pending: nil))
+                    return .done(.failed(.credentialUnreadable, cause: .credentialRead(.unrecognized), pending: nil))
                 }
                 return .done(.alreadyFresh(live.bearer))
             }
@@ -428,21 +428,41 @@ struct OAuthTokenRefresher: Sendable {
         }
     }
 
-    /// 되쓰기를 막는 사유. 쓸 수 있으면 `nil`.
-    private func writeRefusal(_ slot: KeychainSlot) async -> UsageCollectionReason? {
+    /// 되쓰기를 막는 사유와 실패 종류.
+    private struct WriteRefusal {
+        let reason: UsageCollectionReason
+        let kind: CredentialReadFailureKind
+        let code: Int32?
+
+        static let missing = WriteRefusal(reason: .credentialMissing, kind: .entryMissing, code: nil)
+
+        static func unreadable(_ failure: ReadFailure) -> WriteRefusal {
+            WriteRefusal(reason: .credentialUnreadable, kind: CredentialReadFailureKind(failure), code: failure.code)
+        }
+    }
+
+    /// 되쓰기를 막는 것. 쓸 수 있으면 `nil`.
+    private func writeRefusal(_ slot: KeychainSlot) async -> WriteRefusal? {
         do {
-            guard try await store.entryExists(slot) else { return .credentialMissing }
-            guard try await store.probeLockStatus(slot) == .unlocked else { return .credentialUnreadable }
+            guard try await store.entryExists(slot) else { return .missing }
+            guard try await store.probeLockStatus(slot) == .unlocked else { return .unreadable(.locked) }
         } catch {
-            return .credentialUnreadable
+            switch LoginKeychainReader.outcome(of: error) {
+            case .failed(let failure):
+                return .unreadable(failure)
+            case .entryMissing, .blob:
+                return WriteRefusal(reason: .credentialUnreadable, kind: .entryMissing, code: nil)
+            }
         }
         switch access.check(slot) {
         case .readable:
             return nil
         case .entryMissing:
-            return .credentialMissing
-        case .wouldPrompt, .unknown:
-            return .credentialUnreadable
+            return .missing
+        case .wouldPrompt:
+            return .unreadable(.untrustedAccess)
+        case .unknown(let status):
+            return .unreadable(.nativeFailure(status))
         }
     }
 

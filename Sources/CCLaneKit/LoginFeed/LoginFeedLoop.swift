@@ -60,6 +60,8 @@ struct LoginFeedWiring: Sendable {
     let runLine: @Sendable (Int32) -> Void
     /// 닫힌 토큰 줄만 넘긴다.
     let log: @Sendable (String) -> Void
+    /// 판정이 자격을 읽지 못한 배치마다 계정별로 한 줄.
+    let readFailure: @Sendable (String) -> Void
     /// 수명을 끝낸다. 한 번만 불린다.
     let exit: @Sendable (Int32) -> Void
     let write: @Sendable (Data, URL) throws -> Void
@@ -270,6 +272,11 @@ final class LoginFeedLoop: @unchecked Sendable {
         let now = wiring.clocks.continuous()
         for judgment in judgments {
             let id = judgment.subject.id
+            // 실패 시각은 실제로 읽어 실패했을 때만 바뀐다 — 읽지 않은 배치는 앞의 값을 잇는다.
+            let previous = memory[id] ?? restored[id]
+            if let kind = judgment.carry.readFailureKind, judgment.carry.readFailureAt != previous?.readFailureAt {
+                wiring.readFailure(LoginFeedReadLog.failed(id, kind))
+            }
             memory[id] = judgment.carry
             contents.entries[id] = LoginFeedEntry(record: judgment.record, configDir: judgment.subject.configDir,
                                                   observedAt: loginMilliseconds(judgment.observedAt))

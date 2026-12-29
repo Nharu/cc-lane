@@ -16,10 +16,12 @@ import Testing
 
     private static func carry(_ token: LoginToken, generation: Int64? = nil, byRemote: Bool = false,
                               suspension: LoginReadSuspension? = nil, failingSince: Date? = nil,
-                              heldUntil: Date? = nil, lastRemote: Date? = nil) -> LoginCarry {
+                              heldUntil: Date? = nil, lastRemote: Date? = nil,
+                              kind: CredentialReadFailureKind? = nil, failureAt: Date? = nil) -> LoginCarry {
         LoginCarry(token: token, revokedGeneration: generation, revokedByRemote: byRemote,
                    readSuspension: suspension, readFailingSince: failingSince,
-                   remoteHeldUntil: heldUntil, lastRemoteAttemptAt: lastRemote)
+                   remoteHeldUntil: heldUntil, lastRemoteAttemptAt: lastRemote,
+                   readFailureKind: kind, readFailureAt: failureAt)
     }
 
     /// `carry` 를 든 판정. 기록은 판정 주체의 `configDir` 을 쓴다.
@@ -34,7 +36,8 @@ import Testing
         judgment(carry, configDir: configDir).record
     }
 
-    private static func roundTrip(_ carry: LoginCarry, now: Date = t0.addingTimeInterval(day)) -> LoginCarry? {
+    /// 거부가 세운 억제가 아직 끝나지 않은 시각에 복원한다.
+    private static func roundTrip(_ carry: LoginCarry, now: Date = t0.addingTimeInterval(hour / 2)) -> LoginCarry? {
         LoginCarry.restored(record(carry), now: now, policy: policy)
     }
 
@@ -58,7 +61,8 @@ import Testing
             ("misconfigured", next(.misconfigured(.empty))),
             ("throttled", next(.ok(.localCredential(.remoteThrottled(retryAfterSeconds: 120), horizonPassed: false)),
                                remote: remoteAt)),
-            ("suspended", next(.ok(.presenceOnly(.readFailed(.timedOut))))),
+            ("suspended", next(.ok(.presenceOnly(.readFailed(.untrustedAccess))))),
+            ("timedOut", next(.ok(.presenceOnly(.readFailed(.timedOut))))),
         ]
     }
 
@@ -75,14 +79,21 @@ import Testing
     @Test func boundaryValuesRoundTrip() throws {
         let values: [Int64?] = [nil, 0, 1, 999, 1000, loginMilliseconds(Self.t0) - 1, loginMilliseconds(Self.t0)]
         let now = Self.t0
+        let kind = CredentialReadFailureKind.untrustedAccess.rawValue
         for value in values {
             for token in LoginToken.allCases {
-                let record = LoginCarryRecord(token: token.rawValue, revokedGeneration: value, revokedByRemote: value != nil,
-                                              readSuspensionUntil: value, readFailingSince: value,
-                                              remoteHeldUntil: value, lastRemoteAttemptAt: value,
-                                              configDir: F.directory(Self.name))
-                let restored = try #require(LoginCarry.restored(record, now: now, policy: Self.policy))
-                #expect(Self.judgment(restored).record == record, "\(token) \(String(describing: value))")
+                func record(suspendedUntil: Int64?, kind: String?) -> LoginCarryRecord {
+                    LoginCarryRecord(token: token.rawValue, revokedGeneration: value, revokedByRemote: value != nil,
+                                     readSuspensionUntil: suspendedUntil, readFailingSince: value,
+                                     readFailureKind: kind, readFailureAt: value,
+                                     remoteHeldUntil: value, lastRemoteAttemptAt: value,
+                                     configDir: F.directory(Self.name))
+                }
+                let restored = try #require(LoginCarry.restored(record(suspendedUntil: value, kind: kind), now: now,
+                                                                policy: Self.policy))
+                // 이미 끝난 억제는 돌아오지 않고, 이어지는 실패가 없으면 종류도 돌아오지 않는다.
+                #expect(Self.judgment(restored).record == record(suspendedUntil: nil, kind: value == nil ? nil : kind),
+                        "\(token) \(String(describing: value))")
             }
         }
         // generation 은 시각이 아니므로 깎지 않는다.
@@ -101,14 +112,21 @@ import Testing
         for index in 0..<2000 {
             func past() -> Int64? { random.next() % 4 == 0 ? nil : nowMs - Int64(random.next() % 10_000_000_000) }
             func ahead(_ limit: TimeInterval) -> Int64? {
-                random.next() % 4 == 0 ? nil : nowMs + Int64(random.next() % UInt64(limit * 1000))
+                random.next() % 4 == 0 ? nil : nowMs + 1 + Int64(random.next() % UInt64(limit * 1000))
             }
+            let suspendedUntil = ahead(Self.hour)
+            let failingSince = past()
+            let kinds = CredentialReadFailureKind.allCases.filter { suspendedUntil == nil || $0.isDenial }
+            let kind = suspendedUntil == nil && failingSince == nil
+                ? nil : kinds[Int(random.next() % UInt64(kinds.count))]
+            let failureAt = kind == nil ? nil : past()
             let configDir = directories[Int(random.next() % UInt64(directories.count))]
             let token = LoginToken.allCases[Int(random.next() % UInt64(LoginToken.allCases.count))]
             let record = LoginCarryRecord(token: token.rawValue,
                                           revokedGeneration: random.next() % 3 == 0 ? nil : Int64(random.next() >> 2),
                                           revokedByRemote: random.next() % 2 == 0,
-                                          readSuspensionUntil: ahead(Self.day), readFailingSince: past(),
+                                          readSuspensionUntil: suspendedUntil, readFailingSince: failingSince,
+                                          readFailureKind: kind?.rawValue, readFailureAt: failureAt,
                                           remoteHeldUntil: ahead(6 * Self.hour), lastRemoteAttemptAt: past(),
                                           configDir: configDir)
             let restored = try #require(LoginCarry.restored(record, now: now, policy: Self.policy), "\(index)")
@@ -121,6 +139,8 @@ import Testing
                 let expected = LoginCarryRecord(token: record.token, revokedGeneration: record.revokedGeneration,
                                                 revokedByRemote: record.revokedByRemote, readSuspensionUntil: nil,
                                                 readFailingSince: record.readFailingSince,
+                                                readFailureKind: failingSince == nil ? nil : kind?.rawValue,
+                                                readFailureAt: failingSince == nil ? nil : failureAt,
                                                 remoteHeldUntil: record.remoteHeldUntil,
                                                 lastRemoteAttemptAt: record.lastRemoteAttemptAt, configDir: configDir)
                 #expect(back == expected, "\(index)")
@@ -139,7 +159,7 @@ import Testing
             .ok(.localCredential(.remoteThrottled(retryAfterSeconds: nil), horizonPassed: false)),
             .unobserved(.keychainUnavailable), .unobserved(.keychainWedged(since: Self.t0.addingTimeInterval(-Self.hour))),
         ]
-        let later = Self.t0.addingTimeInterval(Self.hour)
+        let later = Self.t0.addingTimeInterval(Self.hour / 2)
         for (label, original) in Self.producedCarries {
             let restored = try #require(LoginCarry.restored(Self.record(original), now: later, policy: Self.policy))
             for verdict in verdicts {
@@ -156,8 +176,10 @@ import Testing
 
     @Test func subMillisecondDatesComeBackFloored() throws {
         let fine = Self.t0.addingTimeInterval(-0.123_789)
-        let original = Self.carry(.ok, suspension: LoginReadSuspension(slot: Self.slot, until: fine),
-                                  failingSince: fine, heldUntil: fine, lastRemote: fine)
+        let ahead = Self.t0.addingTimeInterval(0.123_789)
+        let original = Self.carry(.ok, suspension: LoginReadSuspension(slot: Self.slot, until: ahead),
+                                  failingSince: fine, heldUntil: fine, lastRemote: fine,
+                                  kind: .untrustedAccess, failureAt: fine)
         let record = Self.record(original)
         let floored = loginMilliseconds(fine)
         #expect(record.lastRemoteAttemptAt == floored)
@@ -166,7 +188,8 @@ import Testing
         #expect(restored.lastRemoteAttemptAt == expected)
         #expect(restored.readFailingSince == expected)
         #expect(restored.remoteHeldUntil == expected)
-        #expect(restored.readSuspension?.until == expected)
+        #expect(restored.readFailureAt == expected)
+        #expect(restored.readSuspension?.until == loginDate(milliseconds: loginMilliseconds(ahead)))
         #expect(loginMilliseconds(expected) == floored)
         #expect(expected <= fine)
     }
@@ -177,25 +200,62 @@ import Testing
         let now = Self.t0
         let far = now.addingTimeInterval(30 * Self.day)
         let original = Self.carry(.ok, suspension: LoginReadSuspension(slot: Self.slot, until: far),
-                                  failingSince: far, heldUntil: far, lastRemote: far)
+                                  failingSince: far, heldUntil: far, lastRemote: far,
+                                  kind: .untrustedAccess, failureAt: far)
         let restored = try #require(LoginCarry.restored(Self.record(original), now: now, policy: Self.policy))
         #expect(restored.lastRemoteAttemptAt == now)
         #expect(restored.readFailingSince == now)
         #expect(restored.remoteHeldUntil == now.addingTimeInterval(6 * Self.hour))
-        #expect(restored.readSuspension?.until == now.addingTimeInterval(Self.day))
+        #expect(restored.readSuspension?.until == now.addingTimeInterval(Self.hour))
+        #expect(restored.readFailureAt == now)
 
         // 한도 안의 값은 그대로다.
         let near = Self.carry(.ok, suspension: LoginReadSuspension(slot: Self.slot, until: now.addingTimeInterval(60)),
                               failingSince: now.addingTimeInterval(-60), heldUntil: now.addingTimeInterval(60),
-                              lastRemote: now.addingTimeInterval(-60))
+                              lastRemote: now.addingTimeInterval(-60),
+                              kind: .interactionNotAllowed, failureAt: now.addingTimeInterval(-60))
         #expect(LoginCarry.restored(Self.record(near), now: now, policy: Self.policy) == near)
+    }
+
+    /// 거부 종류가 붙은, 아직 끝나지 않은 억제만 유효하다. 억제가 무효여도 이어지는 실패의 시계와 아는 종류는 남는다.
+    @Test func onlyUnfinishedDenialsRestoreTheSuspension() throws {
+        let nowMs = loginMilliseconds(Self.t0)
+        func record(_ kind: String?, until: Int64, failingSince: Int64? = nowMs - 10) -> LoginCarryRecord {
+            LoginCarryRecord(token: LoginToken.ok.rawValue, revokedGeneration: nil, revokedByRemote: false,
+                             readSuspensionUntil: until, readFailingSince: failingSince,
+                             readFailureKind: kind, readFailureAt: nowMs - 5,
+                             remoteHeldUntil: nil, lastRemoteAttemptAt: nil, configDir: F.directory(Self.name))
+        }
+        let known = CredentialReadFailureKind.allCases.map(\.rawValue)
+        for kind in known.map(Optional.some) + [nil, "", "Untrusted-Access", "someday"] {
+            let subject = record(kind, until: nowMs + 60_000)
+            let restored = try #require(LoginCarry.restored(subject, now: Self.t0, policy: Self.policy))
+            let denied = kind == "untrusted-access" || kind == "interaction-not-allowed"
+            #expect((subject.validSuspension(now: Self.t0) != nil) == denied, "\(kind ?? "nil")")
+            #expect((restored.readSuspension != nil) == denied, "\(kind ?? "nil")")
+            #expect(restored.readFailingSince == loginDate(milliseconds: nowMs - 10), "\(kind ?? "nil")")
+            let recognized = kind.map(known.contains) ?? false
+            #expect(restored.readFailureKind?.rawValue == (recognized ? kind : nil), "\(kind ?? "nil")")
+            #expect((restored.readFailureAt != nil) == recognized, "\(kind ?? "nil")")
+        }
+
+        let denial = CredentialReadFailureKind.untrustedAccess
+        #expect(record(denial.rawValue, until: nowMs).validSuspension(now: Self.t0) == nil)
+        #expect(record(denial.rawValue, until: nowMs + 1).validSuspension(now: Self.t0)
+                == CredentialReadSuspension(until: loginDate(milliseconds: nowMs + 1), kind: denial))
+        #expect(record(denial.rawValue, until: nowMs + 86_400_000).validSuspension(now: Self.t0)
+                == CredentialReadSuspension(until: Self.t0.addingTimeInterval(Self.hour), kind: denial))
+        let ended = try #require(LoginCarry.restored(record(denial.rawValue, until: nowMs, failingSince: nil),
+                                                     now: Self.t0, policy: Self.policy))
+        #expect(ended == .seeded(from: .ok))
     }
 
     // MARK: - C5 슬롯 재유도
 
     @Test func suspensionSlotIsDerivedFromTheRecordsOwnDirectory() throws {
         let until = Self.t0.addingTimeInterval(Self.hour)
-        let original = Self.carry(.ok, suspension: LoginReadSuspension(slot: F.service("elsewhere"), until: until))
+        let original = Self.carry(.ok, suspension: LoginReadSuspension(slot: F.service("elsewhere"), until: until),
+                                  kind: .untrustedAccess)
         let record = Self.record(original, configDir: F.directory("own"))
         let restored = try #require(LoginCarry.restored(record, now: Self.t0, policy: Self.policy))
         #expect(restored.readSuspension == LoginReadSuspension(slot: F.service("own"), until: until))
@@ -241,7 +301,9 @@ import Testing
         #expect(policy.batchDeadline == .seconds(120))
         #expect(policy.minRemoteSpacing == .seconds(600))
         #expect(policy.maxRetryAfterHold == .seconds(21_600))
-        #expect(policy.readSuspensionPeriod == .seconds(86_400))
+        #expect(policy.readSuspensionPeriod == .seconds(3600))
+        #expect(policy.readSuspensionPeriod == LoginJudgePolicy.deniedReadSuspension)
+        #expect(policy.markedRevokeReleaseAfter == .seconds(86_400))
         #expect(policy.wedgeReleaseAfter == .seconds(1800))
         #expect(policy.remoteCheckAllowed() == false)
     }
@@ -302,10 +364,20 @@ import Testing
     @Test func restoredSuspensionLowersToPresence() async throws {
         let probe = Probe()
         let suspended = Self.carry(.ok, suspension: LoginReadSuspension(slot: Self.slot,
-                                                                         until: Self.t0.addingTimeInterval(Self.day)),
-                                   failingSince: Self.t0)
+                                                                         until: Self.t0.addingTimeInterval(Self.hour)),
+                                   failingSince: Self.t0, kind: .untrustedAccess, failureAt: Self.t0)
         #expect(try await probe.judge(Self.record(suspended), at: 60) == .ok(.presenceOnly(.readSuspended)))
         #expect(await probe.rig.credentials.readCalls.isEmpty)
+    }
+
+    /// 종류 없이 남은 옛 기록의 억제는 읽기를 막지 않는다.
+    @Test func restoredSuspensionWithoutAKindReadsAgain() async throws {
+        let probe = Probe()
+        let kindless = Self.carry(.ok, suspension: LoginReadSuspension(slot: Self.slot,
+                                                                        until: Self.t0.addingTimeInterval(Self.day)),
+                                  failingSince: Self.t0)
+        #expect(try await probe.judge(Self.record(kindless), at: 60) != .ok(.presenceOnly(.readSuspended)))
+        #expect(await probe.rig.credentials.readCalls.count == 1)
     }
 
     // MARK: - C13 필드 집합
@@ -314,7 +386,7 @@ import Testing
         let record = Self.record(Self.carry(.ok))
         let labels = Mirror(reflecting: record).children.compactMap(\.label)
         #expect(labels == ["token", "revokedGeneration", "revokedByRemote", "readSuspensionUntil", "readFailingSince",
-                           "remoteHeldUntil", "lastRemoteAttemptAt", "configDir"])
+                           "readFailureKind", "readFailureAt", "remoteHeldUntil", "lastRemoteAttemptAt", "configDir"])
         // 슬롯 이름은 기록에 없다.
         let suspended = Self.record(Self.carry(.ok, suspension: LoginReadSuspension(slot: Self.slot, until: Self.t0)))
         var reached: [String] = []

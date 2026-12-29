@@ -189,7 +189,7 @@ import Testing
         let prior = LoginCarry(token: .revoked, revokedGeneration: nil, revokedByRemote: false, readSuspension: nil,
                                readFailingSince: clock.now().addingTimeInterval(-3600), remoteHeldUntil: nil,
                                lastRemoteAttemptAt: nil)
-        let custom = try #require(LoginJudgePolicy(readSuspensionPeriod: .seconds(3600)))
+        let custom = try #require(LoginJudgePolicy(markedRevokeReleaseAfter: .seconds(3600)))
         for (policy, expected) in [(custom, LoginToken.ok), (LoginJudgePolicy()!, .revoked)] {
             let credentials = LoginScriptedCredentials(exists: [service: [.present]], reads: [service: [.failed(.locked)]])
             let rig = LoginJudgeRig(clock: clock, credentials: credentials, policy: policy)

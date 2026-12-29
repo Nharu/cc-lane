@@ -129,28 +129,56 @@ import Testing
         typealias S = UsageCollectionSchedule
         let success = UsageAttemptReport.Result.success(OAuthUsageObservation(fiveHour: nil, sevenDay: nil,
                                                                              observedAtEpoch: 0))
-        #expect(S.delay(success, failures: 0) == 300)
-        #expect(S.delay(.failure(.rateLimited, retryAfterSeconds: 120, cause: .other), failures: 1) == 120)
-        #expect(S.delay(.failure(.rateLimited, retryAfterSeconds: nil, cause: .other), failures: 1) == 600)
-        #expect(S.delay(.failure(.rateLimited, retryAfterSeconds: 9000, cause: .other), failures: 1) == 3600)
-        #expect(S.delay(.failure(.rateLimited, retryAfterSeconds: 0, cause: .other), failures: 1) == 1)
-        #expect(S.delay(.failure(.credentialMissing, retryAfterSeconds: nil, cause: .credentialRead), failures: 3) == 1800)
-        #expect(S.delay(.failure(.credentialUnreadable, retryAfterSeconds: nil, cause: .credentialRead), failures: 1) == 1800)
-        // 주인 미확인과 잠금 보유는 연속 실패 수와 상관없이 고정이다.
+        func delay(_ reason: UsageCollectionReason, _ cause: UsageFailureCause, failures: Int = 1,
+                   retryAfter: Int64? = nil) -> Int64 {
+            S.delay(.failure(reason, retryAfterSeconds: retryAfter, cause: cause), failures: failures, now: Self.start)
+        }
+        #expect(S.delay(success, failures: 0, now: Self.start) == 300)
+        #expect(delay(.rateLimited, .other, retryAfter: 120) == 120)
+        #expect(delay(.rateLimited, .other) == 600)
+        #expect(delay(.rateLimited, .other, retryAfter: 9000) == 3600)
+        #expect(delay(.rateLimited, .other, retryAfter: 0) == 1)
+        // 자격 때문에 끝난 시도와 주인 미확인·잠금 보유는 연속 실패 수와 상관없이 고정이다.
+        let byKind: [CredentialReadFailureKind: Int64] = [
+            .untrustedAccess: 3600, .interactionNotAllowed: 3600,
+            .timedOut: 300, .keychainLocked: 300, .commandFailed: 300, .nativeFailure: 300, .emptyResult: 300,
+            .entryMissing: 1800, .slotUnresolved: 1800, .unrecognized: 1800,
+        ]
+        #expect(byKind.count == CredentialReadFailureKind.allCases.count)
         for failures in [1, 5] {
-            #expect(S.delay(.failure(.credentialUnreadable, retryAfterSeconds: nil, cause: .ownershipUnconfirmed),
-                            failures: failures) == 300)
-            #expect(S.delay(.failure(.tokenExpired, retryAfterSeconds: nil, cause: .ownershipUnconfirmed),
-                            failures: failures) == 300)
-            #expect(S.delay(.failure(.tokenExpired, retryAfterSeconds: nil, cause: .lockAlreadyHeld),
-                            failures: failures) == 300)
+            for (kind, seconds) in byKind {
+                #expect(delay(.credentialUnreadable, .credentialRead(kind), failures: failures) == seconds, "\(kind)")
+                #expect(delay(.refreshWriteFailed, .pendingCredential(kind), failures: failures) == 300, "\(kind)")
+            }
+            #expect(delay(.credentialMissing, .credentialRead(.entryMissing), failures: failures) == 1800)
+            #expect(delay(.credentialUnreadable, .ownershipUnconfirmed, failures: failures) == 300)
+            #expect(delay(.tokenExpired, .ownershipUnconfirmed, failures: failures) == 300)
+            #expect(delay(.tokenExpired, .lockAlreadyHeld, failures: failures) == 300)
         }
-        let backoff = (1...6).map { S.delay(.failure(.networkError, retryAfterSeconds: nil, cause: .other), failures: $0) }
-        #expect(backoff == [300, 600, 1200, 1800, 1800, 1800])
-        let refreshBackoff = (1...5).map {
-            S.delay(.failure(.refreshFailed, retryAfterSeconds: nil, cause: .other), failures: $0)
+        #expect((1...6).map { delay(.networkError, .other, failures: $0) } == [300, 600, 1200, 1800, 1800, 1800])
+        #expect((1...5).map { delay(.refreshFailed, .other, failures: $0) } == [300, 600, 1200, 1800, 1800])
+    }
+
+    /// 접근 거부의 간격은 로그인 판정이 읽기를 멈추는 길이와 같다.
+    @Test func denialWaitsAsLongAsTheLoginSuspension() {
+        #expect(UsageCollectionSchedule.credentialDeniedSeconds
+            == LoginJudgePolicy.deniedReadSuspension.components.seconds)
+        #expect(LoginJudgePolicy()?.readSuspensionPeriod == LoginJudgePolicy.deniedReadSuspension)
+    }
+
+    /// 판독 유예 중의 다음 시도는 유예의 끝이고, 1초보다 이르거나 한 시간보다 늦지 않다. 초 아래는 올린다.
+    @Test func suspendedAttemptWaitsForTheEndOfTheSuspension() {
+        let cases: [(after: TimeInterval, delay: Int64)] = [
+            (600, 600), (600.25, 601), (0.5, 1), (0, 1), (-30, 1), (3600, 3600), (9000, 3600),
+        ]
+        for (after, expected) in cases {
+            let suspension = CredentialReadSuspension(
+                until: Date(timeIntervalSince1970: TimeInterval(Self.start) + after), kind: .untrustedAccess)
+            let delay = UsageCollectionSchedule.delay(
+                .failure(.credentialUnreadable, retryAfterSeconds: nil, cause: .readSuspended(suspension)),
+                failures: 4, now: Self.start)
+            #expect(delay == expected, "\(after)")
         }
-        #expect(refreshBackoff == [300, 600, 1200, 1800, 1800])
     }
 
     @Test func roundLimitIsTheWatchdogLessOneTick() throws {
@@ -244,29 +272,148 @@ import Testing
         #expect(round.state.accounts["b"]?.lastReason == .credentialUnreadable)
         #expect(round.state.accounts["b"]?.nextAttemptAtEpoch == Self.start + 1800)
         #expect(await rig.usageRequests() == 0)
+        #expect(Set(rig.lines) == ["attempt a", "attempt b", "failed credential-missing a kind=entry-missing",
+                                   "failed credential-unreadable b kind=unrecognized"])
     }
 
-    @Test func readSuspensionSkipsTheKeychain() async throws {
+    /// 자격을 읽지 못한 시도는 모두 종류를 상태와 로그에 남긴다. 명령이나 API 가 돌려준 숫자는 로그에만 남는다.
+    @Test func everyReadFailureRecordsItsKind() async throws {
+        let slot = F.slot("a")
+        let failures: [(error: KeychainError, kind: CredentialReadFailureKind, wait: Int64, code: String)] = [
+            (.timedOut(op: .read, budget: .seconds(5)), .timedOut, 300, ""),
+            (.keychainLocked(keychain: KeychainRef(path: "/inmemory/login.keychain-db")), .keychainLocked, 300, ""),
+            (.securityCommandFailed(op: .read, exitCode: 36, stderr: "secret"), .interactionNotAllowed, 3600, ""),
+            (.securityCommandFailed(op: .read, exitCode: 51, stderr: "secret"), .commandFailed, 300, " code=51"),
+            (.nativeFailure(op: .read, status: -25293), .nativeFailure, 300, " code=-25293"),
+            (.emptyReadResult(op: .read), .emptyResult, 300, ""),
+        ]
+        for (error, kind, wait, code) in failures {
+            let rig = try Rig(blobs: ["a": Self.freshBlob(1)])
+            await rig.keychain.failReads(of: slot, with: error)
+            try await Self.expectUnreadable(rig, "a", kind: kind, wait: wait, code: code)
+        }
+        try await Self.expectUnreadable(
+            try Rig(blobs: ["a": Self.freshBlob(1)], access: CollectFixedAccess(verdict: .wouldPrompt(.decryptUntrusted))),
+            "a", kind: .untrustedAccess, wait: 3600)
+        // 금고 슬롯 이름을 만들 수 없는 id.
+        try await Self.expectUnreadable(try Rig(blobs: [:], owner: { _ in .parked }), "no slug", kind: .slotUnresolved,
+                                        wait: 1800)
+    }
+
+    private static func expectUnreadable(_ rig: Rig, _ id: String, kind: CredentialReadFailureKind, wait: Int64,
+                                         code: String = "") async throws {
+        let round = await rig.collector.runRound(accounts: [account(id)])
+        let entry = try #require(round.state.accounts[id])
+        #expect(entry.lastReason == .credentialUnreadable, "\(kind)")
+        #expect(entry.lastFailureKind == kind)
+        #expect(entry.nextAttemptAtEpoch == start + wait, "\(kind)")
+        #expect(UsageCollectionStore.load(from: rig.stateFile).accounts[id] == entry, "\(kind)")
+        #expect(rig.lines == ["attempt \(id)", "failed credential-unreadable \(id) kind=\(kind.rawValue)\(code)"])
+        #expect(await rig.usageRequests() == 0)
+    }
+
+    /// 자격 때문이 아닌 실패는 종류를 남기지 않고, 성공은 앞선 종류를 지운다.
+    @Test func otherOutcomesCarryNoKind() async throws {
+        let unowned = try Rig(blobs: ["a": Self.freshBlob(1)], owner: { _ in .unknown })
+        let blocked = await unowned.collector.runRound(accounts: [Self.account("a")])
+        #expect(blocked.state.accounts["a"]?.lastReason == .credentialUnreadable)
+        #expect(blocked.state.accounts["a"]?.lastFailureKind == nil)
+        #expect(blocked.state.accounts["a"]?.nextAttemptAtEpoch == Self.start + 300)
+        #expect(unowned.lines == ["attempt a", "failed credential-unreadable a"])
+
         let rig = try Rig(blobs: ["a": Self.freshBlob(1)])
-        let record = LoginCarryRecord(token: "unknown", revokedGeneration: nil, revokedByRemote: false,
-                                      readSuspensionUntil: (Self.start + 600) * 1000, readFailingSince: nil,
-                                      remoteHeldUntil: nil, lastRemoteAttemptAt: nil, configDir: F.directory("a"))
-        try rig.writeLedger(["a": LoginFeedEntry(record: record, configDir: F.directory("a"), observedAt: 0)])
+        await rig.keychain.failReads(of: F.slot("a"), with: .timedOut(op: .read, budget: .seconds(5)))
+        let failed = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(failed.state.accounts["a"]?.lastFailureKind == .timedOut)
+        await rig.keychain.failReads(of: F.slot("a"), with: nil)
+        rig.clock.advance(300)
+        let recovered = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(recovered.state.accounts["a"]?.lastReason == nil)
+        #expect(recovered.state.accounts["a"]?.lastFailureKind == nil)
+    }
+
+    /// 로그인 판정 원장의 판독 유예 기록.
+    private static func suspended(_ name: String, untilMs: Int64, kind: String?) -> LoginFeedEntry {
+        LoginFeedEntry(record: LoginCarryRecord(token: "unknown", revokedGeneration: nil, revokedByRemote: false,
+                                                readSuspensionUntil: untilMs, readFailingSince: nil,
+                                                readFailureKind: kind, remoteHeldUntil: nil, lastRemoteAttemptAt: nil,
+                                                configDir: F.directory(name)),
+                       configDir: F.directory(name), observedAt: 0)
+    }
+
+    /// 유예가 끝나는 시각까지 읽지 않는다. 원장에 적힌 끝이 아무리 멀어도 한 시간을 넘기지 않는다.
+    @Test(arguments: [(600, 600), (100_000, 3600)] as [(Int64, Int64)])
+    func readSuspensionSkipsTheKeychain(until: Int64, wait: Int64) async throws {
+        let rig = try Rig(blobs: ["a": Self.freshBlob(1)])
+        try rig.writeLedger(["a": Self.suspended("a", untilMs: (Self.start + until) * 1000, kind: "untrusted-access")])
         let round = await rig.collector.runRound(accounts: [Self.account("a")])
         #expect(round.state.accounts["a"]?.lastReason == .credentialUnreadable)
-        #expect(round.state.accounts["a"]?.nextAttemptAtEpoch == Self.start + 1800)
+        #expect(round.state.accounts["a"]?.lastFailureKind == .untrustedAccess)
+        #expect(round.state.accounts["a"]?.nextAttemptAtEpoch == Self.start + wait)
         #expect(await rig.keychain.reads(of: F.slot("a")) == 0)
         #expect(await rig.usageRequests() == 0)
+        #expect(rig.lines == ["attempt a", "failed credential-unreadable a kind=untrusted-access"])
     }
 
     @Test func expiredSuspensionReadsAgain() async throws {
         let rig = try Rig(blobs: ["a": Self.freshBlob(1)])
-        let record = LoginCarryRecord(token: "unknown", revokedGeneration: nil, revokedByRemote: false,
-                                      readSuspensionUntil: Self.start * 1000 - 1, readFailingSince: nil,
-                                      remoteHeldUntil: nil, lastRemoteAttemptAt: nil, configDir: F.directory("a"))
-        try rig.writeLedger(["a": LoginFeedEntry(record: record, configDir: F.directory("a"), observedAt: 0)])
+        try rig.writeLedger(["a": Self.suspended("a", untilMs: Self.start * 1000 - 1, kind: "untrusted-access")])
         let round = await rig.collector.runRound(accounts: [Self.account("a")])
         #expect(round.state.accounts["a"]?.lastReason == nil)
+    }
+
+    /// 접근 거부로 세운 것이 아니거나 까닭을 알 수 없는 유예는 읽기를 막지 않는다.
+    @Test(arguments: [nil, "weird", "timed-out"] as [String?])
+    func suspensionWithoutADenialReadsAnyway(kind: String?) async throws {
+        let rig = try Rig(blobs: ["a": Self.freshBlob(1)])
+        try rig.writeLedger(["a": Self.suspended("a", untilMs: (Self.start + 600) * 1000, kind: kind)])
+        let round = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(round.state.accounts["a"]?.lastReason == nil)
+        #expect(round.state.accounts["a"]?.lastSuccess != nil)
+    }
+
+    // MARK: - 조립
+
+    /// 회차의 읽기는 읽기용 저장소로, 갱신 잠금 안의 읽기와 쓰기는 갱신용 저장소로 간다.
+    @Test func assemblyKeepsTheReadingAndRefreshStoresApart() async throws {
+        let trash = FixtureTrash()
+        let fixture = try UsageFixture(trash: trash)
+        let configDir = try fixture.account("assembly", org: nil)
+        let engine = EngineEnv(vaultRoot: fixture.environment.usageDirectory.appendingPathComponent("vault"),
+                               runStateRoot: fixture.environment.usageDirectory, laneConfigRoots: [:])
+        try VaultBootstrap.ensure(engine.vault)
+        let slot = try #require(BorrowAssembly.slot(configDir: configDir, account: F.userName))
+        let expired = F.liveBlob(access: F.accessCanary(1), refresh: F.refreshCanary(1), expiresAt: 1000)
+        let reading = ScriptedBorrowKeychain(seed: [slot: expired])
+        let refreshing = ScriptedBorrowKeychain(seed: [slot: expired])
+        let transport = ScriptedHTTPTransport(replies: [Self.grantReply(), Self.usageReply()])
+        let collection = UsageCollection.assemble(
+            readingStore: reading, refreshStore: refreshing, access: CollectFixedAccess(verdict: .readable),
+            keychainAccount: F.userName, usage: fixture.environment, engine: engine, credentialsSignal: .disabled,
+            transport: transport, lifetimeRemaining: { nil })
+        let round = await collection.collector.runRound(
+            accounts: [BorrowPolicyFixture.account("assembly", configDir: configDir)])
+        #expect(round.state.accounts["assembly"]?.lastReason == nil)
+        #expect(await reading.reads(of: slot) == 1)
+        #expect(await reading.totalWriteAttempts == 0)
+        #expect(await refreshing.reads(of: slot) > 0)
+        #expect(await refreshing.totalWriteAttempts == 1)
+        #expect(await Self.refreshToken(in: refreshing.peek(slot)) == F.refreshCanary(9))
+        #expect(await reading.peek(slot) == expired)
+    }
+
+    /// 상주 에이전트의 긴 읽기 제한은 판정기와 수집기의 읽기 저장소에만 넘긴다. 저장소를 밖으로 꺼내지 않으므로
+    /// 조립 문면에서 센다.
+    @Test func onlyTheReadingStoresTakeTheAgentReadDeadline() throws {
+        #expect(LoginJudges.agentReadDeadline == .seconds(5))
+        let file = packageRootDirectory().appendingPathComponent("Sources/CCLaneKit/Refresh/LoginJudges.swift")
+        let text = try String(contentsOf: file, encoding: .utf8)
+        func count(_ needle: String) -> Int { text.components(separatedBy: needle).count - 1 }
+        #expect(count("static let agentReadDeadline") == 1)
+        #expect(count("readDeadline: agentReadDeadline") == 2)
+        #expect(count("agentReadDeadline") == 3)
+        #expect(count("SecurityCLIKeychain(") == 3)
+        #expect(count("let refreshStore = SecurityCLIKeychain(environment: environment, runner: SecuritySpawn())") == 1)
     }
 
     // MARK: - 토큰 갱신
@@ -586,10 +733,7 @@ import Testing
         for attempt in 1...3 { await rig.keychain.failWrite(attempt: attempt) }
         _ = await rig.collector.runRound(accounts: [Self.account("a")])
         #expect(await rig.collector.pendingAccounts == ["a"])
-        let record = LoginCarryRecord(token: "unknown", revokedGeneration: nil, revokedByRemote: false,
-                                      readSuspensionUntil: (Self.start + 600) * 1000, readFailingSince: nil,
-                                      remoteHeldUntil: nil, lastRemoteAttemptAt: nil, configDir: F.directory("a"))
-        try rig.writeLedger(["a": LoginFeedEntry(record: record, configDir: F.directory("a"), observedAt: 0)])
+        try rig.writeLedger(["a": Self.suspended("a", untilMs: (Self.start + 600) * 1000, kind: "untrusted-access")])
         let reads = await rig.keychain.reads(of: F.slot("a"))
 
         rig.clock.advance(60)
@@ -611,6 +755,32 @@ import Testing
             return
         }
         #expect(credential.refresh.revealedRefreshToken == F.refreshCanary(9))
+    }
+
+    /// 보류 블롭을 되쓰려다 키체인을 읽지 못하면 거부여도 300초 뒤를 적고 응답을 그대로 든다. 읽을 수 있게 되면
+    /// 요청 없이 되쓴다.
+    @Test func heldBlobSurvivesACredentialFailureAndRetriesSoon() async throws {
+        let rig = try Rig(blobs: ["a": Self.expiredBlob(1)], replies: [Self.grantReply(), Self.usageReply()])
+        for attempt in 1...3 { await rig.keychain.failWrite(attempt: attempt) }
+        _ = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(await rig.collector.pendingAccounts == ["a"])
+
+        await rig.keychain.failReads(of: F.slot("a"), with: .securityCommandFailed(op: .read, exitCode: 36, stderr: ""))
+        rig.clock.advance(60)
+        let denied = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(denied.state.accounts["a"]?.lastReason == .refreshWriteFailed)
+        #expect(denied.state.accounts["a"]?.lastFailureKind == .interactionNotAllowed)
+        #expect(denied.state.accounts["a"]?.nextAttemptAtEpoch == Self.start + 60 + 300)
+        #expect(await rig.collector.pendingAccounts == ["a"])
+        #expect(rig.lines.last == "failed refresh-write-failed a kind=interaction-not-allowed")
+
+        await rig.keychain.failReads(of: F.slot("a"), with: nil)
+        rig.clock.advance(60)
+        let written = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(written.state.accounts["a"]?.lastReason == nil)
+        #expect(await rig.collector.pendingAccounts.isEmpty)
+        #expect(await rig.tokenRequests() == 1)
+        #expect(await Self.refreshToken(in: rig.keychain.peek(F.slot("a"))) == F.refreshCanary(9))
     }
 
     /// 다른 프로세스가 갱신 잠금을 쥐고 있으면 토큰 만료로 남기고 연속 실패 수와 상관없이 고정 간격 뒤에 다시 본다.
@@ -1049,6 +1219,7 @@ import Testing
         let rig = try Rig(blobs: ["home": Self.freshBlob(1)], owner: { _ in .parked })
         let round = await rig.collector.runRound(accounts: [Self.account("home")])
         #expect(round.state.accounts["home"]?.lastReason == .credentialUnreadable)
+        #expect(round.state.accounts["home"]?.lastFailureKind == .entryMissing)
         #expect(round.state.accounts["home"]?.nextAttemptAtEpoch == Self.start + 1800)
         #expect(await rig.usageRequests() == 0)
         #expect(await rig.keychain.reads(of: F.slot("home")) == 0)
@@ -1122,15 +1293,20 @@ import Testing
     }
 
     /// 금고 슬롯을 읽지 못하면 자격이 어디 있는지 알 수 없다. 자기 슬롯도 읽지 않고 요청도 보내지 않는다.
-    @Test(arguments: [LoginAccessVerdict.wouldPrompt(.decryptUntrusted), .unknown(-25293)])
-    func unreadableParkingSlotLeavesTheAccountUnknown(verdict: LoginAccessVerdict) async throws {
+    @Test(arguments: [
+        (LoginAccessVerdict.wouldPrompt(.decryptUntrusted), CredentialReadFailureKind.untrustedAccess, 3600),
+        (.unknown(-25293), .nativeFailure, 300),
+    ] as [(LoginAccessVerdict, CredentialReadFailureKind, Int64)])
+    func unreadableParkingSlotLeavesTheAccountUnknown(verdict: LoginAccessVerdict, kind: CredentialReadFailureKind,
+                                                      wait: Int64) async throws {
         let parking = try Self.parkingSlot("p")
         let rig = try Rig(blobs: ["p": Self.freshBlob(1)], slots: [parking: Self.freshBlob(2)],
                           judgement: { _ in Self.unboundPoolJudgement },
                           access: CollectSlotAccess(verdicts: [parking: verdict]))
         let round = await rig.collector.runRound(accounts: [Self.account("p")])
         #expect(round.state.accounts["p"]?.lastReason == .credentialUnreadable)
-        #expect(round.state.accounts["p"]?.nextAttemptAtEpoch == Self.start + 300)
+        #expect(round.state.accounts["p"]?.lastFailureKind == kind)
+        #expect(round.state.accounts["p"]?.nextAttemptAtEpoch == Self.start + wait)
         #expect(await rig.usageRequests() == 0)
         #expect(await rig.keychain.reads(of: F.slot("p")) == 0)
     }

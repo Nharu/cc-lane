@@ -169,6 +169,50 @@ import Testing
         #expect(judgments.first?.carry.remoteHeldUntil != nil)
     }
 
+    /// 실패 종류와 시각은 정해진 키로 왕복하고, 키가 없거나 모르는 철자여도 항목은 남는다.
+    @Test func failureKindKeysRoundTripAndTolerateOldLedgers() throws {
+        let until = Self.t0Ms + 1_800_000
+        let denied = CredentialReadFailureKind.untrustedAccess.rawValue
+        let data = try B.data([B.entry("a", token: .ok, observedAt: Self.t0Ms, suspensionUntil: until,
+                                       failureKind: denied, failureAt: Self.t0Ms - 7)])
+        let text = String(decoding: data, as: UTF8.self)
+        #expect(text.contains("\"read_failure_kind\":\"untrusted-access\""))
+        #expect(text.contains("\"read_failure_at\":\(Self.t0Ms - 7)"))
+        #expect(text.contains("\"schema\":1"))
+        let load = LoginFeedLedger.decode(data, loadedAt: Self.t0)
+        #expect(try LoginFeedLedger.encode(load.contents) == data)
+        #expect(load.contents.entries["a"]?.record.validSuspension(now: Self.t0)?.kind == .untrustedAccess)
+
+        for old in [nil, "someday"] {
+            let bytes = try B.data([B.entry("a", token: .revoked, observedAt: Self.t0Ms, suspensionUntil: until,
+                                            failureKind: old)])
+            let loaded = LoginFeedLedger.decode(bytes, loadedAt: Self.t0)
+            #expect(loaded.tokens.isEmpty, "\(old ?? "nil")")
+            let record = try #require(loaded.contents.entries["a"]?.record)
+            #expect(record.token == LoginToken.revoked.rawValue && record.readSuspensionUntil == until)
+            #expect(record.validSuspension(now: Self.t0) == nil, "\(old ?? "nil")")
+        }
+    }
+
+    /// 인벤토리를 떠난 계정의 항목은 보류나 거부로 만든 억제가 끝나지 않은 동안만 남는다.
+    @Test func pruningKeepsOnlyValidSuspensions() throws {
+        let until = Self.t0Ms + 1_800_000
+        let denied = CredentialReadFailureKind.interactionNotAllowed.rawValue
+        let data = try B.data([
+            B.entry("listed", token: .ok, observedAt: Self.t0Ms),
+            B.entry("denied", token: .ok, observedAt: Self.t0Ms, suspensionUntil: until, failureKind: denied),
+            B.entry("ended", token: .ok, observedAt: Self.t0Ms, suspensionUntil: Self.t0Ms, failureKind: denied),
+            B.entry("kindless", token: .ok, observedAt: Self.t0Ms, suspensionUntil: until),
+            B.entry("unknown", token: .ok, observedAt: Self.t0Ms, suspensionUntil: until, failureKind: "someday"),
+            B.entry("transient", token: .ok, observedAt: Self.t0Ms, suspensionUntil: until,
+                    failureKind: CredentialReadFailureKind.timedOut.rawValue),
+            B.entry("held", token: .ok, observedAt: Self.t0Ms, heldUntil: until),
+        ])
+        let kept = LoginFeedLedger.pruned(LoginFeedLedger.decode(data, loadedAt: Self.t0).contents,
+                                          keeping: ["listed"], now: Self.t0)
+        #expect(Set(kept.entries.keys) == ["listed", "denied", "held"])
+    }
+
     // MARK: - L8 쓰기 실패
 
     @Test func failedWriteLeavesThePreviousFileAndMemoryCarriesOn() async throws {

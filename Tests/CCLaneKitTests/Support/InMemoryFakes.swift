@@ -463,6 +463,7 @@ actor ScriptedBorrowKeychain: KeychainStore {
     private var failingWrites: Set<Int> = []
     private var readCounts: [KeychainSlot: Int] = [:]
     private var hooks: [KeychainSlot: [Int: ReadHook]] = [:]
+    private var readFailures: [KeychainSlot: KeychainError] = [:]
     /// 쓰기가 일어난 슬롯의 순서. 실패한 쓰기는 남지 않는다.
     private(set) var writtenSlots: [KeychainSlot] = []
 
@@ -474,6 +475,9 @@ actor ScriptedBorrowKeychain: KeychainStore {
     func onRead(_ slot: KeychainSlot, occurrence: Int, _ hook: ReadHook) {
         hooks[slot, default: [:]][occurrence] = hook
     }
+
+    /// 그 슬롯의 읽기를 모두 `error` 로 실패시킨다. `nil` 이면 다시 읽힌다.
+    func failReads(of slot: KeychainSlot, with error: KeychainError?) { readFailures[slot] = error }
 
     /// 계수 없이 들여다본다.
     func peek(_ slot: KeychainSlot) -> Data? { store[slot] }
@@ -496,6 +500,7 @@ actor ScriptedBorrowKeychain: KeychainStore {
             for (target, data) in hook.plant { store[target] = data }
             hook.run?()
         }
+        if let failure = readFailures[slot] { throw failure }
         guard hook?.missing != true, let data = store[slot] else { throw .entryMissing(slot: slot) }
         spawnCount += 1
         return hook?.returning ?? data
@@ -610,7 +615,7 @@ struct UsageBearerProbe: Sendable {
             credentialsSignal: { _, _ in }, log: { _ in }, now: clock)
         let owners = self.owners
         _ = await attempt.run(account, pending: nil, conditions: UsageCollectionAttempt.Conditions(
-            readSuspendedUntil: nil, refreshDisabled: true, requestAllowed: { false },
+            readSuspension: nil, refreshDisabled: true, requestAllowed: { false },
             owner: { owners.judgement(of: account) }))
         let header = await transport.requests(to: OAuthUsageClient.endpoint).first?
             .value(forHTTPHeaderField: "Authorization")

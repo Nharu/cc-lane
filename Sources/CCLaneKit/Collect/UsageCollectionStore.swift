@@ -92,15 +92,19 @@ struct UsageCollectionEntry: Sendable, Equatable {
     var lastReason: UsageCollectionReason?
     var nextAttemptAtEpoch: Int64
     var consecutiveFailures: Int
+    /// 마지막 시도가 자격 때문에 실패했으면 그 종류. 성공했거나 다른 원인이면 `nil`.
+    var lastFailureKind: CredentialReadFailureKind?
 
     init(configDir: String, lastSuccess: UsageCollectionSuccess? = nil, lastAttemptAtEpoch: Int64? = nil,
-         lastReason: UsageCollectionReason? = nil, nextAttemptAtEpoch: Int64 = 0, consecutiveFailures: Int = 0) {
+         lastReason: UsageCollectionReason? = nil, nextAttemptAtEpoch: Int64 = 0, consecutiveFailures: Int = 0,
+         lastFailureKind: CredentialReadFailureKind? = nil) {
         self.configDir = configDir
         self.lastSuccess = lastSuccess
         self.lastAttemptAtEpoch = lastAttemptAtEpoch
         self.lastReason = lastReason
         self.nextAttemptAtEpoch = nextAttemptAtEpoch
         self.consecutiveFailures = consecutiveFailures
+        self.lastFailureKind = lastFailureKind
     }
 }
 
@@ -174,6 +178,7 @@ enum UsageCollectionStore {
         let lastReason: String?
         let nextAttemptAtEpoch: Int64
         let consecutiveFailures: Int
+        let lastFailureKind: String?
 
         enum CodingKeys: String, CodingKey {
             case configDir = "config_dir"
@@ -182,6 +187,7 @@ enum UsageCollectionStore {
             case lastReason = "last_reason"
             case nextAttemptAtEpoch = "next_attempt_at_epoch"
             case consecutiveFailures = "consecutive_failures"
+            case lastFailureKind = "last_failure_kind"
         }
 
         init(_ entry: UsageCollectionEntry) {
@@ -191,6 +197,7 @@ enum UsageCollectionStore {
             lastReason = entry.lastReason?.rawValue
             nextAttemptAtEpoch = entry.nextAttemptAtEpoch
             consecutiveFailures = entry.consecutiveFailures
+            lastFailureKind = entry.lastFailureKind?.rawValue
         }
 
         func encode(to encoder: any Encoder) throws {
@@ -201,9 +208,10 @@ enum UsageCollectionStore {
             try container.encode(lastReason, forKey: .lastReason)
             try container.encode(nextAttemptAtEpoch, forKey: .nextAttemptAtEpoch)
             try container.encode(consecutiveFailures, forKey: .consecutiveFailures)
+            try container.encode(lastFailureKind, forKey: .lastFailureKind)
         }
 
-        /// 사유 철자가 닫힌 목록 밖이거나 연속 실패 수가 음수면 `nil`.
+        /// 사유 철자가 닫힌 목록 밖이거나 연속 실패 수가 음수면 `nil`. 모르는 실패 종류는 종류만 버린다.
         var entry: UsageCollectionEntry? {
             var reason: UsageCollectionReason?
             if let lastReason {
@@ -211,10 +219,18 @@ enum UsageCollectionStore {
                 reason = known
             }
             guard consecutiveFailures >= 0 else { return nil }
+            let kind = lastFailureKind.flatMap(CredentialReadFailureKind.init(rawValue:))
+            // 종류 없이 읽지 못했다고만 적힌 항목은 무엇이 실패했는지 모르므로, 적힌 긴 간격을 따르지 않고 곧 다시
+            // 시도한다.
+            var next = nextAttemptAtEpoch
+            if reason == .credentialUnreadable, kind == nil, let lastAttemptAtEpoch {
+                let soon = lastAttemptAtEpoch.addingReportingOverflow(UsageCollectionSchedule.credentialTransientSeconds)
+                if !soon.overflow { next = min(next, soon.partialValue) }
+            }
             return UsageCollectionEntry(configDir: configDir, lastSuccess: lastSuccess,
                                         lastAttemptAtEpoch: lastAttemptAtEpoch, lastReason: reason,
-                                        nextAttemptAtEpoch: nextAttemptAtEpoch,
-                                        consecutiveFailures: consecutiveFailures)
+                                        nextAttemptAtEpoch: next,
+                                        consecutiveFailures: consecutiveFailures, lastFailureKind: kind)
         }
     }
 }

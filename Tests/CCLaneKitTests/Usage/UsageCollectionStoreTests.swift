@@ -17,6 +17,9 @@ import Testing
             "b": UsageCollectionEntry(configDir: "/acct/b/", lastSuccess: nil, lastAttemptAtEpoch: 1_800_000_010,
                                       lastReason: .rateLimited, nextAttemptAtEpoch: 1_800_000_610,
                                       consecutiveFailures: 2),
+            "c": UsageCollectionEntry(configDir: "/acct/c", lastSuccess: nil, lastAttemptAtEpoch: 1_800_000_020,
+                                      lastReason: .credentialUnreadable, nextAttemptAtEpoch: 1_800_003_620,
+                                      consecutiveFailures: 1, lastFailureKind: .untrustedAccess),
         ])
     }
 
@@ -37,10 +40,14 @@ import Testing
         let accounts = try #require(object["accounts"] as? [String: Any])
         let b = try #require(accounts["b"] as? [String: Any])
         #expect(Set(b.keys) == ["config_dir", "last_success", "last_attempt_at_epoch", "last_reason",
-                                "next_attempt_at_epoch", "consecutive_failures"])
+                                "next_attempt_at_epoch", "consecutive_failures", "last_failure_kind"])
         #expect(b["last_reason"] as? String == "rate-limited")
         #expect(b["last_success"] is NSNull)
+        #expect(b["last_failure_kind"] is NSNull)
+        let c = try #require(accounts["c"] as? [String: Any])
+        #expect(c["last_failure_kind"] as? String == "untrusted-access")
         let a = try #require(accounts["a"] as? [String: Any])
+        #expect(a["last_failure_kind"] is NSNull)
         let success = try #require(a["last_success"] as? [String: Any])
         #expect(Set(success.keys) == ["five_hour", "seven_day", "observed_at_epoch"])
         let week = try #require(success["seven_day"] as? [String: Any])
@@ -52,6 +59,48 @@ import Testing
             "credential-missing", "credential-unreadable", "token-expired", "refresh-failed",
             "refresh-write-failed", "unauthorized", "rate-limited", "http-error", "network-error", "parse-error",
         ])
+    }
+
+    @Test func failureKindSpellingsAreTheClosedList() {
+        #expect(CredentialReadFailureKind.allCases.map(\.rawValue) == [
+            "untrusted-access", "interaction-not-allowed", "timed-out", "keychain-locked", "command-failed",
+            "native-failure", "empty-result", "entry-missing", "slot-unresolved", "unrecognized",
+        ])
+        #expect(CredentialReadFailureKind.allCases.filter(\.isDenial) == [.untrustedAccess, .interactionNotAllowed])
+    }
+
+    private static func stored(_ fields: String, next: Int64) -> UsageCollectionEntry? {
+        let text = """
+            {"schema":"cc-lane-usage-collection v1","accounts":{
+              "a":{"config_dir":"/acct/a","last_success":null,\(fields),
+                   "next_attempt_at_epoch":\(next),"consecutive_failures":4}}}
+            """
+        return UsageCollectionStore.decode(Data(text.utf8)).accounts["a"]
+    }
+
+    /// 종류를 모르는 옛 읽기 실패는 마지막 시도 300초 뒤에 다시 고른다. 더 이른 시각이 적혔으면 그대로 둔다.
+    @Test func unreadableEntriesWithoutAKnownKindRetrySoon() throws {
+        let attempted = "\"last_attempt_at_epoch\":1000,\"last_reason\":\"credential-unreadable\""
+        for kind in ["", ",\"last_failure_kind\":null", ",\"last_failure_kind\":\"weird\""] {
+            let late = try #require(Self.stored(attempted + kind, next: 2800))
+            #expect(late.nextAttemptAtEpoch == 1300, "\(kind)")
+            #expect(late.lastReason == .credentialUnreadable)
+            #expect(late.lastFailureKind == nil)
+            #expect(late.consecutiveFailures == 4)
+            #expect(Self.stored(attempted + kind, next: 1200)?.nextAttemptAtEpoch == 1200, "\(kind)")
+        }
+        let known = try #require(Self.stored(attempted + ",\"last_failure_kind\":\"entry-missing\"", next: 2800))
+        #expect(known.nextAttemptAtEpoch == 2800)
+        #expect(known.lastFailureKind == .entryMissing)
+    }
+
+    /// 그 규칙은 읽기 실패에만 걸린다. 마지막 시도 시각이 없으면 적힌 시각을 그대로 읽는다.
+    @Test func otherEntriesKeepTheirStoredNextAttempt() {
+        #expect(Self.stored("\"last_attempt_at_epoch\":1000,\"last_reason\":\"credential-missing\"", next: 2800)?
+            .nextAttemptAtEpoch == 2800)
+        #expect(Self.stored("\"last_attempt_at_epoch\":1000,\"last_reason\":null", next: 2800)?.nextAttemptAtEpoch == 2800)
+        #expect(Self.stored("\"last_attempt_at_epoch\":null,\"last_reason\":\"credential-unreadable\"", next: 2800)?
+            .nextAttemptAtEpoch == 2800)
     }
 
     @Test func entriesThatNoLongerMatchTheInventoryAreDropped() {

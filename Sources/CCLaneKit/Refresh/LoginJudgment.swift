@@ -88,6 +88,56 @@ enum ReadFailure: Sendable, Equatable {
     case emptyResult
     /// ACL 사전 검사가 읽기를 막았다. spawn 하지 않았다.
     case untrustedAccess
+
+    /// 명령이나 API 가 돌려준 숫자. 로그에만 쓴다.
+    var code: Int32? {
+        switch self {
+        case .commandFailed(let exitCode):
+            return exitCode
+        case .nativeFailure(let status):
+            return status
+        case .locked, .timedOut, .interactionNotAllowed, .emptyResult, .untrustedAccess:
+            return nil
+        }
+    }
+}
+
+/// 자격 읽기가 실패한 종류. 원시값이 곧 원장·수집 상태 파일·로그에 실리는 철자다.
+enum CredentialReadFailureKind: String, CaseIterable, Equatable, Sendable {
+    case untrustedAccess = "untrusted-access"
+    case interactionNotAllowed = "interaction-not-allowed"
+    case timedOut = "timed-out"
+    case keychainLocked = "keychain-locked"
+    case commandFailed = "command-failed"
+    case nativeFailure = "native-failure"
+    case emptyResult = "empty-result"
+    // 아래 셋은 사용량 수집만 낸다.
+    case entryMissing = "entry-missing"
+    case slotUnresolved = "slot-unresolved"
+    case unrecognized
+
+    init(_ failure: ReadFailure) {
+        switch failure {
+        case .locked: self = .keychainLocked
+        case .timedOut: self = .timedOut
+        case .interactionNotAllowed: self = .interactionNotAllowed
+        case .commandFailed: self = .commandFailed
+        case .nativeFailure: self = .nativeFailure
+        case .emptyResult: self = .emptyResult
+        case .untrustedAccess: self = .untrustedAccess
+        }
+    }
+
+    /// macOS 가 접근을 거부했는가. 곧바로 다시 읽어도 결과가 같으므로 이 둘만 읽기를 보류한다.
+    var isDenial: Bool {
+        switch self {
+        case .untrustedAccess, .interactionNotAllowed:
+            return true
+        case .timedOut, .keychainLocked, .commandFailed, .nativeFailure, .emptyResult,
+             .entryMissing, .slotUnresolved, .unrecognized:
+            return false
+        }
+    }
 }
 
 enum RevokedBasis: Sendable, Equatable {

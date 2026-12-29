@@ -4,7 +4,7 @@ import Foundation
 // 판정기는 직렬화하지 않고, 토큰에서 유도한 값을 담지 않는다.
 // 아래 기록 형식은 조립 쪽이 carry 를 디스크에 남기고 되돌리는 입구이고, 부호화는 조립 쪽이 한다.
 
-/// 프롬프트·쐐기·거부가 되풀이될 슬롯의 읽기를 `.presence` 로 낮추는 억제.
+/// macOS 가 접근을 거부한 슬롯의 읽기를 `.presence` 로 낮추는 억제.
 /// 해제 시계는 `LoginCarry.readFailingSince` 가 든다.
 struct LoginReadSuspension: Sendable, Equatable {
     let slot: String
@@ -24,10 +24,18 @@ package struct LoginCarry: Sendable, Equatable {
     let remoteHeldUntil: Date?
     /// 계정별 원격 간격 하한의 기준.
     let lastRemoteAttemptAt: Date?
+    /// 마지막 읽기 실패의 종류와 시각. 읽지 않은 판정은 앞의 값을 잇는다.
+    let readFailureKind: CredentialReadFailureKind?
+    let readFailureAt: Date?
 
+    /// 억제도 이어지는 실패도 없으면 실패의 종류와 시각을 버린다. 어느 갈래에서 만들든 같다.
     init(token: LoginToken, revokedGeneration: Int64?, revokedByRemote: Bool,
          readSuspension: LoginReadSuspension?, readFailingSince: Date?,
-         remoteHeldUntil: Date?, lastRemoteAttemptAt: Date?) {
+         remoteHeldUntil: Date?, lastRemoteAttemptAt: Date?,
+         readFailureKind: CredentialReadFailureKind? = nil, readFailureAt: Date? = nil) {
+        let failing = readSuspension != nil || readFailingSince != nil
+        self.readFailureKind = failing ? readFailureKind : nil
+        self.readFailureAt = failing ? readFailureAt : nil
         self.token = token
         self.revokedGeneration = revokedGeneration
         self.revokedByRemote = revokedByRemote
@@ -86,7 +94,8 @@ package struct LoginCarry: Sendable, Equatable {
                               readSuspension: prior?.readSuspension(keptFor: judgment.slotService),
                               readFailingSince: prior?.readFailingSince,
                               remoteHeldUntil: prior?.remoteHeldUntil,
-                              lastRemoteAttemptAt: lastRemoteAttemptAt)
+                              lastRemoteAttemptAt: lastRemoteAttemptAt,
+                              readFailureKind: prior?.readFailureKind, readFailureAt: prior?.readFailureAt)
         }
     }
 
@@ -122,14 +131,20 @@ package struct LoginCarry: Sendable, Equatable {
             return LoginCarry(token: .ok, revokedGeneration: nil, revokedByRemote: false,
                               readSuspension: prior?.readSuspension(keptFor: judgment.slotService),
                               readFailingSince: nil,
-                              remoteHeldUntil: heldUntil, lastRemoteAttemptAt: lastRemoteAttemptAt)
+                              remoteHeldUntil: heldUntil, lastRemoteAttemptAt: lastRemoteAttemptAt,
+                              readFailureKind: prior?.readFailureKind, readFailureAt: prior?.readFailureAt)
         case .presenceOnly(let reason):
             var suspension = prior?.readSuspension(keptFor: judgment.slotService)
             var failingSince = prior?.readFailingSince
+            var failureKind = prior?.readFailureKind
+            var failureAt = prior?.readFailureAt
             switch reason {
             case .readFailed(let failure):
+                let kind = CredentialReadFailureKind(failure)
+                failureKind = kind
+                failureAt = now
                 failingSince = failingSince ?? now
-                if failure.suspendsReads, let slot = judgment.slotService {
+                if kind.isDenial, let slot = judgment.slotService {
                     suspension = LoginReadSuspension(
                         slot: slot, until: now.addingTimeInterval(loginInterval(policy.readSuspensionPeriod)))
                 }
@@ -144,7 +159,7 @@ package struct LoginCarry: Sendable, Equatable {
             if priorToken == .revoked {
                 token = .revoked
                 if !(prior?.revokedByRemote ?? false), let since = failingSince,
-                   now.timeIntervalSince(since) >= loginInterval(policy.readSuspensionPeriod) {
+                   now.timeIntervalSince(since) >= loginInterval(policy.markedRevokeReleaseAfter) {
                     token = .ok
                 }
             }
@@ -152,7 +167,8 @@ package struct LoginCarry: Sendable, Equatable {
                               revokedGeneration: prior?.revokedGeneration,
                               revokedByRemote: prior?.revokedByRemote ?? false,
                               readSuspension: suspension, readFailingSince: failingSince,
-                              remoteHeldUntil: heldUntil, lastRemoteAttemptAt: lastRemoteAttemptAt)
+                              remoteHeldUntil: heldUntil, lastRemoteAttemptAt: lastRemoteAttemptAt,
+                              readFailureKind: failureKind, readFailureAt: failureAt)
         }
     }
 
@@ -163,7 +179,8 @@ package struct LoginCarry: Sendable, Equatable {
         return LoginCarry(token: token == .revoked ? .ok : token,
                           revokedGeneration: nil, revokedByRemote: false,
                           readSuspension: readSuspension, readFailingSince: readFailingSince,
-                          remoteHeldUntil: remoteHeldUntil, lastRemoteAttemptAt: lastRemoteAttemptAt)
+                          remoteHeldUntil: remoteHeldUntil, lastRemoteAttemptAt: lastRemoteAttemptAt,
+                          readFailureKind: readFailureKind, readFailureAt: readFailureAt)
     }
 
     /// 억제는 같은 슬롯에만 붙는다. 슬롯이 바뀌면 지운다.
@@ -182,6 +199,9 @@ struct LoginCarryRecord: Codable, Sendable, Equatable {
     let revokedByRemote: Bool
     let readSuspensionUntil: Int64?
     let readFailingSince: Int64?
+    /// `CredentialReadFailureKind` 의 원시값 철자. 모르는 철자 때문에 항목 전체를 버리지 않도록 원문을 든다.
+    var readFailureKind: String?
+    var readFailureAt: Int64?
     let remoteHeldUntil: Int64?
     let lastRemoteAttemptAt: Int64?
     /// 이 carry 를 낸 판정의 축자 `config_dir`.
@@ -193,10 +213,29 @@ struct LoginCarryRecord: Codable, Sendable, Equatable {
         case revokedByRemote = "revoked_by_remote"
         case readSuspensionUntil = "read_suspension_until"
         case readFailingSince = "read_failing_since"
+        case readFailureKind = "read_failure_kind"
+        case readFailureAt = "read_failure_at"
         case remoteHeldUntil = "remote_held_until"
         case lastRemoteAttemptAt = "last_remote_attempt_at"
         case configDir = "config_dir"
     }
+
+    /// 지금 유효한 읽기 억제. 접근 거부로 만든 것만 유효하다 — 종류가 없거나 모르는 철자인 기록, 거부가
+    /// 아닌 종류의 기록, 이미 끝난 억제는 nil 이다. 끝은 지금부터 거부 억제 길이를 넘지 않는다.
+    /// 판정기의 복원, 사용량 수집, 원장 가지치기가 모두 이 함수로 판단한다.
+    func validSuspension(now: Date) -> CredentialReadSuspension? {
+        guard let until = readSuspensionUntil, until > loginMilliseconds(now),
+              let kind = readFailureKind.flatMap(CredentialReadFailureKind.init(rawValue:)),
+              kind.isDenial else { return nil }
+        let limit = now.addingTimeInterval(loginInterval(LoginJudgePolicy.deniedReadSuspension))
+        return CredentialReadSuspension(until: min(loginDate(milliseconds: until), limit), kind: kind)
+    }
+}
+
+/// 기록에서 읽어 낸 유효한 읽기 억제의 끝과 이유.
+struct CredentialReadSuspension: Sendable, Equatable {
+    let until: Date
+    let kind: CredentialReadFailureKind
 }
 
 extension LoginJudgment {
@@ -207,6 +246,8 @@ extension LoginJudgment {
                          revokedByRemote: carry.revokedByRemote,
                          readSuspensionUntil: carry.readSuspension.map { loginMilliseconds($0.until) },
                          readFailingSince: carry.readFailingSince.map(loginMilliseconds),
+                         readFailureKind: carry.readFailureKind?.rawValue,
+                         readFailureAt: carry.readFailureAt.map(loginMilliseconds),
                          remoteHeldUntil: carry.remoteHeldUntil.map(loginMilliseconds),
                          lastRemoteAttemptAt: carry.lastRemoteAttemptAt.map(loginMilliseconds),
                          configDir: subject.configDir)
@@ -215,17 +256,17 @@ extension LoginJudgment {
 
 extension LoginCarry {
     /// 기록에서 carry 를 되돌린다. 모르는 토큰 철자면 nil 이다. 읽기 억제의 슬롯은 기록 자신의
-    /// `configDir` 로 다시 유도하고, 유도가 무효면 억제를 두지 않는다. 미래 시각은 여기서 한 번만
-    /// 깎는다 — 간격 하한 기준과 실패 시작은 지금 이하로, 보류와 억제의 끝은 정책 최대치 이하로.
+    /// `configDir` 로 다시 유도하고, 유도나 억제가 무효면 억제를 두지 않는다. 미래 시각은 여기서 한 번만
+    /// 깎는다 — 간격 하한 기준과 실패의 시작·시각은 지금 이하로, 보류와 억제의 끝은 최대치 이하로.
     static func restored(_ record: LoginCarryRecord, now: Date, policy: LoginJudgePolicy) -> LoginCarry? {
         guard let token = LoginToken(rawValue: record.token) else { return nil }
         let holdLimit = now.addingTimeInterval(loginInterval(policy.maxRetryAfterHold))
-        let suspensionLimit = now.addingTimeInterval(loginInterval(policy.readSuspensionPeriod))
+        let failureKind = record.readFailureKind.flatMap(CredentialReadFailureKind.init(rawValue:))
 
         var suspension: LoginReadSuspension?
-        if let until = record.readSuspensionUntil,
+        if let valid = record.validSuspension(now: now),
            case .service(let slot) = LoginSlotNaming.service(forConfigDir: record.configDir) {
-            suspension = LoginReadSuspension(slot: slot, until: min(loginDate(milliseconds: until), suspensionLimit))
+            suspension = LoginReadSuspension(slot: slot, until: valid.until)
         }
         return LoginCarry(token: token,
                           revokedGeneration: record.revokedGeneration,
@@ -235,19 +276,11 @@ extension LoginCarry {
                           remoteHeldUntil: record.remoteHeldUntil.map { min(loginDate(milliseconds: $0), holdLimit) },
                           lastRemoteAttemptAt: record.lastRemoteAttemptAt.map {
                               min(loginDate(milliseconds: $0), now)
+                          },
+                          readFailureKind: failureKind,
+                          readFailureAt: failureKind == nil ? nil : record.readFailureAt.map {
+                              min(loginDate(milliseconds: $0), now)
                           })
-    }
-}
-
-extension ReadFailure {
-    /// 되풀이할 때 비용이 드는 셋 — spawn 의 시간 초과, exit 36, ACL 거부 — 만 깊이를 낮춘다.
-    var suspendsReads: Bool {
-        switch self {
-        case .timedOut, .interactionNotAllowed, .untrustedAccess:
-            return true
-        case .locked, .commandFailed, .nativeFailure, .emptyResult:
-            return false
-        }
     }
 }
 

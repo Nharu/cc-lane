@@ -473,7 +473,9 @@ import Testing
         let future = Self.t0Ms + 3_600_000
         let ledger = try dueLedger([
             B.entry("held", token: .ok, observedAt: Self.t0Ms - 1000, heldUntil: future),
-            B.entry("suspended", token: .ok, observedAt: Self.t0Ms - 1000, suspensionUntil: future),
+            B.entry("suspended", token: .ok, observedAt: Self.t0Ms - 1000, suspensionUntil: future,
+                    failureKind: CredentialReadFailureKind.untrustedAccess.rawValue),
+            B.entry("kindless", token: .ok, observedAt: Self.t0Ms - 1000, suspensionUntil: future),
             B.entry("plain", token: .revoked, observedAt: Self.t0Ms - 1000, lastRemote: Self.t0Ms - 1000),
             B.entry("expired", token: .ok, observedAt: Self.t0Ms - 1000, heldUntil: Self.t0Ms - 1),
         ])
@@ -499,6 +501,56 @@ import Testing
         await harness.drain()
         let request = try #require(harness.judge.batches.last?.first { $0.subject.id == "b" })
         #expect(request.previous?.remoteHeldUntil == loginDate(milliseconds: future))
+    }
+
+    // MARK: - 읽기 실패 기록
+
+    /// 자격을 읽어 실패한 배치만 줄을 남긴다. 거부된 계정은 한 시간 동안 읽지 않으므로 그 사이 원격 깊이의
+    /// 배치에도 줄이 없고, 시간 초과는 읽을 때마다 남는다.
+    @Test(.offPool) func onlyBatchesThatReadAndFailLeaveALine() async throws {
+        let clocks = clocks()
+        let credentials = LoginScriptedCredentials(
+            exists: [F.service("a"): [.present], F.service("b"): [.present]],
+            reads: [F.service("a"): [.failed(.untrustedAccess)], F.service("b"): [.failed(.timedOut)]])
+        let rig = LoginJudgeRig(clock: clocks.wall, credentials: credentials,
+                                remote: LoginScriptedRemote(clock: clocks.wall, answers: []),
+                                policy: LoginFeedFixture.policy)
+        let harness = try LoginFeedHarness(trash: trash, names: ["a", "b"], inner: rig.judge, clocks: clocks,
+                                           ledger: try dueLedger())
+        let denied = "read-failed a kind=untrusted-access"
+        let timedOut = "read-failed b kind=timed-out"
+        func count(_ line: String) -> Int { harness.recorder.readFailures.filter { $0 == line }.count }
+        func remoteBatches() -> Int { harness.judge.batches.filter { $0.first?.depth == .remote }.count }
+
+        await harness.begin()
+        #expect(harness.recorder.readFailures == [denied, timedOut])
+        for _ in 0..<59 {
+            await harness.tick()
+            await harness.drain()
+        }
+        #expect(remoteBatches() > 1)
+        #expect(count(denied) == 1)
+        #expect(count(timedOut) == remoteBatches())
+        for _ in 0..<31 {
+            await harness.tick()
+            await harness.drain()
+        }
+        #expect(count(denied) == 2)
+        #expect(count(timedOut) == remoteBatches())
+        #expect(Set(harness.recorder.readFailures) == [denied, timedOut])
+    }
+
+    /// 다시 뜬 수명은 원장에서 이어받은 실패를 새 실패로 적지 않는다.
+    @Test(.offPool) func aRestoredFailureIsNotLoggedAgain() async throws {
+        let ledger = try dueLedger([
+            B.entry("a", token: .ok, observedAt: Self.t0Ms - 1000, suspensionUntil: Self.t0Ms + 1_800_000,
+                    failureKind: CredentialReadFailureKind.untrustedAccess.rawValue, failureAt: Self.t0Ms - 1000),
+        ])
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(), ledger: ledger)
+        await harness.begin()
+        #expect(harness.judge.batches.last?.first?.previous?.readFailureKind == .untrustedAccess)
+        #expect(harness.recorder.readFailures.isEmpty)
+        #expect(try harness.ledger().entries["a"]?.record.readFailureAt == Self.t0Ms - 1000)
     }
 
     // MARK: - 완료 직후 재발행
