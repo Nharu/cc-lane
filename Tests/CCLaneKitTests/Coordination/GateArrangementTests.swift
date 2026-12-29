@@ -50,6 +50,11 @@ import CCLaneKit
                         precondition: .none, actor: .menubar, coalescingKey: .rollback(lane))
     }
 
+    private func refresh(_ slug: String) -> MutationRequest {
+        MutationRequest(intent: .refresh(slug: slug),
+                        precondition: .none, actor: .menubar, coalescingKey: .refresh(slug: slug))
+    }
+
     /// 홀더가 실제로 스텝에 진입했음을 **단언**한다. 이 전제가 서지 않으면 이후 요청은 파킹되지
     /// 않고 그냥 순차 실행되며, 그때 개수 단언은 술어와 무관한 이유로 통과하거나 실패한다.
     private func requireStepEntry(_ observed: @escaping @Sendable () -> Int,
@@ -106,7 +111,7 @@ import CCLaneKit
         let holder = coord.submit(rebind(.cc, "b"))
         try await requireStepEntry({ mech.read { $0.applyCount } }, atLeast: 1, what: "홀더 rebind의 스텝 진입")
         // 선두 waiter는 일치하지 않는 요청이다.
-        let head = coord.submit(rebind(.cci, "c"))
+        let head = coord.submit(refresh("c"))
         try await requireStepEntry({ parkedCount(audit) }, atLeast: 1, what: "선두 waiter의 파킹")
         // 뒤쪽 waiter가 일치 대상이다.
         let tail = coord.submit(rebind(.cc, "b"))
@@ -186,7 +191,7 @@ import CCLaneKit
         let parked = coord.submit(rebind(.cc, "b"))
         await OffPool.pause(parkingFloor)
         // 같은 intent·precondition, 다른 키 → 키 비교를 제거하면 병합된다.
-        let sameIntentOtherKey = coord.submit(rebind(.cc, "b", key: .rebind(.cci)))
+        let sameIntentOtherKey = coord.submit(rebind(.cc, "b", key: .refresh(slug: "b")))
         await OffPool.pause(parkingFloor)
         // 같은 키, 다른 intent → 술어를 키만으로 축소하면 병합된다.
         let sameKeyOtherIntent = coord.submit(rebind(.cc, "c"))

@@ -363,7 +363,6 @@ import Testing
         let slots = try InteractiveLaneCore.liveSlots(env: fixture.env, account: account)
         let keychain = InMemoryKeychain(seed: [
             try #require(slots[.cc]): Data(RebindFixture.liveBlob.utf8),
-            try #require(slots[.cci]): Data(RebindFixture.liveBlob.utf8),
         ])
         let inventory = InventoryEnvironment(home: fixture.root.path,
                                              inventoryFile: fixture.root.appendingPathComponent("accounts.json"),
@@ -378,19 +377,17 @@ import Testing
         return AuditEvent(event: AccountMoveApprovalSignal.approvalEvent, actor: .scheduler, fields: fields)
     }
 
-    /// 런타임 없이 핵심만으로 승인을 쓰고, 빈 홈의 계약 검사는 `unreadable` 행 하나다. `cci` 는 승인 레인이 아니다.
+    /// 런타임 없이 핵심만으로 승인을 쓰고, 빈 홈의 계약 검사는 `unreadable` 행 하나다.
     @Test func coreStartWritesApprovalsWithoutARuntime() async throws {
-        let fixture = try RebindFixture(trash: trash, cci: true)
+        let fixture = try RebindFixture(trash: trash)
         let audit = InMemoryAuditLog()
         let core = try core(fixture, audit: audit)
-        let cciBefore = try Data(contentsOf: fixture.laneDirectory(.cci).appendingPathComponent(".claude.json"))
 
         core.startAccountMoveApprovals(home: "")
         await OffPool.runNonThrowing { core.approvalSignal.waitForContractChecks() }
 
         #expect(Self.approves(try LaneDocumentIO.read(fixture.documentURL), from: "login:uuid-a:", to: "login:uuid-b:"))
         #expect(Self.approves(try LaneDocumentIO.read(fixture.documentURL), from: "login:uuid-b:", to: "login:uuid-a:"))
-        #expect(try Data(contentsOf: fixture.laneDirectory(.cci).appendingPathComponent(".claude.json")) == cciBefore)
         #expect(audit.recorded() == [
             Self.coreRow("written", pairs: 2),
             AuditEvent(event: AccountMoveApprovalSignal.contractEvent, actor: .scheduler,
@@ -400,7 +397,7 @@ import Testing
 
     /// 다른 쪽이 레인 잠금을 쥐고 있으면 승인을 쓰지 않고 행도 남기지 않는다.
     @Test func coreStartSkipsAHeldLane() async throws {
-        let fixture = try RebindFixture(trash: trash, cci: true)
+        let fixture = try RebindFixture(trash: trash)
         let audit = InMemoryAuditLog()
         let core = try core(fixture, audit: audit)
         let holder = try LaneLock(vaultDirectory: fixture.env.vaultRoot)
@@ -418,7 +415,7 @@ import Testing
 
     /// 알림 자리를 채우기 전의 실패는 기록만, 채운 뒤의 사라짐은 (사유, 레인)마다 한 번 알린다.
     @Test func coreNoticesFollowTheInstalledSink() throws {
-        let fixture = try RebindFixture(trash: trash, cci: true)
+        let fixture = try RebindFixture(trash: trash)
         let audit = InMemoryAuditLog()
         let core = try core(fixture, audit: audit)
         core.startAccountMoveApprovals(home: "")

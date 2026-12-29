@@ -18,7 +18,9 @@ import Foundation
         let front: InteractiveRebind
     }
 
-    private func makeHarness(probe: FakeProcessProbe = FakeProcessProbe()) throws -> Harness {
+    /// `laneConfigRoots` 는 만든 레인 디렉터리를 받아 봉투에 실을 레인 표를 정한다.
+    private func makeHarness(probe: FakeProcessProbe = FakeProcessProbe(),
+                             laneConfigRoots: (URL) -> [String: URL] = { ["cc": $0] }) throws -> Harness {
         let fm = FileManager.default
         let root = testTemporaryRoot.appendingPathComponent("cc-lane-front-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
@@ -32,7 +34,7 @@ import Foundation
         try fm.createDirectory(at: lockDir, withIntermediateDirectories: true)
 
         let env = EngineEnv(vaultRoot: root.appendingPathComponent("vault"), runStateRoot: root.appendingPathComponent("run"),
-                            laneConfigRoots: ["cc": laneRoot])
+                            laneConfigRoots: laneConfigRoots(laneRoot))
         let mechanism = FakeMutationMechanism()
         mechanism.configure {
             $0.applyResult = .rebound(LaneBinding(lane: .cc, slug: "b", boundAccountUuid: "uuid-b", generationAfter: 2))
@@ -94,8 +96,8 @@ import Foundation
     }
 
     @Test func unknownLaneIsRefused() throws {
-        let harness = try makeHarness()
-        guard case .failure(.unknownLane("cci")) = harness.front.prepare(lane: .cci) else {
+        let harness = try makeHarness(laneConfigRoots: { _ in [:] })
+        guard case .failure(.unknownLane("cc")) = harness.front.prepare(lane: .cc) else {
             Issue.record("모르는 레인은 거절해야 한다")
             return
         }

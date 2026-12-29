@@ -49,8 +49,8 @@ package enum LoginJudges {
             usage: usage, engine: engine, credentialsSignal: credentialsSignal, lifetimeRemaining: lifetimeRemaining)
     }
 
-    /// 수집기가 읽는 엔진 환경. 차용 명령과 같은 자리 — 계정 홈의 cc 레인 디렉터리 아래 vault 와 두 레인의
-    /// 설정 디렉터리 — 를 가리키고, 실행 상태 자리는 사용량 디렉터리다. 수집기는 그 vault 의 풀 파일·재결속
+    /// 수집기가 읽는 엔진 환경. 차용 명령과 같은 자리 — 계정 홈의 cc 레인 설정 디렉터리와 그 아래 vault —
+    /// 를 가리키고, 실행 상태 자리는 사용량 디렉터리다. 수집기는 그 vault 의 풀 파일·재결속
     /// 백업과 레인 설정 디렉터리 표를 읽고, 레인·파킹 슬롯을 갱신하는 동안 그 vault 의 잠금을 쥔다.
     package static func usageEngine(_ usage: UsageEnvironment) -> EngineEnv {
         let accountHome = URL(fileURLWithPath: usage.inventory.home, isDirectory: true)

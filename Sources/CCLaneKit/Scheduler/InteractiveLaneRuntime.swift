@@ -173,22 +173,18 @@ package final class InteractiveLaneCore: Sendable {
         approvalSignal.requestContractCheck()
     }
 
-    /// 레인마다 라이브 슬롯 하나. 하나뿐인 조정자가 두 레인의 변형을 모두 받으므로 둘 다 싣는다.
+    /// 레인 `cc` 의 라이브 슬롯. 조정자가 변형을 받는 레인은 이것 하나다.
     static func liveSlots(env: EngineEnv, account: String) throws(CoreAssemblyError) -> [LaneID: KeychainSlot] {
-        var slots: [LaneID: KeychainSlot] = [:]
-        for lane in [LaneID.cc, LaneID.cci] {
-            let root: URL
-            do {
-                root = try env.laneConfigRoot(lane.rawValue)
-            } catch {
-                throw .liveSlotUnderivable
-            }
-            guard case .service(let service) = LoginSlotNaming.service(forConfigDir: root.path) else {
-                throw .liveSlotUnderivable
-            }
-            slots[lane] = KeychainSlot(service: service, account: account)
+        let root: URL
+        do {
+            root = try env.laneConfigRoot(LaneID.cc.rawValue)
+        } catch {
+            throw .liveSlotUnderivable
         }
-        return slots
+        guard case .service(let service) = LoginSlotNaming.service(forConfigDir: root.path) else {
+            throw .liveSlotUnderivable
+        }
+        return [.cc: KeychainSlot(service: service, account: account)]
     }
 }
 

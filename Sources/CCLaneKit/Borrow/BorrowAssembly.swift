@@ -97,7 +97,7 @@ enum BorrowAssembly {
             nonce: { UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() }, census: census,
             credentialsSignal: credentialsSignal, approvalSignal: approvalSignal)
         return BorrowWiring(mechanism: mechanism, recordStore: records,
-                            exclusion: BorrowExclusion(poolFile: env.vault.poolFile), recordFile: records.url,
+                            exclusion: BorrowExclusion(), recordFile: records.url,
                             usageFile: usageEnvironment.usageFile,
                             leasesDirectory: usageEnvironment.inventory.leasesDirectory, publisher: witness)
     }

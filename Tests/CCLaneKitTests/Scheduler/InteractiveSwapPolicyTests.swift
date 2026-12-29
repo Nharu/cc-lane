@@ -22,7 +22,6 @@ import Foundation
         var pool: PoolFacts = .present(slugs: ["a", "b"])
         var cc: LaneBindingFacts = .bound(LaneBound(slug: "a", laneGeneration: 3, documentAccountUuid: "u-a",
                                                     snapshotAccountUuid: "u-a"))
-        var cci: LaneBindingFacts = .unbound
         var envelope = TimingEnvelope(bindingSeen: BindingSeen(slug: "a", generation: 3,
                                                                sinceEpoch: InteractiveSwapPolicyTests.nowEpoch - 4000))
 
@@ -44,7 +43,7 @@ import Foundation
                         inventory: inventoryUsable ? .valid(inventory) : .unusable("fixture"),
                         usage: .present(writtenAtEpoch: writtenAt, publishIntervalSeconds: 60,
                                         accounts: [laneRow] + rows.keys.sorted().map { rows[$0]! }),
-                        pool: pool, cc: cc, cci: cci)
+                        pool: pool, cc: cc)
         }
 
         func evaluate(_ confirmation: inout TriggerConfirmation) -> PolicyDecision {
@@ -279,13 +278,7 @@ import Foundation
                 $0.rows[b] = Scenario.row(id: b, configDir: "/acct/b", org: "g2", peak: 0.3, fiveHour: .absent)
             }),
             ("풀에 없음", { $0.pool = .present(slugs: ["a"]) }),
-            ("다른 레인에 묶임", {
-                $0.cci = .bound(LaneBound(slug: b, laneGeneration: 1, documentAccountUuid: "u-b", snapshotAccountUuid: "u-b"))
-            }),
-            ("풀이 다른 레인에 묶었고 그 문서는 읽지 못함", {
-                $0.cci = .unreadable("document_unreadable: fixture")
-                $0.pool = .present(slugs: ["a", b], laneBindings: ["a", b])
-            }),
+            ("풀이 다른 레인에 묶음", { $0.pool = .present(slugs: ["a", b], laneBindings: ["a", b]) }),
         ]
         for (name, mutate) in cases {
             var scenario = Scenario()
@@ -301,13 +294,12 @@ import Foundation
         }
     }
 
-    /// `cci` 문서를 읽지 못해도 풀의 바인딩 행이 배제를 만든다. 다른 후보가 있으면 그 후보로 간다.
-    @Test func poolBindingExcludesTheOtherLaneWhenItsDocumentIsUnreadable() {
+    /// 풀의 바인딩 행이 배제를 만든다. 다른 후보가 있으면 그 후보로 간다.
+    @Test func poolBindingExcludesAnAccountBoundToAnotherLane() {
         var scenario = Scenario()
         scenario.inventory.append(ReservedAccountFacts(id: "c", configDir: "/acct/c", interactiveReserved: true,
                                                        unattended: .disabled))
         scenario.rows["c"] = Scenario.row(id: "c", configDir: "/acct/c", org: "g3", peak: 0.4)
-        scenario.cci = .unreadable("document_unreadable: fixture")
 
         // 풀의 바인딩 행을 모르면 배제가 비어 `b` 가 후보에 남는다 — 바인딩 행이 막는 바로 그 구성이다.
         scenario.pool = .present(slugs: ["a", "b", "c"])

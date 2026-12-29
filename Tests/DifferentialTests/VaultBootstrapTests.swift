@@ -253,10 +253,10 @@ struct VaultBootstrapTests {
 
     /// 주입 봉투가 레인 설정 디렉터리를 담는다 — 레인 대칭이고, 모르는 레인은 조용히 흘리지 않는다.
     @Test func theEnvelopeCarriesLaneConfigRoots() throws {
-        let (env, cleanup) = DifferentialFixtures.makeFixtureEnv(lanes: ["cc", "cci", "third"])
+        let (env, cleanup) = DifferentialFixtures.makeFixtureEnv(lanes: ["cc", "other", "third"])
         defer { cleanup() }
 
-        #expect(env.lanes == ["cc", "cci", "third"], "레인 열거가 이름순 결정적이지 않다")
+        #expect(env.lanes == ["cc", "other", "third"], "레인 열거가 이름순 결정적이지 않다")
         let fixtureRoot = env.vaultRoot.deletingLastPathComponent().standardizedFileURL
         for lane in env.lanes {
             let root = try env.laneConfigRoot(lane).standardizedFileURL
@@ -265,9 +265,9 @@ struct VaultBootstrapTests {
             #expect(try env.laneConfig(lane).documentFile.lastPathComponent == ".claude.json")
         }
         // 레인 둘의 설정 루트는 서로 다르다 — 하나로 접히면 이 필드가 있으나 마나다.
-        #expect(try env.laneConfigRoot("cc") != env.laneConfigRoot("cci"))
+        #expect(try env.laneConfigRoot("cc") != env.laneConfigRoot("other"))
 
-        #expect(throws: EngineEnvError.unknownLane("absent", known: ["cc", "cci", "third"])) {
+        #expect(throws: EngineEnvError.unknownLane("absent", known: ["cc", "other", "third"])) {
             try env.laneConfigRoot("absent")
         }
     }
@@ -278,7 +278,7 @@ struct VaultBootstrapTests {
     /// writer 와 reader 는 둘 다 엔진 밖에 있다. 그러면 그쪽이 경로를 직접 조립하게 되어
     /// ``VaultLayout`` 이 존재하는 이유가 규율로 내려앉는다.
     @Test func theEnvelopeExposesTheVaultPathAlgebra() throws {
-        let (env, cleanup) = DifferentialFixtures.makeFixtureEnv(lanes: ["cc", "cci"])
+        let (env, cleanup) = DifferentialFixtures.makeFixtureEnv(lanes: ["cc", "other"])
         defer { cleanup() }
 
         #expect(env.vault == VaultLayout(env), "봉투가 내놓는 대수가 직접 만든 것과 다르다")

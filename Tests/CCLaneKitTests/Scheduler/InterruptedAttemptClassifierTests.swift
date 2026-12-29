@@ -151,10 +151,6 @@ import Foundation
 
     private func runtime(_ fixture: RebindFixture, clocks: SteppedSchedulerClocks) throws -> InteractiveLaneRuntime {
         let fm = FileManager.default
-        let cci = fixture.root.appendingPathComponent("lane-cci", isDirectory: true)
-        try fm.createDirectory(at: cci, withIntermediateDirectories: true)
-        let env = EngineEnv(vaultRoot: fixture.env.vaultRoot, runStateRoot: fixture.env.runStateRoot,
-                            laneConfigRoots: ["cc": fixture.env.laneConfigRoots["cc"]!, "cci": cci])
         let home = fixture.root.appendingPathComponent("home", isDirectory: true)
         try fm.createDirectory(at: home, withIntermediateDirectories: true)
         let inventory = InventoryEnvironment(home: home.path,
@@ -164,7 +160,7 @@ import Foundation
         let daemonDir = fixture.root.appendingPathComponent("daemon", isDirectory: true)
         try fm.createDirectory(at: daemonDir, withIntermediateDirectories: true)
         return try InteractiveLaneRuntime(
-            env: env, inventory: inventory, usage: usage, accountHome: home.path,
+            env: fixture.env, inventory: inventory, usage: usage, accountHome: home.path,
             legacyGenerationField: Self.legacyName,
             policyConfigFile: fixture.root.appendingPathComponent("cc-swap.config.json"),
             daemonLock: try DaemonLock.acquireHeld(vaultDirectory: daemonDir),

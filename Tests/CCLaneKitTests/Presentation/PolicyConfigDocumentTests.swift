@@ -14,8 +14,8 @@ private struct SilentAuthorizer: NotificationAuthorizing {
       "interactiveReserve": 1,
       "thresholds": {"soft": 0.9, "hard": 0.97},
       "lanes": {
-        "cc":  {"pool": [{"slug": "b", "priority": 2}, {"slug": "a", "priority": 1}], "crossBorrow": true},
-        "cci": {"pool": [{"slug": "c", "priority": 1}]}
+        "cc":    {"pool": [{"slug": "b", "priority": 2}, {"slug": "a", "priority": 1}], "crossBorrow": true},
+        "other": {"pool": [{"slug": "c", "priority": 1}]}
       },
       "accounts": {"a": {"note": "메인"}}
     }
@@ -37,7 +37,7 @@ private struct SilentAuthorizer: NotificationAuthorizing {
         defer { try? FileManager.default.removeItem(at: dir) }
         let config = try doc.load()
         #expect(config.priorityByLane["cc"] == ["a", "b"])
-        #expect(config.priorityByLane["cci"] == ["c"])
+        #expect(config.priorityByLane["other"] == ["c"])
         #expect(config.showsInMenuBar("a"))
     }
 
@@ -333,7 +333,7 @@ private struct SilentAuthorizer: NotificationAuthorizing {
         #expect(rows.first { $0.id == "b" }?.usage.fiveHour == .unknown(.accountAbsent))
 
         var edited = try object(at: doc.url)
-        edited["lanes"] = ["cci": ["pool": [["slug": "m", "priority": 1], ["slug": "p", "priority": 2]]]]
+        edited["lanes"] = ["other":["pool": [["slug": "m", "priority": 1], ["slug": "p", "priority": 2]]]]
         try JSONSerialization.data(withJSONObject: edited).write(to: doc.url)
         let moved = AccountPresentation.rows(usage: usage, config: try doc.load())
         #expect(moved.map(\.id) == ["a", "m", "p"])

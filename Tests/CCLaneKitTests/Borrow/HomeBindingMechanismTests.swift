@@ -288,7 +288,7 @@ struct HomeBindingFixture {
         let mechanism = fx.mechanism()
         let donor = BorrowDonor(id: "u1", configDir: fx.donorDirectory, triggerWindow: .manual, homeWindows: .unknown)
         let others: [MutationIntent] = [.rebind(lane: .cc, targetSlug: "cc"), .rollback(lane: .cc),
-                                        .refresh(slug: "cc"), .migrate(lane: .cci), .borrow(lane: .cc, donor: donor),
+                                        .refresh(slug: "cc"), .borrow(lane: .cc, donor: donor),
                                         .unborrow(lane: .cc), .reconcileBorrow(lane: .cc)]
         for intent in others {
             await #expect(throws: MutationFault.borrowRefused(.wiringAbsent)) {

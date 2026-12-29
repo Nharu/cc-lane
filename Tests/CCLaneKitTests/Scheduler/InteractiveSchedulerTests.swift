@@ -82,8 +82,8 @@ import Foundation
             let policy = PolicyFacts(now: now, wakeEpoch: wakeEpoch, laneRoot: InteractiveSchedulerTests.laneRoot,
                                      inventory: .valid(inventory),
                                      usage: .present(writtenAtEpoch: writtenAt, publishIntervalSeconds: 60, accounts: rows),
-                                     pool: .present(slugs: ["a", "b"]), cc: cc, cci: .unbound)
-            let lanes = LaneBindingPass(pool: .present(slugs: ["a", "b"]), cc: cc, cci: .unbound,
+                                     pool: .present(slugs: ["a", "b"]), cc: cc)
+            let lanes = LaneBindingPass(pool: .present(slugs: ["a", "b"]), cc: cc,
                                         legacy: .success(.value(7)), ccDocumentFile: documentFile)
             return GatheredFacts(policy: policy, lanes: lanes)
         }

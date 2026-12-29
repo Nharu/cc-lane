@@ -250,13 +250,12 @@ enum MenuFixture: String, CaseIterable, Equatable, Sendable {
 
     /// 대화형 `cc`, 무인 `u1`·`u2`·`u3`, 모니터 전용 `m1`. `u2` 는 「메뉴에 표시」가 꺼져 있다.
     private static let config = PolicyConfig(
-        priorityByLane: [interactiveAccountID: [interactiveAccountID], "cci": ["u1", "u2", "u3"]],
+        priorityByLane: [interactiveAccountID: [interactiveAccountID, "u1", "u2", "u3"]],
         menuBarToggles: ["u2": false])
 
     /// 계정 여덟 — 무인 `u1`–`u6` 과 모니터 전용 `m1`, 숨긴 계정 없음.
     private static let crowdedConfig = PolicyConfig(
-        priorityByLane: [interactiveAccountID: [interactiveAccountID],
-                         "cci": ["u1", "u2", "u3", "u4", "u5", "u6"]],
+        priorityByLane: [interactiveAccountID: [interactiveAccountID, "u1", "u2", "u3", "u4", "u5", "u6"]],
         menuBarToggles: [:])
 
     /// 대화형 행과 기증자 행의 5시간 사용률을 바꿔 가며 쓰는 사용량. `nil` 이면 그 행의 창을 모른다.
