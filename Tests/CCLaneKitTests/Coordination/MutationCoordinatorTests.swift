@@ -90,11 +90,11 @@ private final class QueueLabelLog: @unchecked Sendable {
     /// 마이그레이션 의도는 lane-bearing forward 경로를 타고, 대상 slug가 없으므로 CAS 비교를 하지 않는다.
     @Test func migrateTakesForwardPathWithoutObserve() async throws {
         let mech = FakeMutationMechanism()
-        let binding = LaneBinding(lane: .cci, slug: "existing", boundAccountUuid: "u", generationAfter: 4)
+        let binding = LaneBinding(lane: .cc, slug: "existing", boundAccountUuid: "u", generationAfter: 4)
         mech.configure { $0.applyResult = .migrated(binding) }
         let coord = try makeCoordinator(mech)
-        let request = MutationRequest(intent: .migrate(lane: .cci), precondition: .none,
-                                      actor: .unattended, coalescingKey: .migrate(.cci))
+        let request = MutationRequest(intent: .migrate(lane: .cc), precondition: .none,
+                                      actor: .unattended, coalescingKey: .migrate(.cc))
         #expect(await coord.runBlocking(request) == .applied(binding))
         #expect(mech.read { $0.observeCount } == 0)
         #expect(mech.read { $0.verifyCount } == 1)
@@ -129,16 +129,19 @@ private final class QueueLabelLog: @unchecked Sendable {
         #expect(mech.read { $0.applyCount } == 0)
     }
 
-    /// 롤백 레인은 코디네이터의 권위값이다 — mechanism이 에코를 돌려주지 않아도 payload가 옳다.
+    /// 롤백 레인은 코디네이터의 권위값이다 — mechanism이 에코를 돌려주지 않아도 payload가 옳다. mechanism의
+    /// 결과에는 레인을 나를 필드가 없다.
     @Test func rollbackReportLaneComesFromCoordinatorNotMechanism() async throws {
         let mech = FakeMutationMechanism()
-        mech.configure { $0.rollback = RollbackEffect(restoredGeneration: 2) }
+        let effect = RollbackEffect(restoredGeneration: 2)
+        #expect(Mirror(reflecting: effect).children.map(\.label) == ["restoredGeneration"])
+        mech.configure { $0.rollback = effect }
         let coord = try makeCoordinator(mech)
-        let request = MutationRequest(intent: .rollback(lane: .cci), precondition: .none, actor: .cli, coalescingKey: .rollback(.cci))
+        let request = MutationRequest(intent: .rollback(lane: .cc), precondition: .none, actor: .cli, coalescingKey: .rollback(.cc))
         guard case .rolledBack(let report) = await coord.runBlocking(request) else {
             Issue.record("expected rolledBack"); return
         }
-        #expect(report.lane == .cci)
+        #expect(report.lane == .cc)
     }
 
     @Test func verifyFailureTriggersAutoRollback() async throws {
@@ -540,6 +543,78 @@ private final class QueueLabelLog: @unchecked Sendable {
         let secondOutcome = await second.outcome
         #expect(firstOutcome == secondOutcome)
         #expect(ProcessExitCode.code(for: secondOutcome) == 4)
+    }
+
+    // MARK: - 볼트 잠금의 다른 보유자
+
+    /// 같은 볼트의 잠금을 따로 연 보유자.
+    private func collectorHolder(pid: pid_t) -> LaneLockHolder {
+        LaneLockHolder(slug: "work", lane: "cc", actor: "usage-collector", startedAt: Date(), pid: pid)
+    }
+
+    /// 사용량 수집기가 볼트 잠금을 쥐고 있으면 변형은 아무것도 하지 않고 그 보유자의 pid 를 보고한다. 놓은 뒤의
+    /// 같은 변형은 적용된다.
+    @Test func mutationReportsTheCollectorHoldingTheVaultLock() async throws {
+        let vault = try makeVault()
+        let mech = FakeMutationMechanism()
+        let binding = LaneBinding(lane: .cc, slug: "b", boundAccountUuid: "u", generationAfter: 2)
+        mech.configure { $0.applyResult = .rebound(binding) }
+        let coord = MutationCoordinator(vaultDirectory: vault, laneLock: try LaneLock(vaultDirectory: vault),
+                                        mechanism: mech, childSpawner: NoopChildSpawner(), audit: InMemoryAuditLog(),
+                                        sidecarWriter: FileSystemAtomicWriter(),
+                                        config: CoordinatorConfig(lockAcquireBudget: .milliseconds(150),
+                                                                  debounceWindow: .zero),
+                                        now: Date.init)
+        let collector = try LaneLock(vaultDirectory: vault)
+        let sidecar = LaneLockHolderSidecar(vaultDirectory: vault)
+        #expect(try collector.acquireExclusive(within: .zero) == .acquired)
+        sidecar.write(collectorHolder(pid: 4242), with: FileSystemAtomicWriter())
+
+        let refused = await coord.runBlocking(rebind("b"))
+        guard case .fault(.lockHeldByOtherProcess(let contention)) = refused else {
+            Issue.record("다른 보유자가 있는데 잠금 경합으로 끝나지 않았다: \(refused)")
+            return
+        }
+        #expect(contention?.holderPid == 4242)
+        #expect(mech.read { $0.applyCount } == 0)
+
+        sidecar.clear()
+        try collector.release()
+        #expect(await coord.runBlocking(rebind("b")) == .applied(binding))
+    }
+
+    /// 변형은 잠금을 놓기 전에 자기 사이드카를 지운다. 놓자마자 잠금을 쥔 다음 보유자의 사이드카는 남는다.
+    @Test func finishedMutationLeavesTheNextHoldersSidecar() async throws {
+        let vault = try makeVault()
+        let mech = FakeMutationMechanism()
+        let binding = LaneBinding(lane: .cc, slug: "b", boundAccountUuid: "u", generationAfter: 2)
+        mech.configure {
+            $0.applyResult = .rebound(binding)
+            $0.applyDelay = .milliseconds(200)
+        }
+        let coord = MutationCoordinator(vaultDirectory: vault, laneLock: try LaneLock(vaultDirectory: vault),
+                                        mechanism: mech, childSpawner: NoopChildSpawner(), audit: InMemoryAuditLog(),
+                                        sidecarWriter: FileSystemAtomicWriter(), config: .init(), now: Date.init)
+        let request = rebind("b")
+        async let outcome = coord.runBlocking(request)
+        for _ in 0..<500 where mech.read({ $0.applyCount }) == 0 { await OffPool.pause(.milliseconds(10)) }
+        #expect(mech.read { $0.applyCount } == 1)
+
+        let next = try LaneLock(vaultDirectory: vault)
+        let sidecar = LaneLockHolderSidecar(vaultDirectory: vault)
+        let holder = collectorHolder(pid: 4243)
+        let acquired = try await OffPool.run { () -> Bool in
+            guard try next.acquireExclusive(within: .seconds(5), pollInterval: .milliseconds(1)) == .acquired
+            else { return false }
+            sidecar.write(holder, with: FileSystemAtomicWriter())
+            return true
+        }
+        #expect(acquired)
+        #expect(await outcome == .applied(binding))
+        await OffPool.pause(.milliseconds(100))
+        #expect(sidecar.read(waitedFor: .zero)?.holderPid == 4243)
+        sidecar.clear()
+        try next.release()
     }
 
     // MARK: - 차용 의도

@@ -233,35 +233,32 @@ import Testing
 
     // MARK: - 재결속 기전
 
-    private static func observe(_ fx: RebindFixture, lane: LaneID) async throws -> Observed {
-        let binding = try fx.store.loadPool().bindings.first { $0.lane == lane.rawValue }
-        return Observed(live: try await fx.keychain.read(fx.liveSlot(of: lane)), state: "\(String(describing: binding))")
+    private static func observe(_ fx: RebindFixture) async throws -> Observed {
+        Observed(live: try await fx.keychain.read(fx.liveSlot), state: "\(String(describing: try fx.binding()))")
     }
 
-    @Test(arguments: [LaneID.cc, .cci])
-    func rebindApplyTouches(lane: LaneID) async throws {
-        try await runBranches(lane: lane, touches: 1, "재결속 적용 \(lane.rawValue)") {
-            let fx = try RebindFixture(trash: trash, cci: true)
-            return (fx.laneDirectory(lane).path, { signal in
+    @Test func rebindApplyTouches() async throws {
+        try await runBranches(lane: .cc, touches: 1, "재결속 적용") {
+            let fx = try RebindFixture(trash: trash)
+            return (fx.laneDirectory(.cc).path, { signal in
                 _ = try await fx.mechanism(credentialsSignal: signal)
-                    .apply(.rebind(lane: lane, targetSlug: "b"), spawn: Self.spawn)
-                #expect(RebindFixture.string(try await fx.credential(fx.liveSlot(of: lane)),
+                    .apply(.rebind(lane: .cc, targetSlug: "b"), spawn: Self.spawn)
+                #expect(RebindFixture.string(try await fx.credential(fx.liveSlot),
                                              "claudeAiOauth", "accessToken") == "tok-b")
-                return try await Self.observe(fx, lane: lane)
+                return try await Self.observe(fx)
             })
         }
     }
 
-    @Test(arguments: [LaneID.cc, .cci])
-    func rebindRollbackTouches(lane: LaneID) async throws {
-        try await runBranches(lane: lane, touches: 1, "재결속 되돌리기 \(lane.rawValue)") {
-            let fx = try RebindFixture(trash: trash, cci: true)
-            _ = try await fx.mechanism().apply(.rebind(lane: lane, targetSlug: "b"), spawn: Self.spawn)
-            return (fx.laneDirectory(lane).path, { signal in
-                _ = try await fx.mechanism(credentialsSignal: signal).rollback(lane, spawn: Self.spawn)
-                #expect(RebindFixture.string(try await fx.credential(fx.liveSlot(of: lane)),
+    @Test func rebindRollbackTouches() async throws {
+        try await runBranches(lane: .cc, touches: 1, "재결속 되돌리기") {
+            let fx = try RebindFixture(trash: trash)
+            _ = try await fx.mechanism().apply(.rebind(lane: .cc, targetSlug: "b"), spawn: Self.spawn)
+            return (fx.laneDirectory(.cc).path, { signal in
+                _ = try await fx.mechanism(credentialsSignal: signal).rollback(.cc, spawn: Self.spawn)
+                #expect(RebindFixture.string(try await fx.credential(fx.liveSlot),
                                              "claudeAiOauth", "accessToken") == "live-a")
-                return try await Self.observe(fx, lane: lane)
+                return try await Self.observe(fx)
             })
         }
     }

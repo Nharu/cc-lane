@@ -27,7 +27,6 @@ struct AppPaths {
     static func resolve(environment: [String: String]) -> AppPaths {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let ccLane = home.appendingPathComponent(".claude-cc", isDirectory: true)
-        let cciLane = home.appendingPathComponent(".claude-cci", isDirectory: true)
         let stateHome: URL
         if let xdg = environment["XDG_STATE_HOME"], !xdg.isEmpty {
             stateHome = URL(fileURLWithPath: xdg, isDirectory: true)
@@ -37,7 +36,7 @@ struct AppPaths {
         let env = EngineEnv(
             vaultRoot: ccLane.appendingPathComponent("vault", isDirectory: true),
             runStateRoot: stateHome.appendingPathComponent("cc-cmds/run", isDirectory: true),
-            laneConfigRoots: [LaneID.cc.rawValue: ccLane, LaneID.cci.rawValue: cciLane])
+            laneConfigRoots: EngineEnv.laneConfigRoots(accountHome: home))
         let usageEnvironment = try? UsageEnvironment.resolve(home: environment["HOME"],
                                                              xdgConfigHome: environment["XDG_CONFIG_HOME"],
                                                              xdgStateHome: environment["XDG_STATE_HOME"])

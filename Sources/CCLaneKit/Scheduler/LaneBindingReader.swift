@@ -4,14 +4,13 @@ import Foundation
 struct LaneBindingPass: Sendable, Equatable {
     let pool: PoolFacts
     let cc: LaneBindingFacts
-    let cci: LaneBindingFacts
     /// 레인 `cc` 문서의 레거시 generation 관측. 제출 관문의 마지막 비교가 이 값을 기준으로 삼는다.
     let legacy: Result<LegacyGenerationReading, LegacyInterlockFault>
     /// 레인 `cc` 의 설정 문서. 모르는 레인이면 `nil`.
     let ccDocumentFile: URL?
 }
 
-/// 볼트 풀과 레인 문서에서 두 레인의 바인딩을 읽는다.
+/// 볼트 풀과 레인 문서에서 레인 `cc` 의 바인딩을 읽는다. 풀의 다른 바인딩 행은 묶인 슬러그만 모은다.
 ///
 /// 바인딩과 세대는 리바인드 메커니즘의 `observe` 와 같은 출처·같은 규칙으로 읽는다 — 조정자가
 /// `.expect` 를 잠금 아래에서 다시 비교할 때 쓰는 값이 바로 그것이다. 레거시 판독도 같은 패스에서
@@ -42,14 +41,13 @@ struct LaneBindingReader: Sendable {
             pool = try store.loadPool()
         } catch {
             let reason = "pool_unreadable: \(error)"
-            return LaneBindingPass(pool: .unreadable, cc: .unreadable(reason), cci: .unreadable(reason),
+            return LaneBindingPass(pool: .unreadable, cc: .unreadable(reason),
                                    legacy: legacy, ccDocumentFile: ccDocument)
         }
-        let lanes: Set<String> = [LaneID.cc.rawValue, LaneID.cci.rawValue]
-        let laneBindings = Set(pool.bindings.filter { lanes.contains($0.lane) }.map(\.slug))
+        // 레인 이름을 거르지 않는다. 모르는 레인의 행에 묶인 계정도 후보에서 빠져야 한다.
+        let laneBindings = Set(pool.bindings.map(\.slug))
         return LaneBindingPass(pool: .present(slugs: Set(pool.accounts.map(\.slug)), laneBindings: laneBindings),
-                               cc: lane(.cc, in: pool), cci: lane(.cci, in: pool),
-                               legacy: legacy, ccDocumentFile: ccDocument)
+                               cc: lane(.cc, in: pool), legacy: legacy, ccDocumentFile: ccDocument)
     }
 
     /// 레인 하나. 문서 세대는 메커니즘 `observe` 와 같은 값이다.

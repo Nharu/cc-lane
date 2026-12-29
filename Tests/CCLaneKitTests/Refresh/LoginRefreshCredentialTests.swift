@@ -134,6 +134,47 @@ import Testing
                                                        refreshToken: nil) == nil)
     }
 
+    // MARK: - 보류한 토큰을 다른 블롭으로 옮기기
+
+    /// 요청에 쓴 리프레시 토큰(카나리 1)을 그대로 들고 있는 블롭에는 토큰 칸 셋만 옮기고 나머지 바이트는 둔다.
+    @Test func transplantMovesTokensIntoABlobHoldingTheUsedToken() throws {
+        let pending = LoginRefreshBlob(Self.blob(access: F.accessCanary(2), refresh: F.refreshCanary(2),
+                                                 expiresAt: "1700000360000"))
+        let current = Self.blob(access: F.accessCanary(3), expiresAt: "42", refreshExpiry: nil,
+                                extra: ", \"kept\": [1, 2]")
+        let result = LoginRefreshCredential.transplanting(pending, into: current,
+                                                          used: LoginRefreshSecret(F.refreshCanary(1)))
+        guard case .moved(let moved) = result else {
+            Issue.record("같은 리프레시 토큰을 든 블롭에 옮기지 못했다")
+            return
+        }
+        #expect(moved.isSameBytes(as: Self.blob(access: F.accessCanary(2), refresh: F.refreshCanary(2),
+                                                expiresAt: "1700000360000", refreshExpiry: nil,
+                                                extra: ", \"kept\": [1, 2]")))
+    }
+
+    @Test func transplantLeavesABlobHoldingAnotherToken() {
+        let pending = LoginRefreshBlob(Self.blob(access: F.accessCanary(2), refresh: F.refreshCanary(2)))
+        let result = LoginRefreshCredential.transplanting(pending, into: Self.blob(refresh: F.refreshCanary(3)),
+                                                          used: LoginRefreshSecret(F.refreshCanary(1)))
+        guard case .differentToken = result else {
+            Issue.record("다른 리프레시 토큰을 든 블롭을 구별하지 못했다")
+            return
+        }
+    }
+
+    @Test func transplantReadsDeadAndUnrecognizedBlobsAsUnreadable() {
+        let pending = LoginRefreshBlob(Self.blob(access: F.accessCanary(2), refresh: F.refreshCanary(2)))
+        for current in [Self.blob(access: "", refresh: "", expiresAt: "0"), Data("{}".utf8), Data("{broken".utf8)] {
+            let result = LoginRefreshCredential.transplanting(pending, into: current,
+                                                              used: LoginRefreshSecret(F.refreshCanary(1)))
+            guard case .unreadable = result else {
+                Issue.record("읽지 못할 블롭을 unreadable 로 내지 않았다")
+                return
+            }
+        }
+    }
+
     @Test func renderingsCarryNoSecret() throws {
         let credential = try #require(Self.credential(Self.blob()))
         let values: [Any] = [credential, credential.refresh, credential.blob, LoginRefreshRead.credential(credential)]

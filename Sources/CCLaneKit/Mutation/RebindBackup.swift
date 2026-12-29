@@ -18,6 +18,15 @@ struct RebindBackup: Equatable, Sendable {
     /// 롤백이 끝난 뒤의 generation. 같은 롤백이 반복돼도 두 번째 호출이 이 값을 보고 아무것도
     /// 하지 않는다 — 없으면 두 번째 호출이 첫 번째 롤백 자신을 드리프트로 읽는다.
     var restoredGeneration: Int64?
+    /// 이 재결속이 어디까지 왔는지. 이 필드를 적지 않던 버전의 백업과 아직 착지하지 않은 재결속에는 없다.
+    var phase: Phase? = nil
+
+    enum Phase: String, Equatable, Sendable {
+        /// 자격·문서·풀 바인딩이 모두 대상 계정으로 착지했다.
+        case applied
+        /// 롤백이 쓰기를 시작했다. 끝나면 `restoredGeneration` 을 적는 쓰기가 이 값을 비운다.
+        case restoring
+    }
 
     /// vault 백업 디렉터리 안의 레인별 파일. 레인당 마지막 재바인딩 하나만 남는다.
     static func file(in layout: VaultLayout, lane: LaneID) -> URL {
@@ -35,6 +44,9 @@ struct RebindBackup: Equatable, Sendable {
         root.set("present", .object(snapshot.present))
         if let restoredGeneration {
             root.set("restoredGeneration", .mint(restoredGeneration))
+        }
+        if let phase {
+            root.set("phase", .mint(phase.rawValue))
         }
         return .object(root)
     }
@@ -61,12 +73,18 @@ struct RebindBackup: Equatable, Sendable {
         return .valid(backup)
     }
 
-    /// 이 백업의 재결속이 끝났는가 — 롤백이 복원을 적었거나, 풀 바인딩이 대상 계정과 이 재결속의 generation
-    /// 으로 착지했다. 어느 쪽도 아니면 재결속이나 그 복원이 진행 중이거나 중단된 것이라 레인 슬롯의 자격이
-    /// 어느 계정 것인지 정할 수 없다. 레인당 마지막 재결속 하나의 백업이 늘 남으므로, 백업이 있다는 것만으로는
-    /// 진행 중이라고 읽지 않는다.
+    /// 이 백업의 재결속이 끝났는가 — 롤백이 복원을 적었거나 착지가 적혔다. 롤백이 쓰기를 시작했으면 풀 바인딩이
+    /// 아직 대상 계정이어도 끝나지 않은 것이다. 적힌 단계가 없으면 풀 바인딩이 대상 계정과 이 재결속의
+    /// generation 으로 착지했는지로 정한다. 어느 쪽도 아니면 재결속이나 그 복원이 진행 중이거나 중단된 것이라
+    /// 레인 슬롯의 자격이 어느 계정 것인지 정할 수 없다. 레인당 마지막 재결속 하나의 백업이 늘 남으므로, 백업이
+    /// 있다는 것만으로는 진행 중이라고 읽지 않는다.
     func isSettled(binding: PoolFile.Binding?) -> Bool {
         if restoredGeneration != nil { return true }
+        switch phase {
+        case .restoring: return false
+        case .applied: return true
+        case nil: break
+        }
         guard let binding else { return false }
         return binding.slug == targetSlug.rawValue && binding.generation == generationAfter
     }
@@ -88,9 +106,14 @@ struct RebindBackup: Equatable, Sendable {
             guard let value = PoolFileCodec.int(root, "restoredGeneration") else { return nil }
             restored = value
         }
+        var phase: Phase?
+        if root.contains("phase") {
+            guard let value = PoolFileCodec.string(root, "phase").flatMap(Phase.init(rawValue:)) else { return nil }
+            phase = value
+        }
         return RebindBackup(lane: lane, previousSlug: previous, targetSlug: target,
                             generationBefore: before, generationAfter: after,
-                            snapshot: AccountSnapshot(present: present), restoredGeneration: restored)
+                            snapshot: AccountSnapshot(present: present), restoredGeneration: restored, phase: phase)
     }
 }
 

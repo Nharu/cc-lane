@@ -145,7 +145,7 @@ final class SleepRecorder: @unchecked Sendable {
 }
 
 /// launchctl 의 가짜. 호출을 기록하고, 하위 명령마다 각본의 종료 코드를 돌려주며, `bootstrap` 때 잡이 한
-/// 번 도는 동작을 흉내 낸다.
+/// 번 도는 동작을 흉내 낸다. 각본이 없는 서비스 `print` 는 `bootout` 뒤에 잡이 내려간 것을 따라간다.
 final class FakeLaunchctl: LaunchctlSpawning, @unchecked Sendable {
     enum Command: Hashable {
         case printDomain, printService, bootout, bootstrap
@@ -153,17 +153,32 @@ final class FakeLaunchctl: LaunchctlSpawning, @unchecked Sendable {
 
     private let lock = NSLock()
     private var recorded: [[String]] = []
-    private var exits: [Command: Int32]
+    /// 각본이 없는 명령의 종료 코드.
+    private let exits: [Command: Int32]
+    private var scripts: [Command: [Int32]] = [:]
     private var stderrs: [Command: String] = [:]
+    private let terminatingPrints: Int?
+    /// 내린 잡의 서비스 `print` 가 앞으로 0 을 낼 횟수. 아직 내리지 않았으면 nil 이다.
+    private var remainingPrints: Int?
     private var onBootstrap: ((PublishAgentSpec) -> Void)?
 
-    init(serviceLoaded: Bool = false, onBootstrap: ((PublishAgentSpec) -> Void)? = nil) {
+    /// `terminatingPrints` 가 nil 이면 `bootout` 이 0 으로 끝난 뒤의 서비스 `print` 는 113 이고, `bootout` 이
+    /// 실패하면 0 으로 남는다. 값이 있으면 `bootout` 의 종료 코드와 상관없이 그 뒤의 서비스 `print` 가 그
+    /// 횟수만큼 0 을 내고 113 으로 바뀐다. `.max` 는 끝까지 내려가지 않는 잡이다.
+    init(serviceLoaded: Bool = false, terminatingPrints: Int? = nil,
+         onBootstrap: ((PublishAgentSpec) -> Void)? = nil) {
         exits = [.printDomain: 0, .printService: serviceLoaded ? 0 : 113, .bootout: 0, .bootstrap: 0]
+        self.terminatingPrints = terminatingPrints
         self.onBootstrap = onBootstrap
     }
 
     func script(_ command: Command, exit: Int32, stderr: String? = nil) {
-        lock.lock(); exits[command] = exit; stderrs[command] = stderr; lock.unlock()
+        script(command, exits: [exit], stderr: stderr)
+    }
+
+    /// 부를 때마다 앞에서부터 하나씩 내고, 마지막 값은 계속 낸다. 각본은 `terminatingPrints` 보다 앞선다.
+    func script(_ command: Command, exits: [Int32], stderr: String? = nil) {
+        lock.lock(); scripts[command] = exits; stderrs[command] = stderr; lock.unlock()
     }
 
     var calls: [[String]] {
@@ -175,7 +190,7 @@ final class FakeLaunchctl: LaunchctlSpawning, @unchecked Sendable {
         lock.lock()
         recorded.append(arguments)
         let command = Self.command(arguments)
-        let exit = command.flatMap { exits[$0] } ?? 64
+        let exit = command.map { nextExit($0) } ?? 64
         let stderr = command.flatMap { stderrs[$0] }
         let action = onBootstrap
         lock.unlock()
@@ -185,6 +200,26 @@ final class FakeLaunchctl: LaunchctlSpawning, @unchecked Sendable {
             action?(spec)
         }
         return LaunchctlResult(exitCode: exit, stderr: Data((stderr ?? "").utf8))
+    }
+
+    /// 이번 호출의 종료 코드를 정하고 잡의 상태를 옮긴다. `lock` 을 쥔 채 부른다.
+    private func nextExit(_ command: Command) -> Int32 {
+        var exit = exits[command] ?? 64
+        if let script = scripts[command], let first = script.first {
+            exit = first
+            if script.count > 1 { scripts[command] = Array(script.dropFirst()) }
+        } else if command == .printService, let remaining = remainingPrints {
+            exit = remaining > 0 ? 0 : 113
+            if remaining > 0 { remainingPrints = remaining - 1 }
+        }
+        if command == .bootout {
+            if let terminatingPrints {
+                remainingPrints = terminatingPrints
+            } else if exit == 0 {
+                remainingPrints = 0
+            }
+        }
+        return exit
     }
 
     private static func command(_ arguments: [String]) -> Command? {

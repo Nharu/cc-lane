@@ -445,12 +445,14 @@ struct LoginFeedHarness {
                              pacing: .manual)
     }
 
-    /// 기동하고 첫 조립 시도가 정해질 때까지 기다린다.
+    /// 기동하고 첫 조립 시도가 정해질 때까지 기다린다. 수집 작업은 조립 뒤에 상태 큐가 아닌 수집 큐에서
+    /// 열리므로 그 큐까지 기다린다.
     func start() async {
         loop.start()
         await loop.settle()
         await loop.assemblySettled()
         await loop.settle()
+        await loop.collectionSettled()
     }
 
     /// 기동하고 첫 배치(조립 뒤 첫 틱)를 끝까지 돌린다.

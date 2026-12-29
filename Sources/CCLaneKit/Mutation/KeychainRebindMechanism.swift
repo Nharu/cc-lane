@@ -39,7 +39,7 @@ enum RebindMechanismError: Error, Equatable, Sendable {
 /// 3. inject — 대상 계정 파킹 슬롯의 `claudeAiOauth` **하나만** 라이브 슬롯으로 옮긴다. `mcpOAuth`
 ///    는 레인의 것이라 그대로 둔다. 값이 null 로 있으면 null 이 값으로 옮겨지고, 없으면 지운다.
 /// 4. 문서의 계정 키를 대상 스냅샷으로 다시 쓰고 레인 generation 을 올린다 — 한 번의 원자적 쓰기다.
-/// 5. 풀 파일의 바인딩을 갱신하고, 주입된 레인 캐시 파일을 지운다.
+/// 5. 풀 파일의 바인딩을 갱신하고, 1 의 기록에 착지를 적고, 주입된 레인 캐시 파일을 지운다.
 ///
 /// 롤백은 이전 계정의 토큰을 라이브로 되돌리기 **전에**, 레인이 쓰는 동안 갱신된 라이브의
 /// `claudeAiOauth` 를 대상 계정의 파킹 슬롯으로 옮긴다 — capture-out 과 같은 이유다.
@@ -123,7 +123,7 @@ final class KeychainRebindMechanism: MutationMechanism {
             let liveObject = try credentialObject(liveBlob, slot: liveSlot)
 
             // 1. 되돌릴 기록. 여기부터는 롤백이 이 기록을 본다.
-            let backup = RebindBackup(lane: lane, previousSlug: current, targetSlug: target,
+            var backup = RebindBackup(lane: lane, previousSlug: current, targetSlug: target,
                                       generationBefore: before, generationAfter: after,
                                       snapshot: AccountSnapshot.capture(from: document), restoredGeneration: nil)
             try writeBackup(backup)
@@ -147,6 +147,10 @@ final class KeychainRebindMechanism: MutationMechanism {
             // 5. 바인딩.
             Self.bind(&pool, lane: lane, slug: target, generation: after)
             try vault { () throws(VaultError) in try store.savePool(pool) }
+            // 착지 표시. 재결속은 이미 끝났으므로 이 쓰기의 실패는 결과를 바꾸지 않는다 — 표시가 없는 백업은
+            // 풀 바인딩으로 착지를 판정한다.
+            backup.phase = .applied
+            try? writeBackup(backup)
             return rewritten
         }
         try removeCaches(lane)
@@ -214,7 +218,11 @@ final class KeychainRebindMechanism: MutationMechanism {
         }
     }
 
-    /// 롤백의 쓰기 구간. 레인 갱신 잠금 안에서만 부른다.
+    /// 롤백의 판독과 쓰기 구간. 레인 갱신 잠금 안에서만 부른다.
+    ///
+    /// 던질 수 있는 판독을 모두 마친 뒤 백업에 복원 시작을 적고, 그 다음에야 슬롯·문서·풀을 쓴다. 그 사이에는
+    /// 풀 바인딩이 아직 대상 계정을 가리켜도 라이브 슬롯이 이전 계정 것일 수 있어, 슬롯의 주인을 판정하는 쪽이
+    /// 이 표시를 보고 물러난다. 표시를 적지 못하면 아무것도 쓰지 않은 채 던진다.
     private func restore(_ backup: inout RebindBackup, lane: LaneID, liveSlot: KeychainSlot, document: JSONObject,
                          documentURL: URL, live: Int64, documentWasRewritten: Bool,
                          configDir: String) async throws -> RollbackEffect {
@@ -223,9 +231,18 @@ final class KeychainRebindMechanism: MutationMechanism {
         let liveObject = try credentialObject(try await read(liveSlot), slot: liveSlot)
         let targetParking = parkingSlot(backup.targetSlug, liveSlot)
         let targetObject = try credentialObject(try await read(targetParking), slot: targetParking)
+        var previousObject: JSONObject?
         if documentWasRewritten || liveObject.get(Self.oauthKey) == targetObject.get(Self.oauthKey) {
             let previousParking = parkingSlot(backup.previousSlug, liveSlot)
-            let previousObject = try credentialObject(try await read(previousParking), slot: previousParking)
+            previousObject = try credentialObject(try await read(previousParking), slot: previousParking)
+        }
+        var pool = try vault { () throws(VaultError) in try store.loadPool() }
+
+        backup.phase = .restoring
+        backup.restoredGeneration = nil
+        try writeBackup(backup)
+
+        if let previousObject {
             // 레인이 대상 계정으로 쓰이는 동안 갱신된 토큰은 라이브에만 있다. 덮기 전에 그 `claudeAiOauth`
             // 하나만 대상 파킹 슬롯으로 옮긴다 — 블롭째 옮기면 레인의 `mcpOAuth` 가 계정 슬롯으로 번진다.
             // 파킹 쓰기가 라이브 덮기보다 먼저라, 그 사이에 끊겨도 최신 토큰은 라이브에 남고 재시도가
@@ -253,11 +270,11 @@ final class KeychainRebindMechanism: MutationMechanism {
             restored = live
         }
 
-        var pool = try vault { () throws(VaultError) in try store.loadPool() }
         Self.bind(&pool, lane: lane, slug: backup.previousSlug, generation: restored)
         try vault { () throws(VaultError) in try store.savePool(pool) }
 
         backup.restoredGeneration = restored
+        backup.phase = nil
         try writeBackup(backup)
         return RollbackEffect(restoredGeneration: Int(restored))
     }

@@ -31,7 +31,6 @@ import Foundation
         #expect(lane.snapshotAccountUuid == "uuid-a")
         #expect(lane.identityMatches)
         #expect(pass.pool == .present(slugs: ["a", "b"], laneBindings: ["a"]))
-        #expect(pass.cci == .unbound)
         #expect(pass.ccDocumentFile == fixture.documentURL)
     }
 
@@ -109,13 +108,13 @@ import Foundation
 
     // MARK: - 읽을 수 없음
 
-    @Test func unreadablePoolMakesBothLanesUnreadable() throws {
+    @Test func unreadablePoolMakesTheLaneUnreadable() throws {
         let fixture = try RebindFixture(trash: trash)
         try Data("not json".utf8).write(to: fixture.env.vault.poolFile)
         let pass = reader(fixture).read()
         #expect(pass.pool == .unreadable)
-        guard case .unreadable = pass.cc, case .unreadable = pass.cci else {
-            Issue.record("풀을 읽지 못하면 두 레인 모두 읽을 수 없다")
+        guard case .unreadable = pass.cc else {
+            Issue.record("풀을 읽지 못하면 레인을 읽을 수 없다")
             return
         }
         #expect(throws: (any Error).self) { try fixture.mechanism().observe(.cc) }
@@ -130,26 +129,16 @@ import Foundation
         #expect(throws: (any Error).self) { try fixture.mechanism().observe(.cc) }
     }
 
-    /// 레인 `cci` 의 문서가 없으면 그 레인은 읽을 수 없지만, 풀이 `cci` 에 묶었다고 적은 슬러그는 같은
-    /// 패스의 풀 사실에 실린다.
-    @Test func missingCciDocumentStillCarriesItsPoolBinding() throws {
+    /// 풀의 바인딩 행은 레인 이름을 가리지 않고 모두 풀 사실에 실린다. 모르는 이름의 레인에 묶인 계정도 후보에서
+    /// 빠져야 하기 때문이다.
+    @Test func bindingsOfUnknownLanesAreCarriedInThePoolFacts() throws {
         let fixture = try RebindFixture(trash: trash)
-        let cciRoot = fixture.root.appendingPathComponent("lane-cci", isDirectory: true)
-        try FileManager.default.createDirectory(at: cciRoot, withIntermediateDirectories: true)
-        let env = EngineEnv(vaultRoot: fixture.env.vaultRoot, runStateRoot: fixture.env.runStateRoot,
-                            laneConfigRoots: ["cc": fixture.env.laneConfigRoots["cc"]!, "cci": cciRoot])
         var pool = try fixture.store.loadPool()
         pool.bindings.append(PoolFile.Binding(lane: "cci", slug: "b", generation: 1))
+        pool.bindings.append(PoolFile.Binding(lane: "other", slug: "c", generation: 1))
         try fixture.store.savePool(pool)
 
-        let pass = LaneBindingReader(env: env,
-                                     interlock: LegacyCoexistenceInterlock(field: LegacyGenerationField(Self.legacyName)!))
-            .read()
-        guard case .unreadable = pass.cci else {
-            Issue.record("문서가 없는 레인은 읽을 수 없다: \(pass.cci)")
-            return
-        }
-        #expect(pass.pool == .present(slugs: ["a", "b"], laneBindings: ["a", "b"]))
+        #expect(reader(fixture).read().pool == .present(slugs: ["a", "b"], laneBindings: ["a", "b", "c"]))
     }
 
     @Test func unreadableDocumentIsUnreadableLane() throws {

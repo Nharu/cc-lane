@@ -6,7 +6,6 @@ import Testing
 @Suite(.offPool) struct LendingPolicyTests {
     private typealias F = BorrowPolicyFixture
     private static let now: Int64 = 1_800_000_000
-    private static let org = "11e594f481958c10"
 
     // MARK: 고정물
 
@@ -34,12 +33,12 @@ import Testing
     private static let fiveHour = window(0.1, resetsIn: 3600)
 
     private static func input(fiveHour: LendingWindow? = Self.fiveHour, sevenDay: LendingWindow?,
-                              ccOrg: String? = Self.org, homeOrg: String? = Self.org,
+                              ccHoldsOwn: Bool = true,
                               override: LendingOverride = .auto, autoLendingEffective: Bool = true,
                               state: LendingState, lentLive: Int64 = 0,
                               netArmed: Bool = true, donorReady: Bool = true,
                               unattendedHeadroomBp: Int64 = 0) -> LendingInput {
-        LendingInput(now: Self.now, fiveHour: fiveHour, sevenDay: sevenDay, ccOrgHash: ccOrg, homeOrgHash: homeOrg,
+        LendingInput(now: Self.now, fiveHour: fiveHour, sevenDay: sevenDay, ccHoldsOwn: ccHoldsOwn,
                      override: override, autoLendingEffective: autoLendingEffective, state: state,
                      lentLive: lentLive, netArmed: netArmed, donorReady: donorReady,
                      unattendedHeadroomBp: unattendedHeadroomBp)
@@ -264,8 +263,29 @@ import Testing
                                    loggedIn: Set<String> = ["u1"], seen: Int64? = nil) -> Bool {
         LendingPolicy.donorReady(inventory: [F.ccAccount, F.account("u1")],
                                  snapshot: donorSnapshot(five: five, seven: seven, donorOrg: donorOrg),
-                                 loggedIn: loggedIn, laneConfigDir: "/acct/cc", homeOrg: "o-cc", now: F.now,
-                                 homeTriggerSeenEpoch: seen, publishIntervalSeconds: 60)
+                                 loggedIn: loggedIn, laneConfigDir: "/acct/cc", occupant: .unbound, homeOrg: "o-cc",
+                                 now: F.now, homeTriggerSeenEpoch: seen, publishIntervalSeconds: 60)
+    }
+
+    /// 후보에서 빼는 레인 그룹은 풀 판독이 정한다 — 묶인 계정의 그룹, 묶임이 없으면 cc 행의 그룹, 풀을 읽지
+    /// 못했으면 레인 그룹이 없다.
+    @Test func laneGroupFollowsThePoolReading() {
+        func ready(_ occupant: LaneOccupant, donorOrg: String) -> Bool {
+            let snapshot = F.snapshot(writtenAt: F.now, [
+                F.row("cc", org: "o-cc", five: Self.observed(0.2), seven: Self.observed(0.2)),
+                F.row("r1", org: "o-r1", five: Self.observed(0.2), seven: Self.observed(0.2)),
+                F.row("u1", org: donorOrg, five: Self.observed(0.1), seven: Self.observed(0.1)),
+            ])
+            return LendingPolicy.donorReady(inventory: [F.ccAccount, F.account("u1")], snapshot: snapshot,
+                                            loggedIn: ["u1"], laneConfigDir: "/acct/cc", occupant: occupant,
+                                            homeOrg: nil, now: F.now, homeTriggerSeenEpoch: nil,
+                                            publishIntervalSeconds: 60)
+        }
+        #expect(!ready(.bound("r1"), donorOrg: "o-r1"))
+        #expect(ready(.bound("r1"), donorOrg: "o-cc"))
+        #expect(!ready(.unbound, donorOrg: "o-cc"))
+        #expect(ready(.unbound, donorOrg: "o-r1"))
+        #expect(ready(.unreadable, donorOrg: "o-cc"))
     }
 
     @Test func donorFloorsAreExclusive() {
@@ -381,10 +401,11 @@ import Testing
     @Test func forcedOpenStillHonoursTheSafetyConditions() {
         let open = LendingOverride.open(untilEpoch: Self.now + 3600, setAtEpoch: Self.now)
         func reason(fiveHour: LendingWindow? = Self.fiveHour, sevenDay: LendingWindow? = Self.forcedSeven,
-                    ccOrg: String? = Self.org, state: LendingState = .empty, netArmed: Bool = true,
+                    ccHoldsOwn: Bool = true, state: LendingState = .empty, netArmed: Bool = true,
                     donorReady: Bool = true) -> LendingReason? {
-            LendingPolicy.decide(Self.input(fiveHour: fiveHour, sevenDay: sevenDay, ccOrg: ccOrg, override: open,
-                                            state: state, netArmed: netArmed, donorReady: donorReady)).reason
+            LendingPolicy.decide(Self.input(fiveHour: fiveHour, sevenDay: sevenDay, ccHoldsOwn: ccHoldsOwn,
+                                            override: open, state: state, netArmed: netArmed,
+                                            donorReady: donorReady)).reason
         }
         #expect(reason() == nil)
         #expect(reason(fiveHour: Self.window(0.5, resetsIn: 3600)) == .fiveHourCap)
@@ -399,8 +420,7 @@ import Testing
         #expect(reason(sevenDay: Self.window(Self.bp(4000), resetsIn: nil)) == .windowUnknown)
         #expect(reason(fiveHour: Self.window(0.1, resetsIn: 3600, observedAgo: 1801)) == .windowStale)
         #expect(reason(fiveHour: Self.window(0.1, resetsIn: 3600, observedAgo: 1800)) == nil)
-        #expect(reason(ccOrg: "ffffffffffffffff") == .orgMismatch)
-        #expect(reason(ccOrg: nil) == .orgMismatch)
+        #expect(reason(ccHoldsOwn: false) == .orgMismatch)
     }
 
     @Test func closeAndUnreadableOverridesClose() {
@@ -508,7 +528,7 @@ import Testing
             LendingSample(at: at, u5: 1000, u7: 3000 + (at - (reset - 129_600)) / 360 * rate / 10,
                           resetsAt: reset, lent: false)
         }
-        let template = LendingInput(now: now, fiveHour: fiveHour, sevenDay: nil, ccOrgHash: org, homeOrgHash: org,
+        let template = LendingInput(now: now, fiveHour: fiveHour, sevenDay: nil, ccHoldsOwn: true,
                                     override: override, autoLendingEffective: autoLendingEffective,
                                     state: state(headroomOpen: true), lentLive: 0,
                                     netArmed: true, donorReady: true, unattendedHeadroomBp: 0,
@@ -629,8 +649,9 @@ import Testing
                 F.row("u1", org: "o-u1", five: five, seven: Self.observed(0.1), fiveHourUnlimited: unlimited),
             ])
             return LendingPolicy.donorReady(inventory: [F.ccAccount, F.account("u1")], snapshot: snapshot,
-                                            loggedIn: ["u1"], laneConfigDir: "/acct/cc", homeOrg: "o-cc", now: F.now,
-                                            homeTriggerSeenEpoch: nil, publishIntervalSeconds: 60)
+                                            loggedIn: ["u1"], laneConfigDir: "/acct/cc", occupant: .unbound,
+                                            homeOrg: "o-cc", now: F.now, homeTriggerSeenEpoch: nil,
+                                            publishIntervalSeconds: 60)
         }
         #expect(ready(unlimited: true, five: nil))
         #expect(ready(unlimited: true, five: Self.observed(0.95)))

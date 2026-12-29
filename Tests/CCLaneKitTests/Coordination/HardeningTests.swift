@@ -19,18 +19,18 @@ import CCLaneKit
 
     @Test func laneIDRejectsUnknownRawValue() {
         #expect(LaneID(rawValue: "cc") == .cc)
-        #expect(LaneID(rawValue: "cci") == .cci)
+        #expect(LaneID(rawValue: "cci") == nil)
         #expect(LaneID(rawValue: "ccx") == nil)
         #expect(LaneID(rawValue: "") == nil)
-        #expect(LaneID.all == [.cc, .cci])
+        #expect(LaneID.all == [.cc])
     }
 
     /// 닫힌 도메인은 자기 인코딩을 소유한다 — 하류가 각자 인코딩을 발명하면 그 표현이 디스크에
     /// 남는 순간 사실상 되돌릴 수 없다. 미지 값은 조용히 통과하지 않고 손상으로 던진다.
     @Test func laneIDRoundTripsAndRejectsUnknownOnDecode() throws {
-        let encoded = try JSONEncoder().encode([LaneID.cc, .cci])
-        #expect(String(decoding: encoded, as: UTF8.self) == #"["cc","cci"]"#)
-        #expect(try JSONDecoder().decode([LaneID].self, from: encoded) == [.cc, .cci])
+        let encoded = try JSONEncoder().encode([LaneID.cc])
+        #expect(String(decoding: encoded, as: UTF8.self) == #"["cc"]"#)
+        #expect(try JSONDecoder().decode([LaneID].self, from: encoded) == [.cc])
 
         #expect(throws: DecodingError.self) {
             _ = try JSONDecoder().decode(LaneID.self, from: Data(#""ccx""#.utf8))

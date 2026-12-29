@@ -284,13 +284,16 @@ import Testing
         #expect(credential.refresh.revealedRefreshToken == F.refreshCanary(60))
         #expect(loginContainsCanary(String(decoding: replaced.revealedBytes, as: UTF8.self), [F.refreshCanary(61)]))
 
+        let held = OAuthPendingRefresh(position: UsageSlotPosition(owner: .own), blob: replaced, used: credential.refresh)
+        let moved = LoginRefreshCredential.Transplant.moved(replaced)
         let seen: [Any] = [
+            held, moved, "\(held) \(moved)", UsageAttemptReport.PendingChange.set(held),
             credential, credential.refresh, credential.blob, replaced, LoginRefreshRead.credential(credential),
             grant, [credential], Optional(replaced) as Any,
             "\(credential) \(credential.refresh) \(credential.blob) \(replaced) \(grant)",
             OAuthRefreshOutcome.refreshed(F.bearer(61)), OAuthRefreshOutcome.alreadyFresh(F.bearer(60)),
-            OAuthRefreshOutcome.failed(.refreshWriteFailed, cause: .other, pending: replaced),
-            OAuthRefreshOutcome.failed(.tokenExpired, cause: .ownershipUnconfirmed, pending: replaced),
+            OAuthRefreshOutcome.failed(.refreshWriteFailed, cause: .other, pending: held),
+            OAuthRefreshOutcome.failed(.tokenExpired, cause: .ownershipUnconfirmed, pending: held),
         ]
         for value in seen {
             var texts = Self.renderings(value)

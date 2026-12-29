@@ -62,6 +62,21 @@ import CCLaneKit
         try lock.release()
     }
 
+    /// 한 프로세스 안에서도 따로 연 두 락은 서로를 막는다 — `flock` 은 열린 파일마다 걸린다. 앱 안의 두 주체가
+    /// 각자 락을 열어 배제를 얻는 근거다.
+    @Test func twoLocksInOneProcessExcludeEachOther() throws {
+        let vault = try tmpVault()
+        let first = try LaneLock(vaultDirectory: vault)
+        let second = try LaneLock(vaultDirectory: vault)
+
+        #expect(try first.acquireExclusive(within: .zero) == .acquired)
+        #expect(try second.acquireExclusive(within: .zero) == .timedOut)
+        try first.release()
+        #expect(try second.acquireExclusive(within: .zero) == .acquired)
+        #expect(try first.acquireExclusive(within: .zero) == .timedOut)
+        try second.release()
+    }
+
     /// crash-exact — 홀더(별도 프로세스)를 kill -9 하면 커널이 flock을 즉시 해제.
     @Test func crashExactReleaseOnHolderDeath() async throws {
         let vault = try tmpVault()

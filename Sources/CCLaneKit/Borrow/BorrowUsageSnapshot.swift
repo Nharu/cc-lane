@@ -113,4 +113,38 @@ struct BorrowUsageSnapshot: Sendable, Equatable {
     func row(id: String) -> BorrowUsageRow? {
         rows.first { $0.id == id }
     }
+
+    /// 레인에 든 계정의 행. 계정을 알면 그 id 의 행이고(없으면 nil) 레인 디렉터리 행으로 대신하지 않는다 — 레인
+    /// 디렉터리 행은 레인에 든 계정이 아니라 cc 계정의 사용률을 싣는다. 계정 없이 부르면 ``ccRow(laneConfigDir:)`` 다.
+    func laneRow(accountID: String?, laneConfigDir: String?) -> BorrowUsageRow? {
+        guard let accountID else { return ccRow(laneConfigDir: laneConfigDir) }
+        return row(id: accountID)
+    }
+
+    /// 풀 판독으로 찾은 레인 행. 읽지 못했으면 어느 계정이 들었는지 몰라 행이 없다.
+    func laneRow(_ occupant: LaneOccupant, laneConfigDir: String?) -> BorrowUsageRow? {
+        switch occupant {
+        case .bound(let slug): return laneRow(accountID: slug, laneConfigDir: laneConfigDir)
+        case .unbound: return laneRow(accountID: nil, laneConfigDir: laneConfigDir)
+        case .unreadable: return nil
+        }
+    }
+}
+
+/// 풀 파일이 답하는, 레인에 든 계정.
+enum LaneOccupant: Sendable, Equatable {
+    /// 바인딩의 slug.
+    case bound(String)
+    /// 풀은 읽었으나 그 레인의 바인딩이 없다.
+    case unbound
+    /// 풀 파일이 없거나 읽지 못했다.
+    case unreadable
+
+    init(pool: PoolFile?, lane: LaneID) {
+        guard let pool else {
+            self = .unreadable
+            return
+        }
+        self = pool.bindings.first { $0.lane == lane.rawValue }.map { .bound($0.slug) } ?? .unbound
+    }
 }

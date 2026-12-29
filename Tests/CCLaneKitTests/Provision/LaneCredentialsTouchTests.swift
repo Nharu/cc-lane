@@ -130,7 +130,7 @@ final class RecordingCredentialsTouch: LaneCredentialsTouching, @unchecked Senda
     @Test func eachResultLeavesItsEventAndFields() {
         let cases: [(LaneCredentialsTouchResult, LaneID, [String: AuditValue])] = [
             (.touched, .cc, ["lane": .string("cc"), "outcome": .string("touched"), "live_session_signal": .bool(true)]),
-            (.absent, .cci, ["lane": .string("cci"), "outcome": .string("absent"), "live_session_signal": .bool(false)]),
+            (.absent, .cc, ["lane": .string("cc"),"outcome": .string("absent"), "live_session_signal": .bool(false)]),
             (.failed(errno: EACCES), .cc, ["lane": .string("cc"), "outcome": .string("failed"),
                                            "live_session_signal": .bool(false), "errno": .int(Int(EACCES))]),
         ]

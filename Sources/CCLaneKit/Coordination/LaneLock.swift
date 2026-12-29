@@ -34,10 +34,13 @@ package struct LaneLockContention: Sendable, Equatable {
     }
 }
 
-/// flock(2) 기반 cross-process 배제 락. 프로세스당 락 경로를 정확히 한 번 open()하고
-/// 그 하나의 open file description을 단일 직렬 코디네이터가 소유한다. flock 충돌은 fd가 아니라
-/// open file description 단위이므로 한 번의 open()이 곧 하나의 description이다. in-process 배제는
-/// 이 타입이 주지 않는다 — 그건 액터의 몫이고, 락의 역할은 cross-process 전용이다.
+/// flock(2) 기반 배제 락. 인스턴스마다 락 경로를 한 번 open()하고 그 open file description을 홀로
+/// 소유한다. flock 충돌은 fd가 아니라 open file description 단위이므로, 서로 다른 인스턴스는 다른
+/// 프로세스에서든 한 프로세스 안에서든 서로를 막는다. 한 인스턴스를 나눠 쓰는 쪽끼리는 막지 못한다 —
+/// 같은 description의 재취득은 성공하는 no-op이라, 그 배제는 인스턴스를 가진 액터의 몫이다.
+///
+/// 변형 코디네이터는 인스턴스 하나를 오래 두고 변형마다 취득하고, 사용량 수집기의 토큰 갱신은
+/// 갱신마다 새 인스턴스를 연다.
 package final class LaneLock {
     private let fd: Int32
     private let path: String
@@ -53,7 +56,7 @@ package final class LaneLock {
     /// 이 fd에 `close`나 `flock`을 직접 거는 것은 락의 수명 계약을 밖에서 깨는 것이다.
     package var descriptor: Int32 { fd }
 
-    /// 이 프로세스에서 락 경로의 유일한 open(). 없으면 0600 생성. 락을 취득하지는 않는다.
+    /// 이 인스턴스가 보유할 description을 여는 유일한 open(). 없으면 0600 생성. 락을 취득하지는 않는다.
     /// O_CLOEXEC는 open(2) 플래그로 직접 지정한다(fcntl 후처리 아님) — 없으면 락 보유 중 spawn된
     /// 자식이 description을 상속해 부모 사망 후에도 flock이 해제되지 않아 crash-exact가 깨진다.
     package init(vaultDirectory: URL) throws {

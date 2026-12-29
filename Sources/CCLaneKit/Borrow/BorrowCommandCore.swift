@@ -74,6 +74,8 @@ package struct BorrowCommandCore: Sendable {
     let flag: any BorrowSwitchControlling
     let inventory: any BorrowInventorySource
     let usage: any BorrowUsageSource
+    /// `start` 가 레인에 든 계정을 알아내 기록의 홈 사용률을 그 계정의 행에서 얻는 금고 풀.
+    let pool: any BorrowPoolSource
     /// 공유를 허용한 `start` 가 기증자 그룹의 임대를 분류하는 라우터 임대 표.
     let leases: any BorrowLeaseSource
     /// 공유를 허용한 `start` 가 공유를 시작하기 전에 확인하는 앱 차용 컨트롤러의 생존 신호.
@@ -92,14 +94,15 @@ package struct BorrowCommandCore: Sendable {
     static let startRefusedEvent = "borrow_start_refused"
 
     init(submitter: any BorrowSubmitting, records: any BorrowRecordStoring, flag: any BorrowSwitchControlling,
-         inventory: any BorrowInventorySource, usage: any BorrowUsageSource, leases: any BorrowLeaseSource,
-         controllerSignal: any BorrowControllerSignalSource, visualPins: any BorrowVisualPinSource,
-         audit: any AuditLogWriting, consent: any ConsentRecording, clock: @escaping @Sendable () -> Int64) {
+         inventory: any BorrowInventorySource, usage: any BorrowUsageSource, pool: any BorrowPoolSource,
+         leases: any BorrowLeaseSource, controllerSignal: any BorrowControllerSignalSource,
+         visualPins: any BorrowVisualPinSource, audit: any AuditLogWriting, consent: any ConsentRecording, clock: @escaping @Sendable () -> Int64) {
         self.submitter = submitter
         self.records = records
         self.flag = flag
         self.inventory = inventory
         self.usage = usage
+        self.pool = pool
         self.leases = leases
         self.controllerSignal = controllerSignal
         self.visualPins = visualPins
@@ -234,9 +237,9 @@ package struct BorrowCommandCore: Sendable {
         }
         var laneConfigDir: String?
         if case .valid(let record) = records.read() { laneConfigDir = record.laneConfigDir }
+        let laneRow = snapshot.laneRow(LaneOccupant(pool: pool.read(), lane: .cc), laneConfigDir: laneConfigDir)
         let now = clock()
-        var donor = BorrowPolicy.donor(account, triggerWindow: .manual, snapshot: snapshot,
-                                       laneConfigDir: laneConfigDir, now: now)
+        var donor = BorrowPolicy.donor(account, triggerWindow: .manual, snapshot: snapshot, laneRow: laneRow, now: now)
         if allowShare {
             let bound = now - BorrowPolicyConfig.leaseGrantMinAgeSeconds
             let group = BorrowController.group(of: account, usage: snapshot, inventory: accounts)
@@ -248,7 +251,7 @@ package struct BorrowCommandCore: Sendable {
                     return refuse(Self.token(.controllerUnavailable), signal: state)
                 }
                 donor = BorrowPolicy.donor(account, triggerWindow: .manual, snapshot: snapshot,
-                                           laneConfigDir: laneConfigDir, now: now, toleratingGrantsWrittenBy: bound,
+                                           laneRow: laneRow, now: now, toleratingGrantsWrittenBy: bound,
                                            toleratedGrantHolders: members, share: true)
             case .youngGrant:
                 return refuse(Self.token(.leaseGrantYoung))

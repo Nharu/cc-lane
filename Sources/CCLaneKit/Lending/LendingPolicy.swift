@@ -68,8 +68,8 @@ struct LendingInput: Equatable, Sendable {
     let now: Int64
     let fiveHour: LendingWindow?
     let sevenDay: LendingWindow?
-    let ccOrgHash: String?
-    let homeOrgHash: String?
+    /// 레인에 cc 계정 자신의 자격이 들었는가. 차용 중이거나 다른 계정이 묶였거나 위치를 정하지 못하면 거짓이다.
+    let ccHoldsOwn: Bool
     /// 효력 있는 덮어쓰기(``LendingOverride/effective(now:)`` 를 거친 값).
     let override: LendingOverride
     /// 자동 대여 효력 — 자동 대여 스위치와 현재 판 동의가 함께 있는가. 덮어쓰기가 `auto` 일 때만 본다.
@@ -312,7 +312,7 @@ enum LendingPolicy {
            fiveStale || now - seven.observedAtEpoch > LendingPolicyConfig.staleSeconds {
             return .windowStale
         }
-        guard let cc = input.ccOrgHash, let home = input.homeOrgHash, cc == home else { return .orgMismatch }
+        guard input.ccHoldsOwn else { return .orgMismatch }
         if numbers.hoursToReset > LendingPolicyConfig.horizonHours && !forced { return .horizon }
         if numbers.historyShort && !numbers.pWaived { return .historyShort }
         if !headroomOpen && !forced { return .headroom }
@@ -330,20 +330,21 @@ enum LendingPolicy {
 
     /// 차용이 지금 기증자를 찾을 수 있는가 — 후보 선별의 사용량 부분.
     ///
-    /// 무인 허용, 예약 아님, cc 행 그룹과 홈 조직 그룹 밖, 두 창을 알고 5시간·7일이 후보 하한 미만인 계정
+    /// 무인 허용, 예약 아님, 레인에 든 계정(`occupant`)의 그룹과 홈 조직 그룹 밖, 두 창을 알고 5시간·7일이 후보 하한 미만인 계정
     /// 가운데 `login == ok` 인 것이 하나라도 있으면 참이다. 임대 대기가 지명한 그룹과 센서스는 보지 않는다 —
     /// 차용 자신이 다시 검사한다. 차용의 거절 체류는 읽지 않고, cc 를 홈 트리거 수준으로 마지막으로 발행한
     /// 시각에서 체류 근사 길이가 지나기 전에는 거짓으로 둔다.
     static func donorReady(inventory: [InventoryAccount], snapshot: BorrowUsageSnapshot?, loggedIn: Set<String>,
-                           laneConfigDir: String?, homeOrg: String?, now: Int64, homeTriggerSeenEpoch: Int64?,
-                           publishIntervalSeconds: Int64) -> Bool {
+                           laneConfigDir: String?, occupant: LaneOccupant, homeOrg: String?, now: Int64,
+                           homeTriggerSeenEpoch: Int64?, publishIntervalSeconds: Int64) -> Bool {
         if let seen = homeTriggerSeenEpoch,
            now - seen < dwellWindowSeconds(publishIntervalSeconds: publishIntervalSeconds) {
             return false
         }
         guard let snapshot else { return false }
-        let groups = BorrowPolicy.excludedGroups(snapshot: snapshot, laneConfigDir: laneConfigDir, homeOrg: homeOrg,
-                                                 waits: [], inventory: inventory)
+        let groups = BorrowPolicy.excludedGroups(
+            snapshot: snapshot, laneRow: snapshot.laneRow(occupant, laneConfigDir: laneConfigDir), homeOrg: homeOrg,
+            waits: [], inventory: inventory)
         let screen = BorrowPolicy.screenCandidates(inventory: inventory, snapshot: snapshot, now: now,
                                                    excludedGroups: groups, excludedIDs: [])
         return screen.ranked.contains { loggedIn.contains($0.id) }
@@ -387,7 +388,7 @@ enum LendingPolicy {
                               observedAtEpoch: Double(now))
             }
             let input = LendingInput(now: now, fiveHour: fiveHour, sevenDay: sevenDay,
-                                     ccOrgHash: template.ccOrgHash, homeOrgHash: template.homeOrgHash,
+                                     ccHoldsOwn: template.ccHoldsOwn,
                                      override: template.override.effective(now: now),
                                      autoLendingEffective: template.autoLendingEffective, state: state,
                                      lentLive: template.lentLive, netArmed: template.netArmed,

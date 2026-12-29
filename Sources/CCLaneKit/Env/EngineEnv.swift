@@ -11,12 +11,10 @@ import Foundation
 /// 겨누면 어떤 엔진 코드도 사용자의 실제 자격증명을 만질 수 없다. 루트를 인자로 흩어 놓으면
 /// 그 성질이 호출부마다 다시 지켜져야 하는 규율이 된다.
 ///
-/// **레인 설정 디렉터리가 단일 URL 이 아니라 사상인 이유.** 레인의 정체성은 설정 디렉터리이고
-/// `vaultRoot` 는 그중 **한** 레인의 디렉터리 아래에 있으므로, 반대 레인의 디렉터리는
-/// `vaultRoot` 에 어떤 접미 연산을 걸어도 나오지 않는다. 그리고 레인 개수는 고정된 개념이
-/// 아니다 — 이 설계의 게이트는 전부 레인 대칭으로 정의되므로 두 레인을 필드 둘로 박으면 그
-/// 대칭이 타입 수준에서 깨지고, 셋째 레인이 생기는 순간 이 타입과 모든 호출부가 함께 바뀐다.
-/// 사상으로 두면 레인이 몇이든 이 타입은 그대로다.
+/// **레인 설정 디렉터리가 단일 URL 이 아니라 사상인 이유.** 레인의 정체성은 설정 디렉터리이고,
+/// 풀의 바인딩 행은 레인을 이름으로 가리킨다. 이름으로 찾는 사상이면 모르는 이름의 행을 「디렉터리를
+/// 모른다」로 답할 수 있고, `vaultRoot` 에서 레인 디렉터리를 거꾸로 유도하지 않아도 된다. 레인 개수는
+/// 이 타입에 박히지 않는다.
 ///
 /// 파생 경로는 ``VaultLayout`` 과 ``LaneConfigLayout`` 이 계산한다 — 경로 대수를 값 타입에
 /// 넣으면 루트를 바꾸는 것과 레이아웃을 바꾸는 것이 같은 편집이 된다.
@@ -32,6 +30,14 @@ package struct EngineEnv: Sendable, Equatable {
         self.vaultRoot = vaultRoot
         self.runStateRoot = runStateRoot
         self.laneConfigRoots = laneConfigRoots
+    }
+
+    /// 계정 홈에서 레인 `cc` 의 설정 디렉터리 표를 만든다. 홈은 부르는 쪽이 넘긴다.
+    ///
+    /// 앱·차용 명령·사용량 수집·사용량 발행이 모두 이 표를 쓴다 — 자리마다 따로 만들면 한 자리만 레인이 빠지거나
+    /// 어긋나도 드러나지 않고, 그 자리에서만 계정이 레인에 걸리지 않은 것으로 읽힌다.
+    package static func laneConfigRoots(accountHome: URL) -> [String: URL] {
+        [LaneID.cc.rawValue: accountHome.appendingPathComponent(FeatureSwitch.laneDirectoryName, isDirectory: true)]
     }
 
     /// 이 봉투가 아는 레인 이름. 이름순이라 열거가 결정적이다.

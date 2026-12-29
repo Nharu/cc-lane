@@ -45,7 +45,7 @@ struct SchedulerFactsGatherer: SchedulerFactSource {
         let usageFacts = usage.read()
         return GatheredFacts(
             policy: PolicyFacts(now: now, wakeEpoch: wakeEpoch, laneRoot: laneRoot, inventory: inventoryFacts,
-                                usage: usageFacts, pool: pass.pool, cc: pass.cc, cci: pass.cci),
+                                usage: usageFacts, pool: pass.pool, cc: pass.cc),
             lanes: pass)
     }
 

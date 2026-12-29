@@ -933,8 +933,8 @@ struct AccountAvatar: View {
     }
 }
 
-/// 계정 카드 — 아바타와 이름 줄, 창 줄 둘. 하나의 접근성 요소다. 여럿이 쌓이므로 아바타·간격·여백을 대화형
-/// 카드보다 조여 낮게 둔다.
+/// 계정 카드 — 아바타와 이름 줄, 창 줄 둘, 사용량 조회가 실패했으면 그 사유 줄. 하나의 접근성 요소다. 여럿이
+/// 쌓이므로 아바타·간격·여백을 대화형 카드보다 조여 낮게 둔다.
 struct AccountCardView: View {
     let row: AccountRow
     let now: Date
@@ -986,6 +986,17 @@ struct AccountCardView: View {
                         UsageWindowRow(span: span, reading: AccountPresentation.reading(row.usage, span), now: now)
                     }
                 }
+            }
+            if let line = AccountPresentation.collectionFailureLine(row.usage) {
+                HStack(spacing: 0) {
+                    Text(line.title)
+                    Spacer(minLength: 6)
+                    if let reason = line.reason { Text(reason) }
+                }
+                .font(.system(size: 11))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
             }
             if let line = AccountPresentation.runnerLine(row: row, suppressed: suppressesRunnerLine) {
                 Text(line)

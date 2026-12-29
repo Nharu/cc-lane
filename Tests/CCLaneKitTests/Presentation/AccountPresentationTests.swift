@@ -875,6 +875,82 @@ import Foundation
         #expect(label(Self.runnerRow(nil), false) == "u1. 5시간 사용률 알 수 없음. 주간 창 리셋됨.")
     }
 
+    // MARK: 사용량 조회 실패 줄
+
+    private static func collectionUsage(_ state: CollectionReading.State?, reason: String? = nil,
+                                        fiveHour: WindowReading = .unknown(.windowStale),
+                                        sevenDay: WindowReading = .resetElapsed) -> AccountUsage {
+        AccountUsage(id: "u1", fiveHour: fiveHour, sevenDay: sevenDay, exhaustedUntilEpoch: nil, status: nil,
+                     collection: state.map {
+                         CollectionReading(state: $0, reason: reason, attemptedAtEpoch: nil, succeededAtEpoch: nil)
+                     })
+    }
+
+    /// 실패한 계정은 왼쪽 문구와 사유 문구를 한 줄로 낸다.
+    @Test(arguments: [
+        ("token-expired", "토큰 만료"),
+        ("refresh-failed", "토큰 갱신 실패"),
+        ("refresh-write-failed", "토큰 갱신 실패"),
+        ("credential-missing", "키체인 판독 실패"),
+        ("credential-unreadable", "키체인 판독 실패"),
+        ("rate-limited", "요청 제한"),
+        ("unauthorized", "인증 거부"),
+        ("http-error", "응답 오류"),
+        ("parse-error", "응답 오류"),
+        ("network-error", "연결 실패"),
+    ])
+    func collectionFailureLineNamesTheReason(reason: String, phrase: String) throws {
+        let line = try #require(AccountPresentation.collectionFailureLine(Self.collectionUsage(.failed, reason: reason)))
+        #expect(line.title == "사용량 조회 실패")
+        #expect(line.reason == phrase)
+        #expect(line.text == "사용량 조회 실패 \u{00B7} \(phrase)")
+        #expect(line.accessibilityText == "사용량 조회 실패, \(phrase)")
+    }
+
+    /// 문구표는 수집기의 닫힌 사유 목록을 빠짐없이, 그것만 싣는다.
+    @Test func collectionReasonTextsCoverTheClosedList() {
+        #expect(Set(AccountPresentation.collectionReasonTexts.keys)
+            == Set(UsageCollectionReason.allCases.map(\.rawValue)))
+    }
+
+    /// 성공·대기·칸 없음은 줄이 없다. 사유 칸이 차 있어도 같다.
+    @Test func collectionFailureLineNeedsTheFailedState() {
+        #expect(AccountPresentation.collectionFailureLine(Self.collectionUsage(nil)) == nil)
+        for state in [CollectionReading.State.ok, .pending] {
+            for reason in [nil, "token-expired"] {
+                #expect(AccountPresentation.collectionFailureLine(Self.collectionUsage(state, reason: reason)) == nil)
+            }
+        }
+    }
+
+    /// 사유가 없거나 모르는 토큰이면 왼쪽 문구만이고 토큰은 나가지 않는다.
+    @Test func collectionFailureLineHidesUnknownReasons() {
+        for reason in [nil, "brand-new-reason"] {
+            let line = AccountPresentation.collectionFailureLine(Self.collectionUsage(.failed, reason: reason))
+            #expect(line == CollectionFailureLine(title: "사용량 조회 실패", reason: nil))
+            #expect(line?.text == "사용량 조회 실패")
+            #expect(line?.accessibilityText == "사용량 조회 실패")
+        }
+    }
+
+    /// 접근성 문장은 창 문장, 실패 줄, 실행 수 줄 순서다. 성공·대기는 칸이 없는 계정의 문장과 같다.
+    @Test func collectionFailureLineJoinsTheCardSentence() {
+        let label = { (usage: AccountUsage) in
+            AccountPresentation.accountCardAccessibilityLabel(row: Self.runnerRow(2, usage: usage), now: Self.now,
+                                                              calendar: Self.calendar)
+        }
+        #expect(label(Self.collectionUsage(.failed, reason: "token-expired"))
+            == "u1. 5시간 사용률 알 수 없음. 주간 창 리셋됨. 사용량 조회 실패, 토큰 만료. 실행 2건 사용 중.")
+        let known = WindowReading.known(utilization: 0.2, resetsAtEpoch: nil)
+        #expect(label(Self.collectionUsage(.failed, reason: "rate-limited", fiveHour: known, sevenDay: known))
+            == "u1. 5시간 20퍼센트. 주간 20퍼센트. 사용량 조회 실패, 요청 제한. 실행 2건 사용 중.")
+        #expect(label(Self.collectionUsage(.failed, reason: "brand-new-reason"))
+            == "u1. 5시간 사용률 알 수 없음. 주간 창 리셋됨. 사용량 조회 실패. 실행 2건 사용 중.")
+        for state in [CollectionReading.State.ok, .pending] {
+            #expect(label(Self.collectionUsage(state)) == label(Self.collectionUsage(nil)))
+        }
+    }
+
     // MARK: 대여 상태
 
     private static func lendingUsage(_ lending: LendingReading?) -> AccountUsage {

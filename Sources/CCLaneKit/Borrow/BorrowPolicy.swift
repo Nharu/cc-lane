@@ -270,17 +270,23 @@ struct BorrowHomeLive: Sendable, Equatable {
 
 /// 반환의 세 조건.
 struct BorrowReturnConditions: Sendable, Equatable {
-    /// (1) 기록된 트리거 창의 리셋이 지났다. 리셋을 따질 창이 없는 트리거(`manual`·`rejected`)이거나
-    /// 기록된 트리거 창의 리셋을 모르면 참이고, 그 대신 (2) 가 두 실시간 창을 모두 요구한다.
+    /// 기록된 트리거 창의 리셋이 지났다. 리셋을 따질 창이 없는 트리거(`manual`·`rejected`)이거나 기록된 트리거
+    /// 창의 리셋을 모르면 참이고, 그때 반환은 (2) 와 (3) 이 정한다.
     let resetPassed: Bool
+    /// 트리거 창의 실시간 홈 사용률이 반환 하한 미만이다. 트리거 창이 없거나 실시간 값을 모르면 거짓이다.
+    let homeRecovered: Bool
     /// (2) 홈이 하한 아래다.
     let homeBelow: Bool
     /// (3) 차용 뒤 체류가 지났다.
     let dwellMet: Bool
 
-    var isMet: Bool { resetPassed && homeBelow && dwellMet }
+    /// (1) 트리거 창이 풀렸다 — 기록된 리셋이 지났거나, 그 전이라도 홈 사용률이 회복됐다.
+    var windowCleared: Bool { resetPassed || homeRecovered }
+    var isMet: Bool { windowCleared && homeBelow && dwellMet }
     /// 체류를 뺀 (1)·(2).
-    var resetAndHome: Bool { resetPassed && homeBelow }
+    var metExceptDwell: Bool { windowCleared && homeBelow }
+    /// 기록된 리셋 전인데 홈 사용률로 (1) 이 섰다.
+    var clearedByUsageOnly: Bool { !resetPassed && homeRecovered }
 }
 
 /// `borrowed/steady` 한 틱의 판단.
@@ -289,6 +295,46 @@ enum BorrowSteadyDecision: Sendable, Equatable {
     case unborrow
     /// 체인 표지를 세우고 반환한다.
     case chainUnborrow
+}
+
+/// `borrowed/steady` 한 틱에 선 강제와 그 원인. 비었으면 강제가 서지 않았다.
+struct BorrowForcing: Sendable, Equatable {
+    /// 강제 원인. 선언 순서가 감사 행 `forcing_causes` 의 순서다.
+    enum Cause: String, CaseIterable, Sendable {
+        /// 기증자 포화 경보(체류 무관).
+        case saturated
+        /// 체류를 채운 뒤의 기증자 두 발행 확인 경보.
+        case confirmed
+        /// 체류를 채운 뒤 기증자 그룹을 지명한 살아 있는 대기.
+        case wait
+        /// 기증자 그룹을 겨냥한 살아 있는 시각 고정(체류 무관).
+        case pin
+    }
+
+    let causes: Set<Cause>
+
+    init(_ causes: Set<Cause> = []) {
+        self.causes = causes
+    }
+
+    var isEmpty: Bool { causes.isEmpty }
+
+    /// 체류 전에 트리거 창 풀림·홈 하한 미만만으로 반환해도 되는 강제인가 — `pin` 말고 다른 원인이 하나라도 있다.
+    /// 고정만 선 강제는 체인 이동만 일으킨다.
+    var permitsEarlyReturn: Bool { !causes.subtracting([.pin]).isEmpty }
+
+    /// 선언 순서로 늘어놓은 원인.
+    var orderedCauses: [Cause] { Cause.allCases.filter { causes.contains($0) } }
+}
+
+/// steady 가 낸 반환 제출의 사유. 감사 행 `return_reason` 의 값이다.
+enum BorrowReturnReason: String, Sendable, Equatable {
+    /// 세 조건(트리거 창 풀림·홈 하한 미만·체류)이 섰다.
+    case conditions
+    /// 이른 반환을 여는 강제가 트리거 창 풀림·홈 하한 미만만으로 반환했다.
+    case forced
+    /// 체인 반환.
+    case chain
 }
 
 /// 새 차용의 체류 기준점.
@@ -362,14 +408,14 @@ enum BorrowPolicy {
         return "acct:" + id
     }
 
-    /// 후보에서 뺄 그룹: cc 의 현재 조직 그룹, 홈 조직 그룹, 살아 있는 대기가 지명한 그룹.
+    /// 후보에서 뺄 그룹: 레인에 든 계정(`laneRow`)의 그룹, 홈 조직 그룹, 살아 있는 대기가 지명한 그룹.
     ///
     /// 대기가 지명한 그룹은 대기가 겨냥한 인벤토리 계정의 그룹이다. 그 계정의 행이 없으면 계정 단위다.
-    static func excludedGroups(snapshot: BorrowUsageSnapshot, laneConfigDir: String?, homeOrg: String?,
+    static func excludedGroups(snapshot: BorrowUsageSnapshot, laneRow: BorrowUsageRow?, homeOrg: String?,
                                waits: [BorrowLiveWait], inventory: [InventoryAccount]) -> BorrowExcludedGroups {
         var groups = BorrowExcludedGroups()
-        if let cc = snapshot.ccRow(laneConfigDir: laneConfigDir) {
-            groups.own.insert(groupKey(orgHash: cc.orgHash, id: cc.id ?? LaneID.cc.rawValue))
+        if let laneRow {
+            groups.own.insert(groupKey(orgHash: laneRow.orgHash, id: laneRow.id ?? LaneID.cc.rawValue))
         }
         if let homeOrg { groups.own.insert(groupKey(orgHash: homeOrg, id: LaneID.cc.rawValue)) }
         for account in inventory where waits.contains(where: { targets($0, id: account.id, configDir: account.configDir) }) {
@@ -636,13 +682,13 @@ enum BorrowPolicy {
         }
     }
 
-    /// 지켜보는 행. 기록이 없거나 `none` 이면 cc 행, `borrowed` 면 인벤토리 id 로 찾은 기증자 행이다.
-    /// 차용 중 cc 행은 경보 입력이 아니다. 그 밖의 단계에서는 지켜보는 행이 없다.
+    /// 지켜보는 행. 기록이 없거나 `none` 이면 레인에 든 계정의 행(`laneRow`), `borrowed` 면 인벤토리 id 로 찾은
+    /// 기증자 행이다. 차용 중 cc 행은 경보 입력이 아니다. 그 밖의 단계에서는 지켜보는 행이 없다.
     static func watchedRow(_ snapshot: BorrowUsageSnapshot, record: BorrowRecord?,
-                           laneConfigDir: String?) -> BorrowUsageRow? {
-        guard let record else { return snapshot.ccRow(laneConfigDir: laneConfigDir) }
+                           laneRow: BorrowUsageRow?) -> BorrowUsageRow? {
+        guard let record else { return laneRow }
         switch record.phase {
-        case .none: return snapshot.ccRow(laneConfigDir: laneConfigDir)
+        case .none: return laneRow
         case .borrowed: return record.donor.flatMap { snapshot.row(id: $0.id) }
         case .intent, .returning: return nil
         }
@@ -652,8 +698,7 @@ enum BorrowPolicy {
 
     /// 홈 실시간 창. 조직이 홈과 같은 계정들의 수집 상태 파일 마지막 성공 관측 가운데, 생존 한계 안에서 관측된
     /// 가장 최근 것을 쓴다. 홈 조직을 모르거나 그런 관측이 없으면 모른다. 리셋이 지난 창과 응답이 보고하지
-    /// 않은 창도 모른다. 차용 중에는 홈 계정의 레인 슬롯에 기증자 자격이 들어 홈 계정이 관측되지 않으므로,
-    /// 차용 전 마지막 성공에서 생존 한계가 지나면 모른다.
+    /// 않은 창도 모른다. 차용 중에도 홈 조직의 최신 관측이 있으면 그 값을 쓴다.
     static func homeLive(observations: [BorrowHomeObservation], homeOrg: String?, now: Int64) -> BorrowHomeLive {
         guard let homeOrg else { return .unknown }
         var best: UsageCollectionSuccess?
@@ -672,15 +717,19 @@ enum BorrowPolicy {
         return BorrowHomeLive(fiveHour: live(success.fiveHour), sevenDay: live(success.sevenDay))
     }
 
-    /// 반환의 세 조건 — 기록된 트리거 창의 리셋이 지남, 홈이 하한 미만, 체류 충족.
+    /// 반환의 세 조건 — 트리거 창이 풀림, 홈이 하한 미만, 체류 충족.
+    ///
+    /// 트리거 창은 기록된 리셋이 지났거나, 그 전이라도 그 창의 실시간 홈 사용률이 하한 미만이면 풀린다. 리셋
+    /// 시각은 그대로인데 사용률만 비는 일이 있기 때문이다. 실시간 값을 모르면 기록된 사용률로 대신하지 않고
+    /// 기록된 리셋을 기다린다.
     ///
     /// 홈 하한은 창마다 본다. 실시간 창을 알면 그 값이 하한 미만이어야 하고, 모르면 기록된 그 창이
     /// 하한 미만이었거나 그 창의 리셋이 지났을 때 선다. 트리거 창이 `manual`·`rejected` 이거나 없거나,
     /// 기록된 트리거 창의 리셋을 모르면 따질 리셋이 없으므로 리셋 조건은 선 것으로 보고, 홈 하한은 같은
-    /// 창별 규칙으로 본다 — 차용 중에는 홈 계정이 관측되지 않아 실시간 창을 모르는 때가 많다.
+    /// 창별 규칙으로 본다 — 홈의 최신 사용률이 보이면 기록된 값보다 그 값이 앞선다.
     ///
     /// 홈이 5시간 한도 없음으로 기록된 차용은 홈 하한을 주간 창만으로 본다. 트리거 창이 `fiveHour` 여도(체인
-    /// 차용이 이전 기록의 트리거 창을 넘긴 경우) 리셋 조건은 주간 창의 리셋이다.
+    /// 차용이 이전 기록의 트리거 창을 넘긴 경우) 트리거 창의 리셋과 사용률은 주간 창으로 본다.
     static func returnConditions(record: BorrowRecord, live: BorrowHomeLive, now: Int64) -> BorrowReturnConditions {
         let dwellMet = now - record.sinceEpoch >= BorrowPolicyConfig.dwellSeconds
         let axes: [BorrowWindowKind] = record.homeFiveHourUnlimited ? [.sevenDay] : BorrowWindowKind.allCases
@@ -700,10 +749,16 @@ enum BorrowPolicy {
             if let resets = recorded.resetsAtEpoch, resets <= now { return true }
             return false
         }
-        guard let kind, let resets = reading(record.homeWindows, kind).resetsAtEpoch else {
-            return BorrowReturnConditions(resetPassed: true, homeBelow: homeBelow, dwellMet: dwellMet)
+        var homeRecovered = false
+        if let kind, let utilization = live.utilization(kind) {
+            homeRecovered = utilization < BorrowPolicyConfig.returnFloor.value(kind)
         }
-        return BorrowReturnConditions(resetPassed: resets <= now, homeBelow: homeBelow, dwellMet: dwellMet)
+        guard let kind, let resets = reading(record.homeWindows, kind).resetsAtEpoch else {
+            return BorrowReturnConditions(resetPassed: true, homeRecovered: homeRecovered, homeBelow: homeBelow,
+                                          dwellMet: dwellMet)
+        }
+        return BorrowReturnConditions(resetPassed: resets <= now, homeRecovered: homeRecovered, homeBelow: homeBelow,
+                                      dwellMet: dwellMet)
     }
 
     private static func reading(_ windows: BorrowHomeWindows, _ kind: BorrowWindowKind) -> BorrowWindowReading {
@@ -713,13 +768,17 @@ enum BorrowPolicy {
         }
     }
 
-    /// 강제 조건 — 기증자의 두 발행 확인과 체류, 기증자 단발(체류를 건너뛴다), 기증자 그룹을 겨냥한 살아 있는
-    /// 시각 고정(체류를 건너뛴다), 기증자 그룹을 지명한 살아 있는 대기와 체류.
+    /// 강제 조건과 그 원인 — 기증자 단발(`saturated`, 체류 무관), 기증자의 두 발행 확인과 체류(`confirmed`),
+    /// 기증자 그룹을 지명한 살아 있는 대기와 체류(`wait`), 기증자 그룹을 겨냥한 살아 있는 시각 고정(`pin`, 체류
+    /// 무관). 고정은 체인 이동만 일으키고 이른 반환은 열지 않는다(`BorrowForcing.permitsEarlyReturn`).
     static func forcing(alarm: BorrowTriggerOutcome, waitNamesDonorGroup: Bool, pinNamesDonorGroup: Bool,
-                        dwellMet: Bool) -> Bool {
-        if alarmForcing(alarm: alarm, dwellMet: dwellMet) { return true }
-        if pinNamesDonorGroup { return true }
-        return dwellMet && waitNamesDonorGroup
+                        dwellMet: Bool) -> BorrowForcing {
+        var causes: Set<BorrowForcing.Cause> = []
+        if !alarm.saturated.isEmpty { causes.insert(.saturated) }
+        if dwellMet && !alarm.confirmed.isEmpty { causes.insert(.confirmed) }
+        if dwellMet && waitNamesDonorGroup { causes.insert(.wait) }
+        if pinNamesDonorGroup { causes.insert(.pin) }
+        return BorrowForcing(causes)
     }
 
     /// 경보만으로 체인이 강제되는가 — 기증자 포화는 즉시, 두 발행 확인 경보는 체류를 채운 뒤. 강제 판정과
@@ -728,14 +787,27 @@ enum BorrowPolicy {
         !alarm.saturated.isEmpty || (dwellMet && !alarm.confirmed.isEmpty)
     }
 
-    /// `borrowed/steady` 의 판단 순서. `chainAvailable` 은 플래그·인터록이 열리고 후보가 있는지이며,
-    /// 후보 평가가 비싸므로 필요할 때만 부른다.
-    static func steadyDecision(conditions: BorrowReturnConditions, forcing: Bool,
+    /// `borrowed/steady` 의 판단 순서. 세 조건이 서면 반환, 강제가 없으면 유지, 이른 반환을 여는 강제에서 트리거
+    /// 창 풀림·홈 하한 미만이 서면 반환, 그 밖에는 체인 후보가 있으면 체인 반환이다. 고정만 선 강제는 그 두 조건이
+    /// 서 있어도 체인 이동만 묻는다. `chainAvailable` 은 플래그·인터록이 열리고 후보가 있는지이며, 후보 평가가
+    /// 비싸므로 필요할 때만 부른다.
+    static func steadyDecision(conditions: BorrowReturnConditions, forcing: BorrowForcing,
                                chainAvailable: () -> Bool) -> BorrowSteadyDecision {
         if conditions.isMet { return .unborrow }
-        guard forcing else { return .hold }
-        if conditions.resetAndHome { return .unborrow }
+        guard !forcing.isEmpty else { return .hold }
+        if forcing.permitsEarlyReturn, conditions.metExceptDwell { return .unborrow }
         return chainAvailable() ? .chainUnborrow : .hold
+    }
+
+    /// steady 판단의 반환 사유. 세 조건에서 온 반환은 `conditions`, 그 밖의 반환은 강제가 연 `forced`, 체인
+    /// 반환은 `chain` 이고, 유지에는 사유가 없다.
+    static func returnReason(decision: BorrowSteadyDecision,
+                             conditions: BorrowReturnConditions) -> BorrowReturnReason? {
+        switch decision {
+        case .unborrow: return conditions.isMet ? .conditions : .forced
+        case .chainUnborrow: return .chain
+        case .hold: return nil
+        }
     }
 
     // MARK: - 차용
@@ -763,36 +835,33 @@ enum BorrowPolicy {
                                    resetsAtEpoch: Int64(known.resetsAtEpoch.rounded(.down)))
     }
 
-    /// `.borrow` 의 기증자 인자. `homeWindows` 는 같은 판독의 cc 행 두 창이다. 경계와 구성원 집합은 2단·공유 단
-    /// 기증자와 공유를 허용한 수동 경로가 묵은 `grant` 그룹에 낸 기증자만 싣는다 — 1단과 공유를 허용하지 않은
-    /// 수동 경로는 기본값이라 살아 있는 임대 하나로 입장이 거부된다. `share` 는 공유 단 기증자와 그 수동 경로
-    /// 기증자만 참이다. `homeFiveHourUnlimited` 는 같은 판독의 cc 행이 5시간 한도 없음인지다.
+    /// `.borrow` 의 기증자 인자. `homeWindows` 는 같은 판독에서 레인에 든 계정의 행(`laneRow`) 두 창이다. 경계와
+    /// 구성원 집합은 2단·공유 단 기증자와 공유를 허용한 수동 경로가 묵은 `grant` 그룹에 낸 기증자만 싣는다 — 1단과
+    /// 공유를 허용하지 않은 수동 경로는 기본값이라 살아 있는 임대 하나로 입장이 거부된다. `share` 는 공유 단 기증자와 그 수동 경로
+    /// 기증자만 참이다. `homeFiveHourUnlimited` 는 그 행이 5시간 한도 없음인지다.
     static func donor(_ account: InventoryAccount, triggerWindow: BorrowTriggerWindow, snapshot: BorrowUsageSnapshot,
-                      laneConfigDir: String?, now: Int64, toleratingGrantsWrittenBy bound: Int64? = nil,
+                      laneRow: BorrowUsageRow?, now: Int64, toleratingGrantsWrittenBy bound: Int64? = nil,
                       toleratedGrantHolders holders: [BorrowGroupMember] = [], share: Bool = false) -> BorrowDonor {
         let fresh = freshHorizon(snapshot, now: now) != nil
-        let cc = snapshot.ccRow(laneConfigDir: laneConfigDir)
-        let home = BorrowHomeWindows(fiveHour: reading(cc?.fiveHour, now: now, fresh: fresh),
-                                     sevenDay: reading(cc?.sevenDay, now: now, fresh: fresh))
+        let home = BorrowHomeWindows(fiveHour: reading(laneRow?.fiveHour, now: now, fresh: fresh),
+                                     sevenDay: reading(laneRow?.sevenDay, now: now, fresh: fresh))
         return BorrowDonor(id: account.id, configDir: account.configDir, triggerWindow: triggerWindow,
                            homeWindows: home, toleratedGrantsWrittenBy: bound, toleratedGrantHolders: holders,
-                           share: share, homeFiveHourUnlimited: cc?.fiveHourUnlimited ?? false)
+                           share: share, homeFiveHourUnlimited: laneRow?.fiveHourUnlimited ?? false)
     }
 
     // MARK: - 증인
 
-    /// 반환의 마지막 단계를 끝내도 되는가 — 파일이 신선하고, 그 발행이 단계 도장보다 엄격히 나중이고,
-    /// cc 행의 조직이 홈 조직이다. 홈 조직을 모르면 거짓이다.
+    /// 반환의 마지막 단계를 끝내도 되는가 — 파일이 신선하고, 그 발행이 단계 도장보다 엄격히 나중이다.
     ///
-    /// cc 행은 레인 디렉터리로 먼저, 인벤토리 id `cc` 로 다음에 찾는다. 조정자의 증인과 컨트롤러의
-    /// 사전 거름이 이 함수 하나를 부른다 — 둘이 어긋나면 매 틱이 발행 실패가 된다.
-    static func publishWitnessed(usage: BorrowUsageSnapshot?, recordWrittenAt: Int64, homeOrg: String?, now: Int64,
-                                 laneConfigDir: String?) -> Bool {
-        guard let usage, let homeOrg, freshHorizon(usage, now: now) != nil,
-              let writtenAt = usage.writtenAtEpoch, writtenAt > recordWrittenAt,
-              let cc = usage.ccRow(laneConfigDir: laneConfigDir), cc.orgHash == homeOrg
+    /// 행의 조직은 보지 않는다. 행에는 그 계정 자신의 조직이 실리므로 레인에 든 자격을 말해 주지 않고, 위치를
+    /// 정하지 못한 계정은 조직이 비어 있다. 레인에 홈 자격이 돌아왔다는 것은 앞 단계의 계보 확인이 정한다.
+    ///
+    /// 조정자의 증인과 컨트롤러의 사전 거름이 이 함수 하나를 부른다 — 둘이 어긋나면 매 틱이 발행 실패가 된다.
+    static func publishWitnessed(usage: BorrowUsageSnapshot?, recordWrittenAt: Int64, now: Int64) -> Bool {
+        guard let usage, freshHorizon(usage, now: now) != nil, let writtenAt = usage.writtenAtEpoch
         else { return false }
-        return true
+        return writtenAt > recordWrittenAt
     }
 }
 

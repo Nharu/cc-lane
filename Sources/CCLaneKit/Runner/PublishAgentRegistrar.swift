@@ -63,6 +63,12 @@ package struct PublishAgentRegistrar {
         + "&& install -m 755 .build/release/cc-lane \"$HOME/.local/libexec/cc-lane/cc-lane\" "
         + "&& \"$HOME/.local/libexec/cc-lane/cc-lane\" publish-agent register"
 
+    /// 내린 옛 잡의 종료를 기다리는 상한. SIGTERM 을 무시하는 잡도 launchd 가 약 5초 뒤 강제로 끝낸다.
+    private static let terminationBudget: Duration = .seconds(7)
+    /// `bootstrap` 을 부르는 횟수의 상한. 첫 시도를 포함한다.
+    private static let bootstrapAttempts = 3
+    private static let bootstrapRetryDelay: Duration = .seconds(1)
+
     private let launchAgentsDirectory: URL
     private let uid: uid_t
     private let executablePath: String?
@@ -296,11 +302,14 @@ package struct PublishAgentRegistrar {
         let programPath = checked.programPath
         let environment = checked.environment
 
-        // 4. 올라와 있는 잡을 내린다. `print` 는 종료 상태만 본다.
+        // 4. 올라와 있는 잡을 내리고 끝날 때까지 기다린다. `print` 는 종료 상태만 본다. `bootout` 은 옛
+        // 프로세스가 끝나기 전에 돌아오고 이미 종료 중인 잡에는 실패할 수 있으므로, 종료 코드와 상관없이 기다린다.
         var bootedOut = false
+        var exitUnconfirmed = false
         if launchctl.run(["print", service]).exitCode == 0 {
             let result = launchctl.run(["bootout", service])
-            if result.exitCode != 0 {
+            exitUnconfirmed = !waitForServiceExit()
+            if exitUnconfirmed && result.exitCode != 0 {
                 return refuse(["기존 잡을 내리지 못함 (exit \(result.exitCode))"] + Self.stderrLine(result))
             }
             bootedOut = true
@@ -321,12 +330,14 @@ package struct PublishAgentRegistrar {
         }
 
         // 6. 올린다. 실패하면 방금 쓴 plist 를 지운다 — 옛 plist 는 되살리지 않는다.
-        let bootstrap = launchctl.run(["bootstrap", domain, plistURL.path])
+        let bootstrap = bootstrapWithRetry()
         if bootstrap.exitCode != 0 {
             _ = unlink(plistURL.path)
-            return PublishAgentReport(exit: .refused, out: header,
-                                      err: [Self.notRegistered, "launchctl bootstrap 실패 (exit \(bootstrap.exitCode))"]
-                                        + Self.stderrLine(bootstrap))
+            var reasons = ["launchctl bootstrap 실패 (exit \(bootstrap.exitCode))"] + Self.stderrLine(bootstrap)
+            if exitUnconfirmed {
+                reasons.append("옛 잡의 종료를 확인하지 못함 (상한 \(Self.terminationBudget.components.seconds)초)")
+            }
+            return PublishAgentReport(exit: .refused, out: header, err: [Self.notRegistered] + reasons)
         }
 
         // 7. 이 등록의 토큰을 단 실행 줄을 기다린다.
@@ -377,6 +388,33 @@ package struct PublishAgentRegistrar {
 
     private func refuse(_ reasons: [String]) -> PublishAgentReport {
         PublishAgentReport(exit: .refused, err: [Self.unchanged] + reasons)
+    }
+
+    /// 옛 잡이 내려갔는지 바로 한 번 보고, 상한을 다 쓸 때까지 주입한 sleep 사이마다 다시 본다. 내려간 것을
+    /// 확인했으면 true 다. -1 은 launchctl 이 답하지 못한 것이라 종료의 근거가 되지 않고, 멈춘 launchctl 을
+    /// 되풀이해 부르지 않도록 대기도 그 자리에서 끝낸다.
+    private func waitForServiceExit() -> Bool {
+        var waited: Duration = .zero
+        while true {
+            let exitCode = launchctl.run(["print", service]).exitCode
+            if exitCode == -1 { return false }
+            if exitCode != 0 { return true }
+            if waited >= Self.terminationBudget { return false }
+            sleep(pollInterval)
+            waited += pollInterval
+        }
+    }
+
+    /// 새 잡을 올리고 마지막 시도의 결과를 돌려준다. 옛 잡이 종료 중일 때의 실패는 다른 입출력 오류와 종료
+    /// 코드로 구별되지 않으므로 값을 가리지 않고 다시 시도한다. launchctl 이 답하지 못한 -1 만 다시 부르지 않는다.
+    private func bootstrapWithRetry() -> LaunchctlResult {
+        var attempt = 1
+        while true {
+            let result = launchctl.run(["bootstrap", domain, plistURL.path])
+            if result.exitCode == 0 || result.exitCode == -1 || attempt >= Self.bootstrapAttempts { return result }
+            sleep(Self.bootstrapRetryDelay)
+            attempt += 1
+        }
     }
 
     /// 줄을 바로 한 번 보고, 대기 예산을 다 쓸 때까지 주입한 sleep 사이마다 다시 본다.

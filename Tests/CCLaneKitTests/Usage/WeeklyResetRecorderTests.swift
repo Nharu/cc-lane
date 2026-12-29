@@ -113,6 +113,25 @@ import Foundation
         #expect(written.first?.leftoverObservedAt == Self.reset - 60)
     }
 
+    /// 조직이 빈 행은 계정 단독 그룹이고, 같은 리셋의 다른 조직 그룹에 섞이지 않는다.
+    @Test func accountWithoutAnOrgIsItsOwnGroup() throws {
+        let fixture = try UsageFixture(trash: trash)
+        try previous(fixture, [
+            UsageFixture.usageAccount("cc", orgHash: nil, weekly: "0.9", resetsAt: Self.reset,
+                                      observedAt: Self.reset - 60),
+            UsageFixture.usageAccount("u1", orgHash: "5f3c", weekly: "0.46", resetsAt: Self.reset,
+                                      observedAt: Self.reset - 60),
+        ])
+        try fixture.publisher().publishOnce(now: Self.now)
+        let written = WeeklyResetRow.parse(try Data(contentsOf: fixture.weeklyResetsFile))
+        let byGroup = Dictionary(uniqueKeysWithValues: written.map { ($0.group, $0) })
+        #expect(Set(byGroup.keys) == ["acct:cc", "org:5f3c"])
+        #expect(byGroup["acct:cc"]?.members == ["cc"])
+        #expect(byGroup["acct:cc"]?.leftoverBp == 1000)
+        #expect(byGroup["org:5f3c"]?.members == ["u1"])
+        #expect(byGroup["org:5f3c"]?.leftoverBp == 5400)
+    }
+
     /// W7 은 `at ≤ R − 6시간` 인 마지막 줄이다. 경계 위의 줄은 들고, 1초 뒤의 줄은 빠진다.
     @Test func w7IsTheLastLineAtOrBeforeSixHoursAhead() throws {
         let fixture = try UsageFixture(trash: trash)

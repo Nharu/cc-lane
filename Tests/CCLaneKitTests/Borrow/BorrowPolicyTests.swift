@@ -261,14 +261,17 @@ import Testing
             F.row("cc", org: "home", five: F.window(1.0, observed: Double(t - 5)), seven: nil),
             F.row("u1", org: "d1", five: F.window(0.3, observed: Double(t - 5)), seven: nil),
         ])
-        #expect(BorrowPolicy.watchedRow(snapshot, record: nil, laneConfigDir: "/acct/cc")?.id == "cc")
-        #expect(BorrowPolicy.watchedRow(snapshot, record: Self.record(.none, donor: nil), laneConfigDir: "/acct/cc")?.id == "cc")
-        #expect(BorrowPolicy.watchedRow(snapshot, record: Self.record(.borrowed(.steady)), laneConfigDir: "/acct/cc")?.id == "u1")
-        #expect(BorrowPolicy.watchedRow(snapshot, record: Self.record(.returning(.publish)), laneConfigDir: "/acct/cc") == nil)
+        let laneRow = snapshot.row(id: "cc")
+        #expect(BorrowPolicy.watchedRow(snapshot, record: nil, laneRow: laneRow)?.id == "cc")
+        #expect(BorrowPolicy.watchedRow(snapshot, record: Self.record(.none, donor: nil), laneRow: laneRow)?.id == "cc")
+        #expect(BorrowPolicy.watchedRow(snapshot, record: Self.record(.borrowed(.steady)), laneRow: laneRow)?.id == "u1")
+        #expect(BorrowPolicy.watchedRow(snapshot, record: Self.record(.returning(.publish)), laneRow: laneRow) == nil)
+        // 레인에 든 계정을 모르면 cc 행으로 대신하지 않는다.
+        #expect(BorrowPolicy.watchedRow(snapshot, record: nil, laneRow: nil) == nil)
 
         // 차용 중 cc 행의 1.0 은 경보가 아니다.
         var alarm = BorrowTriggerHistory()
-        let donorRow = BorrowPolicy.watchedRow(snapshot, record: Self.record(.borrowed(.steady)), laneConfigDir: "/acct/cc")
+        let donorRow = BorrowPolicy.watchedRow(snapshot, record: Self.record(.borrowed(.steady)), laneRow: laneRow)
         #expect(!alarm.observe(snapshot, row: donorRow, now: t + 5,
                                confirm: BorrowPolicyConfig.donorAlarmConfirm).isTriggered)
     }
@@ -288,12 +291,13 @@ import Testing
                 observedAtEpoch: observed),
             lastAttemptAtEpoch: observed, nextAttemptAtEpoch: observed + 300)
         let document = UsagePublisher.document(accounts: accounts, collection: collection, resetPasses: nil,
-                                               nowSeconds: t, publishIntervalSeconds: 60, login: .claudeJSON)
+                                               nowSeconds: t, publishIntervalSeconds: 60, login: .claudeJSON,
+                                               positions: UsageFixture.ownPositions)
         let snapshot = try #require(BorrowUsageSnapshot.decode(document.bytes))
         #expect(BorrowPolicy.freshHorizon(snapshot, now: t + 5) != nil)
 
         let row = try #require(BorrowPolicy.watchedRow(snapshot, record: Self.record(.borrowed(.steady)),
-                                                       laneConfigDir: "/acct/cc"))
+                                                       laneRow: snapshot.row(id: "cc")))
         #expect(row.id == "u1")
         #expect(BorrowPolicy.known(row.fiveHour, now: t + 5)?.utilization == 0.3)
         #expect(BorrowPolicy.known(row.sevenDay, now: t + 5)?.utilization == 0.4)
@@ -429,7 +433,7 @@ import Testing
             Self.usageRow("e", org: "free", five: 0.1, seven: 0.1),
         ])
         // 대기는 d 의 디렉터리를 겨냥하고, 같은 조직의 c 도 함께 빠진다.
-        let groups = BorrowPolicy.excludedGroups(snapshot: snapshot, laneConfigDir: "/acct/cc", homeOrg: "home",
+        let groups = BorrowPolicy.excludedGroups(snapshot: snapshot, laneRow: snapshot.row(id: "cc"), homeOrg: "home",
                                                  waits: [BorrowLiveWait(account: nil, configDir: "/acct/d")],
                                                  inventory: inventory)
         #expect(groups.own == ["org:seat", "org:home"])
@@ -752,7 +756,10 @@ import Testing
         let above = BorrowHomeLive(fiveHour: 0.75, sevenDay: 0.5)
         for (resetAt, live, since, expected) in [
             (past, below, t - 1800, true),
-            (future, below, t - 1800, false),
+            (future, below, t - 1800, true),
+            (future, BorrowHomeLive.unknown, t - 1800, false),
+            (future, above, t - 1800, false),
+            (future, below, t - 1799, false),
             (past, above, t - 1800, false),
             (past, below, t - 1799, false),
         ] {
@@ -761,6 +768,59 @@ import Testing
                                      since: since)
             #expect(BorrowPolicy.returnConditions(record: record, live: live, now: t).isMet == expected)
         }
+    }
+
+    /// 주간 창이 일으킨 차용도 리셋 전에 최신 주간 사용률이 비면 반환 조건이 선다.
+    @Test func weeklyTriggerRecoversBeforeItsReset() {
+        let t = F.now
+        let record = Self.record(.borrowed(.steady), trigger: .sevenDay,
+                                 home: Self.homeWindows(five: 3000, fiveResets: t + 600, seven: 9800, sevenResets: t + 86_400),
+                                 since: t - 1800)
+        let conditions = BorrowPolicy.returnConditions(record: record, live: BorrowHomeLive(fiveHour: 0, sevenDay: 0), now: t)
+        #expect(!conditions.resetPassed)
+        #expect(conditions.homeRecovered && conditions.clearedByUsageOnly && conditions.isMet)
+    }
+
+    /// 리셋 전의 회복은 트리거 창의 반환 하한(5시간 0.7, 주간 0.9) 미만에서만 선다.
+    @Test(arguments: [
+        (BorrowTriggerWindow.fiveHour, 0.69, 0.1, true), (.fiveHour, 0.70, 0.1, false),
+        (.sevenDay, 0.1, 0.89, true), (.sevenDay, 0.1, 0.90, false),
+    ])
+    func recoveryFloorBoundaries(trigger: BorrowTriggerWindow, five: Double, seven: Double, recovered: Bool) {
+        let t = F.now
+        let record = Self.record(.borrowed(.steady), trigger: trigger,
+                                 home: Self.homeWindows(five: 9500, fiveResets: t + 600, seven: 9500, sevenResets: t + 600),
+                                 since: t - 1800)
+        let conditions = BorrowPolicy.returnConditions(record: record, live: BorrowHomeLive(fiveHour: five, sevenDay: seven),
+                                                       now: t)
+        #expect(!conditions.resetPassed)
+        #expect(conditions.homeRecovered == recovered)
+        #expect(conditions.isMet == recovered)
+    }
+
+    /// 트리거 창이 회복했어도 다른 창이 하한 이상이면 반환 조건은 서지 않는다.
+    @Test func recoveredTriggerWindowStillNeedsTheOtherWindowBelowFloor() {
+        let t = F.now
+        let record = Self.record(.borrowed(.steady), home: Self.homeWindows(five: 9500, fiveResets: t + 600,
+                                                                              seven: 3000, sevenResets: t + 600),
+                                 since: t - 1800)
+        let conditions = BorrowPolicy.returnConditions(record: record, live: BorrowHomeLive(fiveHour: 0.1, sevenDay: 0.9),
+                                                       now: t)
+        #expect(conditions.homeRecovered)
+        #expect(!conditions.metExceptDwell && !conditions.isMet)
+    }
+
+    /// 리셋 전의 회복은 생존 한계 안의 관측으로만 선다.
+    @Test(arguments: [(Int64(1800), true), (1801, false)])
+    func recoveryObservationAgeBoundary(age: Int64, returns: Bool) {
+        let t = F.now
+        let live = BorrowPolicy.homeLive(
+            observations: [Self.observation(org: "home-uuid", ageSeconds: age, session: 20, weekly: 40)],
+            homeOrg: OrgHash(organizationUUID: "home-uuid").value, now: t)
+        let record = Self.record(.borrowed(.steady), home: Self.homeWindows(five: 9500, fiveResets: t + 600,
+                                                                              seven: 3000, sevenResets: t + 600),
+                                 since: t - 1800)
+        #expect(BorrowPolicy.returnConditions(record: record, live: live, now: t).isMet == returns)
     }
 
     /// 기록된 트리거 창의 리셋을 모르면 따질 리셋이 없어 리셋 조건은 서고, 홈 하한은 창마다 실시간 창 또는 기록한
@@ -898,18 +958,33 @@ import Testing
     @Test func forcingConditions() {
         let confirmed = BorrowTriggerOutcome(saturated: [:], confirmed: [.fiveHour: F.reset])
         let saturated = BorrowTriggerOutcome(saturated: [.sevenDay: F.reset], confirmed: [:])
-        #expect(!BorrowPolicy.forcing(alarm: confirmed, waitNamesDonorGroup: false, pinNamesDonorGroup: false,
-                                      dwellMet: false))
         #expect(BorrowPolicy.forcing(alarm: confirmed, waitNamesDonorGroup: false, pinNamesDonorGroup: false,
-                                     dwellMet: true))
+                                     dwellMet: false).isEmpty)
+        #expect(BorrowPolicy.forcing(alarm: confirmed, waitNamesDonorGroup: false, pinNamesDonorGroup: false,
+                                     dwellMet: true).causes == [.confirmed])
         #expect(BorrowPolicy.forcing(alarm: saturated, waitNamesDonorGroup: false, pinNamesDonorGroup: false,
-                                     dwellMet: false))
-        #expect(!BorrowPolicy.forcing(alarm: .none, waitNamesDonorGroup: true, pinNamesDonorGroup: false,
-                                      dwellMet: false))
+                                     dwellMet: false).causes == [.saturated])
         #expect(BorrowPolicy.forcing(alarm: .none, waitNamesDonorGroup: true, pinNamesDonorGroup: false,
-                                     dwellMet: true))
-        #expect(!BorrowPolicy.forcing(alarm: .none, waitNamesDonorGroup: false, pinNamesDonorGroup: false,
-                                      dwellMet: true))
+                                     dwellMet: false).isEmpty)
+        #expect(BorrowPolicy.forcing(alarm: .none, waitNamesDonorGroup: true, pinNamesDonorGroup: false,
+                                     dwellMet: true).causes == [.wait])
+        #expect(BorrowPolicy.forcing(alarm: .none, waitNamesDonorGroup: false, pinNamesDonorGroup: false,
+                                     dwellMet: true).isEmpty)
+        // 경보·대기 원인은 고정 없이도 이른 반환을 연다.
+        for alarm in [confirmed, saturated] {
+            #expect(BorrowPolicy.forcing(alarm: alarm, waitNamesDonorGroup: true, pinNamesDonorGroup: true,
+                                         dwellMet: true).permitsEarlyReturn)
+        }
+    }
+
+    /// 원인은 선언 순서(`saturated`·`confirmed`·`wait`·`pin`)로 늘어선다.
+    @Test func forcingCausesAreOrdered() {
+        let both = BorrowTriggerOutcome(saturated: [.sevenDay: F.reset], confirmed: [.fiveHour: F.reset])
+        let all = BorrowPolicy.forcing(alarm: both, waitNamesDonorGroup: true, pinNamesDonorGroup: true, dwellMet: true)
+        #expect(all.orderedCauses == [.saturated, .confirmed, .wait, .pin])
+        #expect(all.orderedCauses.map(\.rawValue) == ["saturated", "confirmed", "wait", "pin"])
+        #expect(BorrowForcing([.pin, .wait]).orderedCauses == [.wait, .pin])
+        #expect(BorrowForcing().orderedCauses.isEmpty)
     }
 
     /// 경보만으로 체인이 강제되는가 — 포화는 체류와 무관하게, 확인 경보는 체류를 채웠을 때만 참이다.
@@ -934,23 +1009,30 @@ import Testing
             BorrowTriggerOutcome(saturated: [.fiveHour: F.reset], confirmed: [:]),
         ]
         for alarm in alarms {
-            #expect(BorrowPolicy.forcing(alarm: alarm, waitNamesDonorGroup: false, pinNamesDonorGroup: false,
-                                         dwellMet: dwellMet)
-                    == BorrowPolicy.alarmForcing(alarm: alarm, dwellMet: dwellMet))
-            #expect(BorrowPolicy.forcing(alarm: alarm, waitNamesDonorGroup: false, pinNamesDonorGroup: true,
-                                         dwellMet: dwellMet))
-            #expect(BorrowPolicy.forcing(alarm: alarm, waitNamesDonorGroup: true, pinNamesDonorGroup: false,
-                                         dwellMet: dwellMet)
-                    == (dwellMet || BorrowPolicy.alarmForcing(alarm: alarm, dwellMet: dwellMet)))
+            let alarmOnly = BorrowPolicy.forcing(alarm: alarm, waitNamesDonorGroup: false, pinNamesDonorGroup: false,
+                                                 dwellMet: dwellMet)
+            #expect(!alarmOnly.isEmpty == BorrowPolicy.alarmForcing(alarm: alarm, dwellMet: dwellMet))
+            #expect(alarmOnly.permitsEarlyReturn == !alarmOnly.isEmpty)
+            let pinned = BorrowPolicy.forcing(alarm: alarm, waitNamesDonorGroup: false, pinNamesDonorGroup: true,
+                                              dwellMet: dwellMet)
+            #expect(pinned.causes.contains(.pin))
+            #expect(pinned.causes.subtracting([.pin]) == alarmOnly.causes)
+            let waiting = BorrowPolicy.forcing(alarm: alarm, waitNamesDonorGroup: true, pinNamesDonorGroup: false,
+                                               dwellMet: dwellMet)
+            #expect(waiting.causes.contains(.wait) == dwellMet)
+            #expect(!waiting.isEmpty == (dwellMet || BorrowPolicy.alarmForcing(alarm: alarm, dwellMet: dwellMet)))
         }
     }
 
-    /// 기증자 그룹을 겨냥한 시각 고정은 체류 없이 강제를 세운다.
+    /// 기증자 그룹을 겨냥한 시각 고정은 체류 없이 강제를 세우지만, 고정만 선 강제는 이른 반환을 열지 않는다.
     @Test func pinNamingDonorGroupForcesBeforeDwell() {
-        #expect(BorrowPolicy.forcing(alarm: .none, waitNamesDonorGroup: false, pinNamesDonorGroup: true,
-                                     dwellMet: false))
-        #expect(BorrowPolicy.forcing(alarm: .none, waitNamesDonorGroup: false, pinNamesDonorGroup: true,
-                                     dwellMet: true))
+        for dwellMet in [false, true] {
+            let forcing = BorrowPolicy.forcing(alarm: .none, waitNamesDonorGroup: false, pinNamesDonorGroup: true,
+                                               dwellMet: dwellMet)
+            #expect(forcing.causes == [.pin])
+            #expect(!forcing.isEmpty)
+            #expect(!forcing.permitsEarlyReturn)
+        }
     }
 
     @Test func waitNamingDonorGroup() {
@@ -961,21 +1043,58 @@ import Testing
     }
 
     @Test func steadyDecisionOrder() {
-        let met = BorrowReturnConditions(resetPassed: true, homeBelow: true, dwellMet: true)
-        let resetAndHome = BorrowReturnConditions(resetPassed: true, homeBelow: true, dwellMet: false)
-        let neither = BorrowReturnConditions(resetPassed: false, homeBelow: true, dwellMet: true)
+        let met = BorrowReturnConditions(resetPassed: true, homeRecovered: false, homeBelow: true, dwellMet: true)
+        let resetAndHome = BorrowReturnConditions(resetPassed: true, homeRecovered: false, homeBelow: true, dwellMet: false)
+        let neither = BorrowReturnConditions(resetPassed: false, homeRecovered: false, homeBelow: true, dwellMet: true)
+        let recovered = BorrowReturnConditions(resetPassed: false, homeRecovered: true, homeBelow: true, dwellMet: false)
+        let none = BorrowForcing()
+        let forced = BorrowForcing([.saturated])
+        let pinOnly = BorrowForcing([.pin])
+        let pinAndSaturated = BorrowForcing([.saturated, .pin])
         var asked = 0
         func chain(_ answer: Bool) -> () -> Bool { { asked += 1; return answer } }
 
-        #expect(BorrowPolicy.steadyDecision(conditions: met, forcing: false, chainAvailable: chain(true)) == .unborrow)
-        #expect(BorrowPolicy.steadyDecision(conditions: neither, forcing: false, chainAvailable: chain(true)) == .hold)
+        #expect(BorrowPolicy.steadyDecision(conditions: met, forcing: none, chainAvailable: chain(true)) == .unborrow)
+        #expect(BorrowPolicy.steadyDecision(conditions: neither, forcing: none, chainAvailable: chain(true)) == .hold)
         #expect(asked == 0)
-        #expect(BorrowPolicy.steadyDecision(conditions: resetAndHome, forcing: true, chainAvailable: chain(true)) == .unborrow)
+        #expect(BorrowPolicy.steadyDecision(conditions: resetAndHome, forcing: forced, chainAvailable: chain(true)) == .unborrow)
         #expect(asked == 0)
         // 체인이 막혔으면(플래그 꺼짐·인터록 닫힘·후보 없음) (1)·(2) 가 서지 않는 한 유지한다.
-        #expect(BorrowPolicy.steadyDecision(conditions: neither, forcing: true, chainAvailable: chain(true)) == .chainUnborrow)
-        #expect(BorrowPolicy.steadyDecision(conditions: neither, forcing: true, chainAvailable: chain(false)) == .hold)
+        #expect(BorrowPolicy.steadyDecision(conditions: neither, forcing: forced, chainAvailable: chain(true)) == .chainUnborrow)
+        #expect(BorrowPolicy.steadyDecision(conditions: neither, forcing: forced, chainAvailable: chain(false)) == .hold)
         #expect(asked == 2)
+        // 고정만 선 강제는 리셋·홈이 서 있어도 반환하지 않고 체인을 묻는다.
+        #expect(BorrowPolicy.steadyDecision(conditions: resetAndHome, forcing: pinOnly,
+                                            chainAvailable: chain(true)) == .chainUnborrow)
+        #expect(BorrowPolicy.steadyDecision(conditions: resetAndHome, forcing: pinOnly,
+                                            chainAvailable: chain(false)) == .hold)
+        #expect(asked == 4)
+        // 고정과 포화 경보가 함께 서면 포화가 이른 반환을 열어 체인을 묻지 않는다.
+        #expect(BorrowPolicy.steadyDecision(conditions: resetAndHome, forcing: pinAndSaturated,
+                                            chainAvailable: chain(true)) == .unborrow)
+        #expect(asked == 4)
+        // 세 조건이 서면 고정만 선 강제에서도 평소처럼 반환한다.
+        #expect(BorrowPolicy.steadyDecision(conditions: met, forcing: pinOnly, chainAvailable: chain(true)) == .unborrow)
+        #expect(asked == 4)
+        // 리셋 전이라도 홈 사용률이 회복됐으면 리셋이 지난 때와 같다 — 체류 전에는 포화만 반환을 연다.
+        #expect(BorrowPolicy.steadyDecision(conditions: recovered, forcing: none, chainAvailable: chain(true)) == .hold)
+        #expect(BorrowPolicy.steadyDecision(conditions: recovered, forcing: forced, chainAvailable: chain(true)) == .unborrow)
+        #expect(asked == 4)
+        #expect(BorrowPolicy.steadyDecision(conditions: recovered, forcing: pinOnly,
+                                            chainAvailable: chain(true)) == .chainUnborrow)
+        #expect(BorrowPolicy.steadyDecision(conditions: recovered, forcing: pinOnly,
+                                            chainAvailable: chain(false)) == .hold)
+        #expect(asked == 6)
+    }
+
+    @Test func returnReasonFollowsDecisionAndConditions() {
+        let met = BorrowReturnConditions(resetPassed: true, homeRecovered: false, homeBelow: true, dwellMet: true)
+        let resetAndHome = BorrowReturnConditions(resetPassed: true, homeRecovered: false, homeBelow: true, dwellMet: false)
+        #expect(BorrowPolicy.returnReason(decision: .unborrow, conditions: met) == .conditions)
+        #expect(BorrowPolicy.returnReason(decision: .unborrow, conditions: resetAndHome) == .forced)
+        #expect(BorrowPolicy.returnReason(decision: .chainUnborrow, conditions: resetAndHome) == .chain)
+        #expect(BorrowPolicy.returnReason(decision: .hold, conditions: met) == nil)
+        #expect([BorrowReturnReason.conditions, .forced, .chain].map(\.rawValue) == ["conditions", "forced", "chain"])
     }
 
     // MARK: - 트리거 창과 홈 창
@@ -1006,7 +1125,7 @@ import Testing
         ])
         // 체인이면 표지의 앞 기록 값을 그대로 싣는다 — 정책은 받은 값을 바꾸지 않는다.
         let donor = BorrowPolicy.donor(F.account("u3"), triggerWindow: .manual, snapshot: snapshot,
-                                       laneConfigDir: "/acct/cc", now: t)
+                                       laneRow: snapshot.row(id: "cc"), now: t)
         #expect(donor.id == "u3")
         #expect(donor.configDir == "/acct/u3")
         #expect(donor.triggerWindow == .manual)
@@ -1052,18 +1171,19 @@ import Testing
         F.snapshot(writtenAt: writtenAt, [F.row("cc", org: org, five: nil, seven: nil, configDir: "/acct/cc")])
     }
 
+    /// 증인은 도장과 신선도만 본다. cc 행의 조직이 무엇이든, 비어 있든, 행이 없든 답이 같다.
     @Test func witnessPredicate() {
         let stamp = F.now
-        func witnessed(_ usage: BorrowUsageSnapshot?, homeOrg: String? = "home", now: Int64 = F.now + 30) -> Bool {
-            BorrowPolicy.publishWitnessed(usage: usage, recordWrittenAt: stamp, homeOrg: homeOrg, now: now,
-                                          laneConfigDir: "/acct/cc")
+        func witnessed(_ usage: BorrowUsageSnapshot?, now: Int64 = F.now + 30) -> Bool {
+            BorrowPolicy.publishWitnessed(usage: usage, recordWrittenAt: stamp, now: now)
         }
-        #expect(!witnessed(Self.witnessUsage(writtenAt: stamp, org: "home")))
-        #expect(witnessed(Self.witnessUsage(writtenAt: stamp + 1, org: "home")))
-        #expect(!witnessed(Self.witnessUsage(writtenAt: stamp - 1, org: "home")))
-        #expect(!witnessed(Self.witnessUsage(writtenAt: stamp + 1, org: "donor")))
-        #expect(!witnessed(Self.witnessUsage(writtenAt: stamp + 1, org: nil)))
-        #expect(!witnessed(Self.witnessUsage(writtenAt: stamp + 1, org: "home"), homeOrg: nil))
+        for org in ["home", "donor", nil] {
+            #expect(!witnessed(Self.witnessUsage(writtenAt: stamp - 1, org: org)))
+            #expect(!witnessed(Self.witnessUsage(writtenAt: stamp, org: org)))
+            #expect(witnessed(Self.witnessUsage(writtenAt: stamp + 1, org: org)))
+        }
+        #expect(!witnessed(F.snapshot(writtenAt: stamp, [])))
+        #expect(witnessed(F.snapshot(writtenAt: stamp + 1, [])))
         #expect(!witnessed(nil))
         // 신선도 경계.
         #expect(witnessed(Self.witnessUsage(writtenAt: stamp + 1, org: "home"), now: stamp + 181))
@@ -1159,12 +1279,53 @@ import Testing
                       seven: F.window(0.5, observed: Double(t - 5)), configDir: "/acct/cc", fiveHourUnlimited: unlimited),
             ])
             let donor = BorrowPolicy.donor(F.account("u3"), triggerWindow: .sevenDay, snapshot: snapshot,
-                                           laneConfigDir: "/acct/cc", now: t)
+                                           laneRow: snapshot.row(id: "cc"), now: t)
             #expect(donor.homeFiveHourUnlimited == unlimited)
         }
         let empty = F.snapshot(writtenAt: t, [])
         #expect(!BorrowPolicy.donor(F.account("u3"), triggerWindow: .manual, snapshot: empty,
-                                    laneConfigDir: nil, now: t).homeFiveHourUnlimited)
+                                    laneRow: nil, now: t).homeFiveHourUnlimited)
+    }
+
+    /// 다른 계정이 레인에 묶였으면 홈 창과 제외 그룹이 cc 행이 아니라 묶인 계정의 행에서 온다. 레인에 든 계정을
+    /// 모르면 홈 창도 모른다.
+    @Test func laneRowSuppliesHomeWindowsAndTheExcludedGroup() {
+        let t = F.now
+        let snapshot = F.snapshot(writtenAt: t, [
+            F.row("cc", org: "cc-org", five: F.window(1.0, observed: Double(t - 5)),
+                  seven: F.window(1.0, observed: Double(t - 5))),
+            F.row("r1", org: "r1-org", five: F.window(0.2, observed: Double(t - 5)),
+                  seven: F.window(0.3, observed: Double(t - 5))),
+        ])
+        let bound = snapshot.laneRow(.bound("r1"), laneConfigDir: "/acct/cc")
+        let donor = BorrowPolicy.donor(F.account("u3"), triggerWindow: .manual, snapshot: snapshot, laneRow: bound, now: t)
+        #expect(donor.homeWindows.fiveHour.utilizationBP == 2000)
+        #expect(donor.homeWindows.sevenDay.utilizationBP == 3000)
+        #expect(BorrowPolicy.excludedGroups(snapshot: snapshot, laneRow: bound, homeOrg: nil, waits: [],
+                                            inventory: []).own == ["org:r1-org"])
+
+        let unreadable = snapshot.laneRow(.unreadable, laneConfigDir: "/acct/cc")
+        let blind = BorrowPolicy.donor(F.account("u3"), triggerWindow: .manual, snapshot: snapshot, laneRow: unreadable,
+                                       now: t)
+        #expect(blind.homeWindows == .unknown)
+    }
+
+    /// 차용 중에도 홈 조직의 최신 관측이 보이면 반환 조건이 기록된 홈 창 대신 그 값을 쓴다.
+    @Test func returnConditionsUseTheLatestHomeObservation() {
+        let t = F.now
+        func met(five: Double) -> Bool {
+            let observation = BorrowHomeObservation(orgHash: "home", success: UsageCollectionSuccess(
+                fiveHour: UsageCollectionWindow(utilization: five, resetsAtEpoch: t + 3600),
+                sevenDay: UsageCollectionWindow(utilization: 0.1, resetsAtEpoch: t + 86_400),
+                observedAtEpoch: t - 60))
+            let live = BorrowPolicy.homeLive(observations: [observation], homeOrg: "home", now: t)
+            // 기록된 5시간 창은 하한 이상이고 리셋은 지났다.
+            let record = Self.record(trigger: .fiveHour, home: Self.home(fiveResets: t - 60, sevenResets: t - 60),
+                                     unlimited: false)
+            return BorrowPolicy.returnConditions(record: record, live: live, now: t).homeBelow
+        }
+        #expect(met(five: 0.1))
+        #expect(!met(five: 0.99))
     }
 
     private static func record(trigger: BorrowTriggerWindow?, home: BorrowHomeWindows,
@@ -1182,7 +1343,7 @@ import Testing
                           sevenDay: BorrowWindowReading(utilizationBP: 3000, resetsAtEpoch: sevenResets))
     }
 
-    /// 홈 한도 없음 기록은 반환 하한을 주간만 보고, 트리거 창이 5시간이어도 리셋 조건을 주간 리셋으로 본다.
+    /// 홈 한도 없음 기록은 반환 하한을 주간만 보고, 트리거 창이 5시간이어도 리셋과 회복을 주간 창으로 본다.
     /// 기록이 거짓이면 지금 동작 그대로다.
     @Test func returnConditionsLookOnlyAtTheWeeklyAxis() {
         let t = F.now
@@ -1196,7 +1357,8 @@ import Testing
         let weeklyAhead = Self.home(fiveResets: t - 1, sevenResets: t + 600)
         let ahead = BorrowPolicy.returnConditions(record: Self.record(trigger: .fiveHour, home: weeklyAhead, unlimited: true),
                                                   live: live, now: t)
-        #expect(!ahead.resetPassed && ahead.homeBelow)
+        #expect(!ahead.resetPassed && ahead.homeRecovered)
+        #expect(ahead.homeBelow && ahead.isMet)
         #expect(!BorrowPolicy.returnConditions(record: Self.record(trigger: .sevenDay, home: weeklyPassed, unlimited: true),
                                                live: BorrowHomeLive(fiveHour: 0.1, sevenDay: 0.9), now: t).isMet)
     }
@@ -1332,10 +1494,10 @@ import Testing
                   seven: F.window(0.3, observed: Double(F.now - 15))),
         ])
         let donor = BorrowPolicy.donor(F.account("a"), triggerWindow: .fiveHour, snapshot: snapshot,
-                                       laneConfigDir: "/acct/cc", now: F.now, share: true)
+                                       laneRow: snapshot.row(id: "cc"), now: F.now, share: true)
         #expect(donor.share)
         #expect(!BorrowPolicy.donor(F.account("a"), triggerWindow: .fiveHour, snapshot: snapshot,
-                                    laneConfigDir: "/acct/cc", now: F.now).share)
+                                    laneRow: snapshot.row(id: "cc"), now: F.now).share)
     }
 
     /// 점검 주기에 레인 CLI 의 갱신 창·시계 허용·틱 주기를 더해도 공유 종료 여유 안이다 — 공유가 레인 CLI 의

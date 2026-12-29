@@ -26,7 +26,11 @@ package enum UsageLoginSource: Sendable, Equatable {
     ///
     /// `.judged` 는 인벤토리의 id 와 축자 `config_dir` 로 만든 주체와 같은 항목이 정확히 하나일 때만 그
     /// 토큰이다. 없거나 둘 이상이면 `.claude.json` 판정으로 대신 채우지 않는다.
-    func token(id: String, configDir: String, identity: AccountIdentity) -> LoginToken? {
+    ///
+    /// 계정이 파킹됐거나 위치를 정하지 못하면 두 모드 모두 `nil` 이다 — 설정 디렉터리의 로그인 상태는 지금 레인에
+    /// 든 계정의 것이다.
+    func token(id: String, configDir: String, identity: AccountIdentity, owner: UsageSlotOwner) -> LoginToken? {
+        if owner == .parked || owner == .unknown { return nil }
         switch self {
         case .claudeJSON:
             switch identity.login {
