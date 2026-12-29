@@ -24,8 +24,8 @@ package struct LaunchctlResult: Sendable, Equatable {
 
 /// `PublishAgentRegistrar` 를 실제 launchctl 로부터 떼어 놓는 이음매.
 ///
-/// 동기다 — CLI 한 프로세스가 순서대로만 부른다. 자식을 띄우지 못하면 던지지 않고 종료 코드 -1 의
-/// 결과를 돌려준다. 호출자는 0 인지 아닌지만 보므로 기동 실패도 실패로 읽힌다.
+/// 동기다 — CLI 한 프로세스가 순서대로만 부른다. 자식을 띄우지 못했거나 마감을 넘겼으면 던지지 않고 종료
+/// 코드 -1 의 결과를 돌려준다. 등록기는 -1 을 launchctl 이 답하지 않은 것으로 다른 실패와 따로 다룬다.
 package protocol LaunchctlSpawning: Sendable {
     func run(_ arguments: [String]) -> LaunchctlResult
 }

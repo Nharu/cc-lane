@@ -3,10 +3,12 @@ import Foundation
 @testable import CCLaneKit
 
 /// `register`·`unregister`·`status` 의 순서. launchctl 은 가짜이고, `bootstrap` 이 잡의 한 번 실행을 흉내 낸다.
-@Suite struct PublishAgentRegistrarTests {
+@Suite(.offPool) struct PublishAgentRegistrarTests {
     private let trash = FixtureTrash()
     private static let unchanged = PublishAgentRegistrar.unchanged
     private static let retained = PublishAgentRegistrar.retained
+    private static let notReleased = "해제하지 못함"
+    private static let lockBusy = "다른 발행 에이전트 등록이나 해제가 끝나지 않음(1초)"
 
     private func fixture() throws -> RunnerFixture { try RunnerFixture(trash: trash) }
 
@@ -22,6 +24,10 @@ import Foundation
 
     private func bootstraps(_ launchctl: FakeLaunchctl) -> Int {
         launchctl.calls.filter { $0.first == "bootstrap" }.count
+    }
+
+    private func unanswered(_ fixture: RunnerFixture) -> String {
+        "launchctl print \(service(fixture)) 가 답하지 않음 (exit -1): 잡이 올라와 있는지 확인하지 못함"
     }
 
     // MARK: register — 순서와 결과
@@ -241,6 +247,59 @@ import Foundation
         #expect(sleeps.total == .zero)
     }
 
+    @Test func bootstrapFailureAfterAConfirmedExitDoesNotReportTheOldJob() throws {
+        let fixture = try fixture()
+        let launchctl = FakeLaunchctl(serviceLoaded: true, terminatingPrints: 1)
+        launchctl.script(.bootstrap, exit: 5)
+        let report = fixture.registrar(launchctl: launchctl).register()
+        #expect(report.exit == .refused)
+        #expect(report.err == [PublishAgentRegistrar.notRegistered, "launchctl bootstrap 실패 (exit 5)"])
+    }
+
+    /// 0 과 -1 이 아닌 코드는 113 이 아니어도 잡이 내려간 것으로 읽는다.
+    @Test func anotherPrintFailureAfterBootoutCountsAsAnExit() throws {
+        let fixture = try fixture()
+        let launchctl = FakeLaunchctl(serviceLoaded: true, onBootstrap: fixture.standardRun())
+        launchctl.script(.printService, exits: [0, 3])
+        let sleeps = SleepRecorder()
+        let report = fixture.registrar(launchctl: launchctl, sleeps: sleeps).register()
+        #expect(report.exit == .success, "\(report)")
+        #expect(sleeps.total == .zero)
+    }
+
+    @Test func bootstrapFailureReportsTheLastExitCode() throws {
+        let fixture = try fixture()
+        let launchctl = FakeLaunchctl()
+        launchctl.script(.bootstrap, exits: [5, 5, 37])
+        let report = fixture.registrar(launchctl: launchctl).register()
+        #expect(report.err == [PublishAgentRegistrar.notRegistered, "launchctl bootstrap 실패 (exit 37)"])
+        #expect(bootstraps(launchctl) == 3)
+    }
+
+    @Test func unansweredPrintAfterASuccessfulBootoutContinuesWithoutWaiting() throws {
+        let fixture = try fixture()
+        let launchctl = FakeLaunchctl(serviceLoaded: true, onBootstrap: fixture.standardRun())
+        launchctl.script(.printService, exits: [0, -1])
+        let sleeps = SleepRecorder()
+        let report = fixture.registrar(launchctl: launchctl, sleeps: sleeps).register()
+        #expect(report.exit == .success, "\(report)")
+        #expect(sleeps.total == .zero)
+        #expect(bootstraps(launchctl) == 1)
+    }
+
+    @Test func registerRefusesWhenTheFirstPrintIsUnanswered() throws {
+        let fixture = try fixture()
+        try fixture.writePlist(try fixture.spec(token: RunnerFixture.tokenB))
+        let before = plistBytes(fixture)
+        let launchctl = FakeLaunchctl(serviceLoaded: true, onBootstrap: fixture.standardRun())
+        launchctl.script(.printService, exit: -1, stderr: "launchctl timed out\n")
+        let report = fixture.registrar(launchctl: launchctl, token: RunnerFixture.tokenC).register()
+        #expect(report.exit == .refused)
+        #expect(report.err == [Self.unchanged, unanswered(fixture), "launchctl: launchctl timed out"])
+        #expect(launchctl.calls == [["print", gui(fixture)], ["print", service(fixture)]])
+        #expect(plistBytes(fixture) == before)
+    }
+
     /// 잡 실행의 종료 4 는 다른 0 아닌 종료와 같다 — 등록은 남고 확인 실패로 거부된다.
     @Test func runExitFourIsAnUnconfirmedRegistration() throws {
         let fixture = try fixture()
@@ -443,6 +502,164 @@ import Foundation
         #expect(plistBytes(fixture) == bytes)
     }
 
+    @Test func unregisterRefusesWhenThePrintIsUnanswered() throws {
+        let fixture = try fixture()
+        try fixture.writePlist(try fixture.spec())
+        let before = plistBytes(fixture)
+        let launchctl = FakeLaunchctl(serviceLoaded: true)
+        launchctl.script(.printService, exit: -1)
+        let report = fixture.registrar(launchctl: launchctl).unregister()
+        #expect(report.exit == .refused)
+        #expect(report.err == [Self.notReleased, unanswered(fixture)])
+        #expect(launchctl.calls == [["print", service(fixture)]])
+        #expect(plistBytes(fixture) == before)
+        close(try fixture.holdRegisterLock())
+    }
+
+    // MARK: unregister — 등록 잠금
+
+    /// 등록이 옛 잡의 종료를 기다리는 동안과 `bootstrap` 을 다시 시도하기 전에 끼어든 해제.
+    @Test func unregisterDuringARegistrationIsRefusedAndLeavesItIntact() throws {
+        for retrying in [false, true] {
+            let fixture = try fixture()
+            try fixture.writePlist(try fixture.spec(token: RunnerFixture.tokenB))
+            let launchctl = FakeLaunchctl(serviceLoaded: true, terminatingPrints: retrying ? 0 : 1,
+                                          onBootstrap: fixture.standardRun())
+            if retrying { launchctl.script(.bootstrap, exits: [5, 0]) }
+            let overlapping = FakeLaunchctl(serviceLoaded: true)
+            var reports: [PublishAgentReport] = []
+            var kept: [Bool] = []
+            let sleeps = SleepRecorder(onRecord: {
+                guard reports.isEmpty else { return }
+                let before = self.plistBytes(fixture)
+                reports.append(fixture.registrar(launchctl: overlapping).unregister())
+                kept.append(before != nil && self.plistBytes(fixture) == before)
+            })
+            let registered = fixture.registrar(launchctl: launchctl, sleeps: sleeps,
+                                               token: RunnerFixture.tokenC).register()
+            #expect(reports == [PublishAgentReport(exit: .refused, err: [Self.notReleased, Self.lockBusy])],
+                    "\(retrying)")
+            #expect(kept == [true], "\(retrying)")
+            #expect(overlapping.calls.isEmpty, "\(retrying)")
+            #expect(registered.exit == .success, "\(retrying): \(registered)")
+            #expect(writtenSpec(fixture)?.token == RunnerFixture.tokenC, "\(retrying)")
+
+            let released = fixture.registrar(launchctl: FakeLaunchctl(serviceLoaded: true)).unregister()
+            #expect(released.exit == .success, "\(retrying): \(released)")
+            #expect(plistBytes(fixture) == nil, "\(retrying)")
+        }
+    }
+
+    @Test func unregisterReadsThePlistAfterTakingTheLock() throws {
+        let fixture = try fixture()
+        let written = try fixture.spec(token: RunnerFixture.tokenC)
+        var held: Int32? = try fixture.holdRegisterLock()
+        defer { if let held { close(held) } }
+        let sleeps = SleepRecorder(onRecord: {
+            guard let descriptor = held else { return }
+            #expect(throws: Never.self) { try fixture.writePlist(written) }
+            close(descriptor)
+            held = nil
+        })
+        let launchctl = FakeLaunchctl(serviceLoaded: true)
+        let report = fixture.registrar(launchctl: launchctl, sleeps: sleeps).unregister()
+        #expect(report.exit == .success, "\(report)")
+        #expect(held == nil)
+        #expect(launchctl.calls == [["print", service(fixture)], ["bootout", service(fixture)]])
+        #expect(plistBytes(fixture) == nil)
+    }
+
+    @Test func unregisterWaitsForTheLockBudgetThenRefusesUnchanged() throws {
+        let fixture = try fixture()
+        try fixture.writePlist(try fixture.spec())
+        let before = plistBytes(fixture)
+        let held = try fixture.holdRegisterLock()
+        defer { close(held) }
+        let launchctl = FakeLaunchctl(serviceLoaded: true)
+        let sleeps = SleepRecorder()
+        let report = fixture.registrar(launchctl: launchctl, sleeps: sleeps, lockBudget: .seconds(1)).unregister()
+        #expect(report.exit == .refused)
+        #expect(report.err == [Self.notReleased, Self.lockBusy], "\(report)")
+        #expect(sleeps.total == .seconds(1))
+        #expect(launchctl.calls.isEmpty)
+        #expect(plistBytes(fixture) == before)
+    }
+
+    @Test func unregisterReleasesTheLockWhenItEnds() throws {
+        let fixture = try fixture()
+        try fixture.writePlist(try fixture.spec())
+        let report = fixture.registrar(launchctl: FakeLaunchctl(serviceLoaded: true)).unregister()
+        #expect(report.exit == .success, "\(report)")
+        close(try fixture.holdRegisterLock())
+    }
+
+    @Test func unregisterRefusesWhenTheLockCannotBeTaken() throws {
+        let prescription = "HOME 을 계정 홈으로 둔 셸(새 로그인 셸 등)에서 다시 해제한다."
+        let cases: [(reason: String, tail: (RunnerFixture) -> [String],
+                     registrar: (RunnerFixture, FakeLaunchctl) throws -> PublishAgentRegistrar)] = [
+            ("HOME 이나 launchd 의 XDG_STATE_HOME 이 해석되지 않음: ", { _ in [] }, { fixture, launchctl in
+                fixture.registrar(launchctl: launchctl, home: "relative/home")
+            }),
+            ("HOME 이나 launchd 의 XDG_STATE_HOME 이 해석되지 않음: ", { _ in [] }, { fixture, launchctl in
+                fixture.registrar(launchctl: launchctl, launchdStateHome: { .value("relative/state\n") })
+            }),
+            ("launchd 사용자 문맥의 XDG_STATE_HOME 을 읽지 못함: getenv exit 1", { _ in [] }, { fixture, launchctl in
+                fixture.registrar(launchctl: launchctl, launchdStateHome: { .failed("getenv exit 1") })
+            }),
+            ("계정 홈을 조회하지 못함: no entry", { ["셸의 HOME: \($0.home)", prescription] }, { fixture, launchctl in
+                fixture.registrar(launchctl: launchctl, accountHome: { .failed("no entry") })
+            }),
+            ("셸의 HOME 이 계정 홈과 다름",
+             { ["셸의 HOME: \($0.home)", "계정 홈: /Users/someone-else", prescription] }, { fixture, launchctl in
+                fixture.registrar(launchctl: launchctl, accountHome: { .value("/Users/someone-else") })
+            }),
+            ("로그 디렉터리를 만들지 못함: ", { _ in [] }, { fixture, launchctl in
+                let state = fixture.home + "/state-file"
+                try Data().write(to: URL(fileURLWithPath: state))
+                return fixture.registrar(launchctl: launchctl, launchdStateHome: { .value(state) })
+            }),
+            ("등록 잠금을 열지 못함: ", { _ in [] }, { fixture, launchctl in
+                try StoreIO.ensureDirectory(at: PublishAgentRegistrar.registerLockPath(try fixture.log()))
+                return fixture.registrar(launchctl: launchctl)
+            }),
+        ]
+        for (reason, tail, make) in cases {
+            let fixture = try fixture()
+            try fixture.writePlist(try fixture.spec())
+            let before = plistBytes(fixture)
+            let launchctl = FakeLaunchctl(serviceLoaded: true)
+            let report = try make(fixture, launchctl).unregister()
+            #expect(report.exit == .refused, "\(reason)")
+            #expect(report.err.first == Self.notReleased, "\(reason)")
+            #expect(report.err.dropFirst().first?.hasPrefix(reason) == true, "\(reason): \(report.err)")
+            #expect(Array(report.err.dropFirst(2)) == tail(fixture), "\(reason): \(report.err)")
+            #expect(launchctl.calls.isEmpty, "\(reason)")
+            #expect(plistBytes(fixture) == before, "\(reason)")
+        }
+    }
+
+    /// 잠금 위치는 셸 값이 아니라 launchd 사용자 문맥의 값이 정한다.
+    @Test func unregisterTakesTheLockUnderTheLaunchdStateHome() throws {
+        let cases: [(name: String, shell: (String) -> String, held: String, exit: PublishAgentExit)] = [
+            ("launchd 쪽이 잡힘", { $0 + "/shell-state" }, "/launchd-state", .refused),
+            ("셸 쪽만 잡힘", { $0 + "/shell-state" }, "/shell-state", .success),
+            ("셸 값이 상대 경로", { _ in "relative/state" }, "/shell-state", .success),
+        ]
+        for (name, shell, heldState, exit) in cases {
+            let fixture = try fixture()
+            try fixture.writePlist(try fixture.spec())
+            let held = try fixture.holdRegisterLock(xdgStateHome: fixture.home + heldState)
+            defer { close(held) }
+            let launchd = fixture.home + "/launchd-state\n"
+            let report = fixture.registrar(launchctl: FakeLaunchctl(serviceLoaded: true),
+                                           xdgStateHome: shell(fixture.home),
+                                           launchdStateHome: { .value(launchd) }).unregister()
+            #expect(report.exit == exit, "\(name): \(report)")
+            #expect(report.err == (exit == .refused ? [Self.notReleased, Self.lockBusy] : []), "\(name)")
+            #expect((plistBytes(fixture) == nil) == (exit == .success), "\(name)")
+        }
+    }
+
     // MARK: status
 
     /// 정상 설치 — 실재하는 실행 파일을 고정 경로로 둔 plist, 로그의 실행 줄, 신선한 사용량 파일.
@@ -581,7 +798,7 @@ import Foundation
         let sleeps = SleepRecorder()
         let report = fixture.registrar(launchctl: launchctl, sleeps: sleeps, lockBudget: .seconds(1)).register()
         #expect(report.exit == .refused)
-        #expect(report.err == [Self.unchanged, "다른 발행 에이전트 등록이 끝나지 않음(1초)"], "\(report)")
+        #expect(report.err == [Self.unchanged, Self.lockBusy], "\(report)")
         #expect(sleeps.total == .seconds(1))
         #expect(!launchctl.calls.contains { $0.first == "bootout" || $0.first == "bootstrap" })
         #expect(plistBytes(fixture) == nil)
@@ -645,6 +862,29 @@ import Foundation
         #expect(registrar.ensure() == .current)
         #expect(!launchctl.calls.contains { $0.first == "bootout" || $0.first == "bootstrap" })
         #expect(writtenSpec(fixture)?.token == spec.token)
+    }
+
+    @Test func ensureFailsWithoutTouchingAMatchingJobWhenThePrintIsUnanswered() throws {
+        let fixture = try fixture()
+        let spec = try installed(fixture)
+        let before = plistBytes(fixture)
+        let launchctl = FakeLaunchctl(serviceLoaded: true, onBootstrap: fixture.standardRun())
+        launchctl.script(.printService, exits: [-1, 0])
+        let outcome = fixture.registrar(launchctl: launchctl, executablePath: spec.programPath,
+                                        isExecutable: { access($0, X_OK) == 0 }).ensure()
+        #expect(outcome == .failed(reason: unanswered(fixture), lines: [Self.unchanged, unanswered(fixture)]))
+        #expect(launchctl.calls == [["print", service(fixture)]])
+        #expect(plistBytes(fixture) == before)
+    }
+
+    @Test func ensureFailsWhenThePrintBeforeInstallingIsUnanswered() throws {
+        let fixture = try fixture()
+        let launchctl = FakeLaunchctl(onBootstrap: fixture.standardRun())
+        launchctl.script(.printService, exits: [113, -1])
+        let outcome = fixture.registrar(launchctl: launchctl).ensure()
+        #expect(outcome == .failed(reason: unanswered(fixture), lines: [Self.unchanged, unanswered(fixture)]))
+        #expect(!launchctl.calls.contains { $0.first == "bootout" || $0.first == "bootstrap" })
+        #expect(plistBytes(fixture) == nil)
     }
 
     @Test func ensureFailsWhenHomeDiffersFromTheAccountHome() throws {
