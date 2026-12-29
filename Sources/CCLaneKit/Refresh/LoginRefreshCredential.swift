@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // 토큰 갱신기 전용 판독과 토큰 칸 치환. 로그인 판정 투영(`LoginCredentialProjection`)은 리프레시 토큰 값을
@@ -74,6 +75,24 @@ struct LoginRefreshCredential: Sendable, CustomStringConvertible, CustomDebugStr
             bytes.replaceSubrange(edit.range, with: edit.value)
         }
         return LoginRefreshBlob(Data(bytes))
+    }
+
+    /// 자격의 지문 — 두 토큰의 SHA-256 앞 16자리(소문자 16진수)다. 토큰이 같으면 블롭의 다른 칸이 바뀌어도 같다.
+    /// 두 토큰을 읽지 못하면 블롭 전체로 계산한다. 원값을 되돌릴 수 없으므로 상태 파일에 실어도 된다.
+    static func fingerprint(of blob: Data) -> String {
+        var hasher = SHA256()
+        if let fields = LoginRefreshScan.oauthFields([UInt8](blob)), let access = fields.string("accessToken"),
+           let refresh = fields.string("refreshToken") {
+            // 길이를 앞에 붙여 두 값의 경계를 가른다.
+            for token in [access, refresh] {
+                let bytes = Data(token.utf8)
+                hasher.update(data: Data("\(bytes.count):".utf8))
+                hasher.update(data: bytes)
+            }
+        } else {
+            hasher.update(data: blob)
+        }
+        return String(hasher.finalize().map { String(format: "%02x", $0) }.joined().prefix(16))
     }
 
     /// 다른 슬롯으로 옮겨 간 자격에 토큰을 옮긴 결과.

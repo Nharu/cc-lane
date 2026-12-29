@@ -23,7 +23,7 @@ enum LendingPolicyConfig {
     /// 무인 여유 이력: 닫힘이면 이 값 미만에서 열고, 열림이면 `headroomCloseAtBp` 이상에서 닫는다.
     static let headroomOpenBelowBp: Int64 = 3000
     static let headroomCloseAtBp: Int64 = 5000
-    /// 창 관측 나이 상한(초) — 판독기가 `oauth-usage` 출처에 주는 TTL. 계정별 수집 간격이 300~360초라 그보다
+    /// 창 관측 나이 상한(초) — 판독기가 `oauth-usage` 출처에 주는 TTL. 계정별 수집 간격이 600~1200초라 그보다
     /// 짧은 한도는 수집 주기마다 창을 낡음으로 깜박이게 한다.
     static let staleSeconds = Double(BorrowPolicyConfig.windowAgeSeconds)
 }

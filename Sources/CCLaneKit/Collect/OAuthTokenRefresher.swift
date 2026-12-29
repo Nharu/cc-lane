@@ -17,7 +17,7 @@ import Foundation
 //   되쓰기면 요청을 보내지 않는다.
 // - 보유 상한은 갱신 요청 하나와 되쓰기 복구 세 번이며, 전체가 레인 CLI 가 잠금을 오래됐다고 보는 60초보다
 //   짧다. 되쓰기 단계 전체는 잠금을 쥔 때부터 상한에 울리는 마감과 경주한다.
-// - 호출자가 새 요청을 막으면(에이전트 수명 마감이 가까움) 요청을 보내지 않는다. 이미 받은 응답의 되쓰기는
+// - 호출자가 새 요청을 막으면(에이전트 수명 마감이 가깝거나 기기가 쓰이지 않음) 요청을 보내지 않는다. 이미 받은 응답의 되쓰기는
 //   막지 않는다.
 // - 치환은 토큰 칸의 값 구간만 바꾼다. 응답에 새 리프레시 토큰이 없으면 저장된 리프레시 토큰과 그 만료
 //   참고값은 바이트 그대로다.
@@ -177,12 +177,15 @@ struct OAuthPendingRefresh: Sendable, CustomStringConvertible, CustomDebugString
     var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
-/// 갱신 한 번의 결과.
+/// 갱신 한 번의 결과. `credential` 은 결과가 가리키는 자격 블롭의 지문이고, 갱신기는 늘 채운다.
 enum OAuthRefreshOutcome: Sendable {
-    /// 갱신하고(또는 보류 블롭을) 되써 넣었다.
-    case refreshed(LoginBearerToken)
-    /// 잠금 안에서 다시 읽으니 이미 새 토큰이었다. 요청도 되쓰기도 하지 않았다.
-    case alreadyFresh(LoginBearerToken)
+    /// 갱신하고(또는 보류 블롭을) 되써 넣었다. 지문은 되쓴 블롭의 것이다.
+    case refreshed(LoginBearerToken, credential: String? = nil)
+    /// 잠금 안에서 다시 읽으니 이미 새 토큰이었다. 요청도 되쓰기도 하지 않았다. 지문은 다시 읽은 블롭의 것이다.
+    case alreadyFresh(LoginBearerToken, credential: String? = nil)
+    /// 토큰 주소가 200 이 아닌 상태로 답했다. 지문은 요청에 쓴 블롭의 것이다. `rejected` 는 서버가 그 자격을
+    /// 거부한 답인가다.
+    case httpFailed(status: Int, credential: String?, rejected: Bool)
     /// 갱신하지 못했다. `pending` 은 갱신 응답을 받았으나 되쓰지 못한 새 블롭이다.
     case failed(UsageCollectionReason, cause: UsageFailureCause, pending: OAuthPendingRefresh?)
 }
@@ -248,17 +251,18 @@ struct OAuthTokenRefresher: Sendable {
     ///   - owner: 대여·재결속 기록으로 그 계정 자격의 위치를 다시 판정한다. 잠금을 쥔 뒤(토큰 요청 직전)와 되쓰기
     ///     직전에 부른다.
     ///   - requestAllowed: 새 갱신 요청을 시작해도 되는가. 거짓이면 요청을 보내지 않는다.
+    ///   - presenceAllowed: 지금 기기 상태에서 요청을 보내도 되는가. 요청 직전에 부르고, 거짓이면 요청을 보내지 않는다.
     ///   - turnAllowed: 차례를 얻은 뒤 갱신을 시작해도 되는가. 앞선 갱신을 기다리는 동안 회차 상한을 넘겼으면
     ///     거짓이고, 잠금도 요청도 하지 않는다.
     func refresh(_ target: OAuthRefreshTarget, owner: @Sendable () -> UsageSlotJudgement,
-                 requestAllowed: @Sendable () -> Bool,
+                 requestAllowed: @Sendable () -> Bool, presenceAllowed: @Sendable () -> Bool,
                  turnAllowed: @Sendable () -> Bool = { true }) async -> OAuthRefreshOutcome {
         let notStarted = OAuthRefreshOutcome.failed(.tokenExpired, cause: .other, pending: nil)
         return await inTurn(target.locks, allowed: turnAllowed, refused: notStarted) {
             var outcome = OAuthRefreshOutcome.failed(.refreshFailed, cause: .other, pending: nil)
             let refusal = await lock.withLock(target.locks) {
                 outcome = await refreshHoldingLock(target, enteredAt: monotonic(), owner: owner,
-                                                   requestAllowed: requestAllowed)
+                                                   requestAllowed: requestAllowed, presenceAllowed: presenceAllowed)
             }
             return refusal.map(Self.refused) ?? outcome
         }
@@ -304,7 +308,8 @@ struct OAuthTokenRefresher: Sendable {
 
     private func refreshHoldingLock(_ target: OAuthRefreshTarget, enteredAt: ContinuousClock.Instant,
                                     owner: @Sendable () -> UsageSlotJudgement,
-                                    requestAllowed: @Sendable () -> Bool) async -> OAuthRefreshOutcome {
+                                    requestAllowed: @Sendable () -> Bool,
+                                    presenceAllowed: @Sendable () -> Bool) async -> OAuthRefreshOutcome {
         // 잠금을 쥔 뒤의 판정 — 슬롯의 새 토큰이 대여가 넣은 기증자 자격일 수 있으므로 재판독보다 먼저 묻는다.
         guard owner() == target.judgement else {
             return .failed(.tokenExpired, cause: .ownershipUnconfirmed, pending: nil)
@@ -317,9 +322,11 @@ struct OAuthTokenRefresher: Sendable {
             credential = read
         }
         if let refusal = await writeRefusal(target.slot) {
-            return .failed(refusal == .credentialMissing ? target.missing : refusal, cause: .credentialRead,
-                           pending: nil)
+            return refusal == .credentialMissing
+                ? .failed(target.missing, cause: .entryMissing, pending: nil)
+                : .failed(refusal, cause: .credentialRead, pending: nil)
         }
+        guard presenceAllowed() else { return .failed(.tokenExpired, cause: .deviceInactive, pending: nil) }
         guard requestAllowed() else { return .failed(.tokenExpired, cause: .other, pending: nil) }
         // 요청부터 되쓰기 복구까지가 보유 상한 안에 들어갈 때만 보낸다 — 보낸 요청은 저장된 리프레시 토큰을
         // 소모한다.
@@ -330,6 +337,7 @@ struct OAuthTokenRefresher: Sendable {
         guard let reply = await send(Self.makeRequest(credential.refresh)) else {
             return .failed(.refreshFailed, cause: .other, pending: nil)
         }
+        if let failed = Self.httpFailure(reply, credential: credential.blob) { return failed }
         guard let grant = Self.parseGrant(reply) else { return .failed(.refreshFailed, cause: .other, pending: nil) }
         let expiresAt = Self.milliseconds(now()) + grant.expiresInSeconds * 1000
         guard let next = LoginRefreshCredential.replacingTokens(in: credential.blob, accessToken: grant.accessToken,
@@ -358,17 +366,19 @@ struct OAuthTokenRefresher: Sendable {
         let current: Data
         switch await reader.read(target.slot) {
         case .entryMissing:
-            return .failed(target.missing, cause: .credentialRead, pending: pending)
+            return .failed(target.missing, cause: .entryMissing, pending: pending)
         case .failed:
             return .failed(.refreshWriteFailed, cause: .other, pending: pending)
         case .blob(let data):
             current = data
         }
-        let fresh = freshBearer(in: current)
+        let fresh = freshBearer(in: current).map {
+            OAuthRefreshOutcome.alreadyFresh($0, credential: LoginRefreshCredential.fingerprint(of: current))
+        }
         let next: OAuthPendingRefresh
         if judged == target.judgement, pending.position == target.position {
             // 그사이 항목이 새 토큰을 갖게 됐으면(사람이 다시 로그인한 경우 등) 그것을 쓰고 보류를 버린다.
-            if let fresh { return .alreadyFresh(fresh) }
+            if let fresh { return fresh }
             next = pending
         } else {
             // 자격이 다른 위치로 옮겨 갔거나 대여 표식이 달라졌다. 그 슬롯이 요청에 쓴 리프레시 토큰을 아직 들고 있을
@@ -377,14 +387,15 @@ struct OAuthTokenRefresher: Sendable {
             case .unreadable:
                 return .failed(.credentialUnreadable, cause: .credentialRead, pending: pending)
             case .differentToken:
-                return fresh.map { .alreadyFresh($0) } ?? .failed(.tokenExpired, cause: .other, pending: nil)
+                return fresh ?? .failed(.tokenExpired, cause: .other, pending: nil)
             case .moved(let blob):
                 next = OAuthPendingRefresh(position: target.position, blob: blob, used: pending.used)
             }
         }
         if let refusal = await writeRefusal(target.slot) {
-            return .failed(refusal == .credentialMissing ? target.missing : .refreshWriteFailed,
-                           cause: .credentialRead, pending: pending)
+            return refusal == .credentialMissing
+                ? .failed(target.missing, cause: .entryMissing, pending: pending)
+                : .failed(.refreshWriteFailed, cause: .credentialRead, pending: pending)
         }
         return await commit(next, expected: LoginRefreshBlob(current), slot: target.slot, enteredAt: enteredAt)
     }
@@ -405,7 +416,7 @@ struct OAuthTokenRefresher: Sendable {
         let blob: Data
         switch await reader.read(target.slot) {
         case .entryMissing:
-            return .done(.failed(target.missing, cause: .credentialRead, pending: nil))
+            return .done(.failed(target.missing, cause: .entryMissing, pending: nil))
         case .failed:
             return .done(.failed(.credentialUnreadable, cause: .credentialRead, pending: nil))
         case .blob(let data):
@@ -422,7 +433,7 @@ struct OAuthTokenRefresher: Sendable {
                 guard case .live(let live) = LoginCredentialProjection.project(blob) else {
                     return .done(.failed(.credentialUnreadable, cause: .credentialRead, pending: nil))
                 }
-                return .done(.alreadyFresh(live.bearer))
+                return .done(.alreadyFresh(live.bearer, credential: LoginRefreshCredential.fingerprint(of: blob)))
             }
             return .expired(credential)
         }
@@ -474,13 +485,15 @@ struct OAuthTokenRefresher: Sendable {
 
     private func writeBack(_ next: OAuthPendingRefresh, bearer: LoginBearerToken, expected: LoginRefreshBlob,
                            slot: KeychainSlot, deadline: LoginBatchDeadline) async -> OAuthRefreshOutcome {
+        let written = OAuthRefreshOutcome.refreshed(
+            bearer, credential: LoginRefreshCredential.fingerprint(of: next.blob.revealedBytes))
         var attempts = 0
         while true {
             guard !deadline.hasFired else { return .failed(.refreshWriteFailed, cause: .other, pending: next) }
             guard case .blob(let current) = await reader.read(slot) else {
                 return .failed(.refreshWriteFailed, cause: .other, pending: next)
             }
-            if next.blob.isSameBytes(as: current) { return .refreshed(bearer) }
+            if next.blob.isSameBytes(as: current) { return written }
             guard expected.isSameBytes(as: current) else {
                 return .failed(.refreshWriteFailed, cause: .other, pending: nil)
             }
@@ -490,7 +503,7 @@ struct OAuthTokenRefresher: Sendable {
             attempts += 1
             do {
                 try await store.write(next.blob.revealedBytes, to: slot)
-                return .refreshed(bearer)
+                return written
             } catch {
                 // 「구분 불가」·「확정 커밋됨·미검증」 모두 다음 반복의 재판독이 가른다.
                 continue
@@ -534,6 +547,23 @@ struct OAuthTokenRefresher: Sendable {
         var description: String { "OAuthTokenRefresher.Grant(<redacted>)" }
         var debugDescription: String { "OAuthTokenRefresher.Grant(<redacted>)" }
         var customMirror: Mirror { Mirror(self, children: [:]) }
+    }
+
+    /// 서버가 자격을 거부했다고 보는 상태 코드.
+    static let rejectionStatuses: Set<Int> = [400, 401, 403, 404]
+
+    /// 200 이 아닌 응답이면 그 결과, 200 이거나 응답을 받지 못했으면 nil. 상한을 넘은 본문은 읽을 수 없는 응답이라
+    /// 거부로 보지 않는다.
+    private static func httpFailure(_ reply: OAuthHTTPReply, credential: LoginRefreshBlob) -> OAuthRefreshOutcome? {
+        let status: Int, readable: Bool
+        switch reply {
+        case .response(let code, _, _): (status, readable) = (code, true)
+        case .oversizedBody(let code): (status, readable) = (code, false)
+        case .transportFailed: return nil
+        }
+        guard status != 200 else { return nil }
+        return .httpFailed(status: status, credential: LoginRefreshCredential.fingerprint(of: credential.revealedBytes),
+                           rejected: readable && rejectionStatuses.contains(status))
     }
 
     /// 200 이고, 빈 문자열이 아닌 `access_token` 과 양의 정수 `expires_in` 이 있을 때만 읽는다.

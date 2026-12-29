@@ -47,6 +47,58 @@ import Testing
         #expect(week["resets_at_epoch"] is NSNull)
     }
 
+    // MARK: - 거부와 멈춤
+
+    @Test func rejectionsAndStopRoundTripUnderTheirKeys() throws {
+        let state = UsageCollectionState(accounts: [
+            "a": UsageCollectionEntry(configDir: "/acct/a", lastAttemptAtEpoch: 5, lastReason: .unauthorized,
+                                      nextAttemptAtEpoch: 305, consecutiveFailures: 3, authRejections: 3,
+                                      stoppedAtEpoch: 5, stoppedCredential: "0123456789abcdef"),
+        ])
+        let data = UsageCollectionStore.encode(state)
+        #expect(UsageCollectionStore.decode(data) == state)
+        #expect(state.accounts["a"]?.isStopped == true)
+        let object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let a = try #require((object["accounts"] as? [String: Any])?["a"] as? [String: Any])
+        #expect(a["auth_rejections"] as? Int == 3)
+        #expect(a["stopped_at_epoch"] as? Int == 5)
+        #expect(a["stopped_credential"] as? String == "0123456789abcdef")
+    }
+
+    private static func stored(_ extra: String) -> UsageCollectionEntry? {
+        let text = """
+            {"schema":"cc-lane-usage-collection v1","accounts":{"a":{"config_dir":"/acct/a","last_success":null,
+              "last_attempt_at_epoch":1,"last_reason":"unauthorized","next_attempt_at_epoch":2,
+              "consecutive_failures":3\(extra)}}}
+            """
+        return UsageCollectionStore.decode(Data(text.utf8)).accounts["a"]
+    }
+
+    /// 거부와 멈춤의 칸이 없는 옛 파일은 거부 없음과 멈추지 않음으로 읽는다.
+    @Test func fileWithoutTheStopFieldsReadsAsNotStopped() throws {
+        let entry = try #require(Self.stored(""))
+        #expect(entry.authRejections == 0)
+        #expect(entry.stoppedAtEpoch == nil)
+        #expect(entry.stoppedCredential == nil)
+        #expect(!entry.isStopped)
+        #expect(entry.consecutiveFailures == 3)
+    }
+
+    /// 멈춘 시각과 지문 가운데 하나만 있으면 멈추지 않은 것이다.
+    @Test(arguments: [",\"auth_rejections\":3,\"stopped_at_epoch\":1",
+                      ",\"auth_rejections\":3,\"stopped_credential\":\"0123456789abcdef\""])
+    func halfWrittenStopReadsAsNotStopped(_ extra: String) throws {
+        let entry = try #require(Self.stored(extra))
+        #expect(entry.authRejections == 3)
+        #expect(entry.stoppedAtEpoch == nil)
+        #expect(entry.stoppedCredential == nil)
+        #expect(!entry.isStopped)
+    }
+
+    @Test func negativeRejectionsDropTheEntry() {
+        #expect(Self.stored(",\"auth_rejections\":-1") == nil)
+    }
+
     @Test func reasonSpellingsAreTheClosedList() {
         #expect(UsageCollectionReason.allCases.map(\.rawValue) == [
             "credential-missing", "credential-unreadable", "token-expired", "refresh-failed",
