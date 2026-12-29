@@ -28,7 +28,7 @@ package enum PublishAgentEnsureOutcome: Equatable, Sendable {
     case registered
     /// 잡은 올라갔으나 첫 실행 줄이나 봉투 확인이 실패했다. 다음 발행 틱에 스스로 회복할 수 있다.
     case registeredUnconfirmed(reason: String, lines: [String])
-    /// 다른 등록이 등록 잠금을 쥐고 있어 이번에는 확인하지 않았다.
+    /// 다른 등록이나 해제가 등록 잠금을 쥐고 있어 이번에는 확인하지 않았다.
     case skipped
     /// 사전 거부, plist 쓰기 실패, bootstrap 실패, 환경 해석 실패.
     case failed(reason: String, lines: [String])
@@ -89,7 +89,8 @@ package struct PublishAgentRegistrar {
     private let lockBudget: Duration
 
     /// `executablePath` 는 호출자가 실제 경로까지 푼 값이고, 구하지 못했으면 nil 이다. `lockBudget` 은
-    /// `register()` 가 등록 잠금을 기다리는 상한이며, `ensure()` 는 이 값과 상관없이 기다리지 않는다.
+    /// `register()` 와 `unregister()` 가 등록 잠금을 기다리는 상한이며, `ensure()` 는 이 값과 상관없이
+    /// 기다리지 않는다.
     package init(launchAgentsDirectory: URL, uid: uid_t, executablePath: String?,
                  isExecutable: @escaping (String) -> Bool = { access($0, X_OK) == 0 },
                  home: String?, xdgConfigHome: String?, xdgStateHome: String?, interval: Int64,
@@ -145,15 +146,13 @@ package struct PublishAgentRegistrar {
             return refuse(["로그 디렉터리를 만들지 못함: \(log.directory.path) (errno \(directoryResult))"])
         }
 
-        // 잡을 내리기 전에 등록 잠금을 기다린다. 다른 등록과 겹치면 서로의 plist 를 지울 수 있다.
+        // 잡을 내리기 전에 등록 잠금을 기다린다. 다른 등록이나 해제와 겹치면 서로의 plist 를 지울 수 있다.
         let lock: RegisterLock
         switch RegisterLock.acquire(path: Self.registerLockPath(log), budget: lockBudget,
                                     pollInterval: pollInterval, sleep: sleep) {
         case .acquired(let acquired): lock = acquired
-        case .busy:
-            return refuse(["다른 발행 에이전트 등록이 끝나지 않음(\(lockBudget.components.seconds)초)"])
-        case .failed(let reason):
-            return refuse([reason])
+        case .busy: return refuse([lockBusyReason])
+        case .failed(let reason): return refuse([reason])
         }
         defer { lock.release() }
         return install(checked, log: log, started: started, token: registrationToken)
@@ -190,7 +189,12 @@ package struct PublishAgentRegistrar {
         }
         defer { lock.release() }
 
-        if configuration().isCurrent { return .current }
+        // launchctl 이 답하지 않은 것을 잡이 없는 어긋남으로 읽으면 멀쩡한 잡을 내렸다 올린다.
+        let configuration = configuration()
+        if configuration.servicePrint.exitCode == -1 {
+            return Self.outcome(refuse(unansweredPrint(configuration.servicePrint)))
+        }
+        if configuration.isCurrent { return .current }
         let checked: Preflight
         switch preflight() {
         case .refused(let report): return Self.outcome(report)
@@ -302,11 +306,14 @@ package struct PublishAgentRegistrar {
         let programPath = checked.programPath
         let environment = checked.environment
 
-        // 4. 올라와 있는 잡을 내리고 끝날 때까지 기다린다. `print` 는 종료 상태만 본다. `bootout` 은 옛
-        // 프로세스가 끝나기 전에 돌아오고 이미 종료 중인 잡에는 실패할 수 있으므로, 종료 코드와 상관없이 기다린다.
+        // 4. 올라와 있는 잡을 내리고 끝날 때까지 기다린다. `print` 는 종료 상태만 보고, launchctl 이 답하지
+        // 않았으면 아무것도 바꾸지 않고 거부한다. `bootout` 은 옛 프로세스가 끝나기 전에 돌아오고 이미 종료
+        // 중인 잡에는 실패할 수 있으므로, 종료 코드와 상관없이 기다린다.
         var bootedOut = false
         var exitUnconfirmed = false
-        if launchctl.run(["print", service]).exitCode == 0 {
+        let servicePrint = launchctl.run(["print", service])
+        if servicePrint.exitCode == -1 { return refuse(unansweredPrint(servicePrint)) }
+        if servicePrint.exitCode == 0 {
             let result = launchctl.run(["bootout", service])
             exitUnconfirmed = !waitForServiceExit()
             if exitUnconfirmed && result.exitCode != 0 {
@@ -390,6 +397,17 @@ package struct PublishAgentRegistrar {
         PublishAgentReport(exit: .refused, err: [Self.unchanged] + reasons)
     }
 
+    /// 등록 잠금을 기다리는 상한을 다 쓴 사유.
+    private var lockBusyReason: String {
+        "다른 발행 에이전트 등록이나 해제가 끝나지 않음(\(lockBudget.components.seconds)초)"
+    }
+
+    /// 첫 서비스 조회가 -1 일 때의 사유. launchctl 이 답하지 않은 것이라 잡이 없다는 근거가 되지 않는다.
+    private func unansweredPrint(_ result: LaunchctlResult) -> [String] {
+        ["launchctl print \(service) 가 답하지 않음 (exit \(result.exitCode)): 잡이 올라와 있는지 확인하지 못함"]
+            + Self.stderrLine(result)
+    }
+
     /// 옛 잡이 내려갔는지 바로 한 번 보고, 상한을 다 쓸 때까지 주입한 sleep 사이마다 다시 본다. 내려간 것을
     /// 확인했으면 true 다. -1 은 launchctl 이 답하지 못한 것이라 종료의 근거가 되지 않고, 멈춘 launchctl 을
     /// 되풀이해 부르지 않도록 대기도 그 자리에서 끝낸다.
@@ -437,7 +455,32 @@ package struct PublishAgentRegistrar {
 
     // MARK: unregister
 
+    /// 등록과 같은 잠금을 쥔 채 잡을 내리고 plist 를 지운다. 잠금을 얻지 못하면 아무것도 바꾸지 않고 거부한다.
+    ///
+    /// 잠금 위치는 셸의 `XDG_STATE_HOME` 이 아니라 launchd 사용자 문맥의 값으로 정한다. 잡을 내리고 올리는
+    /// 등록은 두 값이 같을 때만 진행하므로 그 등록이 쥔 잠금은 늘 launchd 값 아래에 있고, 셸 값이 달라도
+    /// 해제는 할 수 있다.
     package func unregister() -> PublishAgentReport {
+        let log: PublishAgentLog
+        switch unregisterLog() {
+        case .refused(let report): return report
+        case .located(let located): log = located
+        }
+        let directoryResult = log.ensureDirectory()
+        if directoryResult != 0 {
+            return refuseUnregister(["로그 디렉터리를 만들지 못함: \(log.directory.path) (errno \(directoryResult))"])
+        }
+
+        let lock: RegisterLock
+        switch RegisterLock.acquire(path: Self.registerLockPath(log), budget: lockBudget,
+                                    pollInterval: pollInterval, sleep: sleep) {
+        case .acquired(let acquired): lock = acquired
+        case .busy: return refuseUnregister([lockBusyReason])
+        case .failed(let reason): return refuseUnregister([reason])
+        }
+        defer { lock.release() }
+
+        // 기다리는 동안 등록이 plist 를 새로 쓸 수 있으므로 잠금을 얻은 뒤에 읽는다.
         let plistPresent: Bool
         switch readPlist() {
         case .absent: plistPresent = false
@@ -449,28 +492,64 @@ package struct PublishAgentRegistrar {
                                       err: ["해제하지 않음", "plist 의 Label 이 우리 것이 아님: \(plistURL.path)"])
         }
 
-        var jobPresent = false
-        if launchctl.run(["print", service]).exitCode == 0 {
-            jobPresent = true
+        let servicePrint = launchctl.run(["print", service])
+        if servicePrint.exitCode == -1 { return refuseUnregister(unansweredPrint(servicePrint)) }
+        let jobPresent = servicePrint.exitCode == 0
+        if jobPresent {
             let result = launchctl.run(["bootout", service])
             if result.exitCode != 0 {
-                return PublishAgentReport(exit: .refused,
-                                          err: ["해제하지 못함", "잡을 내리지 못함 (exit \(result.exitCode))"]
-                                            + Self.stderrLine(result))
+                return refuseUnregister(["잡을 내리지 못함 (exit \(result.exitCode))"] + Self.stderrLine(result))
             }
         }
 
         if plistPresent && unlink(plistURL.path) != 0 {
             let captured = errno
             if captured != ENOENT {
-                return PublishAgentReport(exit: .refused,
-                                          err: ["해제하지 못함", "plist 를 지우지 못함: \(plistURL.path) (errno \(captured))"])
+                return refuseUnregister(["plist 를 지우지 못함: \(plistURL.path) (errno \(captured))"])
             }
         }
         if !plistPresent && !jobPresent {
             return PublishAgentReport(exit: .success, out: [Self.nothingInstalled])
         }
         return PublishAgentReport(exit: .success, out: ["해제함: \(service)"])
+    }
+
+    private enum UnregisterLogResult {
+        case located(PublishAgentLog)
+        case refused(PublishAgentReport)
+    }
+
+    /// 해제가 잡을 잠금이 놓인 로그. 셸의 `HOME` 이 계정 홈과 다르면 잠금과 plist 의 위치가 모두 갈리므로
+    /// 거부한다. 셸의 두 XDG 값은 잠금 위치에 쓰이지 않아 보지 않는다.
+    private func unregisterLog() -> UnregisterLogResult {
+        func refused(_ reasons: [String]) -> UnregisterLogResult { .refused(refuseUnregister(reasons)) }
+        let stateHome: String?
+        switch launchdStateHome() {
+        case .failed(let reason): return refused(["launchd 사용자 문맥의 XDG_STATE_HOME 을 읽지 못함: \(reason)"])
+        case .value(let raw): stateHome = Self.normalized(Self.trimmingTrailingNewlines(raw))
+        }
+        let environment: UsageEnvironment
+        do {
+            environment = try UsageEnvironment.resolve(home: home, xdgConfigHome: nil, xdgStateHome: stateHome)
+        } catch {
+            return refused(["HOME 이나 launchd 의 XDG_STATE_HOME 이 해석되지 않음: \(error)"])
+        }
+        let homePrescription = "HOME 을 계정 홈으로 둔 셸(새 로그인 셸 등)에서 다시 해제한다."
+        switch accountHome() {
+        case .failed(let reason):
+            return refused(["계정 홈을 조회하지 못함: \(reason)",
+                            "셸의 HOME: \(environment.inventory.home)", homePrescription])
+        case .value(let accountHome) where accountHome != environment.inventory.home:
+            return refused(["셸의 HOME 이 계정 홈과 다름",
+                            "셸의 HOME: \(environment.inventory.home)", "계정 홈: \(accountHome)",
+                            homePrescription])
+        case .value:
+            return .located(PublishAgentLog(environment: environment))
+        }
+    }
+
+    private func refuseUnregister(_ reasons: [String]) -> PublishAgentReport {
+        PublishAgentReport(exit: .refused, err: ["해제하지 못함"] + reasons)
     }
 
     // MARK: status
@@ -528,12 +607,15 @@ package struct PublishAgentRegistrar {
     /// 에이전트 구성의 판독. 봉투는 보지 않는다 — `status()` 가 이 위에 봉투 검사를 더한다.
     private struct Configuration {
         let plist: PlistState
-        let jobLoaded: Bool
+        /// 서비스 `print` 의 결과. -1 은 launchctl 이 답하지 않은 것이다.
+        let servicePrint: LaunchctlResult
         let spec: PublishAgentSpec?
         /// 잡이 실제로 쓰는 상태 루트. plist 를 읽지 못할 때만 셸 값으로 정한다.
         let environment: UsageEnvironment?
         /// plist 가 우리 것일 때의 구성 어긋남.
         let drift: [String]
+
+        var jobLoaded: Bool { servicePrint.exitCode == 0 }
 
         /// plist 와 잡이 둘 다 있고 구성 어긋남이 없다.
         var isCurrent: Bool { spec != nil && jobLoaded && drift.isEmpty }
@@ -541,7 +623,7 @@ package struct PublishAgentRegistrar {
 
     private func configuration() -> Configuration {
         let plist = readPlist()
-        let jobLoaded = launchctl.run(["print", service]).exitCode == 0
+        let servicePrint = launchctl.run(["print", service])
         let spec: PublishAgentSpec?
         if case .ours(let found) = plist { spec = found } else { spec = nil }
 
@@ -573,7 +655,8 @@ package struct PublishAgentRegistrar {
                 }
             }
         }
-        return Configuration(plist: plist, jobLoaded: jobLoaded, spec: spec, environment: environment, drift: drift)
+        return Configuration(plist: plist, servicePrint: servicePrint, spec: spec, environment: environment,
+                             drift: drift)
     }
 
     private func programDrift(_ pinned: String) -> [String] {
@@ -639,9 +722,10 @@ package struct PublishAgentRegistrar {
         log.directory.appendingPathComponent(registerLockFileName)
     }
 
-    /// 등록 순서 하나를 다른 프로세스의 등록과 줄 세우는 `flock`. 열린 파일 기술 하나를 쥔 채 등록을 이어
-    /// 가고, 끝나면 풀고 닫는다 — 같은 프로세스가 새로 열어 다시 잡으면 자기 자신과 막힌다. 무바운드
-    /// 대기는 두지 않는다. 경합은 `EWOULDBLOCK` 이므로 상한 소진은 `.busy` 이고, 그 밖의 errno 는 실패다.
+    /// 등록이나 해제 하나를 다른 프로세스의 등록·해제와 줄 세우는 `flock`. 열린 파일 기술 하나를 쥔 채
+    /// 등록이나 해제를 이어 가고, 끝나면 풀고 닫는다 — 같은 프로세스가 새로 열어 다시 잡으면 자기 자신과
+    /// 막힌다. 무바운드 대기는 두지 않는다. 경합은 `EWOULDBLOCK` 이므로 상한 소진은 `.busy` 이고, 그 밖의
+    /// errno 는 실패다.
     private struct RegisterLock {
         enum Acquisition {
             case acquired(RegisterLock)

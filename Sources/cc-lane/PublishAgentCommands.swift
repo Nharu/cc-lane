@@ -32,7 +32,8 @@ enum PublishAgentCommands {
         register 는 이 실행 파일의 실제 경로를 고정한 LaunchAgent(\(PublishAgentSpec.label))를 사용자 launchd 에
         올리고, 그 잡의 첫 실행이 남긴 줄과 usage.json 의 봉투를 확인한다. 다시 실행하면 올라와 있는 잡을
         내리고 새 plist 로 다시 올린다. unregister 는 잡을 내리고 plist 를 지운다 — usage.json 과 로그는
-        남긴다. status 는 등록 상태와 어긋남을 읽기만 한다. run 은 launchd 가 띄우는 상주 동사이며,
+        남긴다. 다른 등록이나 해제가 진행 중이면 최대 30초 기다리고, 끝나지 않으면 아무것도 바꾸지 않고
+        거부한다. status 는 등록 상태와 어긋남을 읽기만 한다. run 은 launchd 가 띄우는 상주 동사이며,
         한 시간 남짓 머물며 \(PublishSchedule.intervalSeconds)초마다 usage publish 와 같은 판정 모드 발행을 하고, 틱마다 그 틱 발행의
         종료 코드를 실행 줄에 남긴다. 수명이 끝나면 launchd 의 다음 발화가 새 수명을 띄운다.
         .build 나 임시 디렉터리 아래의 실행 파일로는 등록하지 않는다. 앱 설치 전에는 레포 루트에서:
