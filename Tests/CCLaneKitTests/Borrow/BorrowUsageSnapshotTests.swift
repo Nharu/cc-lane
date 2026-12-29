@@ -130,7 +130,7 @@ import Testing
         #expect(row(pool("cc", "r1")) == "bound")
         #expect(row(pool("cc", "gone")) == nil)
         #expect(row(PoolFile()) == "lane")
-        #expect(row(pool("cci", "r1")) == "lane")
+        #expect(row(pool("other", "r1")) == "lane")
         #expect(row(nil) == nil)
     }
 }

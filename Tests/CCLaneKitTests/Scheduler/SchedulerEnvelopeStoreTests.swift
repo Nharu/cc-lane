@@ -293,9 +293,8 @@ import Foundation
         func gather(now: Double, wakeEpoch: Double) -> GatheredFacts {
             GatheredFacts(policy: PolicyFacts(now: now, wakeEpoch: wakeEpoch, laneRoot: "/lanes/cc",
                                               inventory: .unusable("fixture"), usage: .unusable(.fileUnavailable),
-                                              pool: .unreadable, cc: .unreadable("fixture"), cci: .unreadable("fixture")),
+                                              pool: .unreadable, cc: .unreadable("fixture")),
                           lanes: LaneBindingPass(pool: .unreadable, cc: .unreadable("fixture"),
-                                                 cci: .unreadable("fixture"),
                                                  legacy: .failure(.documentUnreadable(path: "")), ccDocumentFile: nil))
         }
 

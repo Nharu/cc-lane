@@ -146,10 +146,10 @@ import Foundation
 
     // MARK: - 레인 디렉터리 표
 
-    /// 레인 디렉터리 표를 만드는 곳은 하나다. 자리마다 따로 만들면 한 자리가 `cci` 를 빠뜨려 수집과 발행이 같은
-    /// 계정을 다른 위치로 읽는다.
+    /// 레인 디렉터리 표를 만드는 곳은 하나다. 자리마다 따로 만들면 표가 어긋나 수집과 발행이 같은 계정을 다른
+    /// 위치로 읽는다.
     @Test func laneDirectoryTableIsBuiltInOnePlace() throws {
-        let literal = "\".claude" + "-cci\""
+        let literal = "LaneID.cc.rawValue:"
         var holders: [String] = []
         for directory in ["Sources/CCLaneKit", "Sources/cc-lane", "Sources/CCLaneApp"] {
             let base = Self.root.appendingPathComponent(directory, isDirectory: true)

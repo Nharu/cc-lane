@@ -70,7 +70,7 @@ enum DifferentialFixtures {
 
     /// 픽스처 레인 이름. 어느 레인이 어떤 소비자인지는 정책이라 픽스처가 정하지 않는다 —
     /// 여기서 필요한 것은 **둘 이상의 서로 다른 레인**이라는 사실뿐이다.
-    static let fixtureLanes = ["cc", "cci"]
+    static let fixtureLanes = ["cc", "other"]
 
     /// 임시 루트 아래를 겨눈 `EngineEnv` 와 그 정리 클로저.
     ///

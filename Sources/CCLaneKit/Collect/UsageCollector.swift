@@ -266,6 +266,9 @@ struct UsageSlotRecords: Sendable {
 
 /// 프로덕션 판독. 판정할 때마다 기록을 다시 읽는다.
 struct UsageSlotOwnerReader: Sendable {
+    /// 풀 판독 상한. 풀은 계정 수십 개를 담아도 수 KiB 다.
+    static let poolReadLimit = 256 * 1024
+
     let borrowRecord: any BorrowRecordStoring
     let layout: VaultLayout
     let laneConfigRoots: [String: URL]
@@ -275,7 +278,7 @@ struct UsageSlotOwnerReader: Sendable {
         let pool: UsagePoolRead
         if !FileManager.default.fileExists(atPath: poolFile.path) {
             pool = .absent
-        } else if case .contents(let data) = BoundedFileRead.read(poolFile, limit: BorrowExclusion.poolReadLimit),
+        } else if case .contents(let data) = BoundedFileRead.read(poolFile, limit: Self.poolReadLimit),
                   let file = try? PoolFile.decode(data) {
             pool = .file(file)
         } else {

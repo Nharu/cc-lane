@@ -40,6 +40,11 @@ import CCLaneKit
                         precondition: .none, actor: .menubar, coalescingKey: .rollback(lane))
     }
 
+    private func refresh(_ slug: String) -> MutationRequest {
+        MutationRequest(intent: .refresh(slug: slug),
+                        precondition: .none, actor: .menubar, coalescingKey: .refresh(slug: slug))
+    }
+
     /// 재진입 회귀. 두 변형이 apply에 **동시에** 들어가지 않는다.
     /// 결함 형상에서는 전용 직렬 실행자가 첫 await에 풀려 두 번째 execute가 재진입하고,
     /// 재진입한 락 취득이 같은 OFD 재취득이라 rc=0 no-op이 되어 peak == 2가 관측된다.
@@ -48,9 +53,9 @@ import CCLaneKit
         mech.configure { $0.applyDelay = .milliseconds(250) }
         let coord = try makeCoordinator(mech, vault: try makeVault())
 
-        // 서로 다른 레인 → 디바운스·축약 어느 쪽에도 걸리지 않는다.
+        // 의도와 키가 서로 다르다 → 디바운스·축약 어느 쪽에도 걸리지 않는다.
         let first = coord.submit(rebind(.cc, "b"))
-        let second = coord.submit(rebind(.cci, "c"))
+        let second = coord.submit(refresh("c"))
         _ = await first.outcome
         _ = await second.outcome
 
@@ -77,7 +82,7 @@ import CCLaneKit
         let lockPath = vault.appendingPathComponent("cc-lane.lock").path
 
         let first = coord.submit(rebind(.cc, "b"))
-        let second = coord.submit(rebind(.cci, "c"))
+        let second = coord.submit(refresh("c"))
 
         let entryDeadline = Date().addingTimeInterval(10)
         while mech.read({ $0.applyCount }) < 2 && Date() < entryDeadline {
@@ -155,7 +160,7 @@ import CCLaneKit
                                                                   debounceWindow: .zero))
         let wedged = coord.submit(rebind(.cc, "b"))
         await OffPool.pause(.milliseconds(30))
-        let parked = coord.submit(rebind(.cci, "c"))
+        let parked = coord.submit(refresh("c"))
 
         let wedgedOutcome = await wedged.outcome
         let parkedOutcome = await parked.outcome
@@ -180,7 +185,7 @@ import CCLaneKit
                                         config: CoordinatorConfig(debounceWindow: .zero))
         let holder = coord.submit(rebind(.cc, "b"))
         await OffPool.pause(.milliseconds(80))
-        let parked = coord.submit(rebind(.cci, "c"))
+        let parked = coord.submit(refresh("c"))
         _ = await holder.outcome
         _ = await parked.outcome
 

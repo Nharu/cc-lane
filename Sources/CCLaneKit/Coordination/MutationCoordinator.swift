@@ -443,8 +443,8 @@ package actor MutationCoordinator {
         writeSidecar(request, startedAt: lockedAt)
 
         // 차용 중 배제. 잠금 아래에서 기록을 읽어야 판독과 변형 사이에 차용이 끼지 않는다. `observe` 와
-        // 같은 이유로 데드라인 밖에서 돌므로 크기 상한을 둔 파일 판독 둘만 하고 spawn·flock·발행은 하지
-        // 않는다. 거부는 아무것도 쓰지 않은 정상 종단이라 잠금 해제와 hand-off 를 그대로 거친다.
+        // 같은 이유로 데드라인 밖에서 돌므로 크기 상한을 둔 차용 기록 판독 하나만 하고 spawn·flock·발행은
+        // 하지 않는다. 거부는 아무것도 쓰지 않은 정상 종단이라 잠금 해제와 hand-off 를 그대로 거친다.
         if let borrow, let refusal = borrow.exclusion.check(request.intent, record: borrow.recordStore.read()) {
             return terminate(Step(.fault(refusal)), owner: id)
         }

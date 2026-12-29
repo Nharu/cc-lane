@@ -584,7 +584,7 @@ private actor CollectingPoster: NotificationPosting {
     /// 기준이 담긴 설정을 받으면 그 순서이고, 사용률을 바꾼 틱 뒤 다음 읽기에서 순서가 바로 바뀐다.
     @Test func orderedRowsFollowTheConfiguredSortAndTheLatestTick() {
         let s = state()
-        var config = PolicyConfig(priorityByLane: ["cci": ["a", "b"]], menuBarToggles: [:])
+        var config = PolicyConfig(priorityByLane: ["other": ["a", "b"]], menuBarToggles: [:])
         config.accountSort = .weeklyRoom
         s.applyConfig(config)
         #expect(s.accountSort == .weeklyRoom)
@@ -599,7 +599,7 @@ private actor CollectingPoster: NotificationPosting {
         let dir = try presentationTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
         let url = dir.appendingPathComponent(AppLayout.configFileName)
-        try Data(#"{"lanes":{"cci":{"pool":[{"slug":"a","priority":1},{"slug":"b","priority":2}]}}}"#.utf8).write(to: url)
+        try Data(#"{"lanes":{"other":{"pool":[{"slug":"a","priority":1},{"slug":"b","priority":2}]}}}"#.utf8).write(to: url)
         let before = state()
         before.applyConfig(try PolicyConfigDocument(url: url).setAccountSort(.weeklyRoom))
         before.applyTick(sortTick(a: 0.8, b: 0.2), at: Self.now)
@@ -614,7 +614,7 @@ private actor CollectingPoster: NotificationPosting {
 
     @Test func applyAccountSortChangesTheOrder() {
         let s = state()
-        s.applyConfig(PolicyConfig(priorityByLane: ["cci": ["a", "b"]], menuBarToggles: [:]))
+        s.applyConfig(PolicyConfig(priorityByLane: ["other": ["a", "b"]], menuBarToggles: [:]))
         s.applyTick(sortTick(a: 0.8, b: 0.2), at: Self.now)
         #expect(s.accountSort == .id)
         #expect(s.orderedAccountRows.map(\.id) == ["a", "b"])

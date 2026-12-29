@@ -71,10 +71,10 @@ enum InteractiveSwapPolicy {
             return .hold(.dwell, notice: nil, window: trigger.window)
         }
 
-        // 배제는 풀의 바인딩 행에서 만든다. `cci` 문서를 읽지 못해도 풀이 `cci` 에 묶었다고 적은 계정은
+        // 배제는 풀의 바인딩 행에서 만든다. 풀이 어느 레인에든 묶었다고 적은 계정은 레인 이름과 상관없이
         // 후보가 되지 않는다.
-        let otherBindings = laneBindings.union([facts.cc.boundSlug, facts.cci.boundSlug].compactMap { $0 })
-        let admitted = usable.filter { poolSlugs.contains($0.id) && !otherBindings.contains($0.id) }
+        let boundSlugs = laneBindings.union([bound.slug])
+        let admitted = usable.filter { poolSlugs.contains($0.id) && !boundSlugs.contains($0.id) }
         if admitted.isEmpty {
             return .hold(.noCandidate, notice: .noCandidate, window: trigger.window)
         }

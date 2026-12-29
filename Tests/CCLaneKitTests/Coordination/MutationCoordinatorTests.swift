@@ -90,11 +90,11 @@ private final class QueueLabelLog: @unchecked Sendable {
     /// 마이그레이션 의도는 lane-bearing forward 경로를 타고, 대상 slug가 없으므로 CAS 비교를 하지 않는다.
     @Test func migrateTakesForwardPathWithoutObserve() async throws {
         let mech = FakeMutationMechanism()
-        let binding = LaneBinding(lane: .cci, slug: "existing", boundAccountUuid: "u", generationAfter: 4)
+        let binding = LaneBinding(lane: .cc, slug: "existing", boundAccountUuid: "u", generationAfter: 4)
         mech.configure { $0.applyResult = .migrated(binding) }
         let coord = try makeCoordinator(mech)
-        let request = MutationRequest(intent: .migrate(lane: .cci), precondition: .none,
-                                      actor: .unattended, coalescingKey: .migrate(.cci))
+        let request = MutationRequest(intent: .migrate(lane: .cc), precondition: .none,
+                                      actor: .unattended, coalescingKey: .migrate(.cc))
         #expect(await coord.runBlocking(request) == .applied(binding))
         #expect(mech.read { $0.observeCount } == 0)
         #expect(mech.read { $0.verifyCount } == 1)
@@ -129,16 +129,19 @@ private final class QueueLabelLog: @unchecked Sendable {
         #expect(mech.read { $0.applyCount } == 0)
     }
 
-    /// 롤백 레인은 코디네이터의 권위값이다 — mechanism이 에코를 돌려주지 않아도 payload가 옳다.
+    /// 롤백 레인은 코디네이터의 권위값이다 — mechanism이 에코를 돌려주지 않아도 payload가 옳다. mechanism의
+    /// 결과에는 레인을 나를 필드가 없다.
     @Test func rollbackReportLaneComesFromCoordinatorNotMechanism() async throws {
         let mech = FakeMutationMechanism()
-        mech.configure { $0.rollback = RollbackEffect(restoredGeneration: 2) }
+        let effect = RollbackEffect(restoredGeneration: 2)
+        #expect(Mirror(reflecting: effect).children.map(\.label) == ["restoredGeneration"])
+        mech.configure { $0.rollback = effect }
         let coord = try makeCoordinator(mech)
-        let request = MutationRequest(intent: .rollback(lane: .cci), precondition: .none, actor: .cli, coalescingKey: .rollback(.cci))
+        let request = MutationRequest(intent: .rollback(lane: .cc), precondition: .none, actor: .cli, coalescingKey: .rollback(.cc))
         guard case .rolledBack(let report) = await coord.runBlocking(request) else {
             Issue.record("expected rolledBack"); return
         }
-        #expect(report.lane == .cci)
+        #expect(report.lane == .cc)
     }
 
     @Test func verifyFailureTriggersAutoRollback() async throws {

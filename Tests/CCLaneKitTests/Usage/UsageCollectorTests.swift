@@ -732,22 +732,25 @@ import Testing
                      restoredGeneration: restored)
     }
 
-    static let laneRoots = ["cc": URL(fileURLWithPath: "/lanes/cc"), "cci": URL(fileURLWithPath: "/lanes/cci")]
+    static let laneRoots = ["cc": URL(fileURLWithPath: "/lanes/cc"), "other": URL(fileURLWithPath: "/lanes/other")]
 
     static func laneAccount(_ id: String, _ dir: String) -> InventoryAccount {
         BorrowPolicyFixture.account(id, configDir: dir)
     }
 
     @Test func laneLinkMatchesTheLaneRootsAndTheBorrowLane() {
-        let borrowing = BorrowRecordRead.valid(Self.borrowRecord(phase: .borrowed(.steady), lane: "/lanes/cci"))
-        #expect(UsageLaneLink.link(configDir: "/acct/x", borrowRecord: borrowing, laneConfigRoots: Self.laneRoots) == nil)
-        #expect(UsageLaneLink.link(configDir: "/lanes/cc", borrowRecord: borrowing, laneConfigRoots: Self.laneRoots)
-                == UsageLaneLink(lane: .cc, borrowLane: false))
-        #expect(UsageLaneLink.link(configDir: "/lanes/cci", borrowRecord: borrowing, laneConfigRoots: Self.laneRoots)
-                == UsageLaneLink(lane: .cci, borrowLane: true))
-        #expect(UsageLaneLink.link(configDir: "/lanes/cci", borrowRecord: borrowing, laneConfigRoots: [:])
-                == UsageLaneLink(lane: nil, borrowLane: true))
-        #expect(UsageLaneLink.link(configDir: "/lanes/cci", borrowRecord: .absent, laneConfigRoots: [:]) == nil)
+        func link(_ configDir: String, borrowing lane: String?, roots: [String: URL] = Self.laneRoots) -> UsageLaneLink? {
+            let record = lane.map { BorrowRecordRead.valid(Self.borrowRecord(phase: .borrowed(.steady), lane: $0)) }
+            return UsageLaneLink.link(configDir: configDir, borrowRecord: record ?? .absent, laneConfigRoots: roots)
+        }
+        #expect(link("/acct/x", borrowing: "/lanes/other") == nil)
+        #expect(link("/lanes/cc", borrowing: "/lanes/other") == UsageLaneLink(lane: .cc, borrowLane: false))
+        #expect(link("/lanes/cc", borrowing: "/lanes/cc") == UsageLaneLink(lane: .cc, borrowLane: true))
+        // 이름을 모르는 레인의 디렉터리는 대여 레인일 때만 걸린다.
+        #expect(link("/lanes/other", borrowing: "/lanes/other") == UsageLaneLink(lane: nil, borrowLane: true))
+        #expect(link("/lanes/other", borrowing: nil) == nil)
+        #expect(link("/lanes/cc", borrowing: "/lanes/cc", roots: [:]) == UsageLaneLink(lane: nil, borrowLane: true))
+        #expect(link("/lanes/cc", borrowing: nil, roots: [:]) == nil)
     }
 
     /// 대여 레인 슬롯의 주인은 대여 단계로 정한다. 모든 단계를 빠짐없이 가른다.
@@ -968,17 +971,16 @@ import Testing
 
     /// 행의 조직은 그 계정 것이다. 레인에 걸린 계정은 파킹이면 금고 조직, 위치를 모르면 nil 이고, 레인에 걸리지
     /// 않은 계정은 위치와 상관없이 자기 설정 디렉터리의 조직이다.
-    @Test(arguments: [LaneID.cc, .cci])
-    func rowOrganizationFollowsThePosition(lane: LaneID) {
+    @Test func rowOrganizationFollowsThePosition() {
         let directory = OrgHash(organizationUUID: "directory"), vault = OrgHash(organizationUUID: "vault")
         func org(_ pool: UsagePoolRead, borrow: BorrowRecordRead = .absent, dir: String? = nil) -> OrgHash? {
             let positions = UsageAccountPositions(
                 records: UsageSlotRecords(borrow: borrow, pool: pool, backups: [:]), laneConfigRoots: Self.laneRoots,
                 vaultOrg: { $0 == "a" ? vault : nil })
-            return positions.orgHash(of: Self.laneAccount("a", dir ?? "/lanes/\(lane.rawValue)"), directoryOrg: directory)
+            return positions.orgHash(of: Self.laneAccount("a", dir ?? "/lanes/cc"), directoryOrg: directory)
         }
         func bound(_ slug: String) -> UsagePoolRead {
-            .file(PoolFile(bindings: [PoolFile.Binding(lane: lane.rawValue, slug: slug, generation: 4)]))
+            .file(PoolFile(bindings: [PoolFile.Binding(lane: "cc", slug: slug, generation: 4)]))
         }
         #expect(org(bound("a")) == directory)
         #expect(org(bound("b")) == vault)
@@ -995,7 +997,7 @@ import Testing
     }
 
     /// `name` 디렉터리를 레인으로 삼아 거기 결속된 계정의 판정.
-    static func boundJudgement(_ name: String, lane: String = "cci", generation: Int64 = 4) -> UsageSlotJudgement {
+    static func boundJudgement(_ name: String, lane: String = "other", generation: Int64 = 4) -> UsageSlotJudgement {
         UsageSlotJudgement(position: UsageSlotPosition(
             owner: .boundLane(configDir: F.directory(name), generation: generation),
             seat: UsageSlotPosition.Seat(configDir: F.directory(name), lane: lane),
@@ -1059,7 +1061,7 @@ import Testing
                           judgement: { _ in Self.boundJudgement("lane") })
         let round = await rig.collector.runRound(accounts: [Self.account("a")])
         #expect(round.state.accounts["a"]?.lastReason == nil)
-        #expect(await rig.lock.taken == [.vaultThenConfigDir(OAuthVaultHolder(accountID: "a", lane: "cci"),
+        #expect(await rig.lock.taken == [.vaultThenConfigDir(OAuthVaultHolder(accountID: "a", lane: "other"),
                                                              F.directory("lane"))])
         #expect(await Self.refreshToken(in: rig.keychain.peek(F.slot("lane"))) == F.refreshCanary(9))
         #expect(await rig.keychain.reads(of: F.slot("a")) == 0)
@@ -1206,8 +1208,16 @@ import Testing
         #expect(unbound.checksParking)
         #expect(!Self.judge("x", "/acct/x", pool: pool).checksParking)
         // 두 레인에 결속되면 어느 사본이 살아 있는지 알 수 없다.
-        let twice = Self.pool(["b"], [("cc", "b", 4), ("cci", "b", 2)])
+        let twice = Self.pool(["b"], [("cc", "b", 4), ("other", "b", 2)])
         #expect(Self.judge("b", "/acct/b", pool: twice).position.owner == .unknown)
+    }
+
+    /// 디렉터리를 모르는 레인에만 묶인 계정은 자격이 어느 슬롯에 있는지 알 수 없다. 자기 디렉터리가 레인 밖이든
+    /// 레인 `cc` 이든 자기 슬롯으로 읽지 않는다.
+    @Test(arguments: ["/acct/b", "/lanes/cc"])
+    func accountBoundToALaneWithoutADirectoryIsUnknown(directory: String) {
+        let pool = Self.pool(["b"], [("cci", "b", 4)])
+        #expect(Self.judge("b", directory, pool: pool).position.owner == .unknown)
     }
 
     /// 끝나지 않은 재결속은 거기 이름이 오른 계정만 확인 불가로 만든다. 무관한 계정의 수집은 이어진다.
@@ -1255,11 +1265,11 @@ import Testing
 
     /// 위치의 표식은 그 계정에 닿는 기록만 싣는다 — 무관한 재결속·차용이 수집을 헛되이 멈추지 않는다.
     @Test func positionChangesOnlyWithTheRecordsThatReachTheAccount() {
-        var first = Self.borrowRecord(phase: .borrowed(.steady), lane: "/lanes/cci", donor: "/acct/donor")
+        var first = Self.borrowRecord(phase: .borrowed(.steady), lane: "/lanes/other", donor: "/acct/donor")
         first.home = "h"
         var renewed = first
         renewed.nonce = "m"
-        var converting = Self.borrowRecord(phase: .borrowed(.convert), lane: "/lanes/cci", donor: "/acct/donor")
+        var converting = Self.borrowRecord(phase: .borrowed(.convert), lane: "/lanes/other", donor: "/acct/donor")
         converting.home = "h"
         func judge(_ id: String, _ dir: String, cc: Int64, _ record: BorrowRecord) -> UsageSlotJudgement {
             Self.judge(id, dir, pool: Self.pool(["b", "h", "x"], [("cc", "b", cc)]), borrow: .valid(record))
@@ -1270,7 +1280,7 @@ import Testing
         #expect(judge("b", "/acct/b", cc: 4, renewed) == bound)
         #expect(judge("b", "/acct/b", cc: 4, converting) == bound)
         // 대여의 홈과 기증자는 그 대여에만 움직인다.
-        for (id, dir) in [("h", "/lanes/cci"), ("donor", "/acct/donor")] {
+        for (id, dir) in [("h", "/lanes/other"), ("donor", "/acct/donor")] {
             let position = judge(id, dir, cc: 4, first)
             #expect(judge(id, dir, cc: 6, first) == position, "\(id)")
             #expect(judge(id, dir, cc: 4, renewed) != position, "\(id)")
@@ -1285,14 +1295,14 @@ import Testing
     @Test func rowOfALaneAccountBoundElsewhereUsesTheVaultOrganization() {
         let directory = OrgHash(organizationUUID: "directory"), vault = OrgHash(organizationUUID: "vault")
         let positions = UsageAccountPositions(
-            records: UsageSlotRecords(borrow: .absent, pool: Self.pool(["a", "b"], [("cc", "b", 4), ("cci", "a", 2)]),
+            records: UsageSlotRecords(borrow: .absent, pool: Self.pool(["a", "b"], [("cc", "b", 4), ("other", "a", 2)]),
                                       backups: [:]),
             laneConfigRoots: Self.laneRoots, vaultOrg: { $0 == "a" ? vault : nil })
         let linked = Self.laneAccount("a", "/lanes/cc")
         #expect(positions.owner(of: linked) == .parked)
         #expect(positions.orgHash(of: linked, directoryOrg: directory) == vault)
         let free = Self.laneAccount("a", "/acct/a")
-        #expect(positions.owner(of: free) == .boundLane(configDir: "/lanes/cci", generation: 2))
+        #expect(positions.owner(of: free) == .boundLane(configDir: "/lanes/other", generation: 2))
         #expect(positions.orgHash(of: free, directoryOrg: directory) == directory)
     }
 

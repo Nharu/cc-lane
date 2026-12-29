@@ -1347,18 +1347,17 @@ extension UsagePublisherTests {
             #expect(try login(fixture, "u1") == "ok")
         }
 
-        /// 운영 원천은 두 레인의 설정 디렉터리를 모두 안다. 어느 레인에 걸린 계정이든 금고의 바인딩으로 위치를 정한다.
-        @Test(arguments: [(LaneID.cc, ".claude-cc"), (.cci, ".claude-cci")])
-        func productionPositionsKnowBothLanes(lane: LaneID, directory: String) throws {
+        /// 운영 원천은 레인의 설정 디렉터리를 안다. 레인에 걸린 계정은 금고의 바인딩으로 위치를 정한다.
+        @Test func productionPositionsKnowTheLane() throws {
             let fixture = try UsageFixture(trash: trash)
             let home = URL(fileURLWithPath: fixture.environment.inventory.home, isDirectory: true)
             let layout = EngineEnv(vaultRoot: home.appendingPathComponent(".claude-cc/vault", isDirectory: true),
                                    runStateRoot: fixture.environment.usageDirectory, laneConfigRoots: [:]).vault
             try VaultBootstrap.ensure(layout)
-            let account = BorrowPolicyFixture.account("home", configDir: home.appendingPathComponent(directory).path)
+            let account = BorrowPolicyFixture.account("home", configDir: home.appendingPathComponent(".claude-cc").path)
             let positions = LendingSources.production(fixture.environment).positions
             for (slug, expected) in [("r1", UsageSlotOwner.parked), ("home", .own)] {
-                try PoolFile(bindings: [PoolFile.Binding(lane: lane.rawValue, slug: slug, generation: 2)]).encoded()
+                try PoolFile(bindings: [PoolFile.Binding(lane: "cc", slug: slug, generation: 2)]).encoded()
                     .write(to: layout.poolFile)
                 #expect(positions().owner(of: account) == expected, "\(slug)")
             }

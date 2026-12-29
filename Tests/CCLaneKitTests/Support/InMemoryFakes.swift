@@ -652,7 +652,7 @@ actor UsageBearerSightings {
 func makeBorrowWiring(mechanism: any MutationMechanism, store: any BorrowRecordStoring, root: URL,
                       publisher: any BorrowPublishing = FakeBorrowPublisher()) -> BorrowWiring {
     BorrowWiring(mechanism: mechanism, recordStore: store,
-                 exclusion: BorrowExclusion(poolFile: root.appendingPathComponent("pool.json")),
+                 exclusion: BorrowExclusion(),
                  recordFile: root.appendingPathComponent("borrow.json"),
                  usageFile: root.appendingPathComponent("usage.json"),
                  leasesDirectory: root.appendingPathComponent("leases", isDirectory: true),

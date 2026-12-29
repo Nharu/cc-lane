@@ -1723,17 +1723,13 @@ extension BorrowControllerTests {
     private func coreInputs() throws -> CoreInputs {
         let fixture = try RebindFixture(trash: trash)
         let fm = FileManager.default
-        let cci = fixture.root.appendingPathComponent("lane-cci", isDirectory: true)
-        try fm.createDirectory(at: cci, withIntermediateDirectories: true)
-        let env = EngineEnv(vaultRoot: fixture.env.vaultRoot, runStateRoot: fixture.env.runStateRoot,
-                            laneConfigRoots: ["cc": fixture.env.laneConfigRoots["cc"]!, "cci": cci])
         let home = fixture.root.appendingPathComponent("home", isDirectory: true)
         try fm.createDirectory(at: home, withIntermediateDirectories: true)
         let inventory = InventoryEnvironment(home: home.path,
                                              inventoryFile: fixture.root.appendingPathComponent("accounts.json"),
                                              leasesDirectory: fixture.root.appendingPathComponent("leases", isDirectory: true))
         let usage = UsageEnvironment(inventory: inventory, usageFile: fixture.root.appendingPathComponent("usage.json"))
-        return CoreInputs(env: env, usage: usage)
+        return CoreInputs(env: fixture.env, usage: usage)
     }
 
     private static func borrowRecords(_ inputs: CoreInputs) -> BorrowRecordFile {

@@ -114,16 +114,15 @@ import Testing
     }
 
     /// 수집 관측의 조직은 발행 행과 같은 규칙을 따른다. 레인에 걸린 계정이 파킹됐으면 금고 스냅숏의 조직이고,
-    /// 자기 자격이 레인에 들었으면 설정 디렉터리의 조직, 위치를 모르면 비운다. 두 레인이 같다.
-    @Test(arguments: [LaneID.cc, .cci])
-    func collectionObservationsCarryTheAccountsOwnOrganization(lane: LaneID) throws {
+    /// 자기 자격이 레인에 들었으면 설정 디렉터리의 조직, 위치를 모르면 비운다.
+    @Test func collectionObservationsCarryTheAccountsOwnOrganization() throws {
         let root = testTemporaryRoot.appendingPathComponent("cc-lane-collection-\(UUID().uuidString)", isDirectory: true)
         trash.track(root)
         let laneDirectory = root.appendingPathComponent("lane", isDirectory: true)
         try FileManager.default.createDirectory(at: laneDirectory, withIntermediateDirectories: true)
         try Data(#"{"oauthAccount":{"organizationUuid":"org-occupant"}}"#.utf8)
             .write(to: AccountIdentity.file(configDir: laneDirectory.path))
-        let roots = [lane.rawValue: laneDirectory]
+        let roots = ["cc": laneDirectory]
         let env = EngineEnv(vaultRoot: root.appendingPathComponent("vault", isDirectory: true), runStateRoot: root,
                             laneConfigRoots: roots)
         try VaultBootstrap.ensure(env.vault)
@@ -143,7 +142,7 @@ import Testing
             owners: UsageSlotOwnerReader(borrowRecord: InMemoryBorrowRecordStore(), layout: env.vault,
                                          laneConfigRoots: roots))
         func bind(_ slug: String) throws {
-            try PoolFile(bindings: [PoolFile.Binding(lane: lane.rawValue, slug: slug, generation: 2)]).encoded()
+            try PoolFile(bindings: [PoolFile.Binding(lane: "cc", slug: slug, generation: 2)]).encoded()
                 .write(to: env.vault.poolFile)
         }
         try bind("r1")
@@ -416,8 +415,7 @@ import Testing
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
         let env = EngineEnv(vaultRoot: vault, runStateRoot: root.appendingPathComponent("run", isDirectory: true),
-                            laneConfigRoots: ["cc": root.appendingPathComponent("lane-cc", isDirectory: true),
-                                              "cci": root.appendingPathComponent("lane-cci", isDirectory: true)])
+                            laneConfigRoots: ["cc": root.appendingPathComponent("lane-cc", isDirectory: true)])
         let usage = try UsageEnvironment.resolve(home: home.path, xdgConfigHome: nil, xdgStateHome: nil)
         return Inputs(env: env, home: home, usage: usage, vault: vault,
                       policy: home.appendingPathComponent(".config/cc-lane/policy.json"))
@@ -556,15 +554,13 @@ import Testing
     // MARK: 자격 파일 신호
 
     /// 레인 핵심의 조정자로 낸 재결속은 레인 라이브 슬롯을 쓴 뒤 자격 파일 수정 시각을 올리고, 요청자와 무관하게
-    /// 스케줄러 행위자로 남긴다. 두 레인 모두 같은 신호를 쓴다.
-    @Test(.offPool, arguments: [LaneID.cc, .cci])
-    func appCoreSignalsLaneSwapsAsTheScheduler(lane: LaneID) async throws {
-        let fixture = try RebindFixture(trash: trash, cci: true)
+    /// 스케줄러 행위자로 남긴다.
+    @Test(.offPool) func appCoreSignalsLaneSwapsAsTheScheduler() async throws {
+        let fixture = try RebindFixture(trash: trash)
         let account = LoginKeychainAccount(environmentUser: nil, systemUserName: NSUserName()).name
         let slots = try InteractiveLaneCore.liveSlots(env: fixture.env, account: account)
         let keychain = InMemoryKeychain(seed: [
             try #require(slots[.cc]): Data(RebindFixture.liveBlob.utf8),
-            try #require(slots[.cci]): Data(RebindFixture.liveBlob.utf8),
             VaultSlotNaming.accountSlot(slug: RebindFixture.slug("a"), account: account): Data(RebindFixture.parkingA.utf8),
             VaultSlotNaming.accountSlot(slug: RebindFixture.slug("b"), account: account): Data(RebindFixture.parkingB.utf8),
         ])
@@ -572,7 +568,7 @@ import Testing
                                              inventoryFile: fixture.root.appendingPathComponent("accounts.json"),
                                              leasesDirectory: fixture.root.appendingPathComponent("leases", isDirectory: true))
         let usage = UsageEnvironment(inventory: inventory, usageFile: fixture.root.appendingPathComponent("usage.json"))
-        let credentials = URL(fileURLWithPath: loginCredentialsPath(forConfigDir: fixture.laneDirectory(lane).path))
+        let credentials = URL(fileURLWithPath: loginCredentialsPath(forConfigDir: fixture.laneDirectory(.cc).path))
         let past = Date(timeIntervalSince1970: 1_000_000_000)
         try Data("{}".utf8).write(to: credentials)
         try FileManager.default.setAttributes([.modificationDate: past], ofItemAtPath: credentials.path)
@@ -580,8 +576,8 @@ import Testing
         let core = try InteractiveLaneCore(env: fixture.env, usage: usage, audit: audit, keychain: keychain)
 
         let handle = core.coordinator.submit(MutationRequest(
-            intent: .rebind(lane: lane, targetSlug: "b"), precondition: .expect(slug: "a", generation: 3),
-            actor: .menubar, coalescingKey: .rebind(lane)))
+            intent: .rebind(lane: .cc, targetSlug: "b"), precondition: .expect(slug: "a", generation: 3),
+            actor: .menubar, coalescingKey: .rebind(.cc)))
         let sink = OutcomeSink()
         OffPool.observe { sink.set(await handle.outcome) }
         let outcome = await sink.wait(upTo: 30)
@@ -592,7 +588,7 @@ import Testing
 
         let touches = audit.recorded().filter { $0.event == LaneCredentialsSignal.event }
         #expect(touches == [AuditEvent(event: LaneCredentialsSignal.event, actor: .scheduler, fields: [
-            "lane": .string(lane.rawValue), "outcome": .string("touched"), "live_session_signal": .bool(true)])])
+            "lane": .string("cc"), "outcome": .string("touched"), "live_session_signal": .bool(true)])])
         let modified = try FileManager.default.attributesOfItem(atPath: credentials.path)[.modificationDate] as? Date
         #expect(modified != past)
     }

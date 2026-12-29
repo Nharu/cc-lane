@@ -25,10 +25,6 @@ import Foundation
     private func makeRig() throws -> Rig {
         let fixture = try RebindFixture(trash: trash)
         let fm = FileManager.default
-        let cci = fixture.root.appendingPathComponent("lane-cci", isDirectory: true)
-        try fm.createDirectory(at: cci, withIntermediateDirectories: true)
-        let env = EngineEnv(vaultRoot: fixture.env.vaultRoot, runStateRoot: fixture.env.runStateRoot,
-                            laneConfigRoots: ["cc": fixture.env.laneConfigRoots["cc"]!, "cci": cci])
         let home = fixture.root.appendingPathComponent("home", isDirectory: true)
         try fm.createDirectory(at: home, withIntermediateDirectories: true)
         let inventory = InventoryEnvironment(home: home.path,
@@ -37,7 +33,7 @@ import Foundation
         let usage = UsageEnvironment(inventory: inventory, usageFile: fixture.root.appendingPathComponent("usage.json"))
         let daemonDir = fixture.root.appendingPathComponent("daemon", isDirectory: true)
         try fm.createDirectory(at: daemonDir, withIntermediateDirectories: true)
-        return Rig(fixture: fixture, env: env, inventory: inventory, usage: usage, home: home, daemonDir: daemonDir)
+        return Rig(fixture: fixture, env: fixture.env, inventory: inventory, usage: usage, home: home, daemonDir: daemonDir)
     }
 
     private func daemonLock(_ rig: Rig) -> DaemonLock {
@@ -131,18 +127,15 @@ import Foundation
 
     // MARK: - 재료
 
-    @Test func bothLanesGetLiveSlotsFromTheirConfigDirectories() throws {
+    @Test func laneGetsItsLiveSlotFromItsConfigDirectory() throws {
         let rig = try makeRig()
         let slots = try InteractiveLaneCore.liveSlots(env: rig.env, account: "tester")
-        #expect(Set(slots.keys) == [.cc, .cci])
-        for lane in [LaneID.cc, LaneID.cci] {
-            let root = try rig.env.laneConfigRoot(lane.rawValue)
-            guard case .service(let service) = LoginSlotNaming.service(forConfigDir: root.path) else {
-                Issue.record("픽스처 경로에서 슬롯 이름이 나와야 한다")
-                continue
-            }
-            #expect(slots[lane] == KeychainSlot(service: service, account: "tester"))
+        let root = try rig.env.laneConfigRoot("cc")
+        guard case .service(let service) = LoginSlotNaming.service(forConfigDir: root.path) else {
+            Issue.record("픽스처 경로에서 슬롯 이름이 나와야 한다")
+            return
         }
+        #expect(slots == [.cc: KeychainSlot(service: service, account: "tester")])
     }
 
     /// 핵심의 키체인 계정은 차용 팩토리가 쓰던 규칙과 같다 — 환경 변수가 아니라 시스템 사용자 이름이다.
@@ -154,9 +147,10 @@ import Foundation
 
     @Test func missingLaneIsLiveSlotUnderivable() throws {
         let rig = try makeRig()
+        let laneless = EngineEnv(vaultRoot: rig.env.vaultRoot, runStateRoot: rig.env.runStateRoot, laneConfigRoots: [:])
         do throws(RuntimeAssemblyError) {
-            _ = try assemble(rig, env: rig.fixture.env)
-            Issue.record("레인 cci 가 없으면 조립 실패여야 한다")
+            _ = try assemble(rig, env: laneless)
+            Issue.record("레인 디렉터리가 없으면 조립 실패여야 한다")
         } catch {
             #expect(error == .liveSlotUnderivable)
         }

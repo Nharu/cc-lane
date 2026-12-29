@@ -33,11 +33,10 @@ package struct LaneID: Sendable, Hashable, RawRepresentable, Codable {
     }
 
     package static let cc = LaneID(known: "cc")
-    package static let cci = LaneID(known: "cci")
     /// 전 레인. 소비자가 도메인을 열거할 때 쓴다.
-    package static let all: [LaneID] = [.cc, .cci]
+    package static let all: [LaneID] = [.cc]
 
-    private static let knownRawValues: Set<String> = ["cc", "cci"]
+    private static let knownRawValues: Set<String> = ["cc"]
 }
 
 /// 락 밖에서 읽은 라이브 레인 상태. forward CAS의 비교 대상.
