@@ -182,17 +182,23 @@ struct LendingLine: Equatable, Sendable {
     var isWarning = false
 }
 
-/// 사용량 조회가 실패한 계정 카드의 한 줄. 카드는 두 토막을 왼쪽과 오른쪽 끝에 나눠 그린다.
+/// 사용량 조회가 실패했거나 멈춘 계정 카드의 줄. 카드는 두 토막을 왼쪽과 오른쪽 끝에 나눠 그리고, 안내가 있으면 그
+/// 아래에 한 줄로 그린다.
 struct CollectionFailureLine: Equatable, Sendable {
     let title: String
     /// 사유 문구. 사유가 없거나 문구표에 없으면 `nil` 이고, 왼쪽 문구만 보인다.
     let reason: String?
+    /// 멈춘 조회를 다시 시작하는 방법. 멈추지 않은 실패는 `nil` 이다.
+    var hint: String? = nil
 
     /// 두 토막을 ` · ` 로 이은 글자.
     var text: String { joined(" \u{00B7} ") }
 
-    /// 접근성 문장에 들어가는 글자.
-    var accessibilityText: String { joined(", ") }
+    /// 접근성 문장에 들어가는 글자. 안내가 있으면 마침표 뒤에 붙는다.
+    var accessibilityText: String {
+        let line = joined(", ")
+        return hint.map { "\(line). \($0)" } ?? line
+    }
 
     private func joined(_ separator: String) -> String {
         reason.map { "\(title)\(separator)\($0)" } ?? title
@@ -729,6 +735,8 @@ enum AccountPresentation {
     // MARK: - 사용량 조회 실패
 
     static let collectionFailureTitle = "사용량 조회 실패"
+    static let collectionStoppedTitle = "사용량 조회 멈춤"
+    static let collectionStoppedHint = "다시 로그인하면 재개합니다"
 
     /// 수집 실패 사유 토큰(발행본 `collection.reason` 의 원시 값) → 문구. 토큰은 이 표로만 바뀌어 화면에 나가지 않는다.
     static let collectionReasonTexts: [String: String] = [
@@ -744,11 +752,14 @@ enum AccountPresentation {
         "network-error": "연결 실패",
     ]
 
-    /// 계정 카드의 사용량 조회 실패 줄. 수집 상태가 `failed` 일 때만 값이고, `ok`·`pending`·칸 없음은 `nil` 이다.
+    /// 계정 카드의 사용량 조회 실패 줄. 수집 상태가 `failed` 일 때만 값이고, `ok`·`pending`·칸 없음은 `nil` 이다. 멈춘
+    /// 시각이 있으면 멈춤 제목과 재개 안내를 낸다.
     static func collectionFailureLine(_ usage: AccountUsage) -> CollectionFailureLine? {
         guard let collection = usage.collection, collection.state == .failed else { return nil }
-        return CollectionFailureLine(title: collectionFailureTitle,
-                                     reason: collection.reason.flatMap { collectionReasonTexts[$0] })
+        let isStopped = collection.stoppedAtEpoch != nil
+        return CollectionFailureLine(title: isStopped ? collectionStoppedTitle : collectionFailureTitle,
+                                     reason: collection.reason.flatMap { collectionReasonTexts[$0] },
+                                     hint: isStopped ? collectionStoppedHint : nil)
     }
 
     // MARK: - 드롭다운 접근성
@@ -769,8 +780,8 @@ enum AccountPresentation {
     /// 계정 카드 한 요소의 문장. 머리는 id, 기증 설명이 있으면 `, 기증 중, <설명>`, 역할이 있으면 `, <역할 문구>`
     /// 순서다 — 역할 문구는 카드 오른쪽 위와 같은 ``AccountRole/label`` 이다. 창 문장은 카드가 그리는 막대 행
     /// (`visibleWindows`)만 읽고, 행마다 단계·창 경과·예상 소진을 화면과 같이 더한다. 확인 중 카드는 창 문장 대신
-    /// 확인 중 문구를 읽는다. 창 문장 뒤에는 사용량 조회 실패 줄, 실행 수 줄 순서로 있는 것만 온다. 실행 수 줄은
-    /// `suppressesRunnerLine` 이 참이면 카드와 같이 넣지 않는다.
+    /// 확인 중 문구를 읽는다. 창 문장 뒤에는 사용량 조회 실패 줄(멈췄으면 재개 안내까지), 실행 수 줄 순서로 있는
+    /// 것만 온다. 실행 수 줄은 `suppressesRunnerLine` 이 참이면 카드와 같이 넣지 않는다.
     static func accountCardAccessibilityLabel(row: AccountRow, now: Date, donorDescription: String? = nil,
                                               suppressesRunnerLine: Bool = false,
                                               calendar: Calendar = .autoupdatingCurrent,

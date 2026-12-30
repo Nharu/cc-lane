@@ -314,6 +314,32 @@ import Foundation
                                                            succeededAtEpoch: nil))
     }
 
+    /// 멈춘 시각은 정수일 때만 값이고, 다른 칸과 창 판독은 어느 값에서도 그대로다.
+    @Test func collectionStopIsReadOnlyFromAnInteger() {
+        func usage(_ stopped: Any?) -> AccountUsage {
+            var collection: [String: Any] = [
+                "state": "failed", "reason": "unauthorized",
+                "attempted_at_epoch": Self.nowEpoch - 30, "succeeded_at_epoch": Self.nowEpoch - 900,
+            ]
+            if let stopped { collection["stopped_at_epoch"] = stopped }
+            return Self.usage(collection: collection)
+        }
+        func expected(_ stopped: Double?) -> CollectionReading {
+            CollectionReading(state: .failed, reason: "unauthorized", attemptedAtEpoch: Self.nowEpoch - 30,
+                              succeededAtEpoch: Self.nowEpoch - 900, stoppedAtEpoch: stopped)
+        }
+        let stopped = usage(1_800_000_000)
+        #expect(stopped.collection == expected(1_800_000_000))
+        #expect(stopped.fiveHour.knownUtilization == 0.42)
+
+        let notStopped: [Any?] = [nil, NSNull(), "1800000000", true, 1_800_000_000.5]
+        for value in notStopped {
+            let usage = usage(value)
+            #expect(usage.collection == expected(nil), "\(String(describing: value))")
+            #expect(usage.fiveHour.knownUtilization == 0.42, "\(String(describing: value))")
+        }
+    }
+
     @Test func accountAbsentFromFileIsUnknown() {
         #expect(Self.decode(Self.fixture()).usage(for: "zz") == .unknown(id: "zz", reason: .accountAbsent))
     }
