@@ -878,11 +878,13 @@ import Foundation
     // MARK: 사용량 조회 실패 줄
 
     private static func collectionUsage(_ state: CollectionReading.State?, reason: String? = nil,
+                                        stoppedAtEpoch: Double? = nil,
                                         fiveHour: WindowReading = .unknown(.windowStale),
                                         sevenDay: WindowReading = .resetElapsed) -> AccountUsage {
         AccountUsage(id: "u1", fiveHour: fiveHour, sevenDay: sevenDay, exhaustedUntilEpoch: nil, status: nil,
                      collection: state.map {
-                         CollectionReading(state: $0, reason: reason, attemptedAtEpoch: nil, succeededAtEpoch: nil)
+                         CollectionReading(state: $0, reason: reason, attemptedAtEpoch: nil, succeededAtEpoch: nil,
+                                           stoppedAtEpoch: stoppedAtEpoch)
                      })
     }
 
@@ -949,6 +951,48 @@ import Foundation
         for state in [CollectionReading.State.ok, .pending] {
             #expect(label(Self.collectionUsage(state)) == label(Self.collectionUsage(nil)))
         }
+    }
+
+    /// 멈춘 계정은 멈춤 제목, 마지막 거부 사유, 재개 안내를 낸다.
+    @Test(arguments: [("unauthorized", "인증 거부"), ("refresh-failed", "토큰 갱신 실패")])
+    func stoppedCollectionNamesTheReasonAndTheWayBack(reason: String, phrase: String) throws {
+        let line = try #require(AccountPresentation.collectionFailureLine(
+            Self.collectionUsage(.failed, reason: reason, stoppedAtEpoch: 1_800_000_000)))
+        #expect(line.title == "사용량 조회 멈춤")
+        #expect(line.reason == phrase)
+        #expect(line.hint == "다시 로그인하면 재개합니다")
+        #expect(line.text == "사용량 조회 멈춤 \u{00B7} \(phrase)")
+        #expect(line.accessibilityText == "사용량 조회 멈춤, \(phrase). 다시 로그인하면 재개합니다")
+    }
+
+    /// 멈춘 시각이 없으면 안내 없는 실패 줄이고, 성공·대기는 멈춘 시각이 있어도 줄이 없다.
+    @Test func stoppedCollectionNeedsTheFailedStateAndTheTime() {
+        #expect(AccountPresentation.collectionFailureLine(Self.collectionUsage(.failed, reason: "unauthorized"))
+            == CollectionFailureLine(title: "사용량 조회 실패", reason: "인증 거부", hint: nil))
+        for state in [CollectionReading.State.ok, .pending] {
+            let usage = Self.collectionUsage(state, reason: "unauthorized", stoppedAtEpoch: 1_800_000_000)
+            #expect(AccountPresentation.collectionFailureLine(usage) == nil)
+        }
+    }
+
+    /// 사유가 없거나 모르는 토큰인 멈춤은 제목과 안내만이고 토큰은 나가지 않는다.
+    @Test func stoppedCollectionHidesUnknownReasons() {
+        for reason in [nil, "brand-new-reason"] {
+            let line = AccountPresentation.collectionFailureLine(
+                Self.collectionUsage(.failed, reason: reason, stoppedAtEpoch: 1_800_000_000))
+            #expect(line == CollectionFailureLine(title: "사용량 조회 멈춤", reason: nil,
+                                                  hint: "다시 로그인하면 재개합니다"))
+            #expect(line?.accessibilityText == "사용량 조회 멈춤. 다시 로그인하면 재개합니다")
+        }
+    }
+
+    /// 접근성 문장은 창 문장, 멈춤과 사유, 재개 안내, 실행 수 줄 순서다.
+    @Test func stoppedCollectionJoinsTheCardSentence() {
+        let usage = Self.collectionUsage(.failed, reason: "unauthorized", stoppedAtEpoch: 1_800_000_000)
+        let label = AccountPresentation.accountCardAccessibilityLabel(row: Self.runnerRow(2, usage: usage),
+                                                                      now: Self.now, calendar: Self.calendar)
+        #expect(label == "u1. 5시간 사용률 알 수 없음. 주간 창 리셋됨. 사용량 조회 멈춤, 인증 거부. "
+            + "다시 로그인하면 재개합니다. 실행 2건 사용 중.")
     }
 
     // MARK: 대여 상태
