@@ -133,9 +133,15 @@ struct RunnerFixture {
 final class SleepRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var durations: [Duration] = []
+    private let onRecord: (() -> Void)?
+
+    /// `onRecord` 는 기록할 때마다 내부 잠금을 푼 뒤에 부른다. 그 안에서 부르는 등록기에는 다른 기록기를
+    /// 준다 — 같은 기록기를 주면 훅이 자기 자신을 다시 부른다.
+    init(onRecord: (() -> Void)? = nil) { self.onRecord = onRecord }
 
     func record(_ duration: Duration) {
         lock.lock(); durations.append(duration); lock.unlock()
+        onRecord?()
     }
 
     var total: Duration {

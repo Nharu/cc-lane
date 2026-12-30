@@ -89,8 +89,8 @@ import Testing
         #expect(BorrowPolicy.known(F.window(nil, observed: Double(now)), now: now, horizon: 180) == nil)
     }
 
-    /// 차용이 쓰는 창 앎은 관측 나이를 `oauth-usage` 출처 TTL(1800초)로 잰다. 수집기가 계정마다 300–360초
-    /// 간격으로 관측하므로, 관측 사이의 창(나이 181–360초)도 안다.
+    /// 차용이 쓰는 창 앎은 관측 나이를 `oauth-usage` 출처 TTL(1800초)로 잰다. 수집기가 계정마다 600–1200초
+    /// 간격으로 관측하므로, 발행 지평(180초)보다 오래된 관측 사이의 창도 안다.
     @Test(arguments: [(Int64(240), true), (360, true), (1800, true), (1801, false)])
     func windowKnowledgeUsesTheSourceTTL(age: Int64, known: Bool) {
         let now = Self.now
@@ -178,7 +178,7 @@ import Testing
         #expect(!Self.feed(&history, Self.cc(writtenAt: t, utilization: 0.95, observed: Double(t - 70))).isTriggered)
     }
 
-    /// 수집기의 관측 간격(300–360초)으로 새 관측이 오는 발행열. 관측 사이 발행마다 같은 관측이 다시 실리고(나이
+    /// 발행 주기의 여러 배 간격으로 새 관측이 오는 발행열. 관측 사이 발행마다 같은 관측이 다시 실리고(나이
     /// 181초 이상 포함), 새 관측이 실린 첫 발행이 직전 발행의 표본과 두 발행 확인을 이룬다.
     @Test(arguments: [Int64(300), 360])
     func confirmationAcrossCollectionInterval(interval: Int64) {
@@ -405,7 +405,7 @@ import Testing
         #expect(screen.tokens == ["a": .windowUnknown, "b": .windowUnknown, "c": .windowUnknown, "d": .windowUnknown])
     }
 
-    /// 신선한 파일에서 관측 나이가 수집 간격 안(200–300초)인 창은 후보 선별이 안다.
+    /// 신선한 파일에서 관측 나이가 발행 지평(180초)을 넘고 수집 간격(600–1200초) 안인 창은 후보 선별이 안다.
     @Test(arguments: [Int64(200), 240, 300])
     func collectionIntervalAgeKeepsTheCandidate(age: Int64) {
         let rows = [Self.usageRow("a", org: "oa", five: 0.1, seven: 0.1, fiveObserved: F.now - age)]

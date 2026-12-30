@@ -175,6 +175,35 @@ import Testing
         }
     }
 
+    // MARK: - 지문
+
+    /// 지문은 두 토큰만 본다. 만료나 다른 객체가 바뀌어도 같고, 어느 토큰이든 바뀌면 다르다.
+    @Test func fingerprintFollowsOnlyTheTwoTokens() {
+        let base = LoginRefreshCredential.fingerprint(of: Self.blob())
+        #expect(base.count == 16)
+        #expect(base.allSatisfy { "0123456789abcdef".contains($0) })
+        #expect(LoginRefreshCredential.fingerprint(of: Self.blob(expiresAt: "42", refreshExpiry: nil,
+                                                                 extra: ", \"kept\": [1, 2]")) == base)
+        #expect(LoginRefreshCredential.fingerprint(of: Self.blob(access: F.accessCanary(2))) != base)
+        #expect(LoginRefreshCredential.fingerprint(of: Self.blob(refresh: F.refreshCanary(2))) != base)
+        // 두 토큰의 경계가 옮겨 가도 다른 자격이다.
+        #expect(LoginRefreshCredential.fingerprint(of: Self.blob(access: "ab", refresh: "c"))
+                != LoginRefreshCredential.fingerprint(of: Self.blob(access: "a", refresh: "bc")))
+    }
+
+    /// 두 토큰을 읽지 못하는 블롭은 블롭 전체로 계산해 지문이 비지 않는다.
+    @Test func fingerprintOfAnUnreadableBlobCoversTheWholeBlob() {
+        let first = LoginRefreshCredential.fingerprint(of: Data("{\"claudeAiOauth\":7}".utf8))
+        #expect(first.count == 16)
+        #expect(LoginRefreshCredential.fingerprint(of: Data("{\"claudeAiOauth\":7}".utf8)) == first)
+        #expect(LoginRefreshCredential.fingerprint(of: Data("{\"claudeAiOauth\":8}".utf8)) != first)
+    }
+
+    @Test func fingerprintCarriesNoSecret() {
+        let fingerprint = LoginRefreshCredential.fingerprint(of: Self.blob())
+        #expect(!loginContainsCanary(fingerprint, [F.accessCanary(1), F.refreshCanary(1)]))
+    }
+
     @Test func renderingsCarryNoSecret() throws {
         let credential = try #require(Self.credential(Self.blob()))
         let values: [Any] = [credential, credential.refresh, credential.blob, LoginRefreshRead.credential(credential)]
