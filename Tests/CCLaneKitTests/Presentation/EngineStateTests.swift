@@ -318,6 +318,24 @@ private actor CollectingPoster: NotificationPosting {
         #expect(await poster.posted.isEmpty)
     }
 
+    /// 권한 상태를 확인하기 전의 틱은 알림을 장부에 적지 않는다. 확인 뒤의 틱이 식별자마다 한 번만 게시한다.
+    @Test func resetPassAlertsWaitForTheLaunchPermissionCheck() async {
+        let poster = CollectingPoster()
+        let s = EngineState(notifications: NotificationGate(authorizer: FixedAuthorizer(status: .authorized),
+                                                            poster: poster))
+        s.applyTick(Self.resetPassTick(), at: Self.now)
+        await s.bannerChain?.value
+        #expect(s.resetPassLedger.isEmpty)
+        #expect(await poster.posted.isEmpty)
+        await s.notifications.checkAtLaunch()
+        for offset in [5.0, 30] {
+            s.applyTick(Self.resetPassTick(), at: Self.now.addingTimeInterval(offset))
+            await s.bannerChain?.value
+        }
+        #expect(await poster.posted.map(\.identifier) == Self.resetPassIdentifiers)
+        #expect(s.resetPassLedger == Set(Self.resetPassIdentifiers))
+    }
+
     /// 기록이 없거나 읽지 못했으면 알림이 없다.
     @Test func noResetPassAlertsWithoutARecord() async {
         let s = state()

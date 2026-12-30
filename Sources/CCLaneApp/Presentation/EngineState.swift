@@ -68,7 +68,8 @@ final class EngineState {
     private var borrowPresentation = BorrowPresentation()
     /// 마지막 틱의 리셋권 기록 판독. 기록 경로를 풀지 못했거나 틱 전이면 `nil`.
     private(set) var resetPasses: ResetPassRead?
-    /// 이미 낸 리셋권 알림 식별자. 앱 메모리에만 있고, 권한을 받기 전에 조건이 선 알림도 여기 적혀 다시 나가지 않는다.
+    /// 이미 낸 리셋권 알림 식별자. 앱 메모리에만 있고, 권한 상태를 확인한 뒤라면 권한을 받기 전에 조건이 선 알림도
+    /// 여기 적혀 다시 나가지 않는다.
     private(set) var resetPassLedger: Set<String> = []
     /// 마지막 틱의 cc-cmds 상태 판정. 첫 틱 전에는 있음이라 지금 표시다.
     private(set) var ccCmds: CCCmdsPresence = .present
@@ -182,7 +183,11 @@ final class EngineState {
     }
 
     /// 조건이 선 리셋권 알림 가운데 장부에 없는 것을 장부에 적고 배너로 보낸다. 게시되지 않은 것은 다시 보내지 않는다.
+    ///
+    /// 권한 상태를 아직 확인하지 않았으면 적지도 보내지도 않는다. 적어 두면 이미 허용된 권한이 확인된 뒤에도 그
+    /// 알림이 걸러진다. 앱 시작 때의 확인 뒤에는 틱이 이어지므로 알림은 그 틱에서 나간다.
     private func presentResetPassAlerts(at now: Date, calendar: Calendar = .autoupdatingCurrent) {
+        guard notifications.phase != .unchecked else { return }
         guard case .present(let record)? = resetPasses else { return }
         let fresh = ResetPassPresentation.alerts(record: record, usage: usage, now: Self.epochSeconds(now),
                                                  calendar: calendar, ccCmds: ccCmds)
