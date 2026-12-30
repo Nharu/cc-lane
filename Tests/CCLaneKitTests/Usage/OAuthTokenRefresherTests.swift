@@ -741,16 +741,20 @@ import Testing
             await #expect(throws: MutationFault.self) { try await fx.borrow() }
         })
         let access = CollectFixedAccess(verdict: .readable)
+        // 잠금을 쥔 동안 협력 풀을 기다린 시간이 보유 시간 예산을 쓰지 않게 멈춘 시계로 잰다.
+        let monotonic = CollectMonotonic()
         let refresher = OAuthTokenRefresher(reader: LoginKeychainReader(store: fx.keychain, access: access),
                                             store: fx.keychain, access: access, transport: transport,
                                             lock: OAuthRefreshFileLock(), now: { Self.now },
+                                            monotonic: { monotonic.now },
                                             deadlineArming: LoginTestDeadlineArming())
         let before = owner()
         let target = OAuthRefreshTarget(slot: fx.donorSlot, locks: .configDir(fx.donorDirectory),
                                         position: before.position, judgement: before)
-        guard case .refreshed = await refresher.refresh(target, owner: owner, requestAllowed: { true },
-                                                        presenceAllowed: { true }) else {
-            Issue.record("차용이 기록을 남긴 뒤 회전한 토큰을 되쓰지 않았다")
+        let outcome = await refresher.refresh(target, owner: owner, requestAllowed: { true },
+                                              presenceAllowed: { true })
+        guard case .refreshed = outcome else {
+            Issue.record("차용이 기록을 남긴 뒤 회전한 토큰을 되쓰지 않았다: \(outcome)")
             return
         }
         #expect(fx.phase == .intent(.park))
@@ -1131,14 +1135,18 @@ import Testing
     private static let rebindToB = MutationRequest(intent: .rebind(lane: .cc, targetSlug: "b"), precondition: .none,
                                                    actor: .cli, coalescingKey: .rebind(.cc))
 
-    /// 재결속 픽스처의 레인 슬롯을 실제 잠금으로 갱신하는 갱신기와 그 대상.
+    /// 재결속 픽스처의 레인 슬롯을 실제 잠금으로 갱신하는 갱신기와 그 대상. 잠금을 쥔 동안 협력 풀을
+    /// 기다린 시간이 보유 시간 예산을 쓰지 않게 멈춘 시계로 잰다.
     private static func laneRefresh(_ fx: RebindFixture, transport: any OAuthHTTPTransport)
         -> (refresher: OAuthTokenRefresher, target: OAuthRefreshTarget) {
         let access = CollectFixedAccess(verdict: .readable)
+        let monotonic = CollectMonotonic()
         let refresher = OAuthTokenRefresher(reader: LoginKeychainReader(store: fx.keychain, access: access),
                                             store: fx.keychain, access: access, transport: transport,
                                             lock: OAuthRefreshFileLock(vaultDirectory: fx.lockDirectory),
-                                            now: { now }, deadlineArming: LoginTestDeadlineArming())
+                                            now: { now },
+                                            monotonic: { monotonic.now },
+                                            deadlineArming: LoginTestDeadlineArming())
         let position = UsageSlotPosition(owner: .own)
         let target = OAuthRefreshTarget(
             slot: fx.liveSlot,
@@ -1158,10 +1166,10 @@ import Testing
             during.set(await coordinator.runBlocking(Self.rebindToB))
         })
         let (refresher, target) = Self.laneRefresh(fx, transport: transport)
-        guard case .refreshed = await refresher.refresh(target, owner: { target.judgement }, requestAllowed: { true },
-                                                        presenceAllowed: { true })
-        else {
-            Issue.record("재결속이 끼어든 갱신이 끝나지 않았다")
+        let outcome = await refresher.refresh(target, owner: { target.judgement }, requestAllowed: { true },
+                                              presenceAllowed: { true })
+        guard case .refreshed = outcome else {
+            Issue.record("재결속이 끼어든 갱신이 끝나지 않았다: \(outcome)")
             return
         }
         guard case .fault(.lockHeldByOtherProcess(let contention))? = during.value else {
