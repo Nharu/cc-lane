@@ -48,6 +48,8 @@ final class EngineState {
     private(set) var laneProblem: String?
     /// 앱 시작 때 사용량 발행 에이전트를 등록하지 못한 줄. 있으면 낡음 안내 대신 드롭다운이 보여 준다.
     private(set) var publishAgentProblem: String?
+    /// 앱 시작이나 잠자기 복귀 뒤 새 발행을 기다리는 유예. 없으면 낡음 안내가 바로 선다.
+    private(set) var publishGrace: UsagePublishGrace?
     /// 배너 전달의 사슬. 다음 묶음은 앞 묶음의 전달을 기다린 뒤 보낸다.
     private(set) var bannerChain: Task<Void, Never>?
     /// 레인 알림 메뉴 항목 id 를 가르는 일련번호.
@@ -101,13 +103,20 @@ final class EngineState {
                                          calendar: calendar)
     }
 
-    /// 사용량 파일 전체가 쓸 수 없는 이유. 낡음 안내가 유일한 독자다.
+    /// 사용량 파일 전체가 쓸 수 없는 이유. 낡음 안내와 유예 중의 다음 확인이 읽는다.
     var usageFileFailure: UsageUnknownReason? { usage.fileFailure }
 
-    /// 등록 실패 줄이 있으면 그 줄이 낡음의 더 구체적인 안내이므로 세우지 않는다.
+    /// 등록 실패 줄이 있으면 그 줄이 낡음의 더 구체적인 안내이므로 세우지 않는다. 유예 중에는 새 발행으로 풀릴 수
+    /// 있는 사유로 세우지 않는다.
     var showsStaleUsageNotice: Bool {
         guard publishAgentProblem == nil, let usageFileFailure else { return false }
+        if publishGrace != nil, UsagePublishGrace.awaitedReasons.contains(usageFileFailure) { return false }
         return Self.staleUsageReasons.contains(usageFileFailure)
+    }
+
+    /// 유예 중 파일을 다시 읽을 때까지의 간격. 유예가 없거나 더 기다릴 것이 없으면 `nil` 이다.
+    func publishCheckInterval(at now: Date) -> TimeInterval? {
+        publishGrace?.nextCheck(after: usageFileFailure, now: now)
     }
 
     /// 차용과 대화형 레인의 최근 알림을 합친 것.
@@ -158,6 +167,7 @@ final class EngineState {
         usage = result.usage
         keychain = result.keychain
         lastTickAt = now
+        if publishGrace?.isOver(at: now) == true { publishGrace = nil }
         let reachedWarning = result.usage.accounts.values.contains { account in
             [account.fiveHour, account.sevenDay].contains {
                 ($0.knownUtilization ?? 0) >= Self.warningUtilization
@@ -331,6 +341,7 @@ final class EngineState {
         latch = nil
         laneProblem = nil
         publishAgentProblem = nil
+        publishGrace = nil
         interactiveAccountID = scene.interactiveAccountID
         lastTickAt = scene.lastTickAt
         configProblem = nil
@@ -363,10 +374,17 @@ final class EngineState {
     }
 
     /// 잠자기에서 깨어났다. 다른 기기의 사용량은 잠든 동안에도 늘 수 있으므로 캐시된 사용량을
-    /// 전부 버리고 다음 판독까지 unknown 으로 둔다.
-    func invalidateUsageOnWake() {
+    /// 전부 버리고 다음 판독까지 unknown 으로 둔다. 잠든 동안 발행도 멈췄으므로 새 발행을 기다리는 유예를 건다.
+    func invalidateUsageOnWake(at now: Date) {
         guard !displayPinned else { return }
         usage = .unusable(.invalidatedOnWake)
+        beginPublishGrace(at: now)
+    }
+
+    /// 새 발행을 기다리는 유예를 건다. 이미 있으면 새 시각부터 다시 센다. 디버그 픽스처가 걸려 있으면 걸지 않는다.
+    func beginPublishGrace(at now: Date) {
+        guard !displayPinned else { return }
+        publishGrace = UsagePublishGrace(startedAt: now)
     }
 
     /// 상태 파일의 derived 부분. export 전용이며 되읽지 않는다.

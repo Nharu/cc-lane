@@ -46,7 +46,7 @@ private actor CollectingPoster: NotificationPosting {
         s.applyConfig(PolicyConfig(priorityByLane: ["cc": ["a"]], menuBarToggles: [:]))
         s.applyTick(knownTick(), at: Self.now)
         #expect(s.health == .ok)
-        s.invalidateUsageOnWake()
+        s.invalidateUsageOnWake(at: Self.now)
         #expect(s.rows.allSatisfy { $0.usage.fiveHour == .unknown(.invalidatedOnWake) })
         #expect(s.health == .usageUnknown)
     }
@@ -468,7 +468,7 @@ private actor CollectingPoster: NotificationPosting {
         s.applyTick(knownTick(), at: Self.now)
         #expect(s.usageFileFailure == nil)
         #expect(!s.showsStaleUsageNotice)
-        s.invalidateUsageOnWake()
+        s.invalidateUsageOnWake(at: Self.now)
         #expect(s.usageFileFailure == .invalidatedOnWake)
         #expect(!s.showsStaleUsageNotice)
     }
@@ -560,13 +560,27 @@ private actor CollectingPoster: NotificationPosting {
         s.applyBorrowDisplay(nil)
         s.applyMenuNotices([notice("x", ago: 1)])
         s.applyInteractiveAccountID("other")
-        s.invalidateUsageOnWake()
+        s.invalidateUsageOnWake(at: Self.now)
         #expect(s.menuBarTitle(now: Self.now, differentiateWithoutColor: false, fits: { _ in true }) == pinned)
         #expect(s.borrow?.stage == .borrowed)
         #expect(s.menuNotices == pinnedNotices)
         #expect(!s.menuNotices.contains { $0.id == "x" })
         #expect(s.interactiveAccountID == "cc")
         #expect(s.rows.contains { $0.id == "u3" })
+    }
+
+    /// 픽스처를 걸면 앞서 건 발행 유예가 사라지고, 걸린 동안에는 시작도 복귀도 유예를 걸지 않는다.
+    @Test func fixtureHoldsNoPublishGrace() {
+        let s = state()
+        s.beginPublishGrace(at: Self.now)
+        #expect(s.publishGrace == UsagePublishGrace(startedAt: Self.now))
+        s.applyFixture(.borrowed, now: Self.now)
+        #expect(s.publishGrace == nil)
+        s.beginPublishGrace(at: Self.now)
+        #expect(s.publishGrace == nil)
+        s.invalidateUsageOnWake(at: Self.now)
+        #expect(s.publishGrace == nil)
+        #expect(s.publishCheckInterval(at: Self.now) == nil)
     }
 #endif
 
