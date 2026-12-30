@@ -113,7 +113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
     private var tickPending = false
     /// 등록을 마친 계정의 카드가 사용량을 얻을 때까지의 후속 확인. 없으면 정규 틱만 돈다.
     private var registrationFollowUp: RegistrationFollowUp?
-    /// 후속 확인의 다음 틱이 이미 예약돼 있다.
+    /// 정규 틱 사이의 다음 확인 틱이 이미 예약돼 있다. 계정 등록 후속 확인과 새 발행을 기다리는 확인이 함께 쓴다.
     private var followUpCheckScheduled = false
     private var workspaceObservers: [NSObjectProtocol] = []
 
@@ -199,6 +199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
         }
         laneCore = assembleLane()
         startBorrow()
+        engineState.beginPublishGrace(at: Date())
         startTickTimer()
         observeWorkspace()
         guard assertOwnership() else { return }
@@ -411,6 +412,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
         }
     }
 
+    /// 확인이 끝나면 결과와 상관없이 틱을 한 번 돌린다 — 막 끝난 첫 발행이 다음 확인을 기다리지 않고 보인다.
     private func publishAgentChecked(_ outcome: PublishAgentEnsureOutcome) {
         if let event = PublishAgentNotice.auditEvent(outcome) {
             auditLog?.append(event: event, actor: .watchdog, fields: PublishAgentNotice.auditFields(outcome))
@@ -419,6 +421,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
             Self.log.error("publish agent not registered: \(line, privacy: .public)")
         }
         engineState.applyPublishAgentProblem(PublishAgentNotice.problemLine(outcome))
+        Task { await tick() }
     }
 
     /// 실제 의존성으로 등록기를 만든다. LaunchAgents 위치·계정 홈·launchd 의 `XDG_STATE_HOME` 은 CLI 합성
@@ -506,28 +509,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
             let work = tickWork
             let known = engineState.knownSlugs
             let result = await work.run(knownSlugs: known, now: Date())
-            engineState.applyTick(result, at: Date())
-            advanceRegistrationFollowUp(result, now: Date())
+            // 한 번만 잰다 — 반영과 다음 확인이 유예 상한의 서로 다른 쪽에 서지 않는다.
+            let now = Date()
+            engineState.applyTick(result, at: now)
+            scheduleNextCheck(after: result, now: now)
             await engineState.notifications.refresh()
             exportState()
         } while tickPending
     }
 
-    /// 후속 확인에 틱 결과를 넘긴다. 이어 가면 예약된 확인이 없을 때만 다음 틱을 메인 큐에 예약하고, 끝나면 내린다.
-    private func advanceRegistrationFollowUp(_ result: TickResult, now: Date) {
-        guard let followUp = registrationFollowUp else { return }
+    /// 계정 등록 후속 확인과 새 발행을 기다리는 확인 가운데 이른 쪽에 맞춰 다음 틱을 예약한다. 그 틱이 둘을 모두
+    /// 다시 계산한다.
+    private func scheduleNextCheck(after result: TickResult, now: Date) {
+        let intervals = [advanceRegistrationFollowUp(result, now: now), engineState.publishCheckInterval(at: now)]
+        guard let interval = intervals.compactMap({ $0 }).min() else { return }
+        scheduleFollowUpCheck(after: interval)
+    }
+
+    /// 후속 확인에 틱 결과를 넘긴다. 이어 가면 다음 확인까지의 간격을 내고, 끝나면 내린다.
+    private func advanceRegistrationFollowUp(_ result: TickResult, now: Date) -> TimeInterval? {
+        guard let followUp = registrationFollowUp else { return nil }
         switch followUp.next(after: result, now: now) {
         case .done:
             registrationFollowUp = nil
+            return nil
         case .checkAfter(let interval):
-            guard !followUpCheckScheduled else { return }
-            followUpCheckScheduled = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + interval) { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.followUpCheckScheduled = false
-                    Task { await self.tick() }
-                }
+            return interval
+        }
+    }
+
+    /// 예약된 확인이 없을 때만 다음 틱을 메인 큐에 예약한다. 예약된 틱은 늘 하나 이하다.
+    private func scheduleFollowUpCheck(after interval: TimeInterval) {
+        guard !followUpCheckScheduled else { return }
+        followUpCheckScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + interval) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.followUpCheckScheduled = false
+                Task { await self.tick() }
             }
         }
     }
@@ -611,7 +630,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 // 다른 기기의 사용량은 잠든 동안에도 는다. 캐시를 버리고 곧바로 다시 읽는다.
-                self.engineState.invalidateUsageOnWake()
+                self.engineState.invalidateUsageOnWake(at: Date())
                 self.laneSlot?.runtime?.noteWake()
                 Task { await self.tick() }
                 Task {
