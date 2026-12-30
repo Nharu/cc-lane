@@ -85,6 +85,7 @@ struct UsageAccount: Equatable, Sendable {
 ///
 /// 마지막 시도가 실패했으면 `failed` 와 그 사유, 성공했으면 `ok`, 아직 시도한 적이 없으면 `pending` 이다.
 /// `succeeded_at_epoch` 는 마지막 성공 관측의 시각이고, 실패가 이어져도 그 값은 그대로 남는다.
+/// `stopped_at_epoch` 는 서버가 자격을 거듭 거부해 요청을 멈춘 시각이고, 멈추지 않았으면 `null` 이다.
 struct UsageCollectionStatus: Equatable, Sendable {
     enum State: String, Equatable, Sendable {
         case ok
@@ -96,6 +97,7 @@ struct UsageCollectionStatus: Equatable, Sendable {
     let reason: UsageCollectionReason?
     let attemptedAtEpoch: Int64?
     let succeededAtEpoch: Int64?
+    let stoppedAtEpoch: Int64?
 
     static let pending = UsageCollectionStatus(state: .pending, reason: nil, attemptedAtEpoch: nil,
                                                succeededAtEpoch: nil)
@@ -108,23 +110,27 @@ struct UsageCollectionStatus: Equatable, Sendable {
             return
         }
         self.init(state: entry.lastReason == nil ? .ok : .failed, reason: entry.lastReason,
-                  attemptedAtEpoch: attempted, succeededAtEpoch: entry.lastSuccess?.observedAtEpoch)
+                  attemptedAtEpoch: attempted, succeededAtEpoch: entry.lastSuccess?.observedAtEpoch,
+                  stoppedAtEpoch: entry.isStopped ? entry.stoppedAtEpoch : nil)
     }
 
-    init(state: State, reason: UsageCollectionReason?, attemptedAtEpoch: Int64?, succeededAtEpoch: Int64?) {
+    init(state: State, reason: UsageCollectionReason?, attemptedAtEpoch: Int64?, succeededAtEpoch: Int64?,
+         stoppedAtEpoch: Int64? = nil) {
         self.state = state
         self.reason = reason
         self.attemptedAtEpoch = attemptedAtEpoch
         self.succeededAtEpoch = succeededAtEpoch
+        self.stoppedAtEpoch = stoppedAtEpoch
     }
 
-    /// 키 순서는 `state`, `reason`, `attempted_at_epoch`, `succeeded_at_epoch`.
+    /// 키 순서는 `state`, `reason`, `attempted_at_epoch`, `succeeded_at_epoch`, `stopped_at_epoch`.
     var value: JSONValue {
         var object = JSONObject()
         object.set("state", .mint(state.rawValue))
         object.set("reason", reason.map { .mint($0.rawValue) } ?? .null)
         object.set("attempted_at_epoch", attemptedAtEpoch.map { .mint($0) } ?? .null)
         object.set("succeeded_at_epoch", succeededAtEpoch.map { .mint($0) } ?? .null)
+        object.set("stopped_at_epoch", stoppedAtEpoch.map { .mint($0) } ?? .null)
         return .object(object)
     }
 }

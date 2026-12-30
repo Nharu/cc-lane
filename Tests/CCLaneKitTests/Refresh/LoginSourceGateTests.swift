@@ -261,9 +261,20 @@ import Testing
 
     struct Ownership {
         let match: Match
-        let owner: String
-        /// 소유 파일에 실제로 있어야 하는가. 암묵 원시값처럼 문면에 없는 소유는 false.
-        var mustAppear = true
+        /// 이 이름을 가져도 되는 파일 이름.
+        let owners: Set<String>
+        /// 소유 파일마다 실제로 있어야 하는가. 암묵 원시값처럼 문면에 없는 소유는 false.
+        let mustAppear: Bool
+
+        init(match: Match, owners: Set<String>, mustAppear: Bool = true) {
+            self.match = match
+            self.owners = owners
+            self.mustAppear = mustAppear
+        }
+
+        init(match: Match, owner: String, mustAppear: Bool = true) {
+            self.init(match: match, owners: [owner], mustAppear: mustAppear)
+        }
     }
 
     static let ownerships: [Ownership] = [
@@ -274,7 +285,8 @@ import Testing
         Ownership(match: .substring("LoginCarry" + "("), owner: "LoginCarry.swift"),
         Ownership(match: .substring("LoginReadSuspension" + "("), owner: "LoginCarry.swift"),
         Ownership(match: .substring(".remoteSystemic" + "401"), owner: "LoginJudge.swift"),
-        Ownership(match: .substring("Crypto" + "Kit"), owner: "LoginSlotNaming.swift"),
+        // 자격 지문은 토큰 원값이 판독 파일 밖으로 나가지 않게 그 파일 안에서 해시한다.
+        Ownership(match: .substring("Crypto" + "Kit"), owners: ["LoginSlotNaming.swift", "LoginRefreshCredential.swift"]),
         Ownership(match: .substring("JSON" + "Decoder"), owner: "LoginCredentialProjection.swift"),
         Ownership(match: .token("Keychain" + "Store"), owner: "LoginCredentialReading.swift"),
         Ownership(match: .substring("AttributeQuery" + ".copyMatching"), owner: "LoginCredentialAccessCheck.swift"),
@@ -295,9 +307,10 @@ import Testing
     static func ownershipOffenses(_ files: [SourceFile]) -> [String] {
         var found: [String] = []
         for ownership in ownerships {
-            for file in files where file.name != ownership.owner {
+            let owners = ownership.owners.sorted().joined(separator: ", ")
+            for file in files where !ownership.owners.contains(file.name) {
                 for (number, line) in numberedLines(file.text) where ownership.match.hits(line) {
-                    found.append("\(file.name):\(number) [\(ownership.match.literal) 는 \(ownership.owner) 소유]")
+                    found.append("\(file.name):\(number) [\(ownership.match.literal) 는 \(owners) 소유]")
                 }
             }
         }
@@ -448,9 +461,11 @@ import Testing
 
         let byName = Dictionary(uniqueKeysWithValues: sources.map { ($0.name, $0) })
         for ownership in Self.ownerships where ownership.mustAppear {
-            let owner = try #require(byName[ownership.owner], "소유 파일 \(ownership.owner) 이 없다")
-            #expect(Self.numberedLines(owner.text).contains { ownership.match.hits($0.1) },
-                    "\(ownership.owner) 에서 \(ownership.match.literal) 를 찾지 못했다 — 소유 검사가 공허하다")
+            for name in ownership.owners.sorted() {
+                let owner = try #require(byName[name], "소유 파일 \(name) 이 없다")
+                #expect(Self.numberedLines(owner.text).contains { ownership.match.hits($0.1) },
+                        "\(name) 에서 \(ownership.match.literal) 를 찾지 못했다 — 소유 검사가 공허하다")
+            }
         }
 
         let probe = try #require(byName["LoginHTTPSProbe.swift"])
@@ -607,6 +622,7 @@ import Testing
             SourceFile(name: "LoginCarry.swift", text: "let decoder = JSON" + "Decoder()"),
             SourceFile(name: "LoginJudges.swift", text: "let t = \"logged" + "_out\""),
             SourceFile(name: "LoginJudge.swift", text: "let c = LoginCarry" + "(token: .ok)"),
+            SourceFile(name: "LoginJudge.swift", text: "import Crypto" + "Kit"),
         ]
         for file in stray {
             #expect(!Self.ownershipOffenses([file]).isEmpty, "\(file.text) 가 발화하지 않았다")
@@ -615,6 +631,8 @@ import Testing
             SourceFile(name: "LoginKeychainRelay.swift", text: "let source = Dispatch" + "Source.makeTimerSource()"),
             SourceFile(name: "LoginPlaintextStorePresence.swift", text: "let rc = st" + "at(path, &info)"),
             SourceFile(name: "LoginJudge.swift", text: "let rc = lst" + "at(path, &info)"),
+            SourceFile(name: "LoginSlotNaming.swift", text: "import Crypto" + "Kit"),
+            SourceFile(name: "LoginRefreshCredential.swift", text: "import Crypto" + "Kit"),
         ]
         for file in owned {
             #expect(Self.ownershipOffenses([file]).isEmpty, "\(file.text) 가 오탐했다")

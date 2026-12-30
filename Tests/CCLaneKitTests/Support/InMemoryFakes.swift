@@ -611,7 +611,7 @@ struct UsageBearerProbe: Sendable {
         let owners = self.owners
         _ = await attempt.run(account, pending: nil, conditions: UsageCollectionAttempt.Conditions(
             readSuspendedUntil: nil, refreshDisabled: true, requestAllowed: { false },
-            owner: { owners.judgement(of: account) }))
+            presenceAllowed: { true }, owner: { owners.judgement(of: account) }))
         let header = await transport.requests(to: OAuthUsageClient.endpoint).first?
             .value(forHTTPHeaderField: "Authorization")
         return header.map { String($0.dropFirst("Bearer ".count)) }

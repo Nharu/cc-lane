@@ -9,7 +9,7 @@ package enum BorrowPolicyConfig {
     static let horizonIntervals: Int64 = 3
 
     /// 창 앎의 관측 나이 상한(초). 판독기가 발행된 창의 출처(`oauth-usage`)에 주는 TTL 이다. 수집기는 계정마다
-    /// 300초 남짓 간격으로 관측하므로, 발행 주기의 배수로 재면 창이 관측과 관측 사이마다 모름이 된다.
+    /// 600~1200초 간격으로 관측하므로, 발행 주기의 배수로 재면 창이 관측과 관측 사이마다 모름이 된다.
     static let windowAgeSeconds = Int64(UsageRules.sourceTTL[UsageWindow.oauthUsageSource] ?? 0)
 
     /// 차용 중 홈 실시간 창의 생존 한계(초). 판독기가 `oauth-usage` 출처 창을 살아 있다고 보는 TTL 과 같은 값이다.

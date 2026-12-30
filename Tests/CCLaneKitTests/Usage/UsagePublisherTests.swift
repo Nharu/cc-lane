@@ -50,7 +50,8 @@ import Foundation
                 "state": "ok",
                 "reason": null,
                 "attempted_at_epoch": 1799999940,
-                "succeeded_at_epoch": 1799999940
+                "succeeded_at_epoch": 1799999940,
+                "stopped_at_epoch": null
               },
               "five_hour_limit": {
                 "state": "limited",
@@ -79,7 +80,8 @@ import Foundation
                 "state": "pending",
                 "reason": null,
                 "attempted_at_epoch": null,
-                "succeeded_at_epoch": null
+                "succeeded_at_epoch": null,
+                "stopped_at_epoch": null
               },
               "five_hour_limit": {
                 "state": "unknown",
@@ -147,7 +149,7 @@ import Foundation
         guard case .present(.object(let collection)) = account.get("collection") else {
             Issue.record("collection 모양이 다르다"); return
         }
-        #expect(collection.keys == ["state", "reason", "attempted_at_epoch", "succeeded_at_epoch"])
+        #expect(collection.keys == ["state", "reason", "attempted_at_epoch", "succeeded_at_epoch", "stopped_at_epoch"])
         guard case .present(.object(let limit)) = account.get("five_hour_limit") else {
             Issue.record("five_hour_limit 모양이 다르다"); return
         }
@@ -317,9 +319,38 @@ import Foundation
                 "state": "failed",
                 "reason": "rate-limited",
                 "attempted_at_epoch": 1799999970,
-                "succeeded_at_epoch": 1799999100
+                "succeeded_at_epoch": 1799999100,
+                "stopped_at_epoch": null
               },
         """))
+    }
+
+    /// 거부가 이어져 수집을 멈춘 계정은 실패 상태와 마지막 거부 사유를 그대로 두고 멈춘 시각을 함께 싣는다. 자격의
+    /// 지문은 싣지 않는다.
+    @Test func stoppedAccountCarriesTheStopTimeWithoutTheFingerprint() throws {
+        let fixture = try UsageFixture(trash: trash)
+        let work = try fixture.account("work", org: UsageFixture.orgA)
+        try fixture.writeInventory([("work", work)])
+        try FileManager.default.createDirectory(at: fixture.environment.usageDirectory,
+                                                withIntermediateDirectories: true)
+        try UsageCollectionStore.write(UsageCollectionState(accounts: [
+            "work": UsageCollectionEntry(configDir: work, lastAttemptAtEpoch: 1_799_999_970, lastReason: .unauthorized,
+                                         nextAttemptAtEpoch: 1_800_000_270, consecutiveFailures: 3, authRejections: 3,
+                                         stoppedAtEpoch: 1_799_999_970, stoppedCredential: "0123456789abcdef"),
+        ]), to: fixture.environment.usageCollectionFile)
+        try fixture.publisher().publishOnce(now: UsageFixture.now)
+        let written = try text(fixture)
+        #expect(written.contains("""
+              "collection": {
+                "state": "failed",
+                "reason": "unauthorized",
+                "attempted_at_epoch": 1799999970,
+                "succeeded_at_epoch": null,
+                "stopped_at_epoch": 1799999970
+              },
+        """))
+        #expect(!written.contains("0123456789abcdef"))
+        #expect(!written.contains("stopped_credential"))
     }
 
     /// 성공한 적 없이 실패한 계정은 창이 `null` 이고 성공 시각도 `null` 이다.
@@ -337,7 +368,8 @@ import Foundation
                 "state": "failed",
                 "reason": "token-expired",
                 "attempted_at_epoch": 1799999970,
-                "succeeded_at_epoch": null
+                "succeeded_at_epoch": null,
+                "stopped_at_epoch": null
               },
         """))
     }
