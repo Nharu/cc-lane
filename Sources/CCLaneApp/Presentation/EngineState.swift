@@ -75,6 +75,8 @@ final class EngineState {
     /// 마지막 틱의 인벤토리 계정 목록. 읽지 못했거나 틱 전이면 `nil` 이고 계정 집합에 더하지 않으며 카드에 역할이
     /// 보이지 않는다.
     private(set) var inventoryAccounts: [InventoryAccount]?
+    /// 「지금 다시 읽기」를 누른 뒤 결과를 기다리는 계정.
+    private(set) var readRetrying: Set<String> = []
     let notifications: NotificationGate
 
     init(notifications: NotificationGate) {
@@ -85,7 +87,7 @@ final class EngineState {
     var rows: [AccountRow] {
         AccountPresentation.rows(usage: usage, config: config, resetPasses: resetPasses,
                                  now: Self.epochSeconds(lastTickAt ?? Date()), ccCmds: ccCmds, occupancy: occupancy,
-                                 inventory: inventoryAccounts)
+                                 inventory: inventoryAccounts, readRetrying: readRetrying)
     }
 
     /// 폭 판정과 접근성 설정 없이 만든 제목. 상태 내보내기와 시험이 쓴다 — 그리는 쪽은 아래 메서드로
@@ -286,6 +288,12 @@ final class EngineState {
         menuNotices = notices
     }
 
+    /// 다시 읽기의 결과를 기다리는 계정 전체. 더하는 것이 아니라 바꿔 끼운다.
+    func applyReadRetrying(_ accounts: Set<String>) {
+        guard !displayPinned else { return }
+        readRetrying = accounts
+    }
+
     /// 인벤토리의 대화형 예약 행 id. `nil` 이나 빈 문자열이면 기본값으로 돌아간다.
     func applyInteractiveAccountID(_ id: String?) {
         guard !displayPinned else { return }
@@ -325,6 +333,7 @@ final class EngineState {
         resetPasses = nil
         occupancy = nil
         inventoryAccounts = nil
+        readRetrying = []
         borrow = scene.borrow
         menuNotices = scene.notices
         schedulerNotices = []

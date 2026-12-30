@@ -65,6 +65,7 @@ struct UsageFixture {
         var attemptedAt: Int64?
         var reason: UsageCollectionReason?
         var failureKind: CredentialReadFailureKind?
+        var nextAttemptAt: Int64 = 0
     }
 
     /// 마지막 성공 관측. 퍼센트는 0–100 으로 받아 분율로 옮기고, `nil` 이면 응답이 그 창을 보고하지 않은
@@ -87,11 +88,12 @@ struct UsageFixture {
                          reason: nil)
     }
 
-    /// 마지막 시도가 실패한 계정. 앞선 성공 관측이 있으면 그대로 남는다.
+    /// 마지막 시도가 실패한 계정. 앞선 성공 관측이 있으면 그대로 남는다. 다음 시도는 지금부터의 초다.
     static func failed(_ id: String, reason: UsageCollectionReason, lastSuccess: UsageCollectionSuccess? = nil,
-                       attemptedAgo: Int64 = 30, kind: CredentialReadFailureKind? = nil) -> Collected {
+                       attemptedAgo: Int64 = 30, kind: CredentialReadFailureKind? = nil,
+                       nextAttemptIn: Int64 = 270) -> Collected {
         Collected(id: id, configDir: nil, success: lastSuccess, attemptedAt: nowSeconds - attemptedAgo, reason: reason,
-                  failureKind: kind)
+                  failureKind: kind, nextAttemptAt: nowSeconds + nextAttemptIn)
     }
 
     /// 수집 상태 파일을 수집기와 같은 부호화로 쓴다. `file` 이 없으면 이 홈의 수집 상태 파일이다.
@@ -100,7 +102,8 @@ struct UsageFixture {
         for row in rows {
             state.accounts[row.id] = UsageCollectionEntry(configDir: row.configDir ?? inventory.prefix + row.id,
                                                           lastSuccess: row.success, lastAttemptAtEpoch: row.attemptedAt,
-                                                          lastReason: row.reason, lastFailureKind: row.failureKind)
+                                                          lastReason: row.reason, nextAttemptAtEpoch: row.nextAttemptAt,
+                                                          lastFailureKind: row.failureKind)
         }
         let target = file ?? usageCollectionFile
         try FileManager.default.createDirectory(at: target.deletingLastPathComponent(),

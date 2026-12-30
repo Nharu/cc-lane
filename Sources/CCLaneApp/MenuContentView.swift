@@ -934,7 +934,7 @@ struct AccountAvatar: View {
 }
 
 /// 계정 카드 — 아바타와 이름 줄, 창 줄 둘, 사용량 조회가 실패했으면 그 사유 줄, 조회가 멈췄으면 그 아래 재개 안내
-/// 줄. 하나의 접근성 요소다. 여럿이 쌓이므로 아바타·간격·여백을 대화형 카드보다 조여 낮게 둔다.
+/// 줄, 키체인 거부로 읽기를 보류했으면 그 아래 보류 줄과 다시 읽기 버튼. 하나의 접근성 요소다. 여럿이 쌓이므로 아바타·간격·여백을 대화형 카드보다 조여 낮게 둔다.
 struct AccountCardView: View {
     let row: AccountRow
     let now: Date
@@ -944,7 +944,7 @@ struct AccountCardView: View {
     var donorDescription: String?
     /// 아바타를 강조 색으로 — 대화형 계정과 기증자.
     var accent = false
-    /// 리셋권 메뉴의 동작. `nil` 이면 메뉴를 그리지 않는다.
+    /// 리셋권 메뉴와 다시 읽기 버튼의 동작. `nil` 이면 둘을 그리지 않는다.
     var actions: (any MenuActions)?
     /// 실행 수 줄을 끈다. 대여 요약 줄이 그 밑에 그려지는 대화형 구역 카드만 켠다 — 같은 라우터 부여를 두 줄이 두 번 센다.
     var suppressesRunnerLine = false
@@ -1005,6 +1005,22 @@ struct AccountCardView: View {
                         .truncationMode(.tail)
                 }
             }
+            if let line = AccountPresentation.readSuspensionLine(row, now: now) {
+                HStack(spacing: 6) {
+                    Text(line.text)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
+                    // 버튼이 없을 때도 자리를 남겨 다시 읽는 동안 카드 높이가 그대로다.
+                    if line.offersRetry, actions != nil {
+                        readRetryButton
+                    } else {
+                        readRetryButton.hidden()
+                    }
+                }
+                .font(.system(size: 11))
+            }
             if let line = AccountPresentation.runnerLine(row: row, suppressed: suppressesRunnerLine) {
                 Text(line)
                     .font(.system(size: 11))
@@ -1035,6 +1051,18 @@ struct AccountCardView: View {
             guard let actions, actions.resetPassMenuEnabled else { return }
             actions.addResetPass(account: row.id)
         }
+        .accessibilityAction(named: Text(AccountPresentation.readRetryTitle)) {
+            guard AccountPresentation.readSuspensionLine(row, now: now)?.offersRetry == true else { return }
+            actions?.retryRead(account: row.id)
+        }
+    }
+
+    private var readRetryButton: some View {
+        Button(AccountPresentation.readRetryTitle) { actions?.retryRead(account: row.id) }
+            .buttonStyle(.borderless)
+            .foregroundStyle(.primary)
+            .focusable(false)
+            .fixedSize()
     }
 
     private var accessibilityText: String {

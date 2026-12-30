@@ -86,6 +86,8 @@ struct UsageAccount: Equatable, Sendable {
 /// 마지막 시도가 실패했으면 `failed` 와 그 사유, 성공했으면 `ok`, 아직 시도한 적이 없으면 `pending` 이다.
 /// `succeeded_at_epoch` 는 마지막 성공 관측의 시각이고, 실패가 이어져도 그 값은 그대로 남는다.
 /// `stopped_at_epoch` 는 서버가 자격을 거듭 거부해 요청을 멈춘 시각이고, 멈추지 않았으면 `null` 이다.
+/// `failure_kind` 는 마지막 실패가 남긴 자격 읽기 실패의 종류, `next_attempt_at_epoch` 는 다음 시도 시각이다. 둘 다
+/// `failed` 일 때만 값을 가지고, 그 밖에는 `null` 이다.
 struct UsageCollectionStatus: Equatable, Sendable {
     enum State: String, Equatable, Sendable {
         case ok
@@ -98,6 +100,8 @@ struct UsageCollectionStatus: Equatable, Sendable {
     let attemptedAtEpoch: Int64?
     let succeededAtEpoch: Int64?
     let stoppedAtEpoch: Int64?
+    let failureKind: CredentialReadFailureKind?
+    let nextAttemptAtEpoch: Int64?
 
     static let pending = UsageCollectionStatus(state: .pending, reason: nil, attemptedAtEpoch: nil,
                                                succeededAtEpoch: nil)
@@ -109,21 +113,28 @@ struct UsageCollectionStatus: Equatable, Sendable {
                          succeededAtEpoch: entry?.lastSuccess?.observedAtEpoch)
             return
         }
-        self.init(state: entry.lastReason == nil ? .ok : .failed, reason: entry.lastReason,
+        let failed = entry.lastReason != nil
+        self.init(state: failed ? .failed : .ok, reason: entry.lastReason,
                   attemptedAtEpoch: attempted, succeededAtEpoch: entry.lastSuccess?.observedAtEpoch,
-                  stoppedAtEpoch: entry.isStopped ? entry.stoppedAtEpoch : nil)
+                  stoppedAtEpoch: entry.isStopped ? entry.stoppedAtEpoch : nil,
+                  failureKind: failed ? entry.lastFailureKind : nil,
+                  nextAttemptAtEpoch: failed ? entry.nextAttemptAtEpoch : nil)
     }
 
     init(state: State, reason: UsageCollectionReason?, attemptedAtEpoch: Int64?, succeededAtEpoch: Int64?,
-         stoppedAtEpoch: Int64? = nil) {
+         stoppedAtEpoch: Int64? = nil, failureKind: CredentialReadFailureKind? = nil,
+         nextAttemptAtEpoch: Int64? = nil) {
         self.state = state
         self.reason = reason
         self.attemptedAtEpoch = attemptedAtEpoch
         self.succeededAtEpoch = succeededAtEpoch
         self.stoppedAtEpoch = stoppedAtEpoch
+        self.failureKind = failureKind
+        self.nextAttemptAtEpoch = nextAttemptAtEpoch
     }
 
-    /// 키 순서는 `state`, `reason`, `attempted_at_epoch`, `succeeded_at_epoch`, `stopped_at_epoch`.
+    /// 키 순서는 `state`, `reason`, `attempted_at_epoch`, `succeeded_at_epoch`, `stopped_at_epoch`, `failure_kind`,
+    /// `next_attempt_at_epoch`.
     var value: JSONValue {
         var object = JSONObject()
         object.set("state", .mint(state.rawValue))
@@ -131,6 +142,8 @@ struct UsageCollectionStatus: Equatable, Sendable {
         object.set("attempted_at_epoch", attemptedAtEpoch.map { .mint($0) } ?? .null)
         object.set("succeeded_at_epoch", succeededAtEpoch.map { .mint($0) } ?? .null)
         object.set("stopped_at_epoch", stoppedAtEpoch.map { .mint($0) } ?? .null)
+        object.set("failure_kind", failureKind.map { .mint($0.rawValue) } ?? .null)
+        object.set("next_attempt_at_epoch", nextAttemptAtEpoch.map { .mint($0) } ?? .null)
         return .object(object)
     }
 }

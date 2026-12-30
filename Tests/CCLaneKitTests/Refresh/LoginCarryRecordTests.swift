@@ -250,6 +250,28 @@ import Testing
         #expect(ended == .seeded(from: .ok))
     }
 
+    /// 마지막 실패와 같은 시각이거나 그 뒤의 다시 읽기 요청은 억제를 무시한다. 실패 시각이 없으면 어떤 요청이든 무시한다.
+    @Test func readRequestOverridesTheSuspension() {
+        let nowMs = loginMilliseconds(Self.t0)
+        func record(failureAt: Int64?) -> LoginCarryRecord {
+            LoginCarryRecord(token: LoginToken.ok.rawValue, revokedGeneration: nil, revokedByRemote: false,
+                             readSuspensionUntil: nowMs + 60_000, readFailingSince: nowMs - 10,
+                             readFailureKind: CredentialReadFailureKind.untrustedAccess.rawValue,
+                             readFailureAt: failureAt,
+                             remoteHeldUntil: nil, lastRemoteAttemptAt: nil, configDir: F.directory(Self.name))
+        }
+        let suspension = CredentialReadSuspension(until: loginDate(milliseconds: nowMs + 60_000), kind: .untrustedAccess)
+        let known = record(failureAt: nowMs - 5)
+        #expect(known.validSuspension(now: Self.t0, requestedAt: nil) == suspension)
+        #expect(known.validSuspension(now: Self.t0, requestedAt: nowMs - 6) == suspension)
+        #expect(known.validSuspension(now: Self.t0, requestedAt: nowMs - 5) == nil)
+        #expect(known.validSuspension(now: Self.t0, requestedAt: nowMs - 4) == nil)
+
+        let unknown = record(failureAt: nil)
+        #expect(unknown.validSuspension(now: Self.t0) == suspension)
+        #expect(unknown.validSuspension(now: Self.t0, requestedAt: nowMs - 6) == nil)
+    }
+
     // MARK: - C5 슬롯 재유도
 
     @Test func suspensionSlotIsDerivedFromTheRecordsOwnDirectory() throws {

@@ -674,6 +674,147 @@ import Testing
         #expect(collection.rounds.isEmpty)
     }
 
+    // MARK: - 다시 읽기 요청
+
+    /// 새 요청은 틱을 기다리지 않고 회차를 열고, 그 회차가 끝난 뒤 한 번 발행한다. 같은 요청으로는 다시 열지 않으며
+    /// 정규 틱의 때도 옮기지 않는다.
+    @Test(.offPool) func newReadRequestCollectsThenPublishes() async throws {
+        let collection = LoginFeedTestCollection()
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(), collection: collection)
+        await harness.start()
+        let published = harness.recorder.publishCount
+        collection.hold()
+        harness.clocks.advance(10)
+        harness.readRetries.set("a", at: Self.t0Ms + 10_000)
+        await harness.poll()
+        await waitForRounds(collection, 1)
+        #expect(collection.rounds == [["a"]])
+        #expect(harness.recorder.publishCount == published, "회차가 끝나기 전에는 발행하지 않는다")
+        collection.release()
+        await harness.loop.collectionSettled()
+        await harness.loop.settle()
+        #expect(harness.recorder.publishCount == published + 1)
+        #expect(Array(harness.recorder.events.suffix(2)) == [.publish, .runLine(0)])
+        #expect(harness.judge.batches.isEmpty)
+
+        harness.clocks.advance(10)
+        await harness.pollAndCollect()
+        #expect(collection.rounds.count == 1)
+        #expect(harness.recorder.publishCount == published + 1)
+        await harness.tick(40)                     // 60 초 — 기동 틱에서 센 정규 틱이다.
+        #expect(harness.recorder.publishCount == published + 2)
+        await harness.drain()
+    }
+
+    /// 도는 회차는 요청을 이미 지나쳤을 수 있으므로 끝난 뒤 하나 더 연다. 그사이 온 요청 여럿은 그 회차 하나가 답한다.
+    @Test(.offPool) func requestsDuringARoundShareTheNextRound() async throws {
+        let collection = LoginFeedTestCollection()
+        let harness = try LoginFeedHarness(trash: trash, names: ["a", "b"], clocks: clocks(), collection: collection)
+        await harness.start()
+        let published = harness.recorder.publishCount
+        collection.hold()
+        harness.loop.collectNow()
+        await waitForRounds(collection, 1)
+        harness.readRetries.set("a", at: Self.t0Ms + 1)
+        await harness.poll()
+        harness.readRetries.set("b", at: Self.t0Ms + 2)
+        await harness.poll()
+        #expect(await harness.loop.isCollecting())
+        #expect(collection.rounds.count == 1)
+
+        collection.release()
+        await waitForRounds(collection, 2)
+        await harness.loop.collectionSettled()
+        await harness.loop.settle()
+        #expect(collection.rounds.count == 2)
+        #expect(harness.recorder.publishCount == published + 1, "요청에 답한 회차 뒤에만 발행한다")
+    }
+
+    /// 기동 때 이미 있던 요청으로는 폴이 회차를 열지 않는다. 조립 뒤 첫 회차가 답한다.
+    @Test(.offPool) func requestPresentAtStartOpensNoExtraRound() async throws {
+        let collection = LoginFeedTestCollection()
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(), collection: collection)
+        harness.readRetries.set("a", at: Self.t0Ms - 1000)
+        await harness.start()
+        harness.clocks.advance(10)
+        await harness.pollAndCollect()
+        #expect(collection.rounds.isEmpty)
+        harness.readRetries.set("a", at: Self.t0Ms + 10_000)
+        await harness.pollAndCollect()
+        #expect(collection.rounds.count == 1)
+    }
+
+    /// 인벤토리를 읽지 못해 열지 못한 요청은 남아 있다가 다음에 열리는 회차가 답한다.
+    @Test(.offPool) func unopenedRequestIsAnsweredByTheNextRound() async throws {
+        let collection = LoginFeedTestCollection()
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(), collection: collection)
+        await harness.start()
+        let published = harness.recorder.publishCount
+        harness.inventory.set(nil)
+        harness.readRetries.set("a", at: Self.t0Ms + 1)
+        await harness.pollAndCollect()
+        #expect(collection.rounds.isEmpty)
+        #expect(harness.recorder.publishCount == published)
+
+        harness.inventory.set([F.subject("a")])
+        for _ in 0..<2 {
+            harness.loop.collectNow()
+            await harness.loop.collectionSettled()
+            await harness.loop.settle()
+        }
+        #expect(collection.rounds.count == 2)
+        #expect(harness.recorder.publishCount == published + 1, "정규 회차는 발행하지 않는다")
+    }
+
+    /// 수명이 끝난 뒤에 돌아온 회차는 발행하지 않고 다음 회차도 열지 않는다.
+    @Test(.offPool) func answerAfterTheLifetimeIsNotPublished() async throws {
+        let collection = LoginFeedTestCollection()
+        let harness = try LoginFeedHarness(trash: trash, names: ["a"], clocks: clocks(), collection: collection)
+        await harness.start()
+        collection.hold()
+        harness.readRetries.set("a", at: Self.t0Ms + 1)
+        await harness.poll()
+        await waitForRounds(collection, 1)
+        harness.readRetries.set("a", at: Self.t0Ms + 2)
+        await harness.poll()
+        let published = harness.recorder.publishCount
+        harness.clocks.advance(wall: 0, continuous: 0, uptime: 181)
+        harness.loop.checkWatchdog()
+        #expect(harness.recorder.exits == [1])
+        collection.release()
+        await harness.loop.collectionSettled()
+        await harness.loop.settle()
+        #expect(collection.rounds.count == 1)
+        #expect(harness.recorder.publishCount == published)
+    }
+
+    /// 배치는 마지막 실패보다 늦은 요청이 있는 계정의 억제만 빼고 판정기에 넘긴다. 다른 계정과 원장은 그대로다.
+    @Test(.offPool) func batchDropsTheSuspensionOfARequestedAccount() async throws {
+        let until = Self.t0Ms + 3_000_000
+        let entries = ["a", "b"].map {
+            B.entry($0, token: .ok, observedAt: Self.t0Ms - 1000, lastRemote: Self.t0Ms - 5000, suspensionUntil: until,
+                    failureKind: "untrusted-access", failureAt: Self.t0Ms - 1000)
+        }
+        for (pressed, released) in [(Self.t0Ms - 1001, false), (Self.t0Ms - 1000, true)] {
+            let harness = try LoginFeedHarness(trash: trash, names: ["a", "b"], clocks: clocks(),
+                                               ledger: try B.data(entries))
+            harness.readRetries.set("a", at: pressed)
+            await harness.start()
+            harness.judge.hold()
+            await harness.tick()
+            await harness.judge.entered(1)
+            let batch = try #require(harness.judge.batches.first)
+            let previous = Dictionary(uniqueKeysWithValues: batch.map { ($0.subject.id, $0.previous) })
+            let requested = try #require(previous["a"] ?? nil)
+            let other = try #require(previous["b"] ?? nil)
+            #expect((requested.readSuspension == nil) == released)
+            #expect(requested.lastRemoteAttemptAt == loginDate(milliseconds: Self.t0Ms - 5000))
+            #expect(other.readSuspension?.until == loginDate(milliseconds: until))
+            harness.judge.release()
+            await harness.drain()
+        }
+    }
+
     // MARK: - 스레드 예산
 
     /// 막힌 조립과 막힌 키체인 읽기가 있어도 루프는 시도를 하나씩만 들고 있는다 — 틱이 거듭돼도 조립

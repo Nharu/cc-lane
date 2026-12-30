@@ -69,6 +69,8 @@ struct LoginFeedWiring: Sendable {
     let assemble: @Sendable () throws -> LoginFeedAssembly
     /// 즉시 발행 요청의 지금 토큰. 요청이 없거나 읽을 수 없으면 nil.
     let publishRequest: @Sendable () -> String?
+    /// 주어진 시각에 살아 있는 다시 읽기 요청. 계정 id 마다 누른 시각(ms)이다.
+    let readRetries: @Sendable (Date) -> [String: Int64]
     /// 수집 회차에 넘길 인벤토리 계정. 읽을 수 없으면 nil 이고 그때는 회차를 열지 않는다.
     let collectionAccounts: @Sendable () -> [InventoryAccount]?
 }
@@ -122,6 +124,8 @@ final class LoginFeedLoop: @unchecked Sendable {
     private var lastTick: LoginFeedTickMark?
     /// 마지막으로 발행에 반영한 즉시 발행 요청 토큰. 기동 때의 토큰은 첫 틱이 반영한다.
     private var consumedRequest: String?
+    /// 지금까지 본 다시 읽기 요청 가운데 가장 늦게 누른 시각(ms). 기동 때 있던 요청은 조립 뒤 첫 수집 회차가 답한다.
+    private var latestRetry: Int64?
     private var remoteDeadline: Duration
     private var batch: Batch?
     private var assembly: AssemblyPhase = .idle(threw: false)
@@ -132,6 +136,8 @@ final class LoginFeedLoop: @unchecked Sendable {
     // 아래는 수집 큐에서만 읽고 쓴다.
     private var collectionRound: LoginFeedCollectionRound?
     private var collecting = false
+    /// 다시 읽기 요청에 답할 회차를 아직 열지 못했다. 회차가 도는 동안 온 요청 여럿은 다음 회차 하나로 합쳐진다.
+    private var roundRequested = false
     private var collectionWaiters: [@Sendable () -> Void] = []
 
     /// 원장을 적재하고 복원 보정을 건다. 감시견은 `start` 가 곧바로 시작한다.
@@ -175,6 +181,7 @@ final class LoginFeedLoop: @unchecked Sendable {
         queue.async { [self] in
             wiring.log("assembled=no " + lifetimeTokens)
             consumedRequest = wiring.publishRequest()
+            latestRetry = wiring.readRetries(wiring.clocks.wall()).values.max()
             poll(forced: true)
             if o7Fallback {
                 settleAssembly(.failed(nil))
@@ -200,6 +207,15 @@ final class LoginFeedLoop: @unchecked Sendable {
         guard !finished else { return }
         let wall = wiring.clocks.wall()
         let now = wiring.clocks.continuous()
+        // 새 다시 읽기 요청은 수집 회차만 바로 연다. 틱은 당기지 않고, 답한 회차가 끝나면 발행한다.
+        let retries = wiring.readRetries(wall)
+        if let pressed = retries.values.max(), latestRetry.map({ pressed > $0 }) ?? true {
+            latestRetry = pressed
+            collectionQueue.async { [self] in
+                roundRequested = true
+                openCollectionRound()
+            }
+        }
         // 소비한 것과 다른 요청 토큰은 정규 틱을 기다리지 않는 틱이다. 다음 정규 틱은 이 시각부터 다시 센다.
         let request = wiring.publishRequest()
         let requested = request != nil && request != consumedRequest
@@ -220,7 +236,7 @@ final class LoginFeedLoop: @unchecked Sendable {
         }
         if case .idle(threw: true) = assembly, !forced { attemptAssembly() }
         if batch == nil, case .assembled(let judge) = assembly, let subjects, !subjects.isEmpty {
-            startBatch(judge: judge, subjects: subjects, wall: wall, now: now)
+            startBatch(judge: judge, subjects: subjects, retries: retries, wall: wall, now: now)
         }
     }
 
@@ -243,7 +259,8 @@ final class LoginFeedLoop: @unchecked Sendable {
 
     // MARK: - 배치
 
-    private func startBatch(judge: any LoginFeedJudging, subjects: [LoginSubject], wall: Date, now: Duration) {
+    private func startBatch(judge: any LoginFeedJudging, subjects: [LoginSubject], retries: [String: Int64],
+                            wall: Date, now: Duration) {
         var depth = LoginProbeDepth.presence
         let atDeadline = now >= remoteDeadline
         if atDeadline {
@@ -255,7 +272,9 @@ final class LoginFeedLoop: @unchecked Sendable {
             if wrote, after - now <= LoginFeedSchedule.markerLimit { depth = .remote }
         }
         let requests = subjects.map { subject in
-            LoginRequest(subject: subject, depth: depth, previous: memory[subject.id] ?? restored[subject.id])
+            let previous = memory[subject.id] ?? restored[subject.id]
+            return LoginRequest(subject: subject, depth: depth,
+                                previous: previous?.released(byReadRequestAt: retries[subject.id]))
         }
         let current = Batch(remote: depth == .remote, atDeadline: atDeadline,
                             afterLifetime: LoginFeedSchedule.isLifetimeOver(started: started, now: now),
@@ -390,14 +409,17 @@ final class LoginFeedLoop: @unchecked Sendable {
         }
     }
 
-    /// 수집 큐에서만 부른다. 앞 회차가 돌고 있거나 수명이 끝났거나 인벤토리를 읽지 못하면 열지 않는다.
+    /// 수집 큐에서만 부른다. 앞 회차가 돌고 있거나 수명이 끝났거나 인벤토리를 읽지 못하면 열지 않고, 그때 기다리던
+    /// 다시 읽기 요청은 다음에 열리는 회차가 답한다.
     private func openCollectionRound() {
         guard let round = collectionRound, !collecting, !termination.withLock({ $0.terminated }),
               let accounts = wiring.collectionAccounts() else { return }
         collecting = true
+        let answersRequest = roundRequested
+        roundRequested = false
         let body: @Sendable () async -> Void = { [self] in
             await round(accounts)
-            collectionQueue.async { self.collectionFinished() }
+            collectionQueue.async { self.collectionFinished(answeredRequest: answersRequest) }
         }
         // 회차는 이 루프의 격리를 물려받을 일이 없어 실행기 선호를 준 태스크로 띄운다. 회차 안의 계정 작업은
         // 구조적 자식이라 같은 선호를 물려받아, 시작과 재개가 협력 풀을 거치지 않는다.
@@ -408,11 +430,19 @@ final class LoginFeedLoop: @unchecked Sendable {
         }
     }
 
-    private func collectionFinished() {
+    /// 다시 읽기 요청에 답한 회차면 결과를 정규 틱을 기다리지 않고 발행한다. 도는 동안 새 요청이 왔으면 이어서 하나 더 연다.
+    private func collectionFinished(answeredRequest: Bool) {
         collecting = false
+        if answeredRequest { queue.async { self.publishAnswer() } }
+        if roundRequested { openCollectionRound() }
         let waiters = collectionWaiters
         collectionWaiters = []
         for waiter in waiters { waiter() }
+    }
+
+    private func publishAnswer() {
+        guard !finished, !termination.withLock({ $0.terminated }) else { return }
+        publish(subjects: wiring.inventory(), at: wiring.clocks.wall())
     }
 
     // MARK: - 감시견과 종료

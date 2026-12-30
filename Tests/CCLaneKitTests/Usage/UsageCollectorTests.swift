@@ -98,10 +98,12 @@ import Testing
             }
             let active = self.active
             let settled = configuration
+            let requests = directory
             makeCollector = {
                 UsageCollector(configuration: settled, attempt: attempt,
                                refreshDisabled: { refreshDisabled }, owner: judge,
                                presence: presence ?? { active.value },
+                               readRetries: { ReadRetryRequest.live(directory: requests, now: $0) },
                                lifetimeRemaining: { lifetime.value }, random: random)
             }
             collector = makeCollector()
@@ -121,6 +123,12 @@ import Testing
         func writeLedger(_ entries: [String: LoginFeedEntry]) throws {
             let data = try LoginFeedLedger.encode(LoginFeedLedgerContents(entries: entries))
             try data.write(to: LoginFeedLedger.file(in: directory))
+        }
+
+        /// 지금 시각에 다시 읽기를 누른다.
+        func requestRetry(_ id: String) throws {
+            try ReadRetryRequest.request(account: id, at: Date(timeIntervalSince1970: TimeInterval(clock.now)),
+                                         directory: directory)
         }
 
         func tokenRequests() async -> Int {
@@ -352,11 +360,12 @@ import Testing
     }
 
     /// 로그인 판정 원장의 판독 유예 기록.
-    private static func suspended(_ name: String, untilMs: Int64, kind: String?) -> LoginFeedEntry {
+    private static func suspended(_ name: String, untilMs: Int64, kind: String?,
+                                  failureAt: Int64? = nil) -> LoginFeedEntry {
         LoginFeedEntry(record: LoginCarryRecord(token: "unknown", revokedGeneration: nil, revokedByRemote: false,
                                                 readSuspensionUntil: untilMs, readFailingSince: nil,
-                                                readFailureKind: kind, remoteHeldUntil: nil, lastRemoteAttemptAt: nil,
-                                                configDir: F.directory(name)),
+                                                readFailureKind: kind, readFailureAt: failureAt, remoteHeldUntil: nil,
+                                                lastRemoteAttemptAt: nil, configDir: F.directory(name)),
                        configDir: F.directory(name), observedAt: 0)
     }
 
@@ -389,6 +398,108 @@ import Testing
         let round = await rig.collector.runRound(accounts: [Self.account("a")])
         #expect(round.state.accounts["a"]?.lastReason == nil)
         #expect(round.state.accounts["a"]?.lastSuccess != nil)
+    }
+
+    // MARK: - 다시 읽기 요청
+
+    private static let denied = KeychainError.securityCommandFailed(op: .read, exitCode: 36, stderr: "")
+
+    /// 접근이 거부돼 한 시간을 쉬는 계정도 요청하면 바로 한 번 읽는다. 같은 요청으로 두 번 읽지 않고, 다시 거부되면
+    /// 그때부터 한 시간을 쉰다. `delay` 가 0 이면 앞 시도와 같은 초에 누른 것이다.
+    @Test(arguments: [0, 60] as [Int64])
+    func requestReadsADeniedAccountOnce(delay: Int64) async throws {
+        let rig = try Rig(blobs: ["a": Self.freshBlob(1), "b": Self.freshBlob(2)])
+        await rig.keychain.failReads(of: F.slot("a"), with: Self.denied)
+        await rig.keychain.failReads(of: F.slot("b"), with: Self.denied)
+        let accounts = [Self.account("a"), Self.account("b")]
+        _ = await rig.collector.runRound(accounts: accounts)
+
+        rig.clock.advance(delay)
+        try rig.requestRetry("a")
+        let retried = await rig.collector.runRound(accounts: accounts)
+        #expect(retried.attempted == ["a"])
+        #expect(retried.state.accounts["a"]?.nextAttemptAtEpoch == Self.start + delay + 3600)
+        #expect(await rig.keychain.reads(of: F.slot("a")) == 2)
+        #expect(await rig.keychain.reads(of: F.slot("b")) == 1)
+
+        #expect(await rig.collector.runRound(accounts: accounts).attempted.isEmpty)
+        rig.clock.advance(5)
+        #expect(await rig.collector.runRound(accounts: accounts).attempted.isEmpty)
+        #expect(await rig.keychain.reads(of: F.slot("a")) == 2)
+
+        // 다시 누르면 다시 한 번 읽는다.
+        try rig.requestRetry("a")
+        await rig.keychain.failReads(of: F.slot("a"), with: nil)
+        let recovered = await rig.collector.runRound(accounts: accounts)
+        #expect(recovered.attempted == ["a"])
+        #expect(recovered.state.accounts["a"]?.lastSuccess != nil)
+    }
+
+    /// 새로 뜬 수집기는 앞 프로세스가 답한 요청으로 다시 읽지 않고, 답하지 못한 요청은 이어받는다.
+    @Test func restartedCollectorFollowsTheAttemptTimes() async throws {
+        let rig = try Rig(blobs: ["a": Self.freshBlob(1)])
+        await rig.keychain.failReads(of: F.slot("a"), with: Self.denied)
+        let accounts = [Self.account("a")]
+        _ = await rig.collector.runRound(accounts: accounts)
+        rig.clock.advance(60)
+        try rig.requestRetry("a")
+        rig.clock.advance(1)
+        #expect(await rig.restarted().runRound(accounts: accounts).attempted == ["a"])
+        #expect(await rig.restarted().runRound(accounts: accounts).attempted.isEmpty)
+        #expect(await rig.keychain.reads(of: F.slot("a")) == 2)
+    }
+
+    /// 요청은 앞선 거부가 원장에 남긴 유예를 넘긴다. 요청한 뒤에 다시 거부된 유예는 넘기지 않는다.
+    @Test(arguments: [(-1, 1), (0, 1), (1, 0)] as [(Int64, Int)])
+    func requestOverridesOnlyAnEarlierSuspension(failure: Int64, reads: Int) async throws {
+        let rig = try Rig(blobs: ["a": Self.freshBlob(1)])
+        try rig.writeLedger(["a": Self.suspended("a", untilMs: (Self.start + 600) * 1000, kind: "untrusted-access",
+                                                 failureAt: Self.start * 1000 + failure)])
+        try rig.requestRetry("a")
+        let round = await rig.collector.runRound(accounts: [Self.account("a")])
+        #expect(await rig.keychain.reads(of: F.slot("a")) == reads)
+        #expect((round.state.accounts["a"]?.lastSuccess != nil) == (reads == 1))
+    }
+
+    /// 많이 밀린 계정이라도 요청한 계정은 흩지 않고 바로 시도한다.
+    @Test func requestedAccountIsNotSpread() async throws {
+        let rig = try Rig(blobs: ["a": Self.freshBlob(1), "b": Self.freshBlob(2)], random: { $0.upperBound })
+        let accounts = [Self.account("a"), Self.account("b")]
+        _ = await rig.collector.runRound(accounts: accounts)
+        rig.clock.advance(5000)
+        try rig.requestRetry("a")
+        let round = await rig.collector.runRound(accounts: accounts)
+        #expect(round.attempted == ["a"])
+        #expect(round.state.accounts["b"]?.nextAttemptAtEpoch == rig.clock.now + 300)
+    }
+
+    /// 기기 상태가 요청을 막는 동안의 요청은 남아 있다가 처음 허용된 회차가 답한다. 읽은 뒤에 막힌 시도도 답한 것이 아니다.
+    @Test func requestWaitsWhileTheDeviceIsInactive() async throws {
+        let calls = CollectReadCount()
+        // 첫 회차가 시작과 요청 직전에 두 번 묻는다. 셋째는 둘째 회차의 시작이고, 넷째와 다섯째가 셋째 회차의 것이다.
+        let rig = try Rig(blobs: ["a": Self.freshBlob(1)], presence: { ![3, 5].contains(calls.next()) })
+        let accounts = [Self.account("a")]
+        _ = await rig.collector.runRound(accounts: accounts)
+        rig.clock.advance(60)
+        try rig.requestRetry("a")
+        #expect(await rig.collector.runRound(accounts: accounts).attempted.isEmpty)
+        _ = await rig.collector.runRound(accounts: accounts)
+        #expect(rig.lines.suffix(2) == ["attempt a", "paused a"])
+        #expect(await rig.usageRequests() == 1)
+        #expect(await rig.collector.runRound(accounts: accounts).attempted == ["a"])
+        #expect(await rig.usageRequests() == 2)
+        #expect(await rig.collector.runRound(accounts: accounts).attempted.isEmpty)
+    }
+
+    /// 거부된 자격으로 멈춘 계정은 요청해도 다시 읽지 않는다.
+    @Test func requestLeavesAStoppedAccountAlone() async throws {
+        let rig = try Rig(blobs: ["a": Self.freshBlob(1)])
+        var entry = Self.rejectedEntry(3, stoppedBy: Self.freshBlob(1))
+        entry.nextAttemptAtEpoch = Self.start + 600
+        try Self.seed(entry, rig)
+        try rig.requestRetry("a")
+        #expect(await rig.collector.runRound(accounts: [Self.account("a")]).attempted.isEmpty)
+        #expect(await rig.keychain.reads(of: F.slot("a")) == 0)
     }
 
     // MARK: - 조립

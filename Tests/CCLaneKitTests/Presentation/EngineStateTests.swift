@@ -358,6 +358,19 @@ private actor CollectingPoster: NotificationPosting {
         #expect(s.rows.map(\.runnerCount) == [nil])
     }
 
+    /// 다시 읽는 중인 계정이 행에 실리고, 틱을 반영해도 남으며, 빈 집합으로 바꾸면 내려간다.
+    @Test func readRetryingRidesIntoTheRows() {
+        let s = state()
+        s.applyTick(knownTick(), at: Self.now)
+        #expect(s.rows.map(\.readRetrying) == [false])
+        s.applyReadRetrying(["a", "elsewhere"])
+        #expect(s.rows.map(\.readRetrying) == [true])
+        s.applyTick(knownTick(), at: Self.now)
+        #expect(s.rows.map(\.readRetrying) == [true])
+        s.applyReadRetrying([])
+        #expect(s.rows.map(\.readRetrying) == [false])
+    }
+
     /// 틱의 인벤토리가 행의 역할로 닿고, 인벤토리가 없는 틱을 반영하면 역할을 모른다.
     @Test func inventoryRidesTheTickIntoTheRowRoles() throws {
         let fixture = try InventoryFixture(trash: trash)
@@ -548,7 +561,9 @@ private actor CollectingPoster: NotificationPosting {
     /// 픽스처가 걸리면 그 장면이 보이고, 이후의 틱·설정·이음매 설정자는 보이는 것을 바꾸지 않는다.
     @Test func fixturePinsTheSceneAgainstTicksAndSetters() {
         let s = state()
+        s.applyReadRetrying(["u3"])
         s.applyFixture(.borrowed, now: Self.now)
+        #expect(s.readRetrying.isEmpty)
         let pinned = s.menuBarTitle(now: Self.now, differentiateWithoutColor: false, fits: { _ in true })
         #expect(pinned.text.hasPrefix("cc\u{2192}u3 "))
         #expect(s.borrow?.stage == .borrowed)
@@ -560,7 +575,9 @@ private actor CollectingPoster: NotificationPosting {
         s.applyBorrowDisplay(nil)
         s.applyMenuNotices([notice("x", ago: 1)])
         s.applyInteractiveAccountID("other")
+        s.applyReadRetrying(["u3"])
         s.invalidateUsageOnWake()
+        #expect(s.readRetrying.isEmpty)
         #expect(s.menuBarTitle(now: Self.now, differentiateWithoutColor: false, fits: { _ in true }) == pinned)
         #expect(s.borrow?.stage == .borrowed)
         #expect(s.menuNotices == pinnedNotices)
