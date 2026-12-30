@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 // 상주 판정 발행의 입구 둘.
 //
@@ -56,7 +57,8 @@ package enum LoginFeed {
                       clocks: LoginFeedClocks,
                       write: @escaping @Sendable (Data, URL) throws -> Void,
                       pacing: LoginFeedPacing,
-                      lockBudget: Duration) -> Lifetime? {
+                      lockBudget: Duration,
+                      readFailure: @escaping @Sendable (String) -> Void = LoginFeedReadLog.system) -> Lifetime? {
         let directory = environment.usageDirectory
         let lockFile = directory.appendingPathComponent(lockFileName, isDirectory: false)
         guard (try? StoreIO.ensureDirectory(at: directory)) != nil,
@@ -72,6 +74,7 @@ package enum LoginFeed {
             publish: publish,
             runLine: runLine,
             log: log,
+            readFailure: readFailure,
             exit: exit,
             write: write,
             ledgerFile: LoginFeedLedger.file(in: directory),
@@ -96,5 +99,20 @@ package enum LoginFeed {
     static func subjects(_ publisher: UsagePublisher) -> [LoginSubject]? {
         guard let accounts = try? publisher.inventoryAccounts() else { return nil }
         return accounts.map { LoginSubject(id: $0.id, configDir: $0.configDir) }
+    }
+}
+
+/// 판정이 자격을 읽지 못한 기록. 고정 문구와 계정 id·실패 종류만 싣는다.
+enum LoginFeedReadLog {
+    static let subsystem = "cc-lane.login-feed"
+    private static let logger = Logger(subsystem: subsystem, category: "reader")
+
+    static func failed(_ id: String, _ kind: CredentialReadFailureKind) -> String {
+        "read-failed \(id) kind=\(kind.rawValue)"
+    }
+
+    /// 프로덕션 기록. `log show` 가 기본으로 보이는 수준이고, 줄에 비밀이 없어 공개로 남긴다.
+    static let system: @Sendable (String) -> Void = { line in
+        logger.notice("\(line, privacy: .public)")
     }
 }

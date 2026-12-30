@@ -18,6 +18,8 @@ package struct LoginJudgePolicy: Sendable {
     let minRemoteSpacing: Duration
     let maxRetryAfterHold: Duration
     let readSuspensionPeriod: Duration
+    /// 원격이 확정하지 않은 revoke 는 읽기 실패가 이만큼 이어지면 풀린다. 읽기 억제의 길이와 별개다.
+    let markedRevokeReleaseAfter: Duration
     let wedgeReleaseAfter: Duration
     /// profile 원격 확인 허용 판독. 원격 깊이 요청마다 한 번 부르고, 거짓이면 원격 호출 없이 로컬 판정
     /// 경로(`remoteNotRequested`)로 답한다. 판독이 무엇을 읽는지는 정책을 만드는 쪽이 정한다.
@@ -30,6 +32,8 @@ package struct LoginJudgePolicy: Sendable {
     static let cliRefreshWindow: Duration = .seconds(300)
     /// 시계 여유.
     static let clockAllowance: Duration = .seconds(60)
+    /// macOS 가 거부한 읽기를 다시 시도하기까지의 시간. 판정기와 사용량 수집이 함께 쓴다.
+    static let deniedReadSuspension: Duration = .seconds(3600)
 
     /// 게이트 여유가 CC 의 리프레시 창·요청 한 번·시계 여유의 합보다 작으면 거부한다. 게이트를 송신
     /// 직전에 다시 재므로 서버는 늦어도 그 여유 안쪽에서 요청을 본다. 원격 확인 허용 판독의 기본은
@@ -41,7 +45,8 @@ package struct LoginJudgePolicy: Sendable {
                   batchDeadline: Duration = .seconds(120),
                   minRemoteSpacing: Duration = .seconds(10 * 60),
                   maxRetryAfterHold: Duration = .seconds(6 * 3600),
-                  readSuspensionPeriod: Duration = .seconds(24 * 3600),
+                  readSuspensionPeriod: Duration = LoginJudgePolicy.deniedReadSuspension,
+                  markedRevokeReleaseAfter: Duration = .seconds(24 * 3600),
                   wedgeReleaseAfter: Duration = .seconds(30 * 60),
                   remoteCheckAllowed: @escaping @Sendable () -> Bool = { false }) {
         guard remoteMinRemainingLife >= Self.cliRefreshWindow + remoteTimeout + Self.clockAllowance else {
@@ -55,6 +60,7 @@ package struct LoginJudgePolicy: Sendable {
         self.minRemoteSpacing = minRemoteSpacing
         self.maxRetryAfterHold = maxRetryAfterHold
         self.readSuspensionPeriod = readSuspensionPeriod
+        self.markedRevokeReleaseAfter = markedRevokeReleaseAfter
         self.wedgeReleaseAfter = wedgeReleaseAfter
         self.remoteCheckAllowed = remoteCheckAllowed
     }

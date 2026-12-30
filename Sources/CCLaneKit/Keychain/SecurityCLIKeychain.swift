@@ -9,14 +9,19 @@ internal struct SecurityCLIKeychain: KeychainStore, KeychainItemCreating {
     private let environment: KeychainEnvironment
     private let runner: SecuritySpawner
 
-    internal init(environment: KeychainEnvironment, runner: SecuritySpawner) {
+    /// 읽기 한 번의 제한 시간. 쓰기 뒤의 되읽기도 이 값을 쓴다.
+    let readDeadline: Duration
+
+    internal init(environment: KeychainEnvironment, runner: SecuritySpawner,
+                  readDeadline: Duration = .seconds(2)) {
         self.environment = environment
         self.runner = runner
+        self.readDeadline = readDeadline
     }
 
     private static let log = Logger(subsystem: "cc-lane.keychain", category: "adapter")
 
-    private static let deadline: Duration = .seconds(2)
+    private static let writeDeadline: Duration = .seconds(2)
     // stdin 라인이 4096에서 절단되어 성공 저장되는 최악 모드를 피하는 여유.
     // 이 상수는 두 불변식을 함께 진다 — 라우팅 경계(이 값을 넘으면 argv로 폴백)이자,
     // 테스트 더블의 절단 시뮬레이션이 재현하는 경계다. 바꾸면 두 쪽을 함께 봐야 한다.
@@ -33,7 +38,7 @@ internal struct SecurityCLIKeychain: KeychainStore, KeychainItemCreating {
     func read(_ slot: KeychainSlot) async throws(KeychainError) -> Data {
         try preflight(slot)
         let arguments = ["find-generic-password", "-a", slot.account, "-w", "-s", slot.service, environment.keychainPath]
-        let result = try await runner.run(.read, arguments: arguments, stdin: nil, deadline: Self.deadline)
+        let result = try await runner.run(.read, arguments: arguments, stdin: nil, deadline: readDeadline)
         switch result.exitCode {
         case 0:
             return try Self.decodeHexOrRaw(result.stdout)
@@ -70,12 +75,12 @@ internal struct SecurityCLIKeychain: KeychainStore, KeychainItemCreating {
                                keychainPath: environment.keychainPath, update: update) {
         case .stdin(let line):
             // stdin 경로 — 정확한 바이트를 자식 stdin에.
-            result = try await runner.run(.write, arguments: ["-i"], stdin: Data(line.utf8), deadline: Self.deadline)
+            result = try await runner.run(.write, arguments: ["-i"], stdin: Data(line.utf8), deadline: Self.writeDeadline)
         case .argv(let arguments):
             // argv 폴백(필수) — 따옴표·-i 없음, 라인버퍼 절단 없음. 의심되면 이쪽으로 편향.
             // 노출을 운영 관점에서 보이게 남긴다(경로 선택은 바꾸지 않는다 — 대안이 없다).
             Self.log.warning("credential write via argv (hex visible to same-uid ps); intrinsic security-CLI limitation")
-            result = try await runner.run(.write, arguments: arguments, stdin: nil, deadline: Self.deadline)
+            result = try await runner.run(.write, arguments: arguments, stdin: nil, deadline: Self.writeDeadline)
         }
         // exit 처리 — 생성에서 항목이 이미 있으면 security 의 중복 종료 코드가 그대로 실린다.
         guard result.exitCode == 0 else {

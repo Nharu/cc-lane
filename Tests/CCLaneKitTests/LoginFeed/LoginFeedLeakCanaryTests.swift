@@ -39,7 +39,8 @@ import Testing
         let fixture = try UsageFixture(trash: trash)
         let work = try fixture.account("work", org: UsageFixture.orgA)
         let spare = try fixture.account("spare", org: UsageFixture.orgB)
-        try fixture.writeInventory([("work", work), ("spare", spare)])
+        let denied = try fixture.account("denied", org: UsageFixture.orgA)
+        try fixture.writeInventory([("work", work), ("spare", spare), ("denied", denied)])
         let directory = fixture.environment.usageDirectory
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         // 원격 기한이 이미 지난 원장과 깨진 원장 토큰을 함께 거치도록 먼저 깨진 바이트를 둔다.
@@ -49,13 +50,13 @@ import Testing
         let expiry = clock.milliseconds + 6 * 3600 * 1000
         var exists: [String: [LoginSlotPresence]] = [:]
         var reads: [String: [LoginCredentialRead]] = [:]
-        for (index, configDir) in [work, spare].enumerated() {
+        for (index, configDir) in [work, spare, denied].enumerated() {
             guard case .service(let service) = LoginSlotNaming.service(forConfigDir: configDir) else {
                 Issue.record("임시 홈의 계정 디렉터리가 슬롯을 유도하지 못했다")
                 return
             }
             exists[service] = [.present]
-            reads[service] = [F.live(index, expiresAt: expiry)]
+            reads[service] = [configDir == denied ? .failed(.untrustedAccess) : F.live(index, expiresAt: expiry)]
         }
         let remote = LoginScriptedRemote(clock: clock, answers: [
             (F.bearer(0), [.confirmed]),
@@ -79,7 +80,7 @@ import Testing
                             runLine: { log.append("publish-agent run exit=\($0)") },
                             log: { log.append($0) }, exit: { log.append("exit \($0)") },
                             clocks: clocks.clocks, write: LoginFeedLedger.durableWrite, pacing: .manual,
-                            lockBudget: .seconds(1))
+                            lockBudget: .seconds(1), readFailure: { log.append($0) })
         })
         defer { lifetime.lock.release() }
         let loop = lifetime.loop
@@ -108,6 +109,9 @@ import Testing
         #expect(usage.contains("\"login\": \"ok\""))
         #expect(lines.contains("ledger=unreadable reason=json"))
         #expect(lines.contains("assembled=yes"))
+        #expect(lines.contains("read-failed denied kind=untrusted-access"))
+        #expect(ledger.contains("\"read_failure_kind\":\"untrusted-access\""))
+        #expect(ledger.contains("\"read_failure_at\":"))
         #expect(loginContainsCanary("x" + F.accessCanary(0), Self.canaries))
     }
 }

@@ -97,7 +97,7 @@ import Testing
                 data = blob(index, expiresAt: later,
                             extra: ",\"idpRefreshToken\":{\"token\":\"\(F.refreshCanary(index))\"}")
             case .readFailed:
-                reads[service] = [.failed(.timedOut)]
+                reads[service] = [.failed(.untrustedAccess)]
             case .plaintextStore:
                 exists[service] = [.absent]
                 plaintext[F.directory(outcome.name)] = true
@@ -181,7 +181,7 @@ import Testing
         #expect(verdict(.scopeLacking) == .ok(.localCredential(.scopeLacksProfile, horizonPassed: false)))
         #expect(verdict(.dead) == .revoked(.cliMarkedDead))
         #expect(verdict(.unrecognized) == .ok(.presenceOnly(.credentialUnrecognized)))
-        #expect(verdict(.readFailed) == .ok(.presenceOnly(.readFailed(.timedOut))))
+        #expect(verdict(.readFailed) == .ok(.presenceOnly(.readFailed(.untrustedAccess))))
         #expect(verdict(.plaintextStore) == .ok(.plaintextStore))
         #expect(verdict(.loggedOut) == .loggedOut)
         #expect(verdict(.plaintextUnknown) == .unobserved(.plaintextUnknown))
@@ -202,7 +202,10 @@ import Testing
             Self.expectClean(judgment.carry, "carry \(judgment.subject.id)")
             Self.expectClean(judgment.carry.token, "토큰 \(judgment.subject.id)")
             Self.expectClean(judgment.verdict, "근거 \(judgment.subject.id)")
+            Self.expectClean(judgment.record, "기록 \(judgment.subject.id)")
         }
+        #expect(result[Outcome.readFailed.rawValue].record.readFailureKind
+                == CredentialReadFailureKind.untrustedAccess.rawValue)
         Self.expectClean(result, "판정 배열")
     }
 

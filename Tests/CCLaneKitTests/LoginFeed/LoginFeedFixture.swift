@@ -49,6 +49,7 @@ final class LoginFeedRecorder: Sendable {
         case publish
         case runLine(Int32)
         case log(String)
+        case readFailure(String)
         case assemble
         case exit(Int32)
     }
@@ -92,6 +93,10 @@ final class LoginFeedRecorder: Sendable {
 
     var logs: [String] {
         events.compactMap { if case .log(let line) = $0 { line } else { nil } }
+    }
+
+    var readFailures: [String] {
+        events.compactMap { if case .readFailure(let line) = $0 { line } else { nil } }
     }
 
     var exits: [Int32] {
@@ -430,6 +435,7 @@ struct LoginFeedHarness {
             publish: { recorder.publish($0) },
             runLine: { recorder.record(.runLine($0)) },
             log: { recorder.record(.log($0)) },
+            readFailure: { recorder.record(.readFailure($0)) },
             exit: { recorder.record(.exit($0)) },
             write: { data, url in
                 try liveness.checkWrite(path: url.path)
@@ -497,10 +503,12 @@ struct LoginFeedHarness {
 enum LoginFeedLedgerBytes {
     static func entry(_ name: String, token: LoginToken, observedAt: Int64, configDir: String? = nil,
                       recordDir: String? = nil, lastRemote: Int64? = nil, heldUntil: Int64? = nil,
-                      suspensionUntil: Int64? = nil) -> (String, LoginFeedEntry) {
+                      suspensionUntil: Int64? = nil, failureKind: String? = nil,
+                      failureAt: Int64? = nil) -> (String, LoginFeedEntry) {
         let directory = configDir ?? LoginFixtures.directory(name)
         let record = LoginCarryRecord(token: token.rawValue, revokedGeneration: nil, revokedByRemote: false,
                                       readSuspensionUntil: suspensionUntil, readFailingSince: nil,
+                                      readFailureKind: failureKind, readFailureAt: failureAt,
                                       remoteHeldUntil: heldUntil, lastRemoteAttemptAt: lastRemote,
                                       configDir: recordDir ?? directory)
         return (name, LoginFeedEntry(record: record, configDir: directory, observedAt: observedAt))

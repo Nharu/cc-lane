@@ -26,10 +26,12 @@ import Testing
 
     private static func carry(_ token: LoginToken, generation: Int64? = nil, byRemote: Bool = false,
                               suspension: LoginReadSuspension? = nil, failingSince: Date? = nil,
-                              heldUntil: Date? = nil, lastRemote: Date? = nil) -> LoginCarry {
+                              heldUntil: Date? = nil, lastRemote: Date? = nil,
+                              kind: CredentialReadFailureKind? = nil, failureAt: Date? = nil) -> LoginCarry {
         LoginCarry(token: token, revokedGeneration: generation, revokedByRemote: byRemote,
                    readSuspension: suspension, readFailingSince: failingSince,
-                   remoteHeldUntil: heldUntil, lastRemoteAttemptAt: lastRemote)
+                   remoteHeldUntil: heldUntil, lastRemoteAttemptAt: lastRemote,
+                   readFailureKind: kind, readFailureAt: failureAt)
     }
 
     private static let future = loginMilliseconds(t0) + 3_600_000
@@ -107,18 +109,55 @@ import Testing
         #expect(at.revokedGeneration == nil && !at.revokedByRemote)
     }
 
-    @Test(arguments: [ReadFailure.timedOut, .interactionNotAllowed, .untrustedAccess])
-    func suspendingFailuresSetSuspensionAndClock(failure: ReadFailure) {
+    @Test(arguments: [(ReadFailure.interactionNotAllowed, CredentialReadFailureKind.interactionNotAllowed),
+                      (.untrustedAccess, .untrustedAccess)])
+    func denialsSuspendReadsForAnHour(failure: ReadFailure, kind: CredentialReadFailureKind) {
         let carry = next(.ok(.presenceOnly(.readFailed(failure))), previous: nil)
-        #expect(carry.readSuspension == LoginReadSuspension(slot: Self.slot, until: Self.t0.addingTimeInterval(Self.day)))
+        let until = Self.t0.addingTimeInterval(3600)
+        #expect(until == Self.t0.addingTimeInterval(loginInterval(LoginJudgePolicy.deniedReadSuspension)))
+        #expect(carry.readSuspension == LoginReadSuspension(slot: Self.slot, until: until))
         #expect(carry.readFailingSince == Self.t0)
+        #expect(carry.readFailureKind == kind && carry.readFailureAt == Self.t0)
     }
 
-    @Test(arguments: [ReadFailure.locked, .nativeFailure(-25293), .commandFailed(exitCode: 1), .emptyResult])
-    func otherFailuresSetOnlyTheClock(failure: ReadFailure) {
+    @Test(arguments: [(ReadFailure.timedOut, CredentialReadFailureKind.timedOut), (.locked, .keychainLocked),
+                      (.nativeFailure(-25293), .nativeFailure), (.commandFailed(exitCode: 1), .commandFailed),
+                      (.emptyResult, .emptyResult)])
+    func otherFailuresSetOnlyTheClock(failure: ReadFailure, kind: CredentialReadFailureKind) {
         let carry = next(.ok(.presenceOnly(.readFailed(failure))), previous: nil)
         #expect(carry.readSuspension == nil)
         #expect(carry.readFailingSince == Self.t0)
+        #expect(carry.readFailureKind == kind && carry.readFailureAt == Self.t0)
+    }
+
+    /// 읽지 않은 판정은 실패의 종류와 시각을 잇고, 새 실패는 둘을 바꾸며, 억제와 이어지는 실패가 모두
+    /// 사라지면 함께 사라진다.
+    @Test func failureKindFollowsTheSuspensionAndTheClock() {
+        let start = next(.ok(.presenceOnly(.readFailed(.untrustedAccess))), previous: nil)
+        let later = Self.t0.addingTimeInterval(60)
+        for unread: LoginVerdict in [.ok(.presenceOnly(.readSuspended)), .ok(.presenceOnly(.depthRequested)),
+                                     .ok(.plaintextStore), .unobserved(.deadlineExceeded),
+                                     .unobserved(.keychainUnavailable)] {
+            let kept = next(unread, previous: start, at: later)
+            #expect(kept.readFailureKind == .untrustedAccess && kept.readFailureAt == Self.t0, "\(unread)")
+        }
+        let renewed = next(.ok(.presenceOnly(.readFailed(.timedOut))), previous: start, at: later)
+        #expect(renewed.readFailureKind == .timedOut && renewed.readFailureAt == later)
+        #expect(renewed.readFailingSince == Self.t0)
+
+        for clearing: LoginVerdict in [.ok(.presenceOnly(.credentialUnrecognized)), Self.local, .ok(.remoteConfirmed),
+                                       .revoked(.cliMarkedDead), .loggedOut, .misconfigured(.notAbsolute)] {
+            let cleared = next(clearing, previous: start, at: later)
+            #expect(cleared.readFailureKind == nil && cleared.readFailureAt == nil, "\(clearing)")
+        }
+        // 슬롯이 바뀌면 억제가 사라지고, 이어지는 실패까지 없으면 종류도 남지 않는다.
+        let moved = next(.ok(.plaintextStore), previous: start, at: later, slot: "other")
+        #expect(moved.readSuspension == nil && moved.readFailureKind == nil && moved.readFailureAt == nil)
+        // 원격 revoke 의 시간 해제도 종류와 시각을 잇는다.
+        let expired = Self.carry(.revoked, generation: Self.past, byRemote: true, failingSince: Self.t0,
+                                 kind: .timedOut, failureAt: Self.t0)
+        let released = next(.unobserved(.cancelled), previous: expired, at: later)
+        #expect(released.token == .ok && released.readFailureKind == .timedOut && released.readFailureAt == Self.t0)
     }
 
     @Test(arguments: [ReadFailure.timedOut, .interactionNotAllowed, .untrustedAccess, .locked,
@@ -167,9 +206,10 @@ import Testing
         #expect(next(Self.local, previous: start).readSuspension == nil)
         #expect(next(.loggedOut, previous: start).readSuspension == nil)
         #expect(next(.misconfigured(.empty), previous: start).readSuspension == nil)
-        // 다시 시간 초과면 다시 선다.
-        let renewed = next(.ok(.presenceOnly(.readFailed(.timedOut))), previous: start, at: Self.t0.addingTimeInterval(60))
-        #expect(renewed.readSuspension?.until == Self.t0.addingTimeInterval(60 + Self.day))
+        // 다시 거부되면 다시 선다.
+        let renewed = next(.ok(.presenceOnly(.readFailed(.untrustedAccess))), previous: start,
+                           at: Self.t0.addingTimeInterval(60))
+        #expect(renewed.readSuspension?.until == Self.t0.addingTimeInterval(60 + 3600))
     }
 
     @Test func wedgeReleasesCarriedNonOkAfterThePeriod() {
@@ -205,17 +245,25 @@ import Testing
 
     @Test func injectedPolicyMovesEveryBoundary() throws {
         let custom = try #require(LoginJudgePolicy(maxRetryAfterHold: .seconds(100),
-                                                   readSuspensionPeriod: .seconds(3600),
+                                                   readSuspensionPeriod: .seconds(600),
+                                                   markedRevokeReleaseAfter: .seconds(7200),
                                                    wedgeReleaseAfter: .seconds(300)))
         let throttled = LoginVerdict.ok(.localCredential(.remoteThrottled(retryAfterSeconds: 120), horizonPassed: false))
         #expect(next(throttled, previous: nil, policy: custom).remoteHeldUntil == Self.t0.addingTimeInterval(100))
 
-        let suspended = next(.ok(.presenceOnly(.readFailed(.timedOut))), previous: .seeded(from: .revoked), policy: custom)
-        #expect(suspended.readSuspension?.until == Self.t0.addingTimeInterval(3600))
+        // 억제의 길이와 해제 시계는 서로를 움직이지 않는다.
+        let suspended = next(.ok(.presenceOnly(.readFailed(.untrustedAccess))), previous: .seeded(from: .revoked),
+                             policy: custom)
+        #expect(suspended.readSuspension?.until == Self.t0.addingTimeInterval(600))
         #expect(next(.ok(.presenceOnly(.readSuspended)), previous: suspended,
-                     at: Self.t0.addingTimeInterval(3600 - Self.ms), policy: custom).token == .revoked)
+                     at: Self.t0.addingTimeInterval(7200 - Self.ms), policy: custom).token == .revoked)
         #expect(next(.ok(.presenceOnly(.readSuspended)), previous: suspended,
-                     at: Self.t0.addingTimeInterval(3600), policy: custom).token == .ok)
+                     at: Self.t0.addingTimeInterval(7200), policy: custom).token == .ok)
+        let shortened = try #require(LoginJudgePolicy(readSuspensionPeriod: .seconds(600)))
+        #expect(next(.ok(.presenceOnly(.readSuspended)), previous: suspended,
+                     at: Self.t0.addingTimeInterval(Self.day - Self.ms), policy: shortened).token == .revoked)
+        #expect(next(.ok(.presenceOnly(.readSuspended)), previous: suspended,
+                     at: Self.t0.addingTimeInterval(Self.day), policy: shortened).token == .ok)
 
         #expect(next(.unobserved(.keychainWedged(since: Self.t0)), previous: Self.carry(.loggedOut),
                      at: Self.t0.addingTimeInterval(300 - Self.ms), policy: custom).token == .loggedOut)

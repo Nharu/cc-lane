@@ -250,7 +250,8 @@ import Testing
         // 판독은 통과했으나 되쓰기 선확인의 허용 창 점검이 창을 띄울 것이라고 답한다.
         let reader = LoginScriptedCredentials(reads: [F.service(Self.name): [.blob(Self.expiredBlob())]])
         let rig = Rig(verdict: .wouldPrompt(.decryptUntrusted), reader: reader)
-        guard case .failed(.credentialUnreadable, .credentialRead, nil) = await rig.refresh() else {
+        guard case .failed(.credentialUnreadable, .credentialRead(.untrustedAccess, code: nil), nil) = await rig.refresh()
+        else {
             Issue.record("허용 창이 뜰 되쓰기에서 credential-unreadable 로 끝나지 않았다")
             return
         }
@@ -259,11 +260,37 @@ import Testing
 
     @Test func promptingReadSendsNoRequest() async {
         let rig = Rig(verdict: .wouldPrompt(.decryptUntrusted))
-        guard case .failed(.credentialUnreadable, _, nil) = await rig.refresh() else {
+        guard case .failed(.credentialUnreadable, .credentialRead(.untrustedAccess, code: nil), nil) = await rig.refresh()
+        else {
             Issue.record("허용 창이 뜰 판독에서 credential-unreadable 로 끝나지 않았다")
             return
         }
         #expect(await rig.tokenRequests == 0)
+    }
+
+    /// 잠금 안의 다시 읽기와 되쓰기 선확인의 실패는 저마다의 종류와, 명령이나 API 가 돌려준 숫자를 싣는다.
+    @Test func refreshFailuresCarryTheirKindAndCode() async {
+        let timedOut = Rig()
+        await timedOut.keychain.failReads(of: Self.slot, with: .timedOut(op: .read, budget: .seconds(2)))
+        let command = Rig()
+        await command.keychain.failReads(of: Self.slot, with: .securityCommandFailed(op: .read, exitCode: 51, stderr: ""))
+        let native = Rig(verdict: .unknown(-25293))
+        let reader = LoginScriptedCredentials(reads: [F.service(Self.name): [.blob(Self.expiredBlob())]])
+        let unwritable = Rig(verdict: .unknown(-25293), reader: reader)
+        let cases: [(rig: Rig, cause: UsageFailureCause, label: Comment)] = [
+            (timedOut, .credentialRead(.timedOut), "판독 시간 초과"),
+            (command, .credentialRead(.commandFailed, code: 51), "판독 명령 실패"),
+            (native, .credentialRead(.nativeFailure, code: -25293), "판독 상태 코드"),
+            (unwritable, .credentialRead(.nativeFailure, code: -25293), "되쓰기 선확인 상태 코드"),
+        ]
+        for (rig, expected, label) in cases {
+            guard case .failed(.credentialUnreadable, let cause, nil) = await rig.refresh() else {
+                Issue.record(label)
+                continue
+            }
+            #expect(cause == expected, label)
+            #expect(await rig.tokenRequests == 0, label)
+        }
     }
 
     @Test func projectionShapesMapToTheirReasons() async {
@@ -273,12 +300,12 @@ import Testing
             return
         }
         let idp = Rig(blob: Data("{\"claudeAiOauth\":{\"accessToken\":\"a\",\"refreshToken\":\"r\",\"expiresAt\":1,\"idpRefreshToken\":\"i\"}}".utf8))
-        guard case .failed(.credentialUnreadable, .credentialRead, nil) = await idp.refresh() else {
+        guard case .failed(.credentialUnreadable, .credentialRead(.unrecognized, code: nil), nil) = await idp.refresh() else {
             Issue.record("idp 리프레시 토큰을 든 자격이 credential-unreadable 이 아니다")
             return
         }
         let missing = Rig(blob: nil)
-        guard case .failed(.credentialMissing, .entryMissing, nil) = await missing.refresh() else {
+        guard case .failed(.credentialMissing, .credentialRead(.entryMissing, code: nil), nil) = await missing.refresh() else {
             Issue.record("항목이 없는데 credential-missing 이 아니다")
             return
         }
@@ -1112,20 +1139,25 @@ import Testing
         let pending = Self.pending(from: .parked)
 
         let dead = Rig(blob: F.deadBlob)
-        kept(await dead.writePending(pending), .credentialUnreadable, .credentialRead, "죽은 표시")
+        kept(await dead.writePending(pending), .credentialUnreadable, .pendingCredential(.unrecognized), "죽은 표시")
         #expect(await dead.stored == F.deadBlob)
 
         var missing = Rig(blob: nil)
         missing.target = Self.target(missing: .credentialUnreadable)
-        kept(await missing.writePending(pending), .credentialUnreadable, .entryMissing, "항목 없음")
+        kept(await missing.writePending(pending), .credentialUnreadable, .pendingCredential(.entryMissing), "항목 없음")
 
         let unreadable = Rig(verdict: .wouldPrompt(.decryptUntrusted))
-        kept(await unreadable.writePending(pending), .refreshWriteFailed, .other, "판독 실패")
+        kept(await unreadable.writePending(pending), .refreshWriteFailed, .pendingCredential(.untrustedAccess), "판독 실패")
+
+        let failing = Rig()
+        await failing.keychain.failReads(of: Self.slot, with: .securityCommandFailed(op: .read, exitCode: 51, stderr: ""))
+        kept(await failing.writePending(pending), .refreshWriteFailed, .pendingCredential(.commandFailed, code: 51),
+             "판독 명령 실패")
 
         let reader = LoginScriptedCredentials(reads: [F.service(Self.name): [.blob(Self.expiredBlob())]])
         let unwritable = Rig(verdict: .wouldPrompt(.decryptUntrusted), reader: reader)
-        kept(await unwritable.writePending(pending), .refreshWriteFailed, .credentialRead, "쓰기 거부")
-        for rig in [dead, missing, unreadable, unwritable] {
+        kept(await unwritable.writePending(pending), .refreshWriteFailed, .pendingCredential(.untrustedAccess), "쓰기 거부")
+        for rig in [dead, missing, unreadable, failing, unwritable] {
             #expect(await rig.keychain.totalWriteAttempts == 0)
         }
     }

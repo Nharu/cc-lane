@@ -93,6 +93,8 @@ struct UsageCollectionEntry: Sendable, Equatable {
     var lastReason: UsageCollectionReason?
     var nextAttemptAtEpoch: Int64
     var consecutiveFailures: Int
+    /// 마지막 시도가 자격 때문에 실패했으면 그 종류. 성공했거나 다른 원인이면 `nil`.
+    var lastFailureKind: CredentialReadFailureKind?
     /// 마지막 성공이나 자격 변경 뒤로 서버가 자격을 거부한 횟수. 다른 실패는 올리지도 지우지도 않는다.
     var authRejections: Int
     /// 거부가 한도에 닿아 요청을 멈춘 시각.
@@ -105,13 +107,15 @@ struct UsageCollectionEntry: Sendable, Equatable {
 
     init(configDir: String, lastSuccess: UsageCollectionSuccess? = nil, lastAttemptAtEpoch: Int64? = nil,
          lastReason: UsageCollectionReason? = nil, nextAttemptAtEpoch: Int64 = 0, consecutiveFailures: Int = 0,
-         authRejections: Int = 0, stoppedAtEpoch: Int64? = nil, stoppedCredential: String? = nil) {
+         lastFailureKind: CredentialReadFailureKind? = nil, authRejections: Int = 0, stoppedAtEpoch: Int64? = nil,
+         stoppedCredential: String? = nil) {
         self.configDir = configDir
         self.lastSuccess = lastSuccess
         self.lastAttemptAtEpoch = lastAttemptAtEpoch
         self.lastReason = lastReason
         self.nextAttemptAtEpoch = nextAttemptAtEpoch
         self.consecutiveFailures = consecutiveFailures
+        self.lastFailureKind = lastFailureKind
         self.authRejections = authRejections
         self.stoppedAtEpoch = stoppedAtEpoch
         self.stoppedCredential = stoppedCredential
@@ -188,6 +192,7 @@ enum UsageCollectionStore {
         let lastReason: String?
         let nextAttemptAtEpoch: Int64
         let consecutiveFailures: Int
+        let lastFailureKind: String?
         /// 거부와 멈춤의 세 칸은 값이 있을 때만 싣고, 없으면 0 이나 없음으로 읽는다.
         let authRejections: Int?
         let stoppedAtEpoch: Int64?
@@ -200,6 +205,7 @@ enum UsageCollectionStore {
             case lastReason = "last_reason"
             case nextAttemptAtEpoch = "next_attempt_at_epoch"
             case consecutiveFailures = "consecutive_failures"
+            case lastFailureKind = "last_failure_kind"
             case authRejections = "auth_rejections"
             case stoppedAtEpoch = "stopped_at_epoch"
             case stoppedCredential = "stopped_credential"
@@ -212,6 +218,7 @@ enum UsageCollectionStore {
             lastReason = entry.lastReason?.rawValue
             nextAttemptAtEpoch = entry.nextAttemptAtEpoch
             consecutiveFailures = entry.consecutiveFailures
+            lastFailureKind = entry.lastFailureKind?.rawValue
             authRejections = entry.authRejections == 0 ? nil : entry.authRejections
             stoppedAtEpoch = entry.stoppedAtEpoch
             stoppedCredential = entry.stoppedCredential
@@ -225,13 +232,14 @@ enum UsageCollectionStore {
             try container.encode(lastReason, forKey: .lastReason)
             try container.encode(nextAttemptAtEpoch, forKey: .nextAttemptAtEpoch)
             try container.encode(consecutiveFailures, forKey: .consecutiveFailures)
+            try container.encode(lastFailureKind, forKey: .lastFailureKind)
             try container.encodeIfPresent(authRejections, forKey: .authRejections)
             try container.encodeIfPresent(stoppedAtEpoch, forKey: .stoppedAtEpoch)
             try container.encodeIfPresent(stoppedCredential, forKey: .stoppedCredential)
         }
 
-        /// 사유 철자가 닫힌 목록 밖이거나 연속 실패 수나 거부 수가 음수면 `nil`. 멈춘 시각과 지문 가운데 하나만 있으면
-        /// 언제 다시 요청할지 정할 수 없으므로 멈추지 않은 것으로 읽는다.
+        /// 사유 철자가 닫힌 목록 밖이거나 연속 실패 수나 거부 수가 음수면 `nil`. 모르는 실패 종류는 종류만 버린다. 멈춘
+        /// 시각과 지문 가운데 하나만 있으면 언제 다시 요청할지 정할 수 없으므로 멈추지 않은 것으로 읽는다.
         var entry: UsageCollectionEntry? {
             var reason: UsageCollectionReason?
             if let lastReason {
@@ -239,11 +247,19 @@ enum UsageCollectionStore {
                 reason = known
             }
             guard consecutiveFailures >= 0, authRejections ?? 0 >= 0 else { return nil }
+            let kind = lastFailureKind.flatMap(CredentialReadFailureKind.init(rawValue:))
+            // 종류 없이 읽지 못했다고만 적힌 항목은 무엇이 실패했는지 모르므로, 적힌 긴 간격을 따르지 않고 곧 다시
+            // 시도한다.
+            var next = nextAttemptAtEpoch
+            if reason == .credentialUnreadable, kind == nil, let lastAttemptAtEpoch {
+                let soon = lastAttemptAtEpoch.addingReportingOverflow(UsageCollectionSchedule.credentialTransientSeconds)
+                if !soon.overflow { next = min(next, soon.partialValue) }
+            }
             let stopped = stoppedAtEpoch != nil && stoppedCredential != nil
             return UsageCollectionEntry(configDir: configDir, lastSuccess: lastSuccess,
                                         lastAttemptAtEpoch: lastAttemptAtEpoch, lastReason: reason,
-                                        nextAttemptAtEpoch: nextAttemptAtEpoch,
-                                        consecutiveFailures: consecutiveFailures,
+                                        nextAttemptAtEpoch: next,
+                                        consecutiveFailures: consecutiveFailures, lastFailureKind: kind,
                                         authRejections: authRejections ?? 0,
                                         stoppedAtEpoch: stopped ? stoppedAtEpoch : nil,
                                         stoppedCredential: stopped ? stoppedCredential : nil)

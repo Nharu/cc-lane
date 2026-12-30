@@ -7,6 +7,10 @@ import Foundation
 // 엔진은 자기 루트를 해석하지 않는다.
 
 package enum LoginJudges {
+    /// 상주 에이전트가 자격을 한 번 읽을 때의 제한 시간. 부하로 `security` 가 늦게 답해도 실패로 세지 않을
+    /// 만큼 길다. 갱신 잠금 안의 읽기에는 쓰지 않는다 — 잠금의 보유 상한이 저장소의 기본 제한을 전제로 한다.
+    static let agentReadDeadline: Duration = .seconds(5)
+
     /// 주입된 keychain 파일 하나로 스코프된 프로덕션 판정기. 부를 때마다 새 릴레이를 만들므로 프로세스에서
     /// 한 번만 부르고, 돌려받은 판정기를 모든 판정 호출이 공유한다.
     ///
@@ -15,7 +19,7 @@ package enum LoginJudges {
     package static func production(keychainPath: String, environmentUser: String?, systemUserName: String?,
                                    policy: LoginJudgePolicy) -> LoginJudge {
         let store = SecurityCLIKeychain(environment: InjectedLoginKeychainPath(keychainPath: keychainPath),
-                                        runner: SecuritySpawn())
+                                        runner: SecuritySpawn(), readDeadline: agentReadDeadline)
         let reader = LoginKeychainReader(store: store, access: LoginKeychainAccessCheck(keychainPath: keychainPath))
         return LoginJudge(keychain: LoginKeychainRelay(reader: reader),
                           plaintext: LoginFileStatPresence(),
@@ -40,11 +44,13 @@ package enum LoginJudges {
                                         usage: UsageEnvironment, engine: EngineEnv,
                                         credentialsSignal: LaneCredentialsSignal,
                                         lifetimeRemaining: @escaping @Sendable () -> Duration?) -> UsageCollection {
-        let store = SecurityCLIKeychain(environment: InjectedLoginKeychainPath(keychainPath: keychainPath),
-                                        runner: SecuritySpawn())
+        let environment = InjectedLoginKeychainPath(keychainPath: keychainPath)
+        let readingStore = SecurityCLIKeychain(environment: environment, runner: SecuritySpawn(),
+                                               readDeadline: agentReadDeadline)
+        let refreshStore = SecurityCLIKeychain(environment: environment, runner: SecuritySpawn())
         let access = LoginKeychainAccessCheck(keychainPath: keychainPath)
         return UsageCollection.assemble(
-            store: store, access: access,
+            readingStore: readingStore, refreshStore: refreshStore, access: access,
             keychainAccount: LoginKeychainAccount(environmentUser: environmentUser, systemUserName: systemUserName).name,
             usage: usage, engine: engine, credentialsSignal: credentialsSignal, lifetimeRemaining: lifetimeRemaining)
     }
