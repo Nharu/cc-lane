@@ -897,6 +897,7 @@ package struct UsageCollection: Sendable {
                 configuration: configuration, attempt: attempt,
                 refreshDisabled: { FileManager.default.fileExists(atPath: marker.path) },
                 owner: { owners.judgement(of: $0) }, presence: { presence.allowsRequests() },
+                readRetries: { ReadRetryRequest.live(directory: usage.usageDirectory, now: $0) },
                 lifetimeRemaining: lifetimeRemaining),
             install: UsageCollectionInstall(record: usage.usageCollectionInstallFile, marker: marker, now: now))
     }
@@ -929,6 +930,8 @@ actor UsageCollector {
     private let owner: @Sendable (InventoryAccount) -> UsageSlotJudgement
     /// 지금 기기 상태에서 네트워크 요청을 보내도 되는가.
     private let presence: @Sendable () -> Bool
+    /// 주어진 시각에 살아 있는 다시 읽기 요청. 계정 id 마다 누른 시각(ms)이다.
+    private let readRetries: @Sendable (Date) -> [String: Int64]
     /// 범위 안의 값을 고르는 난수.
     private let random: @Sendable (ClosedRange<Int64>) -> Int64
     /// 에이전트 수명 마감까지 남은 시간. 수명이 없으면 nil.
@@ -940,9 +943,13 @@ actor UsageCollector {
     /// 흩은 계정의 다음 시도와 그때의 마지막 시도 시각. 실패 종류를 모르는 읽기 실패는 상태 파일에서 읽을 때 다음 시도가
     /// 앞당겨지므로, 파일의 값만 믿으면 그런 계정이 회차마다 다시 흩어져 시도되지 않는다.
     private var spreadAttempts: [String: (last: Int64, next: Int64)] = [:]
+    /// 이미 시도로 답한 다시 읽기 요청의 누른 시각(ms). 시도 시각은 초까지만 남으므로, 누른 초에 바로 시도하면 시각만으로는
+    /// 답한 요청인지 알 수 없다.
+    private var answeredRetries: [String: Int64] = [:]
 
     init(configuration: Configuration, attempt: UsageCollectionAttempt, refreshDisabled: @escaping @Sendable () -> Bool,
          owner: @escaping @Sendable (InventoryAccount) -> UsageSlotJudgement, presence: @escaping @Sendable () -> Bool,
+         readRetries: @escaping @Sendable (Date) -> [String: Int64] = { _ in [:] },
          lifetimeRemaining: @escaping @Sendable () -> Duration? = { nil },
          random: @escaping @Sendable (ClosedRange<Int64>) -> Int64 = { Int64.random(in: $0) }) {
         self.configuration = configuration
@@ -950,6 +957,7 @@ actor UsageCollector {
         self.refreshDisabled = refreshDisabled
         self.owner = owner
         self.presence = presence
+        self.readRetries = readRetries
         self.random = random
         self.lifetimeRemaining = lifetimeRemaining
         self.now = attempt.now
@@ -963,6 +971,9 @@ actor UsageCollector {
     ///
     /// 시작할 때 기기 상태가 요청을 막으면 보류 블롭이 있는 계정만 돌아 되쓰기까지 하고, 그사이 기기가 깨어나도 이
     /// 회차는 요청하지 않는다. 상태 항목은 다음 시도 시각까지 그대로 둔다.
+    ///
+    /// 아직 답하지 않은 다시 읽기 요청이 있는 계정은 다음 시도 시각과 상관없이 한 번 시도하고, 그 요청이 푸는 판독 유예는
+    /// 무시한다.
     func runRound(accounts: [InventoryAccount], refreshForcedOff: Bool = false) async -> UsageCollectionRound {
         let started = now()
         let roundLimit = configuration.roundLimit
@@ -976,12 +987,15 @@ actor UsageCollector {
         // 메모리에 되쓰지 못한 블롭을 둔 계정은 다음 시도 시각과 상관없이 고르고, 회차 상한이 뒤로 미루지 않게
         // 큐 앞에 둔다 — 그동안 키체인에는 서버가 이미 회전시킨 리프레시 토큰이 남아 있다.
         var due = accounts.filter { pending[$0.id] != nil }
+        let retries = readRetries(started)
         let permitted = presence()
         if permitted {
-            let spread = spreadOverdue(in: &state, startedEpoch: startedEpoch)
+            let requested = unansweredRetries(retries, in: state)
+            let spread = spreadOverdue(in: &state, startedEpoch: startedEpoch, requested: requested)
             due += accounts.filter {
                 pending[$0.id] == nil && !spread.contains($0.id)
-                    && (state.accounts[$0.id]?.nextAttemptAtEpoch ?? 0) <= startedEpoch
+                    && (requested.contains($0.id)
+                        || (state.accounts[$0.id]?.nextAttemptAtEpoch ?? 0) <= startedEpoch)
             }
         }
         let presence = self.presence
@@ -1000,7 +1014,8 @@ actor UsageCollector {
         // 보내지 않고 다음 회차로 넘긴다 — 보낸 뒤에는 되쓰기까지 마쳐야 해서 회차가 상한을 더 넘긴다.
         let tasks = due.map { account in
             (account, pending[account.id], UsageCollectionAttempt.Conditions(
-                readSuspension: Self.readSuspension(ledger, account, now: started), refreshDisabled: disabled,
+                readSuspension: Self.readSuspension(ledger, account, now: started, requestedAt: retries[account.id]),
+                refreshDisabled: disabled,
                 requestAllowed: requestAllowed, presenceAllowed: presenceAllowed,
                 stoppedCredential: state.accounts[account.id].flatMap { $0.isStopped ? $0.stoppedCredential : nil },
                 turnAllowed: { now() < deadline }, owner: { owner(account) }))
@@ -1027,7 +1042,11 @@ actor UsageCollector {
 
         for report in reports {
             applyPending(report)
-            if permitted { apply(report, to: &state) }
+            guard permitted else { continue }
+            apply(report, to: &state)
+            // 기기 상태 때문에 요청하지 못한 시도는 답한 것이 아니다. 다음 회차가 다시 시도한다.
+            if case .failure(_, _, .deviceInactive) = report.result { continue }
+            if let requestedAt = retries[report.accountID] { answeredRetries[report.accountID] = requestedAt }
         }
         if permitted { handedOver = (Set(deferred), OAuthUsageClient.epochSeconds(now())) }
         var writeFailed = false
@@ -1042,9 +1061,10 @@ actor UsageCollector {
 
     /// 다음 시각이 많이 밀린 계정을 이번 회차에서 빼고 다음 시도를 몇 분에 걸쳐 흩는다. 기기가 잠들거나 잠긴 동안 밀린
     /// 요청이 돌아온 순간에 몰리지 않게 한다. 시도한 적 없는 계정, 요청 없이 자격만 보는 멈춘 계정, 보류 블롭이 있는
-    /// 계정은 그대로 둔다. 앞 회차가 시간 상한에 닿아 넘긴 계정도 이어서 도는 회차에서는 그대로 둔다. 돌려주는 값은 다음
-    /// 시도를 다시 잡은 계정이고, 0초로 뽑혔어도 이번 회차에는 시도하지 않는다.
-    private func spreadOverdue(in state: inout UsageCollectionState, startedEpoch: Int64) -> Set<String> {
+    /// 계정, 사람이 다시 읽으라고 요청한 계정은 그대로 둔다. 앞 회차가 시간 상한에 닿아 넘긴 계정도 이어서 도는 회차에서는
+    /// 그대로 둔다. 돌려주는 값은 다음 시도를 다시 잡은 계정이고, 0초로 뽑혔어도 이번 회차에는 시도하지 않는다.
+    private func spreadOverdue(in state: inout UsageCollectionState, startedEpoch: Int64,
+                               requested: Set<String>) -> Set<String> {
         let continues = startedEpoch - handedOver.endedAtEpoch <= UsageCollectionSchedule.overdueSeconds
         spreadAttempts = spreadAttempts.filter { state.accounts[$0.key]?.lastAttemptAtEpoch == $0.value.last }
         for (id, attempt) in spreadAttempts { state.accounts[id]?.nextAttemptAtEpoch = attempt.next }
@@ -1052,13 +1072,23 @@ actor UsageCollector {
         for (id, entry) in state.accounts {
             guard startedEpoch - entry.nextAttemptAtEpoch > UsageCollectionSchedule.overdueSeconds,
                   let last = entry.lastAttemptAtEpoch, !entry.isStopped, pending[id] == nil,
-                  !(continues && handedOver.ids.contains(id)) else { continue }
+                  !requested.contains(id), !(continues && handedOver.ids.contains(id)) else { continue }
             let next = startedEpoch + random(UsageCollectionSchedule.spreadRange)
             state.accounts[id]?.nextAttemptAtEpoch = next
             spreadAttempts[id] = (last, next)
             spread.insert(id)
         }
         return spread
+    }
+
+    /// 아직 답하지 않은 다시 읽기 요청이 있는 계정. 마지막 시도와 같은 초이거나 그 뒤에 누른 요청만 남는다. 요청을 멈춘
+    /// 계정은 다시 읽어도 달라질 것이 없으므로 뺀다.
+    private func unansweredRetries(_ retries: [String: Int64], in state: UsageCollectionState) -> Set<String> {
+        Set(retries.compactMap { id, requestedAt in
+            guard let entry = state.accounts[id], !entry.isStopped, answeredRetries[id] != requestedAt else { return nil }
+            guard let last = entry.lastAttemptAtEpoch else { return id }
+            return OAuthUsageClient.epochSeconds(loginDate(milliseconds: requestedAt)) >= last ? id : nil
+        })
     }
 
     private func applyPending(_ report: UsageAttemptReport) {
@@ -1115,8 +1145,8 @@ actor UsageCollector {
 
     /// 그 계정의 유효한 판독 유예. 원장 항목의 `config_dir` 이 인벤토리와 같을 때만 믿는다.
     private static func readSuspension(_ ledger: LoginFeedLedgerContents, _ account: InventoryAccount,
-                                       now: Date) -> CredentialReadSuspension? {
+                                       now: Date, requestedAt: Int64?) -> CredentialReadSuspension? {
         guard let entry = ledger.entries[account.id], entry.configDir == account.configDir else { return nil }
-        return entry.record.validSuspension(now: now)
+        return entry.record.validSuspension(now: now, requestedAt: requestedAt)
     }
 }

@@ -340,6 +340,28 @@ import Foundation
         }
     }
 
+    /// 실패 종류는 문자열, 다음 시도 시각은 수일 때만 값이다. 없거나 형이 다르면 그 칸만 비고 다른 칸은 그대로다.
+    @Test func collectionFailureKindAndNextAttemptAreReadFieldByField() {
+        func collection(_ extra: [String: Any]) -> CollectionReading? {
+            let base: [String: Any] = ["state": "failed", "reason": "credential-unreadable",
+                                       "attempted_at_epoch": Self.nowEpoch - 30]
+            return Self.usage(collection: base.merging(extra) { $1 }).collection
+        }
+        func expected(_ kind: String?, _ next: Double?) -> CollectionReading {
+            CollectionReading(state: .failed, reason: "credential-unreadable", attemptedAtEpoch: Self.nowEpoch - 30,
+                              succeededAtEpoch: nil, failureKind: kind, nextAttemptAtEpoch: next)
+        }
+        let next = Self.nowEpoch + 1770
+        #expect(collection(["failure_kind": "untrusted-access", "next_attempt_at_epoch": next])
+            == expected("untrusted-access", next))
+        #expect(collection([:]) == expected(nil, nil))
+        #expect(collection(["failure_kind": NSNull(), "next_attempt_at_epoch": NSNull()]) == expected(nil, nil))
+        #expect(collection(["failure_kind": 7, "next_attempt_at_epoch": next]) == expected(nil, next))
+        #expect(collection(["failure_kind": "timed-out", "next_attempt_at_epoch": "1800001770"])
+            == expected("timed-out", nil))
+        #expect(collection(["failure_kind": "timed-out", "next_attempt_at_epoch": true]) == expected("timed-out", nil))
+    }
+
     @Test func accountAbsentFromFileIsUnknown() {
         #expect(Self.decode(Self.fixture()).usage(for: "zz") == .unknown(id: "zz", reason: .accountAbsent))
     }

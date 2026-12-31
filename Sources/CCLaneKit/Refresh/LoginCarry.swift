@@ -183,6 +183,17 @@ package struct LoginCarry: Sendable, Equatable {
                           readFailureKind: readFailureKind, readFailureAt: readFailureAt)
     }
 
+    /// 사람이 다시 읽으라고 요청한 시각(ms)이 마지막 읽기 실패와 같거나 그 뒤면 읽기 억제만 비운다.
+    /// 이어지는 실패의 시계와 나머지 기억은 그대로 잇는다.
+    func released(byReadRequestAt requestedAt: Int64?) -> LoginCarry {
+        guard readSuspension != nil,
+              readRequestReleases(requestedAt, failureAt: readFailureAt.map(loginMilliseconds)) else { return self }
+        return LoginCarry(token: token, revokedGeneration: revokedGeneration, revokedByRemote: revokedByRemote,
+                          readSuspension: nil, readFailingSince: readFailingSince,
+                          remoteHeldUntil: remoteHeldUntil, lastRemoteAttemptAt: lastRemoteAttemptAt,
+                          readFailureKind: readFailureKind, readFailureAt: readFailureAt)
+    }
+
     /// 억제는 같은 슬롯에만 붙는다. 슬롯이 바뀌면 지운다.
     private func readSuspension(keptFor slot: String?) -> LoginReadSuspension? {
         guard let readSuspension, readSuspension.slot == slot else { return nil }
@@ -223,8 +234,11 @@ struct LoginCarryRecord: Codable, Sendable, Equatable {
     /// 지금 유효한 읽기 억제. 접근 거부로 만든 것만 유효하다 — 종류가 없거나 모르는 철자인 기록, 거부가
     /// 아닌 종류의 기록, 이미 끝난 억제는 nil 이다. 끝은 지금부터 거부 억제 길이를 넘지 않는다.
     /// 판정기의 복원, 사용량 수집, 원장 가지치기가 모두 이 함수로 판단한다.
-    func validSuspension(now: Date) -> CredentialReadSuspension? {
-        guard let until = readSuspensionUntil, until > loginMilliseconds(now),
+    ///
+    /// `requestedAt` 은 사람이 다시 읽으라고 요청한 시각(ms)이다. 그 요청이 억제를 푸는 것이면 nil 이다.
+    func validSuspension(now: Date, requestedAt: Int64? = nil) -> CredentialReadSuspension? {
+        guard !readRequestReleases(requestedAt, failureAt: readFailureAt),
+              let until = readSuspensionUntil, until > loginMilliseconds(now),
               let kind = readFailureKind.flatMap(CredentialReadFailureKind.init(rawValue:)),
               kind.isDenial else { return nil }
         let limit = now.addingTimeInterval(loginInterval(LoginJudgePolicy.deniedReadSuspension))
@@ -282,6 +296,14 @@ extension LoginCarry {
                               min(loginDate(milliseconds: $0), now)
                           })
     }
+}
+
+/// 다시 읽기 요청(ms)이 읽기 억제를 푸는가. 마지막 실패와 같은 시각이거나 그 뒤의 요청만 푼다 — 요청 뒤에
+/// 다시 실패했으면 그 요청은 이미 쓰였다. 실패 시각을 모르면 요청이 푼다.
+private func readRequestReleases(_ requestedAt: Int64?, failureAt: Int64?) -> Bool {
+    guard let requestedAt else { return false }
+    guard let failureAt else { return true }
+    return requestedAt >= failureAt
 }
 
 func loginInterval(_ duration: Duration) -> TimeInterval {

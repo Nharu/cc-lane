@@ -212,6 +212,23 @@ import Testing
         #expect(renewed.readSuspension?.until == Self.t0.addingTimeInterval(60 + 3600))
     }
 
+    /// 다시 읽기 요청은 마지막 실패와 같은 시각이거나 그 뒤일 때만 억제를 비우고, 다른 기억은 그대로 둔다.
+    @Test func readRequestReleasesOnlyTheSuspension() {
+        func suspended(_ suspension: LoginReadSuspension?, failureAt: Date?) -> LoginCarry {
+            Self.carry(.revoked, generation: Self.future, byRemote: true, suspension: suspension,
+                       failingSince: Self.t0.addingTimeInterval(-60), heldUntil: Self.t0.addingTimeInterval(120),
+                       lastRemote: Self.t0.addingTimeInterval(-30), kind: .untrustedAccess, failureAt: failureAt)
+        }
+        let suspension = LoginReadSuspension(slot: Self.slot, until: Self.t0.addingTimeInterval(3600))
+        let start = suspended(suspension, failureAt: Self.t0)
+        let failedAt = loginMilliseconds(Self.t0)
+        #expect(start.released(byReadRequestAt: nil) == start)
+        #expect(start.released(byReadRequestAt: failedAt - 1) == start)
+        #expect(start.released(byReadRequestAt: failedAt) == suspended(nil, failureAt: Self.t0))
+        #expect(start.released(byReadRequestAt: failedAt + 1) == suspended(nil, failureAt: Self.t0))
+        #expect(suspended(suspension, failureAt: nil).released(byReadRequestAt: failedAt) == suspended(nil, failureAt: nil))
+    }
+
     @Test func wedgeReleasesCarriedNonOkAfterThePeriod() {
         let since = Self.t0
         let wedgePeriod: TimeInterval = 30 * 60

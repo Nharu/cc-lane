@@ -995,6 +995,110 @@ import Foundation
             + "다시 로그인하면 재개합니다. 실행 2건 사용 중.")
     }
 
+    // MARK: 읽기 보류 줄
+
+    private static func unreadableUsage(_ kind: String?, reason: String = "credential-unreadable",
+                                        state: CollectionReading.State = .failed, stoppedAtEpoch: Double? = nil,
+                                        nextIn: TimeInterval? = 1800) -> AccountUsage {
+        AccountUsage(id: "u1", fiveHour: .unknown(.windowStale), sevenDay: .resetElapsed, exhaustedUntilEpoch: nil,
+                     status: nil,
+                     collection: CollectionReading(state: state, reason: reason, attemptedAtEpoch: nil,
+                                                   succeededAtEpoch: nil, stoppedAtEpoch: stoppedAtEpoch,
+                                                   failureKind: kind,
+                                                   nextAttemptAtEpoch: nextIn.map { now.timeIntervalSince1970 + $0 }))
+    }
+
+    private static func suspensionLine(_ usage: AccountUsage, retrying: Bool = false,
+                                       now: Date = Self.now) -> ReadSuspensionLine? {
+        var row = Self.runnerRow(nil, usage: usage)
+        row.readRetrying = retrying
+        return AccountPresentation.readSuspensionLine(row, now: now, calendar: Self.calendar)
+    }
+
+    /// 보류가 끝나는 시각의 기대 문구. 시각 서식은 절대 시각 함수가 따로 시험된다.
+    private static func untilText(_ seconds: TimeInterval) -> String {
+        AccountPresentation.absoluteResetText(now.addingTimeInterval(seconds), now: now, calendar: calendar)
+    }
+
+    /// 자격을 읽지 못한 실패는 종류로 사유 문구를 가르고, 문구가 없는 종류는 판독 실패다.
+    @Test func credentialFailureKindNamesTheReason() {
+        let phrases: [String?: String] = [
+            "untrusted-access": "키체인 접근 거부", "interaction-not-allowed": "키체인 상호작용 불허",
+            "timed-out": "키체인 시간 초과", "keychain-locked": "키체인 잠김",
+        ]
+        let kinds: [String?] = CredentialReadFailureKind.allCases.map(\.rawValue) + [nil, "brand-new-kind"]
+        for kind in kinds {
+            #expect(AccountPresentation.collectionFailureLine(Self.unreadableUsage(kind))?.reason
+                == phrases[kind] ?? "키체인 판독 실패", "\(kind ?? "없음")")
+        }
+        #expect(AccountPresentation.collectionFailureLine(Self.unreadableUsage("untrusted-access", reason: "rate-limited"))?
+            .reason == "요청 제한")
+    }
+
+    /// 문구표와 거부 종류의 원시 값은 모두 수집기의 종류에 있다.
+    @Test func credentialFailureKindTokensAreKnown() {
+        let known = Set(CredentialReadFailureKind.allCases.map(\.rawValue))
+        #expect(known.isSuperset(of: AccountPresentation.credentialFailureKindTexts.keys))
+        #expect(AccountPresentation.readDenialKinds == [CredentialReadFailureKind.untrustedAccess.rawValue,
+                                                        CredentialReadFailureKind.interactionNotAllowed.rawValue])
+    }
+
+    /// 키체인 거부로 다음 시도가 미뤄진 계정만 보류가 끝나는 시각과 버튼을 보인다.
+    @Test func readSuspensionLineNeedsADenialAndAFutureAttempt() {
+        for kind in ["untrusted-access", "interaction-not-allowed"] {
+            #expect(Self.suspensionLine(Self.unreadableUsage(kind))
+                == ReadSuspensionLine(text: "\(Self.untilText(1800))까지 읽기 보류", offersRetry: true))
+        }
+        let without = [
+            Self.unreadableUsage("timed-out"), Self.unreadableUsage("keychain-locked"), Self.unreadableUsage(nil),
+            Self.unreadableUsage("untrusted-access", reason: "rate-limited"),
+            Self.unreadableUsage("untrusted-access", nextIn: nil),
+            Self.unreadableUsage("untrusted-access", nextIn: 0), Self.unreadableUsage("untrusted-access", nextIn: -1),
+            Self.unreadableUsage("untrusted-access", state: .ok),
+            Self.unreadableUsage("untrusted-access", stoppedAtEpoch: 1_800_000_000),
+            Self.collectionUsage(nil),
+        ]
+        for usage in without {
+            #expect(Self.suspensionLine(usage) == nil, "\(String(describing: usage.collection))")
+        }
+    }
+
+    /// 보류가 다음 날 끝나면 시각 앞에 「내일」이 붙는다.
+    @Test func readSuspensionPastMidnightSaysTomorrow() throws {
+        let midnight = try #require(Self.calendar.dateInterval(of: .day, for: Self.now)?.end)
+        let late = midnight.addingTimeInterval(-40 * 60)
+        let next = midnight.addingTimeInterval(20 * 60)
+        let line = try #require(Self.suspensionLine(
+            Self.unreadableUsage("interaction-not-allowed", nextIn: next.timeIntervalSince(Self.now)), now: late))
+        #expect(line.text.hasPrefix("내일 "))
+        #expect(line.text.hasSuffix("까지 읽기 보류"))
+    }
+
+    /// 다시 읽는 중에는 진행 문구만이고 버튼이 없다. 실패 줄이 없거나 조회가 멈춘 계정은 줄도 없다.
+    @Test func readRetryingReplacesTheSuspension() {
+        let retrying = ReadSuspensionLine(text: "다시 읽는 중", offersRetry: false)
+        #expect(Self.suspensionLine(Self.unreadableUsage("untrusted-access"), retrying: true) == retrying)
+        #expect(Self.suspensionLine(Self.unreadableUsage("untrusted-access", nextIn: -1), retrying: true) == retrying)
+        #expect(Self.suspensionLine(Self.unreadableUsage(nil, state: .ok), retrying: true) == nil)
+        #expect(Self.suspensionLine(Self.collectionUsage(nil), retrying: true) == nil)
+        #expect(Self.suspensionLine(Self.unreadableUsage("untrusted-access", stoppedAtEpoch: 1_800_000_000),
+                                    retrying: true) == nil)
+    }
+
+    /// 접근성 문장은 창 문장, 실패 줄, 보류 줄, 실행 수 줄 순서다.
+    @Test func readSuspensionJoinsTheCardSentence() {
+        func label(_ kind: String, retrying: Bool = false) -> String {
+            var row = Self.runnerRow(2, usage: Self.unreadableUsage(kind))
+            row.readRetrying = retrying
+            return AccountPresentation.accountCardAccessibilityLabel(row: row, now: Self.now, calendar: Self.calendar)
+        }
+        let head = "u1. 5시간 사용률 알 수 없음. 주간 창 리셋됨. 사용량 조회 실패, "
+        #expect(label("untrusted-access")
+            == head + "키체인 접근 거부. \(Self.untilText(1800))까지 읽기 보류. 실행 2건 사용 중.")
+        #expect(label("untrusted-access", retrying: true) == head + "키체인 접근 거부. 다시 읽는 중. 실행 2건 사용 중.")
+        #expect(label("timed-out") == head + "키체인 시간 초과. 실행 2건 사용 중.")
+    }
+
     // MARK: 대여 상태
 
     private static func lendingUsage(_ lending: LendingReading?) -> AccountUsage {

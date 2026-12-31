@@ -19,6 +19,8 @@ protocol MenuActions: AnyObject {
     func useResetPass(account: String, passID: String)
     func setResetPassKind(passID: String, kind: ResetPassKind)
     func removeResetPass(passID: String)
+    /// 키체인 거부로 보류한 계정의 읽기를 보류가 끝나기 전에 한 번 다시 시도한다.
+    func retryRead(account: String)
     func quit()
 }
 
@@ -87,6 +89,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
     private let configQueue = DispatchQueue(label: "cc-lane.app.config-watch")
     /// 리셋권 기록 쓰기. 잠금을 기다릴 수 있으므로 메인에서 하지 않는다.
     private let resetPassQueue = DispatchQueue(label: "cc-lane.app.reset-pass")
+    /// 다시 읽기 요청 쓰기. 파일을 쓰므로 메인에서 하지 않고, 직렬이라 누른 순서대로 쓴다.
+    private let readRetryQueue = DispatchQueue(label: "cc-lane.app.read-retry")
     /// 발행 에이전트 확인. 등록은 첫 실행 줄을 기다리며 스레드를 재우므로 메인과 협력 풀 밖에서 한다.
     private let publishAgentQueue = DispatchQueue(label: "cc-lane.app.publish-agent")
 
@@ -115,6 +119,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
     private var registrationFollowUp: RegistrationFollowUp?
     /// 정규 틱 사이의 다음 확인 틱이 이미 예약돼 있다. 계정 등록 후속 확인과 새 발행을 기다리는 확인이 함께 쓴다.
     private var followUpCheckScheduled = false
+    /// 다시 읽기를 누른 계정의 결과가 발행될 때까지의 후속 확인.
+    private var readRetryFollowUp = ReadRetryFollowUp()
+    /// 다시 읽기 후속 확인의 다음 틱이 이미 예약돼 있다.
+    private var readRetryCheckScheduled = false
     private var workspaceObservers: [NSObjectProtocol] = []
 
     override init() {
@@ -513,6 +521,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
             let now = Date()
             engineState.applyTick(result, at: now)
             scheduleNextCheck(after: result, now: now)
+            advanceReadRetryFollowUp(result, now: now)
             await engineState.notifications.refresh()
             exportState()
         } while tickPending
@@ -546,6 +555,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.followUpCheckScheduled = false
+                Task { await self.tick() }
+            }
+        }
+    }
+
+    /// 다시 읽기 후속 확인에 틱 결과를 넘기고, 끝난 계정을 카드에서 내린다. 기다리는 계정이 남고 예약된 확인이 없을 때만
+    /// 다음 틱을 메인 큐에 예약한다.
+    private func advanceReadRetryFollowUp(_ result: TickResult, now: Date) {
+        guard !readRetryFollowUp.accounts.isEmpty else { return }
+        let next = readRetryFollowUp.advance(after: result, now: now)
+        engineState.applyReadRetrying(readRetryFollowUp.accounts)
+        guard case .checkAfter(let interval) = next, !readRetryCheckScheduled else { return }
+        readRetryCheckScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + interval) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.readRetryCheckScheduled = false
                 Task { await self.tick() }
             }
         }
@@ -816,6 +842,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuActions {
         writeResetPass("삭제") { store, now in
             try store.remove(passID: passID, now: now)
         }
+    }
+
+    /// 요청을 전용 큐에서 쓰고, 쓰였으면 카드를 다시 읽는 중으로 바꾼다. 쓰지 못하면 카드는 그대로이고 로그만 남는다.
+    func retryRead(account: String) {
+        let environment = ProcessInfo.processInfo.environment
+        guard let usage = try? UsageEnvironment.resolve(home: environment["HOME"],
+                                                        xdgConfigHome: environment["XDG_CONFIG_HOME"],
+                                                        xdgStateHome: environment["XDG_STATE_HOME"])
+        else {
+            Self.log.error("read retry not requested: usage directory unresolved")
+            return
+        }
+        let directory = usage.usageDirectory
+        let pressed = Date()
+        readRetryQueue.async { [weak self] in
+            do {
+                try ReadRetryRequest.request(account: account, at: pressed, directory: directory)
+            } catch {
+                let reason = String(describing: error)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        Self.log.error("read retry not requested: \(reason, privacy: .private)")
+                    }
+                }
+                return
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.readRetryRequested(account, at: pressed) }
+            }
+        }
+    }
+
+    private func readRetryRequested(_ account: String, at pressed: Date) {
+        readRetryFollowUp.press(account, at: pressed)
+        engineState.applyReadRetrying(readRetryFollowUp.accounts)
+        Task { await tick() }
     }
 
     /// 리셋권 기록 쓰기를 전용 큐에서 한다. 결과는 다음 틱이 보이고, 실패만 대화상자로 알린다.

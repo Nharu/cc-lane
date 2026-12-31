@@ -80,6 +80,7 @@ package enum LoginFeed {
             ledgerFile: LoginFeedLedger.file(in: directory),
             assemble: assemble,
             publishRequest: { PublishRequest.token(directory: directory) },
+            readRetries: { ReadRetryRequest.live(directory: directory, now: $0) },
             collectionAccounts: { try? publisher.inventoryAccounts() })
         let loop = LoginFeedLoop(wiring: wiring, policy: policy, o7Fallback: o7 == .fallback,
                                  userEnvironmentSet: userEnvironmentSet, pacing: pacing)

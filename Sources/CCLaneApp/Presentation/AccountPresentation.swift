@@ -22,6 +22,8 @@ struct AccountRow: Identifiable, Equatable, Sendable {
     /// 사용량 파일은 유효한데 이 계정이 아직 실리지 않았다 — 등록 직후 첫 발행 전이다. 카드는 창 막대 대신 확인 중
     /// 문구를 보인다.
     var usagePending = false
+    /// 「지금 다시 읽기」를 누른 뒤 결과를 기다리는 중이다.
+    var readRetrying = false
 }
 
 /// 계정 카드의 역할. 인벤토리 항목의 무인 상태와 대화형 예약·대여 등록·발행 전용에서 정한다.
@@ -205,6 +207,13 @@ struct CollectionFailureLine: Equatable, Sendable {
     }
 }
 
+/// 실패 줄 바로 아래의 읽기 보류 줄. 보류가 끝나는 시각이나 다시 읽는 중임을 보인다.
+struct ReadSuspensionLine: Equatable, Sendable {
+    let text: String
+    /// 오른쪽 끝에 「지금 다시 읽기」 버튼을 보인다. 다시 읽는 중에는 거짓이다.
+    let offersRetry: Bool
+}
+
 /// 머리말 오른쪽의 갱신 표지.
 struct UpdateMark: Equatable, Sendable {
     let text: String
@@ -255,10 +264,12 @@ enum AccountPresentation {
     /// `resetPasses` 가 `nil` 이면 기록을 읽지 않은 것이고 리셋권 칸은 비어 있다. `now` 는 epoch 초다. `ccCmds` 는
     /// 리셋권 요약 줄의 종류 이름에 넘기는 판정이다. `occupancy` 는 인벤토리 id 로 키를 잡은 산 임대 수이고, `nil` 이면
     /// 모든 행의 실행 수가 `nil` 이다. `inventory` 는 인벤토리 계정 목록이고, 계정 집합에 더하며 행의 역할을 같은 id 의
-    /// 항목에서 정한다 — `nil` 이거나 그 id 가 없으면 역할이 `nil` 이다.
+    /// 항목에서 정한다 — `nil` 이거나 그 id 가 없으면 역할이 `nil` 이다. `readRetrying` 은 다시 읽기의 결과를 기다리는
+    /// 계정이다.
     static func rows(usage: UsageSnapshot, config: PolicyConfig, resetPasses: ResetPassRead? = nil, now: Int64 = 0,
                      calendar: Calendar = .autoupdatingCurrent, ccCmds: CCCmdsPresence = .present,
-                     occupancy: [String: Int]? = nil, inventory: [InventoryAccount]? = nil) -> [AccountRow] {
+                     occupancy: [String: Int]? = nil, inventory: [InventoryAccount]? = nil,
+                     readRetrying: Set<String> = []) -> [AccountRow] {
         var roles: [String: AccountRole] = [:]
         for account in inventory ?? [] where roles[account.id] == nil {
             roles[account.id] = role(of: account)
@@ -286,6 +297,7 @@ enum AccountPresentation {
             }
             row.runnerCount = occupancy.map { $0[id] ?? 0 }
             row.usagePending = usage.fileFailure == nil && usage.accounts[id] == nil
+            row.readRetrying = readRetrying.contains(id)
             return row
         }
     }
@@ -752,13 +764,52 @@ enum AccountPresentation {
         "network-error": "연결 실패",
     ]
 
+    /// 자격을 읽지 못한 사유의 토큰. 이 사유만 실패 종류로 문구를 가른다.
+    private static let credentialUnreadableReason = "credential-unreadable"
+
+    /// 자격 읽기 실패 종류(발행본 `collection.failure_kind` 의 원시 값) → 문구. 없는 종류는 사유 문구를 쓴다.
+    static let credentialFailureKindTexts: [String: String] = [
+        "untrusted-access": "키체인 접근 거부",
+        "interaction-not-allowed": "키체인 상호작용 불허",
+        "timed-out": "키체인 시간 초과",
+        "keychain-locked": "키체인 잠김",
+    ]
+
+    /// 읽기를 보류하게 하는 거부 종류.
+    static let readDenialKinds: Set<String> = ["untrusted-access", "interaction-not-allowed"]
+
+    static let readRetryTitle = "지금 다시 읽기"
+    static let readRetryingText = "다시 읽는 중"
+
+    /// 수집 실패의 사유 문구.
+    private static func collectionReasonText(_ collection: CollectionReading) -> String? {
+        guard let reason = collection.reason else { return nil }
+        if reason == credentialUnreadableReason, let kind = collection.failureKind,
+           let text = credentialFailureKindTexts[kind] { return text }
+        return collectionReasonTexts[reason]
+    }
+
+    /// 계정 카드의 읽기 보류 줄. 다시 읽는 중이면 그 문구이고, 아니면 키체인 거부로 다음 시도가 미뤄진 동안만 보류가
+    /// 끝나는 시각이다. 실패 줄이 없거나 조회가 멈춘 계정은 `nil` 이다.
+    static func readSuspensionLine(_ row: AccountRow, now: Date, calendar: Calendar = .autoupdatingCurrent,
+                                   locale: Locale = .autoupdatingCurrent) -> ReadSuspensionLine? {
+        guard let collection = row.usage.collection, collection.state == .failed,
+              collection.stoppedAtEpoch == nil else { return nil }
+        if row.readRetrying { return ReadSuspensionLine(text: readRetryingText, offersRetry: false) }
+        guard collection.reason == credentialUnreadableReason,
+              let kind = collection.failureKind, readDenialKinds.contains(kind),
+              let next = collection.nextAttemptAtEpoch, next > now.timeIntervalSince1970 else { return nil }
+        let until = absoluteResetText(Date(timeIntervalSince1970: next), now: now, calendar: calendar, locale: locale)
+        return ReadSuspensionLine(text: "\(until)까지 읽기 보류", offersRetry: true)
+    }
+
     /// 계정 카드의 사용량 조회 실패 줄. 수집 상태가 `failed` 일 때만 값이고, `ok`·`pending`·칸 없음은 `nil` 이다. 멈춘
     /// 시각이 있으면 멈춤 제목과 재개 안내를 낸다.
     static func collectionFailureLine(_ usage: AccountUsage) -> CollectionFailureLine? {
         guard let collection = usage.collection, collection.state == .failed else { return nil }
         let isStopped = collection.stoppedAtEpoch != nil
         return CollectionFailureLine(title: isStopped ? collectionStoppedTitle : collectionFailureTitle,
-                                     reason: collection.reason.flatMap { collectionReasonTexts[$0] },
+                                     reason: collectionReasonText(collection),
                                      hint: isStopped ? collectionStoppedHint : nil)
     }
 
@@ -780,8 +831,8 @@ enum AccountPresentation {
     /// 계정 카드 한 요소의 문장. 머리는 id, 기증 설명이 있으면 `, 기증 중, <설명>`, 역할이 있으면 `, <역할 문구>`
     /// 순서다 — 역할 문구는 카드 오른쪽 위와 같은 ``AccountRole/label`` 이다. 창 문장은 카드가 그리는 막대 행
     /// (`visibleWindows`)만 읽고, 행마다 단계·창 경과·예상 소진을 화면과 같이 더한다. 확인 중 카드는 창 문장 대신
-    /// 확인 중 문구를 읽는다. 창 문장 뒤에는 사용량 조회 실패 줄(멈췄으면 재개 안내까지), 실행 수 줄 순서로 있는
-    /// 것만 온다. 실행 수 줄은 `suppressesRunnerLine` 이 참이면 카드와 같이 넣지 않는다.
+    /// 확인 중 문구를 읽는다. 창 문장 뒤에는 사용량 조회 실패 줄(멈췄으면 재개 안내까지), 읽기 보류 줄, 실행 수 줄
+    /// 순서로 있는 것만 온다. 실행 수 줄은 `suppressesRunnerLine` 이 참이면 카드와 같이 넣지 않는다.
     static func accountCardAccessibilityLabel(row: AccountRow, now: Date, donorDescription: String? = nil,
                                               suppressesRunnerLine: Bool = false,
                                               calendar: Calendar = .autoupdatingCurrent,
@@ -794,6 +845,7 @@ enum AccountPresentation {
         }
         var text = "\(head). " + windows.map { "\($0)." }.joined(separator: " ")
         if let line = collectionFailureLine(row.usage) { text += " \(line.accessibilityText)." }
+        if let line = readSuspensionLine(row, now: now, calendar: calendar, locale: locale) { text += " \(line.text)." }
         if let line = runnerLine(row: row, suppressed: suppressesRunnerLine) { text += " \(line)." }
         return text
     }

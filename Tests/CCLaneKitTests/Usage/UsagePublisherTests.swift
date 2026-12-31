@@ -51,7 +51,9 @@ import Foundation
                 "reason": null,
                 "attempted_at_epoch": 1799999940,
                 "succeeded_at_epoch": 1799999940,
-                "stopped_at_epoch": null
+                "stopped_at_epoch": null,
+                "failure_kind": null,
+                "next_attempt_at_epoch": null
               },
               "five_hour_limit": {
                 "state": "limited",
@@ -81,7 +83,9 @@ import Foundation
                 "reason": null,
                 "attempted_at_epoch": null,
                 "succeeded_at_epoch": null,
-                "stopped_at_epoch": null
+                "stopped_at_epoch": null,
+                "failure_kind": null,
+                "next_attempt_at_epoch": null
               },
               "five_hour_limit": {
                 "state": "unknown",
@@ -149,7 +153,8 @@ import Foundation
         guard case .present(.object(let collection)) = account.get("collection") else {
             Issue.record("collection 모양이 다르다"); return
         }
-        #expect(collection.keys == ["state", "reason", "attempted_at_epoch", "succeeded_at_epoch", "stopped_at_epoch"])
+        #expect(collection.keys == ["state", "reason", "attempted_at_epoch", "succeeded_at_epoch", "stopped_at_epoch",
+                                    "failure_kind", "next_attempt_at_epoch"])
         guard case .present(.object(let limit)) = account.get("five_hour_limit") else {
             Issue.record("five_hour_limit 모양이 다르다"); return
         }
@@ -320,7 +325,9 @@ import Foundation
                 "reason": "rate-limited",
                 "attempted_at_epoch": 1799999970,
                 "succeeded_at_epoch": 1799999100,
-                "stopped_at_epoch": null
+                "stopped_at_epoch": null,
+                "failure_kind": null,
+                "next_attempt_at_epoch": 1800000270
               },
         """))
     }
@@ -346,7 +353,9 @@ import Foundation
                 "reason": "unauthorized",
                 "attempted_at_epoch": 1799999970,
                 "succeeded_at_epoch": null,
-                "stopped_at_epoch": 1799999970
+                "stopped_at_epoch": 1799999970,
+                "failure_kind": null,
+                "next_attempt_at_epoch": 1800000270
               },
         """))
         #expect(!written.contains("0123456789abcdef"))
@@ -369,28 +378,48 @@ import Foundation
                 "reason": "token-expired",
                 "attempted_at_epoch": 1799999970,
                 "succeeded_at_epoch": null,
-                "stopped_at_epoch": null
+                "stopped_at_epoch": null,
+                "failure_kind": null,
+                "next_attempt_at_epoch": 1800000270
               },
         """))
     }
 
-    /// 수집 상태의 자격 실패 종류는 발행 문서에 실리지 않는다. 종류가 있든 없든 발행 바이트가 같다.
-    @Test func credentialFailureKindIsNotPublished() throws {
+    /// 자격을 읽지 못한 계정은 실패 종류와 다음 시도 시각을 싣는다. 종류를 남기지 않은 실패는 종류만 `null` 이다.
+    @Test func credentialFailureCarriesItsKindAndTheNextAttempt() throws {
         let fixture = try UsageFixture(trash: trash)
         let work = try fixture.account("work", org: UsageFixture.orgA)
         try fixture.writeInventory([("work", work)])
-        try fixture.writeCollection([UsageFixture.failed("work", reason: .credentialUnreadable, kind: .untrustedAccess)])
-        #expect(UsageCollectionStore.load(from: fixture.usageCollectionFile).accounts["work"]?.lastFailureKind
-            == .untrustedAccess)
+        try fixture.writeCollection([UsageFixture.failed("work", reason: .credentialUnreadable, kind: .untrustedAccess,
+                                                         nextAttemptIn: 1770)])
         _ = try fixture.publisher().publishOnce(now: UsageFixture.now)
-        let written = try text(fixture)
-        #expect(written.contains("\"reason\": \"credential-unreadable\","))
-        #expect(!written.contains("failure_kind"))
-        #expect(!written.contains("untrusted-access"))
+        #expect(try text(fixture).contains("""
+              "collection": {
+                "state": "failed",
+                "reason": "credential-unreadable",
+                "attempted_at_epoch": 1799999970,
+                "succeeded_at_epoch": null,
+                "stopped_at_epoch": null,
+                "failure_kind": "untrusted-access",
+                "next_attempt_at_epoch": 1800001770
+              },
+        """))
 
         try fixture.writeCollection([UsageFixture.failed("work", reason: .credentialUnreadable)])
         _ = try fixture.publisher().publishOnce(now: UsageFixture.now)
-        #expect(try text(fixture) == written)
+        let withoutKind = try text(fixture)
+        #expect(withoutKind.contains("\"reason\": \"credential-unreadable\","))
+        #expect(withoutKind.contains("\"failure_kind\": null,"))
+    }
+
+    /// 성공했거나 시도한 적이 없는 항목은 종류와 다음 시도 시각을 남겨 두었어도 싣지 않는다.
+    @Test func onlyAFailureCarriesTheKindAndTheNextAttempt() {
+        let ok = UsageCollectionStatus(UsageCollectionEntry(configDir: "/x", lastAttemptAtEpoch: 10, lastReason: nil,
+                                                            nextAttemptAtEpoch: 20, lastFailureKind: .untrustedAccess))
+        #expect(ok == UsageCollectionStatus(state: .ok, reason: nil, attemptedAtEpoch: 10, succeededAtEpoch: nil))
+        let pending = UsageCollectionStatus(UsageCollectionEntry(configDir: "/x", nextAttemptAtEpoch: 20,
+                                                                 lastFailureKind: .untrustedAccess))
+        #expect(pending == .pending)
     }
 
     /// 응답이 보고하지 않은 창(`null`)은 `null` 로 싣고, 리셋 시각이 없는 창은 리셋을 `null` 로 싣는다.

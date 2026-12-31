@@ -348,6 +348,17 @@ final class LoginFeedTestPublishRequest: Sendable {
     var token: String? { state.withLock { $0 } }
 }
 
+/// 다시 읽기 요청 파일 대역. 계정 id 마다 누른 시각(ms)이다.
+final class LoginFeedTestReadRetries: Sendable {
+    private let state = OSAllocatedUnfairLock<[String: Int64]>(initialState: [:])
+
+    func set(_ id: String, at pressed: Int64) {
+        state.withLock { $0[id] = pressed }
+    }
+
+    var requests: [String: Int64] { state.withLock { $0 } }
+}
+
 enum LoginFeedFixture {
     /// profile 원격 확인을 허용하는 정책. 원격 경로를 기대하는 루프 시험이 이 정책의 판정기를 쓴다.
     static let policy = LoginJudgePolicy(remoteCheckAllowed: { true })!
@@ -391,6 +402,7 @@ struct LoginFeedHarness {
     let sink: LoginFeedLedgerSink
     let inventory: LoginFeedTestInventory
     let publishRequest: LoginFeedTestPublishRequest
+    let readRetries: LoginFeedTestReadRetries
     let judge: LoginFeedTestJudge
     let assembler: LoginFeedAssembler
     let loop: LoginFeedLoop
@@ -421,6 +433,8 @@ struct LoginFeedHarness {
         self.inventory = inventory
         let publishRequest = LoginFeedTestPublishRequest()
         self.publishRequest = publishRequest
+        let readRetries = LoginFeedTestReadRetries()
+        self.readRetries = readRetries
         let judge = LoginFeedTestJudge(inner ?? LoginFeedFixture.rig(names, clock: clocks.wall).judge)
         self.judge = judge
         let assembler = LoginFeedAssembler(steps, judge: judge, collection: collection?.collection,
@@ -444,6 +458,7 @@ struct LoginFeedHarness {
             ledgerFile: LoginFeedLedger.file(in: directory),
             assemble: { try assembler.assemble() },
             publishRequest: { publishRequest.token },
+            readRetries: { _ in readRetries.requests },
             collectionAccounts: {
                 inventory.subjects?.map { BorrowPolicyFixture.account($0.id, configDir: $0.configDir) }
             })
@@ -476,6 +491,13 @@ struct LoginFeedHarness {
 
     func poll() async {
         loop.pollNow()
+        await loop.settle()
+    }
+
+    /// 폴 한 번이 연 수집 회차와 그 뒤의 발행까지 기다린다.
+    func pollAndCollect() async {
+        await poll()
+        await loop.collectionSettled()
         await loop.settle()
     }
 

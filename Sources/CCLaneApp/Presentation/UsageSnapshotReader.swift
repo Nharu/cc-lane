@@ -103,6 +103,10 @@ struct CollectionReading: Equatable, Sendable {
     let succeededAtEpoch: Double?
     /// 인증 거부가 이어져 이 계정의 수집을 멈춘 시각. 멈추지 않았거나 값이 정수가 아니면 `nil` 이다.
     var stoppedAtEpoch: Double? = nil
+    /// 자격 읽기 실패의 종류. 발행본의 원시 값 그대로이고, 표시 문구는 아는 값만 옮긴다.
+    var failureKind: String? = nil
+    /// 실패한 계정의 다음 시도 시각.
+    var nextAttemptAtEpoch: Double? = nil
 }
 
 /// 계정 하나의 사용량.
@@ -240,7 +244,9 @@ struct UsageSnapshotReader: Sendable {
             reason: object["reason"] as? String,
             attemptedAtEpoch: number(object["attempted_at_epoch"]),
             succeededAtEpoch: number(object["succeeded_at_epoch"]),
-            stoppedAtEpoch: number(object["stopped_at_epoch"]).flatMap { $0 == $0.rounded() ? $0 : nil })
+            stoppedAtEpoch: number(object["stopped_at_epoch"]).flatMap { $0 == $0.rounded() ? $0 : nil },
+            failureKind: object["failure_kind"] as? String,
+            nextAttemptAtEpoch: number(object["next_attempt_at_epoch"]))
     }
 
     /// 행의 `five_hour_limit` 객체. `state` 가 문자열 `unlimited` 일 때만 참이다 — 모르는 값을 한도 없음으로
