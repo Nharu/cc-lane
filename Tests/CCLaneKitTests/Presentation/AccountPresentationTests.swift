@@ -19,11 +19,17 @@ import Foundation
 
     private static func row(_ id: String, fiveHour: WindowReading, sevenDay: WindowReading = .unknown(.windowAbsent),
                             showsInMenuBar: Bool = true, role: AccountRole? = nil,
-                            exhaustedUntil: Double? = nil, unlimited: Bool = false) -> AccountRow {
+                            exhaustedUntil: Double? = nil, unlimited: Bool = false,
+                            limit: FiveHourLimitReading? = nil,
+                            collection: CollectionReading.State? = nil) -> AccountRow {
         AccountRow(id: id,
                    usage: AccountUsage(id: id, fiveHour: fiveHour, sevenDay: sevenDay,
                                        exhaustedUntilEpoch: exhaustedUntil, status: "allowed",
-                                       fiveHourUnlimited: unlimited),
+                                       fiveHourLimit: unlimited ? .unlimited : limit,
+                                       collection: collection.map {
+                                           CollectionReading(state: $0, reason: nil, attemptedAtEpoch: nil,
+                                                             succeededAtEpoch: nil)
+                                       }),
                    showsInMenuBar: showsInMenuBar, role: role)
     }
 
@@ -218,7 +224,7 @@ import Foundation
 
     @Test func borrowingTitleShowsEllipsisAndHomeReset() {
         let title = Self.title(borrow: Self.borrow(.borrowing))
-        #expect(title.text == "cc\u{2192}u3 \u{2026} \u{00B7} 15:30")
+        #expect(title.text == "cc\u{2192}u3 \u{2026}  15:30")
         #expect(title.ring == .utilization(0.15))
         #expect(title.tone == .normal)
         #expect(title.prefix == "cc\u{2192}u3")
@@ -229,7 +235,7 @@ import Foundation
 
     @Test func borrowedTitleShowsDonorUtilizationAndHomeReset() {
         let normal = Self.title(borrow: Self.borrow(.borrowed))
-        #expect(normal.text == "cc\u{2192}u3 15% \u{00B7} 15:30")
+        #expect(normal.text == "cc\u{2192}u3 15%  15:30")
         #expect(normal.ring == .utilization(0.15))
         #expect(normal.tone == .normal)
         #expect(normal.value == "15%")
@@ -238,18 +244,18 @@ import Foundation
 
         let critical = Self.title(borrow: Self.borrow(.borrowed, donorFiveHour: .known(utilization: 0.96, resetsAtEpoch: nil)),
                                   differentiate: true)
-        #expect(critical.text == "cc\u{2192}u3 96% ! \u{00B7} 15:30")
+        #expect(critical.text == "cc\u{2192}u3 96% !  15:30")
         #expect(critical.value == "96% !")
         #expect(critical.ring == .utilization(0.96))
         #expect(critical.tone == .critical)
 
         let unknown = Self.title(borrow: Self.borrow(.borrowed, donorFiveHour: .unknown(.accountAbsent)))
-        #expect(unknown.text == "cc\u{2192}u3 ? \u{00B7} 15:30")
+        #expect(unknown.text == "cc\u{2192}u3 ?  15:30")
         #expect(unknown.ring == .unknown)
         #expect(unknown.tone == nil)
 
         let elapsed = Self.title(borrow: Self.borrow(.borrowed, donorFiveHour: .resetElapsed))
-        #expect(elapsed.text == "cc\u{2192}u3 리셋 \u{00B7} 15:30")
+        #expect(elapsed.text == "cc\u{2192}u3 리셋  15:30")
         #expect(elapsed.ring == .baseline)
         #expect(elapsed.tone == nil)
     }
@@ -260,7 +266,7 @@ import Foundation
         let unlimitedDonor = Self.row("u3", fiveHour: .known(utilization: 0, resetsAtEpoch: nil),
                                       sevenDay: .known(utilization: 0.93, resetsAtEpoch: nil), unlimited: true)
         let borrowed = Self.title(rows: [interactive, unlimitedDonor], borrow: Self.borrow(.borrowed))
-        #expect(borrowed.text == "cc\u{2192}u3 93% \u{00B7} 15:30")
+        #expect(borrowed.text == "cc\u{2192}u3 93%  15:30")
         #expect(borrowed.ring == .utilization(0.93))
         #expect(borrowed.tone == .critical)
         #expect(borrowed.accessibilityLabel
@@ -287,23 +293,23 @@ import Foundation
 
         // 반환 중은 기증자 사용률을 그리지 않아 한도와 무관하다.
         let returning = Self.title(rows: [interactive, unlimitedDonor], borrow: Self.borrow(.returning))
-        #expect(returning.text == "cc\u{2190}u3 \u{2026} \u{00B7} 15:30")
+        #expect(returning.text == "cc\u{2190}u3 \u{2026}  15:30")
         #expect(returning.ring == .baseline)
     }
 
     @Test func borrowedTitleHomeResetUnknownAndPast() {
         let unknown = Self.title(borrow: Self.borrow(.borrowed, homeResetsAt: nil))
-        #expect(unknown.text == "cc\u{2192}u3 15% \u{00B7} --:--")
+        #expect(unknown.text == "cc\u{2192}u3 15%  --:--")
         #expect(unknown.accessibilityLabel.hasSuffix("홈 리셋 시각 모름"))
 
         let past = Self.title(borrow: Self.borrow(.borrowed, homeResetsAt: Self.at(-0.25)))
-        #expect(past.text == "cc\u{2192}u3 15% \u{00B7} 리셋됨")
+        #expect(past.text == "cc\u{2192}u3 15%  리셋됨")
         #expect(past.accessibilityLabel.hasSuffix("홈 리셋 지남"))
     }
 
     @Test func returningTitleAddsResetOnlyWhenInTheFuture() {
         let future = Self.title(borrow: Self.borrow(.returning))
-        #expect(future.text == "cc\u{2190}u3 \u{2026} \u{00B7} 15:30")
+        #expect(future.text == "cc\u{2190}u3 \u{2026}  15:30")
         #expect(future.ring == .baseline)
         #expect(future.tone == nil)
         #expect(future.accessibilityLabel == "cc-lane, u3 를 cc 로 반환 중, 홈 리셋 오늘 15시 30분")
@@ -318,7 +324,7 @@ import Foundation
 
     @Test func returningOverdueIsAWarningCapsuleWithoutReset() {
         let title = Self.title(borrow: Self.borrow(.returning, publishOverdue: true))
-        #expect(title.text == "cc\u{2190}u3 ! \u{00B7} 15:30")
+        #expect(title.text == "cc\u{2190}u3 !  15:30")
         #expect(title.ring == .baseline)
         #expect(title.tone == .elevated)
         #expect(title.value == "!")
@@ -328,12 +334,12 @@ import Foundation
     @Test func titleDropsWeekdayWhenItDoesNotFit() {
         let twoDays = Self.borrow(.borrowed, homeResetsAt: Self.at(48 + 2))
         let wide = Self.title(borrow: twoDays)
-        #expect(wide.text == "cc\u{2192}u3 15% \u{00B7} 월 16:00")
+        #expect(wide.text == "cc\u{2192}u3 15%  월 16:00")
         let narrow = Self.title(borrow: twoDays, fits: { !$0.contains("월 ") })
-        #expect(narrow.text == "cc\u{2192}u3 15% \u{00B7} 16:00")
+        #expect(narrow.text == "cc\u{2192}u3 15%  16:00")
         // 요일을 떼도 안 맞으면 그 이상 줄이지 않는다 — 퍼센트와 화살표는 남는다.
         let stubborn = Self.title(borrow: twoDays, fits: { _ in false })
-        #expect(stubborn.text == "cc\u{2192}u3 15% \u{00B7} 16:00")
+        #expect(stubborn.text == "cc\u{2192}u3 15%  16:00")
     }
 
     @Test func longDonorIDIsMiddleTruncatedInTheTitleOnly() {
@@ -343,6 +349,165 @@ import Foundation
         let title = Self.title(borrow: Self.borrow(.borrowed, donor: "donor-long"))
         #expect(title.text.hasPrefix("cc\u{2192}don\u{2026}ng "))
         #expect(title.accessibilityLabel.contains("donor-long"))
+    }
+
+    // MARK: 5시간 한도 판정 전
+
+    /// 5시간 창이 빈 행. 기본값은 판정 전(판정 `unknown`, 조회 성공)이다.
+    private static func undetermined(_ id: String, sevenDay: WindowReading = .unknown(.windowAbsent),
+                                     limit: FiveHourLimitReading? = .unknown,
+                                     collection: CollectionReading.State? = .ok) -> AccountRow {
+        row(id, fiveHour: .unknown(.windowAbsent), sevenDay: sevenDay, limit: limit, collection: collection)
+    }
+
+    /// 판정이 `unknown`, 5시간 창이 없음, 조회가 성공일 때만 판정 전이다. 하나라도 다르면 문구도 없고 제목 창도
+    /// 한도만 따른다.
+    @Test func undeterminedNeedsAllThreeConditions() {
+        let yes = Self.undetermined("a").usage
+        #expect(AccountPresentation.fiveHourUndetermined(yes))
+        #expect(AccountPresentation.titleSpan(yes) == .sevenDay)
+        #expect(AccountPresentation.visibleWindows(yes) == [.fiveHour, .sevenDay])
+
+        let absent = WindowReading.unknown(.windowAbsent)
+        let others: [AccountUsage] = [
+            Self.undetermined("a", collection: .failed).usage,
+            Self.undetermined("a", collection: .pending).usage,
+            Self.undetermined("a", collection: nil).usage,
+            Self.undetermined("a", limit: .limited).usage,
+            Self.undetermined("a", limit: nil).usage,
+            Self.row("a", fiveHour: .unknown(.windowStale), limit: .unknown, collection: .ok).usage,
+            Self.row("a", fiveHour: .unknown(.windowMalformed), limit: .unknown, collection: .ok).usage,
+            Self.row("a", fiveHour: .unknown(.sourceWithoutTTL), limit: .unknown, collection: .ok).usage,
+            Self.row("a", fiveHour: .resetElapsed, limit: .unknown, collection: .ok).usage,
+            Self.row("a", fiveHour: .known(utilization: 0.1, resetsAtEpoch: nil), limit: .unknown, collection: .ok).usage,
+            .unknown(id: "a", reason: .fileStale),
+        ]
+        for usage in others {
+            #expect(!AccountPresentation.fiveHourUndetermined(usage), "\(usage)")
+            #expect(AccountPresentation.windowNote(usage, .fiveHour) == nil, "\(usage)")
+            #expect(AccountPresentation.titleSpan(usage) == .fiveHour, "\(usage)")
+        }
+        let unlimited = Self.row("a", fiveHour: absent, unlimited: true, collection: .ok).usage
+        #expect(!AccountPresentation.fiveHourUndetermined(unlimited))
+        #expect(AccountPresentation.titleSpan(unlimited) == .sevenDay)
+    }
+
+    /// 문구는 판정 전 계정의 5시간 창에만 있고, 판독과 글자 서식은 그대로라 정렬도 값 없음으로 남는다.
+    @Test func windowNoteCoversOnlyTheFiveHourWindow() {
+        let usage = Self.undetermined("a", sevenDay: .known(utilization: 0.31, resetsAtEpoch: nil)).usage
+        #expect(AccountPresentation.windowNote(usage, .fiveHour) == WindowNote(
+            text: "한도 판정 전", help: "5시간 한도가 있는지 아직 판정되지 않았습니다. 사용이 쌓이면 자동으로 정해집니다.",
+            accessibilityText: "5시간 한도 판정 전, 사용이 쌓이면 자동으로 정해짐"))
+        #expect(AccountPresentation.windowNote(usage, .sevenDay) == nil)
+
+        let rows = [Self.undetermined("a1"), Self.row("a2", fiveHour: .known(utilization: 0.9, resetsAtEpoch: nil))]
+        let ordered = AccountPresentation.orderedAccountRows(rows: rows, interactiveID: "cc", borrow: nil,
+                                                             sort: .fiveHourRoom)
+        #expect(ordered.map(\.id) == ["a2", "a1"])
+    }
+
+    /// 카드 문장은 5시간 자리에 문구를 읽고, 조회가 실패하면 모름과 실패 줄을 읽는다.
+    @Test func undeterminedCardSentence() {
+        let label = { (row: AccountRow) in
+            AccountPresentation.accountCardAccessibilityLabel(row: row, now: Self.now, calendar: Self.calendar)
+        }
+        let sevenDay = WindowReading.known(utilization: 0.31, resetsAtEpoch: nil)
+        #expect(label(Self.undetermined("u3", sevenDay: sevenDay))
+            == "u3. 5시간 한도 판정 전, 사용이 쌓이면 자동으로 정해짐. 주간 31퍼센트.")
+        #expect(label(Self.undetermined("u3", sevenDay: sevenDay, collection: .failed))
+            == "u3. 5시간 사용률 알 수 없음. 주간 31퍼센트. 사용량 조회 실패.")
+    }
+
+    /// 대화형 계정이 판정 전이면 제목의 값·링·단계가 주간을 따르고, 문장은 판정 전을 먼저 읽는다.
+    @Test func interactiveTitleFollowsTheWeekWhenUndetermined() {
+        func title(_ sevenDay: WindowReading, differentiate: Bool = false) -> MenuBarTitle {
+            Self.title(rows: [Self.undetermined("cc", sevenDay: sevenDay)], differentiate: differentiate)
+        }
+        let normal = title(.known(utilization: 0.42, resetsAtEpoch: nil))
+        #expect(normal.text == "42%")
+        #expect(normal.ring == .utilization(0.42))
+        #expect(normal.tone == .normal)
+        #expect(normal.accessibilityLabel == "cc-lane, 대화형 cc 5시간 한도 판정 전, 주간 사용률 42퍼센트")
+
+        let elevated = title(.known(utilization: 0.87, resetsAtEpoch: nil))
+        #expect(elevated.text == "87%")
+        #expect(elevated.tone == .elevated)
+        #expect(elevated.accessibilityLabel == "cc-lane, 대화형 cc 5시간 한도 판정 전, 주간 사용률 87퍼센트, 경고")
+
+        let critical = title(.known(utilization: 0.96, resetsAtEpoch: nil), differentiate: true)
+        #expect(critical.text == "96% !")
+        #expect(critical.accessibilityLabel == "cc-lane, 대화형 cc 5시간 한도 판정 전, 주간 사용률 96퍼센트, 위험")
+
+        let reset = title(.resetElapsed)
+        #expect(reset.text == "리셋")
+        #expect(reset.ring == .baseline)
+        #expect(reset.accessibilityLabel == "cc-lane, 대화형 cc 5시간 한도 판정 전, 주간 창 리셋됨")
+
+        let unknown = title(.unknown(.windowStale))
+        #expect(unknown.text == "?")
+        #expect(unknown.ring == .unknown)
+        #expect(unknown.accessibilityLabel == "cc-lane, 대화형 cc 5시간 한도 판정 전, 주간 사용률을 알 수 없음")
+    }
+
+    /// 판정이 나지 않은 계정의 조회가 실패하면 주간 값이 있어도 제목은 모름이고, 문장은 실패를 먼저 읽는다. 이미
+    /// 판정된 계정은 조회가 실패해도 모름만 읽는다.
+    @Test func interactiveTitleReadsTheFailureOnlyWithoutADecision() {
+        let sevenDay = WindowReading.known(utilization: 0.87, resetsAtEpoch: nil)
+        let failed = Self.title(rows: [Self.undetermined("cc", sevenDay: sevenDay, collection: .failed)])
+        #expect(failed.text == "?")
+        #expect(failed.ring == .unknown)
+        #expect(failed.tone == nil)
+        #expect(failed.accessibilityLabel == "cc-lane, 대화형 cc 사용량 조회 실패, 사용률을 알 수 없음")
+
+        let plain = "cc-lane, 대화형 cc 사용률을 알 수 없음"
+        for limit in [FiveHourLimitReading.limited, nil] {
+            let decided = Self.title(rows: [Self.undetermined("cc", sevenDay: sevenDay, limit: limit,
+                                                              collection: .failed)])
+            #expect(decided.accessibilityLabel == plain, "\(String(describing: limit))")
+        }
+        let unlimited = Self.title(rows: [Self.undetermined("cc", limit: .unlimited, collection: .failed)])
+        #expect(unlimited.accessibilityLabel == plain)
+        let pending = Self.title(rows: [Self.undetermined("cc", sevenDay: sevenDay, collection: .pending)])
+        #expect(pending.accessibilityLabel == plain)
+    }
+
+    /// 기증자가 판정 전이면 차용 제목이 그 행의 주간을 그리고 단계까지 읽는다. 시작 중은 링과 단계만 따른다.
+    @Test func borrowTitleFollowsTheWeekOfAnUndeterminedDonor() {
+        let interactive = Self.row("cc", fiveHour: .known(utilization: 0.42, resetsAtEpoch: nil))
+        func title(_ donor: AccountRow?, stage: BorrowDisplay.Stage = .borrowed) -> MenuBarTitle {
+            Self.title(rows: [interactive] + (donor.map { [$0] } ?? []),
+                       borrow: Self.borrow(stage, donorFiveHour: .unknown(.windowAbsent)))
+        }
+        func sentence(_ usage: String) -> String {
+            "cc-lane, 차용 중, cc 가 u3 를 쓰는 중, \(usage), 홈 리셋 오늘 15시 30분"
+        }
+        let sevenDay = WindowReading.known(utilization: 0.87, resetsAtEpoch: nil)
+        let known = title(Self.undetermined("u3", sevenDay: sevenDay))
+        #expect(known.text == "cc\u{2192}u3 87%  15:30")
+        #expect(known.ring == .utilization(0.87))
+        #expect(known.tone == .elevated)
+        #expect(known.accessibilityLabel == sentence("5시간 한도 판정 전, 주간 사용률 87퍼센트, 경고"))
+
+        let reset = title(Self.undetermined("u3", sevenDay: .resetElapsed))
+        #expect(reset.value == "리셋")
+        #expect(reset.accessibilityLabel == sentence("5시간 한도 판정 전, 주간 창 리셋됨"))
+
+        let unknown = title(Self.undetermined("u3"))
+        #expect(unknown.value == "?")
+        #expect(unknown.accessibilityLabel == sentence("5시간 한도 판정 전, 주간 사용률을 알 수 없음"))
+
+        let failed = title(Self.undetermined("u3", sevenDay: sevenDay, collection: .failed))
+        #expect(failed.value == "?")
+        #expect(failed.ring == .unknown)
+        #expect(failed.accessibilityLabel == sentence("사용량 조회 실패, 사용률을 알 수 없음"))
+
+        #expect(title(nil).accessibilityLabel == sentence("사용률을 알 수 없음"))
+
+        let borrowing = title(Self.undetermined("u3", sevenDay: sevenDay), stage: .borrowing)
+        #expect(borrowing.text == "cc\u{2192}u3 \u{2026}  15:30")
+        #expect(borrowing.ring == .utilization(0.87))
+        #expect(borrowing.tone == .elevated)
+        #expect(borrowing.accessibilityLabel == "cc-lane, cc 가 u3 를 빌리는 중, 홈 리셋 오늘 15시 30분")
     }
 
     // MARK: 리셋 시각 글자
@@ -1304,6 +1469,28 @@ import Foundation
                                                              calendar: Self.calendar)
         #expect(borrowedTitle.value == "31%")
         #expect(borrowedTitle.accessibilityLabel.contains("주간 사용률 31퍼센트"))
+    }
+
+    /// 판정 전 장면 셋의 제목은 cc 주간, 모름, 기증자 주간이다. 목록에는 판정 전(조회 정상·실패)과 판정된 계정이 함께
+    /// 있다.
+    @Test func undeterminedFixtureScenes() {
+        for (fixture, value) in [(MenuFixture.undetermined, "87%"), (.undeterminedFailed, "?"),
+                                 (.undeterminedBorrowed, "31%")] {
+            let scene = fixture.scene(now: Self.now)
+            let rows = AccountPresentation.rows(usage: scene.usage, config: scene.config)
+            let title = AccountPresentation.menuBarTitle(rows: rows, interactiveID: scene.interactiveAccountID,
+                                                         borrow: scene.borrow, now: Self.now,
+                                                         differentiateWithoutColor: false, fits: { _ in true },
+                                                         calendar: Self.calendar)
+            #expect(title.value == value, "\(fixture)")
+
+            let listed = AccountPresentation.orderedAccountRows(rows: rows, interactiveID: scene.interactiveAccountID,
+                                                                borrow: scene.borrow).map(\.usage)
+            #expect(listed.contains { AccountPresentation.fiveHourUndetermined($0) }, "\(fixture)")
+            #expect(listed.contains { $0.fiveHourLimit == .unknown && $0.collection?.state == .failed }, "\(fixture)")
+            #expect(listed.contains { $0.fiveHourLimit == .limited }, "\(fixture)")
+            #expect(listed.contains { $0.fiveHourLimit == .unlimited }, "\(fixture)")
+        }
     }
 #endif
 }

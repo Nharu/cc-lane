@@ -98,7 +98,7 @@ enum MenuBarArtwork {
     private static var last: (title: MenuBarTitle, image: NSImage)?
 
     /// 높이 18 의 비템플릿 이미지. 왼쪽에 12 pt 링, 오른쪽에 세 토막의 글자 — 표지는 기본 글자색, 값은
-    /// 단계 색, ` · ` 뒤의 리셋은 기본 글자색 불투명도 0.72 다. 글자 조립과 색 해소는 핸들러 안에서 한다 —
+    /// 단계 색, 공백 두 칸 뒤의 리셋은 기본 글자색 불투명도 0.72 다. 글자 조립과 색 해소는 핸들러 안에서 한다 —
     /// 핸들러는 그리는 외관이 현재 외관인 채로 불리므로 거기서 만든 동적 색은 그 외관으로 풀린다.
     static func title(_ title: MenuBarTitle) -> NSImage {
         if let last, last.title == title { return last.image }
@@ -129,7 +129,7 @@ enum MenuBarArtwork {
         text.append(NSAttributedString(string: title.value, attributes: [.font: font, .foregroundColor: valueColor]))
         if let reset = title.reset {
             text.append(NSAttributedString(
-                string: " \u{00B7} \(reset)",
+                string: "  \(reset)",
                 attributes: [.font: font, .foregroundColor: NSColor.labelColor.withAlphaComponent(0.72)]))
         }
         return text
@@ -983,7 +983,8 @@ struct AccountCardView: View {
             } else {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(AccountPresentation.visibleWindows(row.usage), id: \.self) { span in
-                        UsageWindowRow(span: span, reading: AccountPresentation.reading(row.usage, span), now: now)
+                        UsageWindowRow(span: span, reading: AccountPresentation.reading(row.usage, span),
+                                       note: AccountPresentation.windowNote(row.usage, span), now: now)
                     }
                 }
             }
@@ -1144,16 +1145,23 @@ struct AccountSortMenu: View {
 }
 
 /// 창 줄 — 창 이름(32) · 막대(가변) · 퍼센트(40, 단계 색) · 단계 심볼 자리(12) · 남은 시간(76). 막대에는 창 경과
-/// 표지가 겹치고, 예상 소진이 리셋보다 이르면 줄 아래 막대 열 왼쪽 끝에 그 시각이 보인다.
+/// 표지가 겹치고, 예상 소진이 리셋보다 이르면 줄 아래 막대 열 왼쪽 끝에 그 시각이 보인다. 문구가 있으면 막대
+/// 오른쪽 세 열의 자리에 문구 하나를 보인다.
 struct UsageWindowRow: View {
     let span: UsageWindowSpan
     let reading: WindowReading
+    let note: WindowNote?
     let now: Date
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
 
     /// 창 이름 열의 폭과 열 사이 간격. 예상 소진 줄이 막대 열의 왼쪽 끝에 맞추는 데 쓴다.
     private static let nameWidth: CGFloat = 32
     private static let columnSpacing: CGFloat = 6
+    private static let percentWidth: CGFloat = 40
+    private static let symbolWidth: CGFloat = 12
+    private static let countdownWidth: CGFloat = 76
+    /// 문구 열의 폭 — 막대 오른쪽 세 열과 그 사이 간격을 합친 값이라 문구가 있는 줄의 막대 폭이 다른 줄과 같다.
+    private static let noteWidth = percentWidth + columnSpacing + symbolWidth + columnSpacing + countdownWidth
 
     var body: some View {
         let pace = AccountPresentation.windowPace(reading, span: span, now: now)
@@ -1177,20 +1185,42 @@ struct UsageWindowRow: View {
                 .frame(width: Self.nameWidth, alignment: .leading)
             UsageBarView(reading: reading, marker: pace.elapsedFraction)
                 .frame(maxWidth: .infinity)
-            Text(AccountPresentation.percentText(reading))
-                .font(.system(size: 13, weight: .semibold))
-                .monospacedDigit()
-                .foregroundStyle(percentColor)
-                .frame(width: 40, alignment: .trailing)
-            tierSymbol
-                .frame(width: 12)
-            Text(AccountPresentation.countdownText(reading, now: now))
-                .font(.system(size: 11))
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
-                .frame(width: 76, alignment: .trailing)
-                .help(resetHelp)
+            if let note {
+                noteColumn(note)
+            } else {
+                percentLabel
+                    .frame(width: Self.percentWidth, alignment: .trailing)
+                tierSymbol
+                    .frame(width: Self.symbolWidth)
+                Text(AccountPresentation.countdownText(reading, now: now))
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .frame(width: Self.countdownWidth, alignment: .trailing)
+                    .help(resetHelp)
+            }
         }
+    }
+
+    /// 막대 오른쪽의 문구. 숨긴 퍼센트 글자가 줄 높이를 잡아 카드 높이가 다른 카드와 같다.
+    private func noteColumn(_ note: WindowNote) -> some View {
+        ZStack(alignment: .trailing) {
+            percentLabel.hidden()
+            Text(note.text)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .frame(width: Self.noteWidth, alignment: .trailing)
+        .contentShape(Rectangle())
+        .help(note.help)
+    }
+
+    private var percentLabel: some View {
+        Text(AccountPresentation.percentText(reading))
+            .font(.system(size: 13, weight: .semibold))
+            .monospacedDigit()
+            .foregroundStyle(percentColor)
     }
 
     /// 퍼센트는 창의 단계 색이고, 모름·리셋 경과는 보조 색이다.

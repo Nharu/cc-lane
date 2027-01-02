@@ -159,10 +159,10 @@ struct MenuBarTitle: Equatable, Sendable {
     /// 상태 버튼의 접근성 제목으로 닿는 문장.
     let accessibilityLabel: String
 
-    /// 세 토막을 이은 글자. 표지와 값은 공백, 리셋은 ` · ` 로 잇는다.
+    /// 세 토막을 이은 글자. 표지와 값은 공백 하나, 리셋은 공백 두 칸으로 잇는다.
     var text: String {
         var text = prefix.map { "\($0) \(value)" } ?? value
-        if let reset { text += " \u{00B7} \(reset)" }
+        if let reset { text += "  \(reset)" }
         return text
     }
 }
@@ -182,6 +182,16 @@ struct LendingLine: Equatable, Sendable {
     let text: String
     /// 경고 — 주황으로 보인다.
     var isWarning = false
+}
+
+/// 창 줄이 퍼센트·단계 기호·남은 시간 대신 보이는 문구.
+struct WindowNote: Equatable {
+    let text: String
+    /// 문구에 마우스를 올리면 나오는 도움말.
+    let help: String
+    /// 카드 접근성 문장에서 그 창의 문장을 대신하는 글자. 카드가 한 접근성 요소라 도움말이 읽히지 않으므로 설명을
+    /// 여기에 담는다.
+    let accessibilityText: String
 }
 
 /// 사용량 조회가 실패했거나 멈춘 계정 카드의 줄. 카드는 두 토막을 왼쪽과 오른쪽 끝에 나눠 그리고, 안내가 있으면 그
@@ -331,6 +341,23 @@ enum AccountPresentation {
         usage.fiveHourUnlimited ? [.sevenDay] : [.fiveHour, .sevenDay]
     }
 
+    /// 5시간 한도가 있는지 아직 판정되지 않은 계정이다. 판정이 정확히 `unknown` 이고, 5시간 창이 비어 있고, 마지막
+    /// 조회가 성공했을 때만 참이다 — 조회 실패나 읽지 못한 값이 섞이면 모름으로 남는다.
+    static func fiveHourUndetermined(_ usage: AccountUsage) -> Bool {
+        usage.fiveHourLimit == .unknown && usage.fiveHour == .unknown(.windowAbsent) && usage.collection?.state == .ok
+    }
+
+    /// 창 줄이 값 대신 보이는 문구. 한도 판정 전인 계정의 5시간 창만 값이다.
+    static func windowNote(_ usage: AccountUsage, _ span: UsageWindowSpan) -> WindowNote? {
+        guard span == .fiveHour, fiveHourUndetermined(usage) else { return nil }
+        return WindowNote(text: "한도 판정 전",
+                          help: "5시간 한도가 있는지 아직 판정되지 않았습니다. 사용이 쌓이면 자동으로 정해집니다.",
+                          accessibilityText: "\(fiveHourUndeterminedSpoken), 사용이 쌓이면 자동으로 정해짐")
+    }
+
+    /// 카드와 제목의 접근성 문장이 한도 판정 전을 읽는 말.
+    private static let fiveHourUndeterminedSpoken = "5시간 한도 판정 전"
+
     /// 계정 사용량에서 창 하나의 판독.
     static func reading(_ usage: AccountUsage, _ span: UsageWindowSpan) -> WindowReading {
         switch span {
@@ -371,8 +398,8 @@ enum AccountPresentation {
     // MARK: - 제목
 
     /// 상단바 제목. 차용이 없으면 대화형 계정의 사용률 하나, 차용 중에는 기증자의 사용률과
-    /// 표지 `cc→u3`, 반환 중에는 `cc←u3 …` 와 홈 리셋 시각이다. 사용률은 그 계정이 5시간 한도가 없으면
-    /// 주간 창, 그 밖은 5시간 창의 것이다.
+    /// 표지 `cc→u3`, 반환 중에는 `cc←u3 …` 와 홈 리셋 시각이다. 사용률은 그 계정이 5시간 한도가
+    /// 없거나 한도 판정 전이면 주간 창, 그 밖은 5시간 창의 것이다.
     ///
     /// `fits` 는 그리는 쪽이 재는 폭 판정이다 — 거짓이면 리셋 시각의 요일을 떼고 다시 만든다.
     /// 퍼센트와 화살표는 떼지 않는다. `calendar` 는 시험이 시간대를 고정하기 위한 것이고 앱은
@@ -388,9 +415,33 @@ enum AccountPresentation {
                            fits: fits, calendar: calendar)
     }
 
-    /// 제목이 그리는 창. 5시간 한도가 없는 계정은 주간, 그 밖은 5시간이다.
+    /// 제목이 그리는 창. 5시간 한도가 없거나 한도 판정 전인 계정은 주간, 그 밖은 5시간이다.
     static func titleSpan(_ usage: AccountUsage) -> UsageWindowSpan {
-        usage.fiveHourUnlimited ? .sevenDay : .fiveHour
+        usage.fiveHourUnlimited || fiveHourUndetermined(usage) ? .sevenDay : .fiveHour
+    }
+
+    /// 제목 접근성 문장의 사용률 토막. 대화형 제목과 차용 중 제목이 함께 쓴다.
+    ///
+    /// `usage` 는 제목이 그리는 계정의 행이고, 행이 없으면 판독만 읽는다. 한도 판정 전이면 그 사실을 앞에 붙이고 늘
+    /// 단계까지 읽는다. 판정이 나지 않은 계정의 값을 조회 실패로 모르면 실패를 먼저 읽는다. `readsTier` 는 그 밖의
+    /// 계정에서 단계를 읽는지다.
+    private static func titleUsageText(_ usage: AccountUsage?, span: UsageWindowSpan, reading: WindowReading,
+                                       readsTier: Bool) -> String {
+        let undetermined = usage.map(fiveHourUndetermined) ?? false
+        let text: String
+        switch reading {
+        case .known(let utilization, _):
+            let suffix = readsTier || undetermined ? tierAccessibilitySuffix(UsageTier(utilization: utilization)) : nil
+            text = "\(span.name) 사용률 \(percentValue(utilization))퍼센트\(suffix ?? "")"
+        case .unknown where undetermined:
+            text = "\(span.name) 사용률을 알 수 없음"
+        case .unknown:
+            let failed = usage?.fiveHourLimit == .unknown && usage?.collection?.state == .failed
+            text = failed ? "\(collectionFailureTitle), 사용률을 알 수 없음" : "사용률을 알 수 없음"
+        case .resetElapsed:
+            text = "\(span.name) 창 리셋됨"
+        }
+        return undetermined ? "\(fiveHourUndeterminedSpoken), \(text)" : text
     }
 
     private static func interactiveTitle(rows: [AccountRow], interactiveID: String,
@@ -401,29 +452,29 @@ enum AccountPresentation {
         }
         let span = titleSpan(row.usage)
         let titleReading = reading(row.usage, span)
+        let usageText = titleUsageText(row.usage, span: span, reading: titleReading, readsTier: true)
+        let label = "cc-lane, 대화형 \(interactiveID) \(usageText)"
         switch titleReading {
         case .known(let utilization, _):
             let tier = UsageTier(utilization: utilization)
             var value = percentText(titleReading)
             if tier == .critical, differentiateWithoutColor { value += " !" }
-            var label = "cc-lane, 대화형 \(interactiveID) \(span.name) 사용률 \(percentValue(utilization))퍼센트"
-            if let suffix = tierAccessibilitySuffix(tier) { label += suffix }
             return MenuBarTitle(prefix: nil, value: value, reset: nil, ring: .utilization(utilization), tone: tier,
                                 accessibilityLabel: label)
         case .unknown:
             return MenuBarTitle(prefix: nil, value: "?", reset: nil, ring: .unknown, tone: nil,
-                                accessibilityLabel: "cc-lane, 대화형 \(interactiveID) 사용률을 알 수 없음")
+                                accessibilityLabel: label)
         case .resetElapsed:
             return MenuBarTitle(prefix: nil, value: "리셋", reset: nil, ring: .baseline, tone: nil,
-                                accessibilityLabel: "cc-lane, 대화형 \(interactiveID) \(span.name) 창 리셋됨")
+                                accessibilityLabel: label)
         }
     }
 
-    /// 차용 제목이 그리는 기증자의 창과 판독. 기증자 행이 5시간 한도가 없으면 그 행의 주간 판독이고, 그 밖은
-    /// (행이 없을 때 포함) 차용 표시가 든 기증자 5시간 판독이다.
+    /// 차용 제목이 그리는 기증자의 창과 판독. 기증자 행의 제목 창(``titleSpan(_:)``)이 주간이면 그 행의 주간
+    /// 판독이고, 그 밖은 (행이 없을 때 포함) 차용 표시가 든 기증자 5시간 판독이다.
     static func donorTitleReading(_ borrow: BorrowDisplay, rows: [AccountRow]) -> (span: UsageWindowSpan,
                                                                                   reading: WindowReading) {
-        if let row = rows.first(where: { $0.id == borrow.donorID }), row.usage.fiveHourUnlimited {
+        if let row = donorRow(rows: rows, borrow: borrow), titleSpan(row.usage) == .sevenDay {
             return (.sevenDay, row.usage.sevenDay)
         }
         return (.fiveHour, borrow.donorFiveHour)
@@ -463,7 +514,9 @@ enum AccountPresentation {
             label = "cc-lane, \(laneLabel) 가 \(borrow.donorID) 를 빌리는 중, 홈 리셋 \(resetSpoken)"
         case .borrowed:
             prefix = "\(laneLabel)\u{2192}\(donor)"
-            let spoken = "cc-lane, 차용 중, \(laneLabel) 가 \(borrow.donorID) 를 쓰는 중"
+            let usageText = titleUsageText(donorRow(rows: rows, borrow: borrow)?.usage, span: donorSpan,
+                                           reading: donorReading, readsTier: false)
+            label = "cc-lane, 차용 중, \(laneLabel) 가 \(borrow.donorID) 를 쓰는 중, \(usageText), 홈 리셋 \(resetSpoken)"
             switch donorReading {
             case .known(let utilization, _):
                 let tier = UsageTier(utilization: utilization)
@@ -472,17 +525,14 @@ enum AccountPresentation {
                 value = text
                 ring = .utilization(utilization)
                 tone = tier
-                label = "\(spoken), \(donorSpan.name) 사용률 \(percentValue(utilization))퍼센트, 홈 리셋 \(resetSpoken)"
             case .unknown:
                 value = "?"
                 ring = .unknown
                 tone = nil
-                label = "\(spoken), 사용률을 알 수 없음, 홈 리셋 \(resetSpoken)"
             case .resetElapsed:
                 value = "리셋"
                 ring = .baseline
                 tone = nil
-                label = "\(spoken), \(donorSpan.name) 창 리셋됨, 홈 리셋 \(resetSpoken)"
             }
         case .returning:
             prefix = "\(laneLabel)\u{2190}\(donor)"
@@ -830,9 +880,10 @@ enum AccountPresentation {
 
     /// 계정 카드 한 요소의 문장. 머리는 id, 기증 설명이 있으면 `, 기증 중, <설명>`, 역할이 있으면 `, <역할 문구>`
     /// 순서다 — 역할 문구는 카드 오른쪽 위와 같은 ``AccountRole/label`` 이다. 창 문장은 카드가 그리는 막대 행
-    /// (`visibleWindows`)만 읽고, 행마다 단계·창 경과·예상 소진을 화면과 같이 더한다. 확인 중 카드는 창 문장 대신
-    /// 확인 중 문구를 읽는다. 창 문장 뒤에는 사용량 조회 실패 줄(멈췄으면 재개 안내까지), 읽기 보류 줄, 실행 수 줄
-    /// 순서로 있는 것만 온다. 실행 수 줄은 `suppressesRunnerLine` 이 참이면 카드와 같이 넣지 않는다.
+    /// (`visibleWindows`)만 읽고, 행마다 단계·창 경과·예상 소진을 화면과 같이 더한다. 문구(`windowNote`)를 보이는 행은
+    /// 그 접근성 글자를 읽는다. 확인 중 카드는 창 문장 대신 확인 중 문구를 읽는다. 창 문장 뒤에는 사용량 조회 실패
+    /// 줄(멈췄으면 재개 안내까지), 읽기 보류 줄, 실행 수 줄 순서로 있는 것만 온다. 실행 수 줄은 `suppressesRunnerLine` 이
+    /// 참이면 카드와 같이 넣지 않는다.
     static func accountCardAccessibilityLabel(row: AccountRow, now: Date, donorDescription: String? = nil,
                                               suppressesRunnerLine: Bool = false,
                                               calendar: Calendar = .autoupdatingCurrent,
@@ -841,7 +892,8 @@ enum AccountPresentation {
         if let donorDescription { head += ", 기증 중, \(donorDescription)" }
         if let role = row.role { head += ", \(role.label)" }
         let windows = row.usagePending ? [usagePendingText] : visibleWindows(row.usage).map { span in
-            windowAccessibilityText(span, reading(row.usage, span), now: now, calendar: calendar, locale: locale)
+            windowNote(row.usage, span)?.accessibilityText
+                ?? windowAccessibilityText(span, reading(row.usage, span), now: now, calendar: calendar, locale: locale)
         }
         var text = "\(head). " + windows.map { "\($0)." }.joined(separator: " ")
         if let line = collectionFailureLine(row.usage) { text += " \(line.accessibilityText)." }
