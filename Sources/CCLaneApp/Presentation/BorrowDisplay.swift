@@ -112,6 +112,13 @@ enum MenuFixture: String, CaseIterable, Equatable, Sendable {
     case unlimited
     /// `unlimited` 의 계정 구성에서 5시간 한도가 없는 기증자를 차용 중인 장면.
     case unlimitedBorrowed
+    /// 대화형 cc 가 5시간 한도 판정 전이고 조회는 정상인 장면 — 제목은 cc 주간 87%. 목록에 판정 전(조회 정상·실패),
+    /// 한도 있음, 한도 없음 계정이 함께 있다.
+    case undetermined
+    /// `undetermined` 에서 cc 의 조회가 실패한 장면. 주간 값은 유효하지만 제목은 모름이다.
+    case undeterminedFailed
+    /// `undetermined` 에서 한도 판정 전인 기증자를 차용 중인 장면.
+    case undeterminedBorrowed
 
     static let argumentFlag = "-ccLaneMenuFixture"
 
@@ -242,6 +249,17 @@ enum MenuFixture: String, CaseIterable, Equatable, Sendable {
             return Scene(usage: Self.unlimitedUsage(now: now), config: Self.crowdedConfig, borrow: borrow(.borrowed),
                          notices: [Self.notice(.borrowed, at: now.addingTimeInterval(-55 * 60))],
                          interactiveAccountID: interactive, lastTickAt: tickedAt)
+        case .undetermined:
+            return Scene(usage: Self.undeterminedUsage(now: now), config: Self.crowdedConfig, borrow: nil, notices: [],
+                         interactiveAccountID: interactive, lastTickAt: tickedAt)
+        case .undeterminedFailed:
+            return Scene(usage: Self.undeterminedUsage(now: now, interactiveFailed: true), config: Self.crowdedConfig,
+                         borrow: nil, notices: [], interactiveAccountID: interactive, lastTickAt: tickedAt)
+        case .undeterminedBorrowed:
+            return Scene(usage: Self.undeterminedUsage(now: now), config: Self.crowdedConfig,
+                         borrow: borrow(.borrowed, donorUtilization: nil),
+                         notices: [Self.notice(.borrowed, at: now.addingTimeInterval(-55 * 60))],
+                         interactiveAccountID: interactive, lastTickAt: tickedAt)
         }
     }
 
@@ -302,7 +320,7 @@ enum MenuFixture: String, CaseIterable, Equatable, Sendable {
             AccountUsage(id: id,
                          fiveHour: .known(utilization: 0, resetsAtEpoch: epoch + 72 * 60),
                          sevenDay: .known(utilization: sevenDay, resetsAtEpoch: sevenDayResetsAt),
-                         exhaustedUntilEpoch: nil, status: "allowed", lending: lending, fiveHourUnlimited: true)
+                         exhaustedUntilEpoch: nil, status: "allowed", lending: lending, fiveHourLimit: .unlimited)
         }
         let lending = LendingReading(
             state: .closed, reason: "horizon", mode: "auto", untilEpoch: nil, pWaived: false,
@@ -319,6 +337,40 @@ enum MenuFixture: String, CaseIterable, Equatable, Sendable {
             account("u6", sevenDay: 0.47),
             account("m1", sevenDay: 0.18),
             account("m2", sevenDay: 0.05),
+        ]
+        return UsageSnapshot(fileFailure: nil, accounts: Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) }))
+    }
+
+    /// 계정 여덟의 5시간 한도 판정이 갈리는 사용량. cc·`u2`·기증자는 판정 전이고 조회가 정상, `u4` 는 판정 전이고 조회
+    /// 실패, `u1` 은 한도 있음, `m1` 은 한도 없음이다. `u5` 는 한도 있음인데 5시간 값이 비었고 `u6` 은 첫 조회를
+    /// 기다린다. `interactiveFailed` 면 cc 의 조회도 실패다.
+    private static func undeterminedUsage(now: Date, interactiveFailed: Bool = false) -> UsageSnapshot {
+        let epoch = now.timeIntervalSince1970
+        let hour: TimeInterval = 3600
+        let day: TimeInterval = 86_400
+        func account(_ id: String, limit: FiveHourLimitReading, fiveHour: Double? = nil, sevenDay: Double?,
+                     sevenDayResetIn: TimeInterval = 0, collection state: CollectionReading.State = .ok,
+                     reason: String? = nil) -> AccountUsage {
+            AccountUsage(id: id,
+                         fiveHour: fiveHour.map { .known(utilization: $0, resetsAtEpoch: epoch + 3 * hour) }
+                             ?? .unknown(.windowAbsent),
+                         sevenDay: sevenDay.map { .known(utilization: $0, resetsAtEpoch: epoch + sevenDayResetIn) }
+                             ?? .unknown(.windowAbsent),
+                         exhaustedUntilEpoch: nil, status: "allowed", fiveHourLimit: limit,
+                         collection: CollectionReading(state: state, reason: reason, attemptedAtEpoch: nil,
+                                                       succeededAtEpoch: nil))
+        }
+        let accounts = [
+            account(interactiveAccountID, limit: .unknown, sevenDay: 0.87, sevenDayResetIn: day,
+                    collection: interactiveFailed ? .failed : .ok, reason: interactiveFailed ? "network-error" : nil),
+            account("u1", limit: .limited, fiveHour: 0.58, sevenDay: 0.41, sevenDayResetIn: 2 * day + 20 * hour),
+            account("u2", limit: .unknown, sevenDay: 0.87, sevenDayResetIn: day + hour),
+            account(donorAccountID, limit: .unknown, sevenDay: 0.31, sevenDayResetIn: 2 * day + 3 * hour),
+            account("u4", limit: .unknown, sevenDay: 0.52, sevenDayResetIn: 2 * day + 18 * hour,
+                    collection: .failed, reason: "token-expired"),
+            account("u5", limit: .limited, sevenDay: 0.12, sevenDayResetIn: 6 * day + 2 * hour),
+            account("u6", limit: .unknown, sevenDay: nil, collection: .pending),
+            account("m1", limit: .unlimited, fiveHour: 0, sevenDay: 0.47, sevenDayResetIn: 2 * day + 5 * hour),
         ]
         return UsageSnapshot(fileFailure: nil, accounts: Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) }))
     }

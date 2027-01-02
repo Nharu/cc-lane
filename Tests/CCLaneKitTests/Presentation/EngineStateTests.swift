@@ -483,7 +483,7 @@ private actor CollectingPoster: NotificationPosting {
         #expect(s.menuBarTitle.tone == .normal)
         s.applyBorrowDisplay(Self.borrow)
         #expect(s.menuBarTitle(now: Self.now, differentiateWithoutColor: false, fits: { _ in true }).text
-            .hasPrefix("cc\u{2192}u3 15% \u{00B7} "))
+            .hasPrefix("cc\u{2192}u3 15%  "))
     }
 
     /// 파일 전체가 쓸 수 없는 이유 가운데 발행기 쪽 원인만 낡음 안내를 세운다.

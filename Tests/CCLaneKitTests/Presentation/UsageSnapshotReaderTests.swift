@@ -265,6 +265,41 @@ import Foundation
         #expect(!AccountUsage.unknown(id: "a", reason: .fileMissing).fiveHourUnlimited)
     }
 
+    /// 한도 판정은 닫힌 세 값만 그대로 읽고, 칸이 없거나 읽을 수 없으면 `nil` 이라 `unknown` 과 섞이지 않는다.
+    @Test func fiveHourLimitReadsOnlyTheClosedStates() {
+        func limit(_ value: Any?) -> FiveHourLimitReading? {
+            var account = Self.account("a")
+            if let value { account["five_hour_limit"] = value }
+            return Self.decode(Self.fixture(accounts: [account])).usage(for: "a").fiveHourLimit
+        }
+        #expect(limit(["state": "unlimited"]) == .unlimited)
+        #expect(limit(["state": "limited"]) == .limited)
+        #expect(limit(["state": "unknown"]) == .unknown)
+
+        let unreadable: [Any?] = [nil, ["state": "Unknown"], ["state": "pending"], ["state": ""], ["state": 1],
+                                  ["state": true], ["state": NSNull()], [:] as [String: Any], "unknown", NSNull(),
+                                  [["state": "unknown"]]]
+        for value in unreadable {
+            #expect(limit(value) == nil, "\(String(describing: value))")
+        }
+        #expect(AccountUsage.unknown(id: "a", reason: .fileMissing).fiveHourLimit == nil)
+    }
+
+    /// 발행본에서 읽은 행의 판정 전 여부 — 판정이 `unknown` 이고 5시간 창이 비고 조회가 성공한 행만이다.
+    @Test func undeterminedFollowsThePublishedRow() {
+        func usage(limit: String, collection: String, fiveHour: Any? = nil) -> AccountUsage {
+            var account = Self.account("a", fiveHour: fiveHour)
+            account["five_hour_limit"] = ["state": limit]
+            account["collection"] = ["state": collection]
+            return Self.decode(Self.fixture(accounts: [account])).usage(for: "a")
+        }
+        #expect(AccountPresentation.fiveHourUndetermined(usage(limit: "unknown", collection: "ok")))
+        #expect(!AccountPresentation.fiveHourUndetermined(usage(limit: "unknown", collection: "failed")))
+        #expect(!AccountPresentation.fiveHourUndetermined(usage(limit: "limited", collection: "ok")))
+        #expect(!AccountPresentation.fiveHourUndetermined(usage(limit: "unknown", collection: "ok",
+                                                                fiveHour: Self.window())))
+    }
+
     // MARK: 수집 결과
 
     private static func usage(collection: Any?) -> AccountUsage {
